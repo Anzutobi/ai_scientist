@@ -1,0 +1,37 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.local/ai_scientist/evidence.schema.json",
+  "title": "Evidence",
+  "description": "literature/evidence.jsonl 的一行。每条证据必须可回溯。",
+  "type": "object",
+  "required": ["evidence_id", "source", "title", "claim", "quote", "locator", "stance", "quality", "retrieved_at"],
+  "additionalProperties": false,
+  "properties": {
+    "evidence_id": {"type": "string", "pattern": "^ev-[0-9]{3,}$"},
+    "source": {
+      "type": "object",
+      "required": ["type"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {"enum": ["paper", "dataset", "benchmark", "docs", "repo"]},
+        "url": {"type": "string", "format": "uri"},
+        "doi": {"type": "string", "pattern": "^10\\.[0-9]{4,9}/\\S+$"},
+        "venue": {"type": "string"},
+        "open_access": {"type": "boolean"}
+      },
+      "anyOf": [{"required": ["url"]}, {"required": ["doi"]}]
+    },
+    "title": {"type": "string", "minLength": 1},
+    "authors": {"type": "array", "items": {"type": "string"}, "default": []},
+    "year": {"type": ["integer", "string"], "minimum": 1900, "maximum": 2100},
+    "claim": {"type": "string", "minLength": 8, "description": "一句话概括文献主张"},
+    "quote": {"type": "string", "minLength": 8, "description": "原文片段，保留原语言"},
+    "locator": {"type": "string", "description": "页码/章节/段落"},
+    "stance": {"enum": ["supports", "refutes", "inconclusive"]},
+    "quality": {"enum": ["high", "medium", "low"]},
+    "quality_reason": {"type": "string"},
+    "tags": {"type": "array", "items": {"type": "string"}},
+    "single_source": {"type": "boolean", "default": false},
+    "retrieved_at": {"type": "string", "format": "date-time"}
+  }
+}

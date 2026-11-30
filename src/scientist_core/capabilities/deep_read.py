@@ -1,0 +1,368 @@
+# -*- coding: utf-8 -*-
+"""深度阅读：抓取全文并抽取“方法 / 实验对比设计”。
+
+优先 arXiv HTML（结构化、无需 PDF 依赖），其次 PDF（pypdf 已安装时）。
+拿不到全文时返回 unavailable，不阻塞流水线。
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import re
+from dataclasses import dataclass, field
+from html.parser import HTMLParser
+from typing import Any, Callable, Dict, List, Optional
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+from . import llm
+from .search import Paper
+from .skills import skill_context
+
+USER_AGENT = "scientist_core/0.1 (research orchestration skeleton)"
+ARXIV_RE = re.compile(r"arxiv\.org/(?:abs|pdf)/([^?#]+?)(?:\.pdf)?$", re.I)
+HEADING_RE = re.compile(
+    r"^\s*(?:\d+(?:\.\d+)*\.?\s+)?"
+    r"(abstract|introduction|related work|background|method(?:s|ology)?|approach|"
+    r"experimental setup|experiments?|evaluation|results?|analysis|ablation(?:s)?|"
+    r"discussion|conclusions?|limitations)\b.*$",
+    re.I,
+)
+USEFUL_SECTIONS = ("method", "approach", "experimental", "experiment", "evaluation", "result", "ablation")
+
+SYSTEM_PROMPT = """You read method and experiment sections of a paper.
+Return JSON only:
+{"methods": [], "baselines": [], "datasets": [], "metrics": [],
+ "experimental_design": [], "useful_methods": [], "limitations": []}
+
+Rules:
+- Use only the provided text; no external knowledge.
+- Each list has at most 5 short items.
+- experimental_design: comparisons, ablations, controls, evaluation protocol.
+- useful_methods: methods or design choices that could be reused in a new experiment.
+- Do not invent numbers, datasets, or citations.
+- Do not include explanations or markdown.
+
+detailed thinking off
+"""
+
+
+class FullTextError(RuntimeError):
+    pass
+
+
+@dataclass
+class FullText:
+    text: str
+    source: str
+    url: str
+    error: Optional[str] = None
+
+
+@dataclass
+class DeepReadResult:
+    paper_key: str
+    title: str
+    url: str
+    status: str  # ok / unavailable / error
+    provider: str
+    methods: List[str] = field(default_factory=list)
+    baselines: List[str] = field(default_factory=list)
+    datasets: List[str] = field(default_factory=list)
+    metrics: List[str] = field(default_factory=list)
+    experimental_design: List[str] = field(default_factory=list)
+    useful_methods: List[str] = field(default_factory=list)
+    limitations: List[str] = field(default_factory=list)
+    sections: List[Dict[str, str]] = field(default_factory=list)
+    error: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "paper_key": self.paper_key,
+            "title": self.title,
+            "url": self.url,
+            "status": self.status,
+            "provider": self.provider,
+            "methods": list(self.methods),
+            "baselines": list(self.baselines),
+            "datasets": list(self.datasets),
+            "metrics": list(self.metrics),
+            "experimental_design": list(self.experimental_design),
+            "useful_methods": list(self.useful_methods),
+            "limitations": list(self.limitations),
+            "sections": list(self.sections),
+            "error": self.error,
+        }
+
+    def to_markdown(self) -> str:
+        lines = [f"# Deep read: {self.title}", "", f"- status: {self.status}", f"- provider: {self.provider}", ""]
+        for label, values in (
+            ("Methods", self.methods),
+            ("Baselines", self.baselines),
+            ("Datasets", self.datasets),
+            ("Metrics", self.metrics),
+            ("Experimental design", self.experimental_design),
+            ("Useful methods", self.useful_methods),
+            ("Limitations", self.limitations),
+        ):
+            lines.append(f"## {label}")
+            lines.extend(f"- {item}" for item in values) if values else lines.append("- (none)")
+            lines.append("")
+        if self.error:
+            lines.extend([f"> {self.error}", ""])
+        return "\n".join(lines)
+
+
+def fetch_fulltext(
+    paper: Paper,
+    timeout: float = 30.0,
+    max_chars: int = 200_000,
+    fetch_text: Optional[Callable[[str, float], str]] = None,
+    fetch_bytes: Optional[Callable[[str, float], bytes]] = None,
+) -> FullText:
+    text_fn = fetch_text or _fetch_text
+    bytes_fn = fetch_bytes or _fetch_bytes
+    errors: List[str] = []
+
+    for url, kind in _urls(paper):
+        try:
+            if kind == "html":
+                html = text_fn(url, timeout)
+                text = _html_to_text(html)
+            else:
+                data = bytes_fn(url, timeout)
+                text = _pdf_to_text(data)
+            text = text[:max_chars]
+            if len(text) < 50:
+                errors.append(f"{url}: too little text")
+                continue
+            return FullText(text=text, source=kind, url=url)
+        except (FullTextError, HTTPError, URLError, TimeoutError, OSError) as exc:
+            errors.append(f"{url}: {exc}")
+
+    return FullText(text="", source="", url="", error="; ".join(errors) or "no full-text source")
+
+
+def deep_read(
+    paper: Paper,
+    chat: Optional[Callable[[List[Dict[str, str]]], Dict[str, Any]]] = None,
+    use_llm: Optional[bool] = None,
+    timeout: float = 30.0,
+    fetch_text: Optional[Callable[[str, float], str]] = None,
+    fetch_bytes: Optional[Callable[[str, float], bytes]] = None,
+    skill_context_text: Optional[str] = None,
+) -> DeepReadResult:
+    full = fetch_fulltext(
+        paper, timeout=timeout, fetch_text=fetch_text, fetch_bytes=fetch_bytes
+    )
+    if full.error or not full.text:
+        return DeepReadResult(
+            paper_key=_paper_key(paper),
+            title=paper.title,
+            url=paper.url,
+            status="unavailable",
+            provider="none",
+            error=full.error,
+        )
+
+    sections = split_sections(full.text)
+    excerpt = select_excerpt(sections, max_chars=12_000)
+
+    if use_llm is None:
+        use_llm = llm.is_configured()
+    if use_llm:
+        if skill_context_text is None:
+            skill_context_text = skill_context("PLAN", 2500)
+        try:
+            chat_fn = chat or (lambda messages: llm.chat_json(messages, enable_thinking=False))
+            payload = chat_fn(_messages(paper, excerpt, skill_context_text))
+            return _from_payload(paper, payload, sections, provider="llm")
+        except Exception as exc:
+            return _from_payload(
+                paper, {}, sections, provider="sections", error=f"llm: {exc}"
+            )
+
+    return _from_payload(paper, {}, sections, provider="sections")
+
+
+def split_sections(text: str) -> List[Dict[str, str]]:
+    sections: List[Dict[str, str]] = []
+    current = {"name": "preamble", "lines": []}
+    for line in text.splitlines():
+        if HEADING_RE.match(line.strip()):
+            if current["lines"] or current["name"] != "preamble":
+                sections.append(
+                    {"name": current["name"], "text": "\n".join(current["lines"]).strip()}
+                )
+            current = {"name": line.strip(), "lines": []}
+        else:
+            current["lines"].append(line)
+    if current["lines"] or current["name"] != "preamble":
+        sections.append({"name": current["name"], "text": "\n".join(current["lines"]).strip()})
+    sections = [section for section in sections if section["text"]]
+    return sections or [{"name": "full text", "text": text.strip()}]
+
+
+def select_excerpt(sections: List[Dict[str, str]], max_chars: int = 12_000) -> str:
+    selected = [
+        section
+        for section in sections
+        if any(keyword in section["name"].lower() for keyword in USEFUL_SECTIONS)
+    ]
+    if not selected:
+        selected = sections[:3]
+    parts = []
+    used = 0
+    for section in selected:
+        block = f"\n\n## {section['name']}\n{section['text']}"
+        if used + len(block) > max_chars:
+            block = block[: max(0, max_chars - used)]
+        if block.strip():
+            parts.append(block)
+            used += len(block)
+        if used >= max_chars:
+            break
+    return "".join(parts).strip()
+
+
+def _messages(paper: Paper, excerpt: str, skill_context_text: str = "") -> List[Dict[str, str]]:
+    return [
+        {"role": "system", "content": SYSTEM_PROMPT + (skill_context_text or "")},
+        {
+            "role": "user",
+            "content": json.dumps(
+                {"title": paper.title, "venue": paper.venue, "text": excerpt},
+                ensure_ascii=False,
+            ),
+        },
+    ]
+
+
+def _from_payload(
+    paper: Paper,
+    payload: Dict[str, Any],
+    sections: List[Dict[str, str]],
+    provider: str,
+    error: Optional[str] = None,
+) -> DeepReadResult:
+    def items(key: str) -> List[str]:
+        values = payload.get(key) if isinstance(payload, dict) else None
+        if not isinstance(values, list):
+            return []
+        return [str(item).strip() for item in values if str(item).strip()][:5]
+
+    methods = items("methods")
+    experimental_design = items("experimental_design")
+    status = "ok" if provider == "llm" and (methods or experimental_design) else "partial"
+
+    return DeepReadResult(
+        paper_key=_paper_key(paper),
+        title=paper.title,
+        url=paper.url,
+        status=status,
+        provider=provider,
+        methods=methods,
+        baselines=items("baselines"),
+        datasets=items("datasets"),
+        metrics=items("metrics"),
+        experimental_design=experimental_design,
+        useful_methods=items("useful_methods"),
+        limitations=items("limitations"),
+        sections=[{"name": s["name"], "text": s["text"][:1000]} for s in sections[:8]],
+        error=error,
+    )
+
+
+def _urls(paper: Paper) -> List[tuple[str, str]]:
+    urls: List[tuple[str, str]] = []
+    if paper.html_url:
+        urls.append((paper.html_url, "html"))
+    arxiv_id = _arxiv_id(paper.url) or _arxiv_id(paper.pdf_url or "")
+    if arxiv_id:
+        urls.append((f"https://arxiv.org/html/{arxiv_id}", "html"))
+        urls.append((f"https://ar5iv.labs.arxiv.org/html/{arxiv_id}", "html"))
+    if paper.pdf_url:
+        urls.append((paper.pdf_url, "pdf"))
+    if paper.url.lower().endswith(".pdf"):
+        urls.append((paper.url, "pdf"))
+    return _dedupe_urls(urls)
+
+
+def _dedupe_urls(items: List[tuple[str, str]]) -> List[tuple[str, str]]:
+    seen = set()
+    result = []
+    for url, kind in items:
+        if url and url not in seen:
+            seen.add(url)
+            result.append((url, kind))
+    return result
+
+
+def _arxiv_id(url: str) -> Optional[str]:
+    match = ARXIV_RE.search(url or "")
+    return match.group(1) if match else None
+
+
+def _html_to_text(html: str) -> str:
+    parser = _TextParser()
+    try:
+        parser.feed(html)
+        parser.close()
+    except Exception:
+        pass
+    return "\n".join(line for line in parser.lines if line.strip())
+
+
+def _pdf_to_text(data: bytes) -> str:
+    try:
+        from pypdf import PdfReader
+    except ImportError as exc:
+        raise FullTextError("pypdf not installed") from exc
+    reader = PdfReader(io.BytesIO(data))
+    pages = []
+    for page in reader.pages[:60]:
+        try:
+            pages.append(page.extract_text() or "")
+        except Exception:
+            continue
+    return "\n".join(pages)
+
+
+def _fetch_text(url: str, timeout: float) -> str:
+    request = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "text/html,*/*"})
+    with urlopen(request, timeout=timeout) as response:
+        return response.read().decode("utf-8", errors="replace")
+
+
+def _fetch_bytes(url: str, timeout: float) -> bytes:
+    request = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/pdf"})
+    with urlopen(request, timeout=timeout) as response:
+        return response.read()
+
+
+def _paper_key(paper: Paper) -> str:
+    if paper.doi:
+        return "doi:" + paper.doi.lower()
+    return "title:" + re.sub(r"[^a-z0-9]+", "", paper.title.lower())
+
+
+class _TextParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.lines: List[str] = []
+        self._skip = 0
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag in ("script", "style", "noscript", "svg"):
+            self._skip += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("script", "style", "noscript", "svg") and self._skip:
+            self._skip -= 1
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip:
+            text = " ".join(data.split())
+            if text:
+                self.lines.append(text)

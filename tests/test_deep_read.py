@@ -1,0 +1,112 @@
+# -*- coding: utf-8 -*-
+"""深度阅读：全文抓取、章节切分、LLM 方法与实验设计抽取。"""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from scientist_core.capabilities.deep_read import (  # noqa: E402
+    deep_read,
+    fetch_fulltext,
+    select_excerpt,
+    split_sections,
+)
+from scientist_core.capabilities.search import Paper  # noqa: E402
+
+HTML = """
+<html><body>
+<h1>A paper</h1>
+<h2>3 Method</h2>
+<p>We use message passing over a graph.</p>
+<h2>4 Experimental Setup</h2>
+<p>We compare GNN against MLP with 3 seeds and an ablation on depth.</p>
+<h2>5 Results</h2>
+<p>The GNN improves accuracy.</p>
+</body></html>
+"""
+
+
+def make_paper() -> Paper:
+    return Paper(
+        title="A paper",
+        authors=("A. Author",),
+        year=2024,
+        doi="10.1000/x",
+        url="https://example.org/paper",
+        abstract="Graph neural networks improve accuracy.",
+        venue="Journal",
+        source="openalex",
+        html_url="https://example.org/paper.html",
+    )
+
+
+class DeepReadTest(unittest.TestCase):
+    def test_fetch_fulltext_from_html(self) -> None:
+        full = fetch_fulltext(make_paper(), fetch_text=lambda url, timeout: HTML)
+        self.assertEqual(full.source, "html")
+        self.assertIn("message passing", full.text)
+
+    def test_section_split_and_excerpt(self) -> None:
+        sections = split_sections(
+            "1 Introduction\nBackground.\n2 Method\nWe use GNN.\n"
+            "3 Experimental Setup\nWe compare GNN and MLP.\n4 Results\nBetter."
+        )
+        names = " ".join(section["name"].lower() for section in sections)
+        self.assertIn("method", names)
+        self.assertIn("experimental", names)
+        excerpt = select_excerpt(sections)
+        self.assertIn("We use GNN", excerpt)
+
+    def test_llm_extracts_methods_and_design(self) -> None:
+        def chat(messages):
+            return {
+                "methods": ["message passing"],
+                "baselines": ["MLP"],
+                "datasets": ["toy graph"],
+                "metrics": ["accuracy"],
+                "experimental_design": ["GNN vs MLP, 3 seeds, depth ablation"],
+                "useful_methods": ["depth ablation"],
+                "limitations": ["single dataset"],
+            }
+
+        result = deep_read(
+            make_paper(),
+            use_llm=True,
+            chat=chat,
+            fetch_text=lambda url, timeout: HTML,
+        )
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.provider, "llm")
+        self.assertIn("message passing", result.methods)
+        self.assertIn("GNN vs MLP, 3 seeds, depth ablation", result.experimental_design)
+
+    def test_llm_failure_keeps_sections(self) -> None:
+        def broken(messages):
+            raise RuntimeError("offline")
+
+        result = deep_read(
+            make_paper(),
+            use_llm=True,
+            chat=broken,
+            fetch_text=lambda url, timeout: HTML,
+        )
+        self.assertEqual(result.status, "partial")
+        self.assertEqual(result.provider, "sections")
+        self.assertTrue(result.sections)
+
+    def test_unavailable_fulltext(self) -> None:
+        def fail(url, timeout):
+            raise OSError("not found")
+
+        result = deep_read(make_paper(), use_llm=False, fetch_text=fail)
+        self.assertEqual(result.status, "unavailable")
+        self.assertFalse(result.methods)
+
+
+if __name__ == "__main__":
+    unittest.main()

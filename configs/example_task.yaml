@@ -1,0 +1,59 @@
+# 示例任务：验证一条「小学习率更稳」的假设
+# 用法（在 src/ 下）：py -m scientist_core init --task ../configs/example_task.yaml --runs-root ../runs
+# 说明：这是一份可直接复制改写的模板，不是真实研究问题。
+
+task_id: toy-mlp-lr-stability
+
+question: >
+  在给定的小型表格数据集上，把 MLP 的学习率从 0.01 降到 0.001，
+  是否能降低训练发散（loss 变 NaN）的比例，同时不显著牺牲验证集准确率？
+
+domain: machine-learning
+
+background: >
+  预实验记录过一次 lr=0.01 的 NaN 中断，但没有对照、没有重复。
+  本任务用固定种子与多次重复，把这个现象变成可检验的假设。
+
+constraints:
+  no_paid_apis: true
+  offline: true
+  max_dataset_gb: 0.1
+  must_use_local_model: true
+
+deliverables:
+  - evidence_table
+  - plan
+  - raw_runs
+  - analysis_report
+  - paper_draft
+
+budget:
+  max_llm_calls: 80
+  max_tool_calls: 250
+  max_wall_minutes: 120
+  max_cost_usd: 0.5
+  max_retries_per_stage: 2
+  max_reading_rounds: 1
+  max_deep_reads: 2
+  max_deep_read_rounds: 1
+  max_papers: 25
+  max_experiment_cells: 12
+
+model:
+  id: local/default
+  base_url: http://127.0.0.1:8080/v1
+  temperature: 0.2
+  allowed:
+    - local/default
+
+memory:
+  enabled: true
+  dir: memory/
+  max_lessons: 500
+  max_episodic: 200
+  retrieve_top_k: 5
+  inject_char_budget: 2000
+
+notes: >
+  数据用 sklearn 自带的 breast_cancer 或 iris，避免下载；
+  若本机无 GPU，全部跑 CPU，并在 manifest 里记录。

@@ -1,0 +1,33 @@
+task_id: toy-mlp-lr
+
+question: >
+  学习率 0.001 相比 0.01，能否降低 MLP 训练发散率并保持验证准确率？
+
+domain: machine-learning
+
+deliverables:
+  - plan
+  - raw_runs
+  - analysis_report
+
+constraints:
+  offline: true
+  no_paid_apis: true
+
+budget:
+  max_llm_calls: 40
+  max_tool_calls: 120
+  max_wall_minutes: 30
+  max_cost_usd: 0.2
+  max_retries_per_stage: 1
+  max_reading_rounds: 1
+  max_deep_reads: 0
+  max_papers: 10
+  max_experiment_cells: 6
+
+model:
+  id: local/default
+  base_url: http://127.0.0.1:8080/v1
+  allowed: [local/default]
+
+notes: 用 sklearn breast_cancer + 两层 MLP，5 个种子，比较发散率与准确率。

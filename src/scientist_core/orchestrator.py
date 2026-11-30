@@ -1,0 +1,334 @@
+# -*- coding: utf-8 -*-
+"""编排层：状态机、门禁落盘、history 与 resume。
+
+编排层不理解科研内容，只负责：
+    task.yaml -> runs/<run_id>/ -> 逐阶段调用 Stage -> gates/*.json -> state.json
+"""
+
+from __future__ import annotations
+
+import shutil
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional
+
+from .contracts.ids import next_run_id
+from .contracts.loader import (
+    load_task,
+    now_iso,
+    read_json,
+    read_yaml,
+    sha256_file,
+    validate_artifact,
+    validate_jsonl,
+    write_json_atomic,
+)
+from .stages.base import GateResult, Stage, StageContext, derive_verdict
+from .stages.registry import build_registry
+
+STAGES = ("LIT", "PLAN", "EXP", "DIAG", "WRITE", "EVOLVE", "MEM")
+STATUSES = ("RUNNING", "WAITING_HUMAN", "BLOCKED", "DONE", "ABORTED")
+GATE_FILES = {
+    "LIT": "01_lit.json",
+    "PLAN": "02_plan.json",
+    "EXP": "03_exp.json",
+    "DIAG": "04_diag.json",
+    "WRITE": "05_write.json",
+    "EVOLVE": "06_evolve.json",
+    "MEM": "07_memory.json",
+}
+NEXT_STAGE = {name: STAGES[i + 1] for i, name in enumerate(STAGES[:-1])}
+NEXT_STAGE["MEM"] = None
+MAX_ATTEMPTS = 2
+
+
+class OrchestratorError(RuntimeError):
+    """状态机无法继续，例如状态与命令不匹配。"""
+
+
+def create_run(task_path: Path, runs_root: Path = Path("runs")) -> Path:
+    """校验 task、创建 run 目录、复制快照并写入初始 state。"""
+    task_path = Path(task_path)
+    task = load_task(task_path)  # 先校验，再产生任何目录
+    runs_root = Path(runs_root)
+    runs_root.mkdir(parents=True, exist_ok=True)
+
+    run_id = next_run_id(runs_root)
+    run_dir = runs_root / run_id
+    run_dir.mkdir()
+    (run_dir / "gates").mkdir()
+
+    snapshot = run_dir / "task.yaml"
+    shutil.copyfile(task_path, snapshot)
+
+    state = {
+        "run_id": run_id,
+        "task_sha1": sha256_file(snapshot),
+        "stage": "LIT",
+        "status": "RUNNING",
+        "attempts": {},
+        "budget_used": {"llm_calls": 0, "tool_calls": 0, "cost_usd": 0, "wall_minutes": 0},
+        "supplement_round": 0,
+        "deep_read_round": 0,
+        "created_at": now_iso(),
+        "updated_at": now_iso(),
+        "history": [{"at": now_iso(), "stage": "CREATED", "event": "START"}],
+    }
+    write_json_atomic(run_dir / "state.json", state)
+    return run_dir
+
+
+def load_state(run_dir: Path) -> Dict[str, Any]:
+    state = read_json(Path(run_dir) / "state.json")
+    for key in ("run_id", "task_sha1", "stage", "status", "attempts", "budget_used", "history"):
+        if key not in state:
+            raise OrchestratorError(f"state.json missing field: {key}")
+    if state["stage"] != "DONE" and state["stage"] not in STAGES:
+        raise OrchestratorError(f"unknown stage: {state['stage']}")
+    if state["status"] not in STATUSES:
+        raise OrchestratorError(f"unknown status: {state['status']}")
+    return state
+
+
+def save_state(run_dir: Path, state: Dict[str, Any]) -> None:
+    state["updated_at"] = now_iso()
+    write_json_atomic(Path(run_dir) / "state.json", state)
+
+
+def append_history(
+    state: Dict[str, Any],
+    stage: str,
+    event: str,
+    detail: Optional[str] = None,
+    issue_ids: Optional[List[str]] = None,
+) -> None:
+    """history 只追加；FAIL 只记 issue_ids，不复制分类字段。"""
+    entry: Dict[str, Any] = {"at": now_iso(), "stage": stage, "event": event}
+    if detail:
+        entry["detail"] = detail
+    if issue_ids:
+        entry["issue_ids"] = list(issue_ids)
+    state["history"].append(entry)
+
+
+def build_gate(stage: str, result: GateResult, frozen: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """把 GateResult 转成落盘的 gate。verdict 只在这里计算。"""
+    gate: Dict[str, Any] = {
+        "stage": stage,
+        "verdict": derive_verdict(result.checks),
+        "checks": [
+            {"id": c.id, "ok": c.ok, "severity": c.severity, "detail": c.detail}
+            for c in result.checks
+        ],
+        "artifacts": list(result.artifacts),
+        "at": now_iso(),
+    }
+    if frozen is not None:
+        gate["frozen"] = dict(frozen)
+    return gate
+
+
+def run(
+    run_dir: Path,
+    registry: Optional[Mapping[str, Stage]] = None,
+    max_steps: int = 100,
+    on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Dict[str, Any]:
+    """推进状态机，直到 DONE、WAITING_HUMAN 或预算/步数耗尽。
+
+    ``on_event`` 用于观察过程（例如 CLI 的 ``--verbose``）：
+    每完成一个阶段会收到 ``{"type": "stage", "stage", "verdict", "attempt", "status"}``；
+    预算中止时收到 ``{"type": "abort", "reason"}``。
+    """
+    run_dir = Path(run_dir)
+    state = load_state(run_dir)
+    task = load_task(run_dir / "task.yaml")
+    registry = registry or build_registry()
+
+    if state["status"] == "DONE":
+        return state
+    if state["status"] != "RUNNING":
+        raise OrchestratorError(f"cannot run in status {state['status']}; use resume first")
+
+    steps = 0
+    while state["status"] == "RUNNING" and state["stage"] in STAGES:
+        if steps >= max_steps:
+            raise OrchestratorError(f"max_steps exceeded ({max_steps}); check for a loop")
+        steps += 1
+
+        if _wall_minutes(state) > float(task["budget"]["max_wall_minutes"]):
+            state["status"] = "ABORTED"
+            append_history(state, state["stage"], "ABORT", detail="budget:wall_minutes")
+            save_state(run_dir, state)
+            _emit(on_event, type="abort", reason="budget:wall_minutes")
+            break
+
+        stage = state["stage"]
+        if stage not in registry:
+            raise OrchestratorError(f"no stage implementation for {stage}")
+
+        ctx = StageContext(run_dir=run_dir, task=task, state=dict(state))
+        result = registry[stage].run(ctx)
+
+        gate = build_gate(stage, result, _exp_frozen(run_dir) if stage == "EXP" else None)
+        write_json_atomic(run_dir / "gates" / GATE_FILES[stage], gate)
+
+        if stage == "PLAN" and _try_supplement(run_dir, state, task, on_event):
+            save_state(run_dir, state)
+            continue
+
+        if gate["verdict"] == "FAIL":
+            attempts = state["attempts"].get(stage, 0) + 1
+            state["attempts"][stage] = attempts
+            append_history(state, stage, "FAIL", issue_ids=result.issue_ids)
+            if attempts >= MAX_ATTEMPTS:
+                state["status"] = "WAITING_HUMAN"
+            save_state(run_dir, state)
+            _emit(
+                on_event,
+                type="stage",
+                stage=stage,
+                verdict=gate["verdict"],
+                attempt=attempts,
+                max_attempts=MAX_ATTEMPTS,
+                status=state["status"],
+            )
+        else:
+            append_history(state, stage, gate["verdict"])
+            nxt = NEXT_STAGE[stage]
+            if nxt is None:
+                state["stage"] = "DONE"
+                state["status"] = "DONE"
+                append_history(state, "DONE", "DONE")
+            else:
+                state["stage"] = nxt
+            save_state(run_dir, state)
+            _emit(
+                on_event,
+                type="stage",
+                stage=stage,
+                verdict=gate["verdict"],
+                status=state["status"],
+            )
+
+    return state
+
+
+def _emit(on_event: Optional[Callable[[Dict[str, Any]], None]], **event: Any) -> None:
+    if on_event is not None:
+        on_event(event)
+
+
+def _try_supplement(
+    run_dir: Path,
+    state: Dict[str, Any],
+    task: Mapping[str, Any],
+    on_event: Optional[Callable[[Dict[str, Any]], None]],
+) -> bool:
+    """PLAN 提交了定向阅读请求时，回到 LIT 跑一轮补充检索。"""
+    request = run_dir / "plan" / "reading_request.json"
+    if not request.exists():
+        return False
+
+    budget = task.get("budget", {}) or {}
+    data = read_json(request)
+    mode = str(data.get("mode") or "search")
+    if mode == "deep_read":
+        max_rounds = int(budget.get("max_deep_read_rounds", 1))
+        used = int(state.get("deep_read_round", 0))
+        counter, event, emit_type = "deep_read_round", "DEEP_READ", "deep_read"
+    else:
+        max_rounds = int(budget.get("max_reading_rounds", 1))
+        used = int(state.get("supplement_round", 0))
+        counter, event, emit_type = "supplement_round", "SUPPLEMENT", "supplement"
+
+    if used >= max_rounds:
+        return False
+    if _wall_minutes(state) >= float(budget.get("max_wall_minutes", 240)) * 0.9:
+        return False
+
+    state[counter] = used + 1
+    state["stage"] = "LIT"
+    state["status"] = "RUNNING"
+    append_history(state, "PLAN", event, detail=f"round {used + 1}")
+    _emit(on_event, type=emit_type, stage="LIT", round=used + 1, mode=mode)
+    return True
+
+
+def resume(run_dir: Path) -> Dict[str, Any]:
+    """人工确认后继续：状态回到 RUNNING，当前阶段重新计数。"""
+    run_dir = Path(run_dir)
+    state = load_state(run_dir)
+    if state["status"] != "WAITING_HUMAN":
+        raise OrchestratorError(f"not waiting for human (status={state['status']})")
+    stage = state["stage"]
+    state["status"] = "RUNNING"
+    state["attempts"][stage] = 0
+    append_history(state, stage, "HUMAN", detail="approved")
+    save_state(run_dir, state)
+    return state
+
+
+def inspect(run_dir: Path) -> Dict[str, Any]:
+    """返回一份只读摘要，供 CLI 打印。"""
+    run_dir = Path(run_dir)
+    state = load_state(run_dir)
+    gates: List[Dict[str, Any]] = []
+    gate_dir = run_dir / "gates"
+    if gate_dir.is_dir():
+        for path in sorted(gate_dir.glob("*.json")):
+            gate = read_json(path)
+            gates.append({"file": path.name, "stage": gate.get("stage"), "verdict": gate.get("verdict")})
+    return {"state": state, "gates": gates, "history_tail": state["history"][-5:]}
+
+
+# 产物路径 -> schema 名称；缺失的文件跳过（阶段还没跑到）。
+ARTIFACT_SPECS = (
+    ("task", "task.yaml", "yaml"),
+    ("evidence", "literature/evidence.jsonl", "jsonl"),
+    ("plan", "plan/protocol.json", "json"),
+    ("run", "experiment/manifest.json", "json"),
+    ("issue", "analysis/issues.jsonl", "jsonl"),
+    ("proposal", "evolution/proposals.jsonl", "jsonl"),
+)
+
+
+def validate_artifacts(run_dir: Path) -> Dict[str, int]:
+    """校验 run 目录下已存在的产物，返回 {artifact: 条数}。"""
+    run_dir = Path(run_dir)
+    if not run_dir.is_dir():
+        raise OrchestratorError(f"run directory not found: {run_dir}")
+
+    counts: Dict[str, int] = {}
+    for name, relpath, kind in ARTIFACT_SPECS:
+        path = run_dir / relpath
+        if not path.exists():
+            continue
+        if kind == "yaml":
+            validate_artifact(name, read_yaml(path), source=relpath)
+            counts[name] = 1
+        elif kind == "json":
+            validate_artifact(name, read_json(path), source=relpath)
+            counts[name] = 1
+        else:
+            counts[name] = validate_jsonl(path, name)
+    return counts
+
+
+def _wall_minutes(state: Mapping[str, Any]) -> float:
+    try:
+        created = datetime.fromisoformat(str(state["created_at"]).replace("Z", "+00:00"))
+    except (KeyError, ValueError):
+        return 0.0
+    return (datetime.now(timezone.utc) - created).total_seconds() / 60.0
+
+
+def _exp_frozen(run_dir: Path) -> Dict[str, Any]:
+    """EXP 执行前后核对协议哈希；协议还没生成时允许为空。"""
+    sha_path = run_dir / "plan" / "plan.sha1"
+    protocol_path = run_dir / "plan" / "protocol.json"
+    if not sha_path.exists():
+        return {"protocol_sha1": None, "protocol_match": None}
+    declared = sha_path.read_text(encoding="utf-8").strip()
+    match = sha256_file(protocol_path) == declared if protocol_path.exists() else None
+    return {"protocol_sha1": declared, "protocol_match": match}

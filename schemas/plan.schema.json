@@ -1,0 +1,104 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.local/ai_scientist/plan.schema.json",
+  "title": "Protocol",
+  "description": "plan/protocol.json：预注册的实验协议，写入后冻结（plan.sha1）。",
+  "type": "object",
+  "required": ["protocol_version", "question", "hypotheses", "variables", "baseline", "data", "environment", "execution", "statistics", "budget"],
+  "additionalProperties": false,
+  "properties": {
+    "protocol_version": {"type": "string", "pattern": "^rev-[0-9]+$"},
+    "question": {"type": "string", "minLength": 8},
+    "hypotheses": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["id", "statement", "prediction", "falsification"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {"type": "string", "pattern": "^H[0-9]+$"},
+          "statement": {"type": "string", "minLength": 8},
+          "prediction": {"type": "string", "minLength": 1},
+          "falsification": {"type": "string", "minLength": 8},
+          "evidence_refs": {"type": "array", "items": {"type": "string", "pattern": "^ev-[0-9]{3,}$"}, "default": []}
+        }
+      }
+    },
+    "variables": {
+      "type": "object",
+      "required": ["independent", "dependent", "controlled"],
+      "additionalProperties": false,
+      "properties": {
+        "independent": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+        "dependent": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+        "controlled": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "baseline": {
+      "type": "object",
+      "required": ["name", "why"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {"type": "string"},
+        "why": {"type": "string"},
+        "evidence_refs": {"type": "array", "items": {"type": "string"}, "default": []}
+      }
+    },
+    "data": {
+      "type": "object",
+      "required": ["source", "split_policy"],
+      "additionalProperties": false,
+      "properties": {
+        "source": {"type": "string"},
+        "checksum": {"type": "string"},
+        "split_policy": {"type": "string"},
+        "license": {"type": "string"}
+      }
+    },
+    "environment": {
+      "type": "object",
+      "required": ["python"],
+      "additionalProperties": false,
+      "properties": {
+        "python": {"type": "string"},
+        "packages": {"type": "array", "items": {"type": "string"}, "default": []},
+        "hardware": {"type": "string"}
+      }
+    },
+    "execution": {
+      "type": "object",
+      "required": ["cells", "seeds"],
+      "additionalProperties": false,
+      "properties": {
+        "cells": {"type": "integer", "minimum": 1},
+        "seeds": {"type": "array", "minItems": 1, "items": {"type": "integer"}},
+        "stop_rule": {"type": "string"},
+        "concurrency": {"type": "integer", "minimum": 1, "default": 1}
+      }
+    },
+    "statistics": {
+      "type": "object",
+      "required": ["test", "alpha"],
+      "additionalProperties": false,
+      "properties": {
+        "test": {"type": "string"},
+        "correction": {"type": "string", "default": "none"},
+        "effect_size": {"type": "string"},
+        "alpha": {"type": "number", "exclusiveMinimum": 0, "maximum": 1}
+      }
+    },
+    "budget": {
+      "type": "object",
+      "required": ["llm_calls", "wall_minutes", "cost_usd"],
+      "additionalProperties": false,
+      "properties": {
+        "llm_calls": {"type": "integer", "minimum": 1},
+        "wall_minutes": {"type": "number", "minimum": 1},
+        "cost_usd": {"type": "number", "minimum": 0}
+      }
+    },
+    "risks": {"type": "array", "items": {"type": "string"}, "default": []},
+    "exploratory": {"type": "array", "items": {"type": "string"}, "default": []}
+  }
+}

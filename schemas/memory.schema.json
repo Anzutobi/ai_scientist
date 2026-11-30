@@ -1,0 +1,44 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.local/ai_scientist/memory.schema.json",
+  "title": "MemoryEntry",
+  "description": "memory/episodic.jsonl 与 memory/lessons.jsonl 的一行。记忆只是参考，不是证据。",
+  "type": "object",
+  "required": ["memory_id", "kind", "title", "body", "scope", "provenance", "outcome", "status", "created_at"],
+  "additionalProperties": false,
+  "properties": {
+    "memory_id": {"type": "string", "pattern": "^m-[0-9]{4,}$"},
+    "kind": {"enum": ["episode", "lesson", "pitfall", "pattern"]},
+    "title": {"type": "string", "minLength": 4, "maxLength": 120},
+    "body": {"type": "string", "minLength": 8, "maxLength": 4000},
+    "scope": {
+      "type": "object",
+      "required": ["domain"],
+      "additionalProperties": false,
+      "properties": {
+        "domain": {"type": "string"},
+        "task_tags": {"type": "array", "items": {"type": "string"}, "default": []},
+        "dataset": {"type": "string"},
+        "model": {"type": "string"},
+        "applies_when": {"type": "string"}
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "required": ["source_runs"],
+      "additionalProperties": false,
+      "properties": {
+        "source_runs": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+        "evidence": {"type": "array", "items": {"type": "string"}, "default": []}
+      }
+    },
+    "outcome": {"enum": ["worked", "failed", "mixed", "unknown"]},
+    "status": {"enum": ["candidate", "active", "cold", "deprecated"]},
+    "stale": {"type": "boolean", "default": false},
+    "supersedes": {"type": "array", "items": {"type": "string"}, "default": []},
+    "tags": {"type": "array", "items": {"type": "string"}, "default": []},
+    "created_at": {"type": "string", "format": "date-time"},
+    "last_used_at": {"type": ["string", "null"], "format": "date-time"},
+    "use_count": {"type": "integer", "minimum": 0, "default": 0}
+  }
+}
