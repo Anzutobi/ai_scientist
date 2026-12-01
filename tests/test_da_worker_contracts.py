@@ -11,15 +11,26 @@ from unittest.mock import patch
 import da_worker
 from da_worker import (
     AnswerAction,
+    ConfigurationError,
     ContractError,
+    DEEPSEEK_BASE_URL,
+    DEEPSEEK_MODEL,
+    DeepSeekConfig,
+    DeepSeekFlashClient,
     ExecutionResult,
+    LLMError,
+    LLMResponse,
+    PreparedWorkspace,
     ReviewResult,
     RunPythonAction,
     RunRequest,
     RunResult,
     RunSkillAction,
     RunStatus,
+    WorkspaceError,
+    initialize_run,
     parse_action,
+    prepare_workspace,
 )
 
 
@@ -28,10 +39,19 @@ class PublicApiTests(unittest.TestCase):
         expected = {
             "Action",
             "AnswerAction",
+            "ConfigurationError",
             "ContractError",
+            "DEEPSEEK_BASE_URL",
+            "DEEPSEEK_MODEL",
+            "DeepSeekConfig",
+            "DeepSeekFlashClient",
             "ExecutionResult",
             "Executor",
             "Generator",
+            "LLMClient",
+            "LLMError",
+            "LLMResponse",
+            "PreparedWorkspace",
             "ReviewResult",
             "Reviewer",
             "RunPythonAction",
@@ -39,7 +59,10 @@ class PublicApiTests(unittest.TestCase):
             "RunResult",
             "RunSkillAction",
             "RunStatus",
+            "WorkspaceError",
+            "initialize_run",
             "parse_action",
+            "prepare_workspace",
         }
         self.assertTrue(expected.issubset(set(da_worker.__all__)))
 

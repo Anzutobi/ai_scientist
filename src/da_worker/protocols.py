@@ -13,8 +13,18 @@ from .contracts import (
     RunPythonAction,
     RunSkillAction,
 )
+from .llm import LLMResponse
 
 ExecutableAction = RunPythonAction | RunSkillAction
+
+
+class LLMClient(Protocol):
+    """Generate one structured response for generator prompts."""
+
+    def complete_json(
+        self, messages: Sequence[Mapping[str, str]]
+    ) -> LLMResponse:
+        ...
 
 
 class Generator(Protocol):

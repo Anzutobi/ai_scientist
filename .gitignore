@@ -4,6 +4,7 @@ __pycache__/
 build/
 dist/
 .venv/
+.env
 .dev/
 
 # 运行产物（保留目录占位）
