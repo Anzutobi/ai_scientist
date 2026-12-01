@@ -179,9 +179,12 @@ class WorkspaceTests(unittest.TestCase):
             )
 
     def test_initialize_run_validates_configuration_first(self) -> None:
-        with tempfile.TemporaryDirectory() as temp, patch.dict(
-            os.environ, {}, clear=True
-        ), patch("da_worker.workspace.prepare_workspace") as prepare:
+        with tempfile.TemporaryDirectory() as temp, patch(
+            "da_worker.workspace.DeepSeekConfig.from_env",
+            side_effect=ConfigurationError("missing key"),
+        ) as load_config, patch(
+            "da_worker.workspace.prepare_workspace"
+        ) as prepare:
             root = Path(temp)
             source = root / "input.csv"
             source.write_text("x\n1\n", encoding="utf-8")
@@ -189,6 +192,7 @@ class WorkspaceTests(unittest.TestCase):
 
             with self.assertRaises(ConfigurationError):
                 initialize_run(request)
+            load_config.assert_called_once_with(None)
             prepare.assert_not_called()
             self.assertFalse((root / "run").exists())
 

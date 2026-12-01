@@ -21,6 +21,14 @@ from .contracts import (
 )
 from .llm import DeepSeekFlashClient, LLMError, LLMResponse
 from .protocols import Executor, Generator, LLMClient, Reviewer
+from .skill_registry import (
+    SKILL_FILENAME,
+    Skill,
+    SkillError,
+    SkillRegistry,
+    SkillTool,
+    discover_skills,
+)
 from .workspace import (
     PreparedWorkspace,
     WorkspaceError,
@@ -51,7 +59,13 @@ __all__ = [
     "RunResult",
     "RunSkillAction",
     "RunStatus",
+    "SKILL_FILENAME",
+    "Skill",
+    "SkillError",
+    "SkillRegistry",
+    "SkillTool",
     "WorkspaceError",
+    "discover_skills",
     "initialize_run",
     "parse_action",
     "prepare_workspace",
