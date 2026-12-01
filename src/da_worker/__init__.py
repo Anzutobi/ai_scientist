@@ -21,6 +21,12 @@ from .contracts import (
 )
 from .llm import DeepSeekFlashClient, LLMError, LLMResponse
 from .protocols import Executor, Generator, LLMClient, Reviewer
+from .prompting import (
+    ChatMessage,
+    PromptError,
+    PromptLimits,
+    build_generator_messages,
+)
 from .skill_registry import (
     SKILL_FILENAME,
     Skill,
@@ -39,6 +45,7 @@ from .workspace import (
 __all__ = [
     "Action",
     "AnswerAction",
+    "ChatMessage",
     "ConfigurationError",
     "ContractError",
     "DEEPSEEK_BASE_URL",
@@ -52,6 +59,8 @@ __all__ = [
     "LLMError",
     "LLMResponse",
     "PreparedWorkspace",
+    "PromptError",
+    "PromptLimits",
     "ReviewResult",
     "Reviewer",
     "RunPythonAction",
@@ -65,6 +74,7 @@ __all__ = [
     "SkillRegistry",
     "SkillTool",
     "WorkspaceError",
+    "build_generator_messages",
     "discover_skills",
     "initialize_run",
     "parse_action",

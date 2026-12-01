@@ -28,6 +28,7 @@ include = ["scientist_core*", "da_worker*"]
 
 [tool.setuptools.package-data]
 da_worker = [
+  "prompts/*.txt",
   "skills/*/SKILL.md",
   "skills/*/scripts/*.py",
 ]
