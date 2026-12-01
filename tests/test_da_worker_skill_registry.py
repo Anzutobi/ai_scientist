@@ -25,9 +25,14 @@ def write_skill(
     description: str = "A test skill.",
     tools: str = "",
     body: str = "# Instructions\n\nInspect the data.",
+    scripts: tuple[str, ...] = (),
 ) -> Path:
     skill_dir = root / directory
     skill_dir.mkdir(parents=True)
+    for script in scripts:
+        script_path = skill_dir.joinpath(*script.split("/"))
+        script_path.parent.mkdir(parents=True, exist_ok=True)
+        script_path.write_text("# test skill script\n", encoding="utf-8")
     path = skill_dir / SKILL_FILENAME
     path.write_text(
         "---\n"
@@ -58,6 +63,7 @@ class SkillDiscoveryTests(unittest.TestCase):
                     "    script: scripts/summary.py\n"
                 ),
                 body="# Zeta\n\nUse the profiler.",
+                scripts=("scripts/profile.py", "scripts/summary.py"),
             )
             alpha_path = write_skill(root, "alpha")
             (root / "ignore.txt").write_text("ignored", encoding="utf-8")
@@ -82,7 +88,12 @@ class SkillDiscoveryTests(unittest.TestCase):
         self.assertIsNone(registry.get_skill("missing"))
         self.assertEqual(
             registry.get_tool("profile_csv"),
-            SkillTool("profile_csv", "Profile a CSV.", "scripts/profile.py"),
+            SkillTool(
+                "profile_csv",
+                "Profile a CSV.",
+                "scripts/profile.py",
+                (zeta_path.parent / "scripts" / "profile.py").resolve(),
+            ),
         )
         self.assertIsNone(registry.get_tool("missing"))
 
@@ -136,8 +147,12 @@ class SkillDiscoveryTests(unittest.TestCase):
                 "    description: Inspect data.\n"
                 "    script: scripts/inspect.py\n"
             )
-            write_skill(root, "alpha", tools=tool)
-            write_skill(root, "beta", tools=tool)
+            write_skill(
+                root, "alpha", tools=tool, scripts=("scripts/inspect.py",)
+            )
+            write_skill(
+                root, "beta", tools=tool, scripts=("scripts/inspect.py",)
+            )
             with self.assertRaisesRegex(SkillError, "duplicate tool name"):
                 discover_skills(root)
 
@@ -217,6 +232,147 @@ class MalformedSkillTests(unittest.TestCase):
                     write_skill(root, "bad", tools=tools)
                     with self.assertRaises(SkillError):
                         discover_skills(root)
+
+    def test_invalid_script_paths(self) -> None:
+        cases = (
+            ("scripts/missing.py", ()),
+            ("scripts/tool.txt", ("scripts/tool.txt",)),
+            ("/tmp/tool.py", ()),
+            ("C:/tmp/tool.py", ()),
+            ("scripts\\tool.py", ("scripts/tool.py",)),
+            ("../outside.py", ()),
+        )
+        for declaration, scripts in cases:
+            with self.subTest(declaration=declaration):
+                with tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp)
+                    write_skill(
+                        root,
+                        "bad",
+                        tools=(
+                            "tools:\n"
+                            "  - name: inspect\n"
+                            "    description: Inspect.\n"
+                            f"    script: {declaration}\n"
+                        ),
+                        scripts=scripts,
+                    )
+                    with self.assertRaises(SkillError):
+                        discover_skills(root)
+
+    def test_directory_is_not_a_script(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = write_skill(
+                root,
+                "bad",
+                tools=(
+                    "tools:\n"
+                    "  - name: inspect\n"
+                    "    description: Inspect.\n"
+                    "    script: scripts/tool.py\n"
+                ),
+            )
+            (path.parent / "scripts" / "tool.py").mkdir(parents=True)
+            with self.assertRaisesRegex(SkillError, "not a file"):
+                discover_skills(root)
+
+    def test_valid_scripts_may_be_nested_and_use_dot_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = write_skill(
+                root,
+                "analysis",
+                tools=(
+                    "tools:\n"
+                    "  - name: inspect\n"
+                    "    description: Inspect.\n"
+                    "    script: ./scripts/deep/inspect.py\n"
+                ),
+                scripts=("scripts/deep/inspect.py",),
+            )
+            registry = discover_skills(root)
+            tool = registry.get_tool("inspect")
+            self.assertIsNotNone(tool)
+            self.assertEqual(
+                tool.script_path,
+                (path.parent / "scripts" / "deep" / "inspect.py").resolve(),
+            )
+
+    def test_direct_skill_construction_rejects_unvalidated_path(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = write_skill(root, "analysis")
+            script = path.parent / "scripts" / "inspect.py"
+            script.parent.mkdir()
+            script.write_text("# script\n", encoding="utf-8")
+            with self.assertRaisesRegex(SkillError, "does not match safe"):
+                Skill(
+                    name="analysis",
+                    description="Analyze.",
+                    instructions="Do analysis.",
+                    tools=(
+                        SkillTool(
+                            name="inspect",
+                            description="Inspect.",
+                            script="scripts/inspect.py",
+                            script_path=script.parent,
+                        ),
+                    ),
+                    path=path,
+                )
+
+    @unittest.skipUnless(hasattr(Path, "symlink_to"), "symlinks unavailable")
+    def test_symlink_escape_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = write_skill(
+                root,
+                "bad",
+                tools=(
+                    "tools:\n"
+                    "  - name: inspect\n"
+                    "    description: Inspect.\n"
+                    "    script: scripts/tool.py\n"
+                ),
+            )
+            outside = root / "outside.py"
+            outside.write_text("# outside\n", encoding="utf-8")
+            link = path.parent / "scripts" / "tool.py"
+            link.parent.mkdir()
+            try:
+                link.symlink_to(outside)
+            except OSError:
+                self.skipTest("symlink creation is not permitted")
+            with self.assertRaisesRegex(SkillError, "escapes"):
+                discover_skills(root)
+
+    @unittest.skipUnless(hasattr(Path, "symlink_to"), "symlinks unavailable")
+    def test_contained_script_symlink_is_resolved(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = write_skill(
+                root,
+                "analysis",
+                tools=(
+                    "tools:\n"
+                    "  - name: inspect\n"
+                    "    description: Inspect.\n"
+                    "    script: scripts/tool.py\n"
+                ),
+            )
+            actual = path.parent / "scripts" / "actual.py"
+            actual.parent.mkdir()
+            actual.write_text("# actual\n", encoding="utf-8")
+            link = path.parent / "scripts" / "tool.py"
+            try:
+                link.symlink_to(actual)
+            except OSError:
+                self.skipTest("symlink creation is not permitted")
+            registry = discover_skills(root)
+            self.assertEqual(
+                registry.get_tool("inspect").script_path, actual.resolve()
+            )
 
 
 if __name__ == "__main__":

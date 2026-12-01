@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Iterator, Mapping, Optional, Sequence
 
 import yaml
@@ -25,6 +25,7 @@ class SkillTool:
     name: str
     description: str
     script: str
+    script_path: Path
 
     def __post_init__(self) -> None:
         name = _required_string(self.name, "tool name")
@@ -41,6 +42,13 @@ class SkillTool:
             "script",
             _required_string(self.script, f"tool {name} script"),
         )
+        if not isinstance(self.script_path, Path):
+            try:
+                object.__setattr__(self, "script_path", Path(self.script_path))
+            except (TypeError, ValueError) as exc:
+                raise SkillError(f"tool {name} script_path must be a path") from exc
+        if not self.script_path.is_absolute():
+            raise SkillError(f"tool {name} script_path must be absolute")
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +83,15 @@ class Skill:
         tools = self.tools
         if any(not isinstance(tool, SkillTool) for tool in tools):
             raise SkillError(f"skill {name} contains an invalid tool entry")
+        for tool in tools:
+            expected = _resolve_tool_script(
+                self.path.parent, tool.script, tool.name
+            )
+            if tool.script_path != expected:
+                raise SkillError(
+                    f"tool {tool.name} script_path does not match safe "
+                    f"resolution: {tool.script_path}"
+                )
 
         object.__setattr__(self, "name", name)
         object.__setattr__(
@@ -197,18 +214,21 @@ def _load_skill(path: Path) -> Skill:
     for index, raw_tool in enumerate(raw_tools):
         if not isinstance(raw_tool, Mapping):
             raise SkillError(f"{path} tool {index} must be an object")
+        tool_name = _required_string(
+            raw_tool.get("name"), f"{path} tool {index} name"
+        )
+        script = _required_string(
+            raw_tool.get("script"), f"{path} tool {index} script"
+        )
         tools.append(
             SkillTool(
-                name=_required_string(
-                    raw_tool.get("name"), f"{path} tool {index} name"
-                ),
+                name=tool_name,
                 description=_required_string(
                     raw_tool.get("description"),
                     f"{path} tool {index} description",
                 ),
-                script=_required_string(
-                    raw_tool.get("script"), f"{path} tool {index} script"
-                ),
+                script=script,
+                script_path=_resolve_tool_script(path.parent, script, tool_name),
             )
         )
     return Skill(
@@ -251,3 +271,42 @@ def _required_string(value: Any, field_name: str) -> str:
     if not cleaned:
         raise SkillError(f"{field_name} must not be empty")
     return cleaned
+
+
+def _resolve_tool_script(
+    skill_root: Path, declaration: str, tool_name: str
+) -> Path:
+    if "\\" in declaration:
+        raise SkillError(
+            f"tool {tool_name} script must use POSIX '/' separators"
+        )
+    posix_path = PurePosixPath(declaration)
+    windows_path = PureWindowsPath(declaration)
+    if (
+        posix_path.is_absolute()
+        or windows_path.is_absolute()
+        or bool(windows_path.drive)
+    ):
+        raise SkillError(f"tool {tool_name} script must be relative")
+    if ".." in posix_path.parts:
+        raise SkillError(f"tool {tool_name} script must not contain '..'")
+    if posix_path.suffix != ".py":
+        raise SkillError(f"tool {tool_name} script must use the .py extension")
+
+    try:
+        root = skill_root.resolve(strict=True)
+        unresolved = root.joinpath(*posix_path.parts)
+        resolved = unresolved.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SkillError(
+            f"tool {tool_name} script does not exist: {declaration}"
+        ) from exc
+    if not resolved.is_relative_to(root):
+        raise SkillError(
+            f"tool {tool_name} script escapes its skill directory: {declaration}"
+        )
+    if not resolved.is_file():
+        raise SkillError(
+            f"tool {tool_name} script is not a file: {declaration}"
+        )
+    return resolved
