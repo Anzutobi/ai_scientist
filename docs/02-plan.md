@@ -14,6 +14,11 @@
 **当前实现（第 4 步）**：只做证据充分性评估、限轮次的定向阅读请求、风险/工程默认值；
 方案生成本身是 `noop` 占位，不写 `protocol.json` / `plan.sha1`。完整的方案门禁等生成实现后再启用。
 
+> **临时适配器（非正式实现）**：`SCIENTIST_PLAN_BACKEND=llm` 时，`LLMPlanStage` 会在
+> `decision_ready` 且没有待处理阅读请求后，让 LLM 生成 `protocol.json`；协议必须过 schema，
+> `baseline.evidence_refs` 不能为空且所有引用必须真实存在。失败只加 `PLAN-LLM` warn，
+> 保留占位产物，不进入 EXP。正式实现到位后删除 `stages/temp_llm_plan.py` 即可。
+
 ---
 
 ## 2. 输入

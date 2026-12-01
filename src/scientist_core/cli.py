@@ -72,6 +72,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_skills.add_argument("name", nargs="?", help="show 时的技能名")
     p_skills.set_defaults(func=cmd_skills)
 
+    p_serve = sub.add_parser("serve", help="启动本地 Web 控制台")
+    p_serve.add_argument("--runs-root", type=Path, default=Path("runs"), help="run 根目录")
+    p_serve.add_argument("--host", default="127.0.0.1", help="监听地址（默认仅本机）")
+    p_serve.add_argument("--port", type=int, default=8800, help="监听端口")
+    p_serve.add_argument("--open", action="store_true", help="启动后自动打开浏览器")
+    p_serve.set_defaults(func=cmd_serve)
+
     return parser
 
 
@@ -199,6 +206,17 @@ def cmd_search(args: argparse.Namespace) -> int:
             print(f"saved {name}: {path}")
 
     if not report.papers and report.errors:
+        return 2
+    return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    from .web.server import serve
+
+    try:
+        serve(args.runs_root, host=args.host, port=args.port, open_browser=args.open)
+    except OSError as exc:
+        print(f"error: cannot start web console: {exc}", file=sys.stderr)
         return 2
     return 0
 

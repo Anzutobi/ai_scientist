@@ -1,6 +1,7 @@
 # src/ —— 代码与实现顺序
 
-**第 1–3 步已实现**：状态机、完整 JSON Schema 校验/ID 生成、LIT 的 OpenAlex + arXiv 检索。其余阶段仍是空实现，按 §4 的顺序替换。
+**第 1–4 步已实现**：状态机、JSON Schema 校验/ID、LIT 检索、PLAN 充分性/补充/深读。
+PLAN / EXP 另有**可删除的临时适配器**（LLM 协议、opencode 执行），正式实现由其他人替换。
 
 规范在 `../docs/`，方法在 `../skills/`，产物契约在 `../schemas/`；这里只放代码。
 
@@ -10,8 +11,11 @@
 src/scientist_core/
 ├── __init__.py
 ├── __main__.py           python -m scientist_core
-├── cli.py                init / run / resume / inspect / validate      ✅
+├── cli.py                init / run / resume / inspect / validate / serve ✅
 ├── orchestrator.py       状态机、gate 落盘、history、产物校验          ✅
+├── web/                  本地 Web 控制台                              ✅
+│   ├── server.py         列表/详情/文件/创建/运行/resume/校验 API
+│   └── static/           index.html / style.css / app.js（无构建）
 ├── contracts/
 │   ├── loader.py         YAML/JSON、原子写入、JSON Schema 校验        ✅
 │   └── ids.py            run_id 与各产物 id 生成                      ✅
@@ -20,7 +24,9 @@ src/scientist_core/
 │   ├── stubs.py          空阶段（离线/未实现阶段）           ✅
 │   ├── literature.py     LIT：检索 + 自动抽取               ✅
 │   ├── plan.py           PLAN：充分性评估 + 补充请求         ✅
-│   └── registry.py       选择 live / stub 阶段               ✅
+│   ├── temp_llm_plan.py  临时 PLAN：LLM 生成可校验协议        ⚠️ 可删除
+│   ├── temp_opencode_exp.py 临时 EXP：opencode 执行 + 校验    ⚠️ 可删除
+│   └── registry.py       按环境变量选择 live / 临时 / stub   ✅
 └── capabilities/
     ├── search.py         OpenAlex / arXiv 检索               ✅
     ├── translate.py      中文 -> 英文（Google / MyMemory）    ✅
@@ -54,6 +60,8 @@ tests/
 ├── test_lit_supplement.py   定向阅读追加证据与预算约束
 ├── test_deep_read.py        全文抓取、章节切分、方法/实验设计抽取
 ├── test_plan_loop_e2e.py    LIT→PLAN→补充去重/深读→重评估→有限退出
+├── test_temp_adapters.py    临时 LLM/opencode 适配器与后端开关
+├── test_web.py              Web API、静态页、创建/运行/校验、路径边界
 └── test_skills.py           SKILL.md 加载、阶段映射、提示注入
 ```
 
@@ -69,9 +77,11 @@ py -m scientist_core run --verbose --run ../runs/<run_id>
 py -m scientist_core validate --run ../runs/<run_id>
 py -m scientist_core inspect ../runs/<run_id>
 py -m scientist_core resume --run ../runs/<run_id>   # 仅在 WAITING_HUMAN 时
+py -m scientist_core serve --runs-root ../runs --port 8800 --open
 ```
 
 `run` 默认会让 LIT 联网检索；加 `--offline` 则全部使用空阶段，只验证状态机。
+Web 控制台默认只监听 `127.0.0.1`，见 [../docs/10-web-console.md](../docs/10-web-console.md)。
 
 ### 方式 B：安装为可编辑包（任意目录可用）
 
@@ -143,6 +153,61 @@ class Stage(Protocol):
 schema 目录默认取项目根的 `schemas/`；非 editable 安装可用环境变量
 `SCIENTIST_SCHEMAS` 指向它。`jsonschema` 已是运行时依赖。
 
+### 3.2 临时 PLAN / EXP 适配器（可删除）
+
+正式 PLAN / EXP 由其他人实现；在这之前用环境变量临时接通，默认行为不变：
+
+```powershell
+$env:SCIENTIST_PLAN_BACKEND = "rules"      # rules（默认）| llm | stub
+$env:SCIENTIST_EXP_BACKEND  = "stub"       # stub（默认）| opencode
+```
+
+| 后端 | 实现 | 行为 |
+|---|---|---|
+| `PLAN=rules` | `PlanStage` | 只做充分性/补充/深读，方案仍是占位 |
+| `PLAN=llm` | `LLMPlanStage` | 先跑 `PlanStage`；只有 `search_sufficient` 且 `decision_ready`、没有待处理阅读请求时，才让 LLM 生成 `protocol.json` |
+| `PLAN=stub` | `StubStage` | 空实现 |
+| `EXP=stub` | `StubStage` | 空实现 |
+| `EXP=opencode` | `OpencodeExpStage` | 校验 `plan.sha1` 后启动 `opencode run`，只校验产物，不替 DIAG 下结论 |
+
+`LLMPlanStage` 的硬约束：
+
+- 协议必须通过 `schemas/plan.schema.json`；
+- `baseline.evidence_refs` 不能为空，且所有 `evidence_refs` 必须存在于 `literature/evidence.jsonl`；
+- 任一步失败只加 `PLAN-LLM` warn，保留 `PlanStage` 的占位产物，不进入 EXP。
+
+`OpencodeExpStage` 的硬约束：
+
+- `plan/plan.sha1` 与 `plan/protocol.json` 不一致时**不启动**；
+- 默认不加 `--auto`；只有 `SCIENTIST_OPENCODE_AUTO=true` 才自动批准；
+- 只接受写在 `experiment/` 下的产物：`manifest.json`（过 `run` schema）、`raw/*.jsonl`（至少含 `cell_id`/`seed`）、`env.lock`；
+- `manifest.protocol_sha1` 必须与冻结协议一致；
+- 执行前后对 `task.yaml`、`plan/protocol.json`、`plan/plan.sha1` 做哈希比对，被改动即 `EXP-FROZEN` 失败；
+- opencode 的 stdout/stderr 存到 `experiment/agent_trace.json`。
+
+可调环境变量：`SCIENTIST_OPENCODE_BIN`（默认 `opencode`）、
+`SCIENTIST_OPENCODE_AGENT`（默认 `general`）、`SCIENTIST_OPENCODE_TIMEOUT`（默认 1800 秒）、
+`SCIENTIST_OPENCODE_AUTO`（默认关闭）。
+
+**DIAG 交接边界**：EXP 结束后 `experiment/` 只读；DIAG 只读 `manifest.json`、
+`raw/*.jsonl`、`logs/`、`env.lock`、`deviations.md` 与 `agent_trace.json`，
+不得要求 agent 改 `gates/`、`task.yaml` 或 `plan/`。
+
+### 3.3 本地 Web 控制台
+
+`web/server.py` 用标准库 `ThreadingHTTPServer` 提供 API，`web/static/` 是无构建的原生页面：
+
+```powershell
+py -m scientist_core serve --runs-root ../runs --port 8800 --open
+```
+
+- 只读：run 列表、详情、gates、history、文件树、文本文件、技能、配置；
+- 写操作都走既有模块：创建 run → `orchestrator.create_run`，运行/恢复 → 后台线程调
+  `orchestrator.run`，校验 → `orchestrator.validate_artifacts`；
+- 所有文件路径限制在该 run 目录内，任务模板限制在项目目录内；
+- 默认只监听 `127.0.0.1`，不传 `--auto`，不做远程多用户；
+- 详细页面、API 与安全边界见 [../docs/10-web-console.md](../docs/10-web-console.md)。
+
 ## 4. 实现顺序（每步都能单独验收）
 
 | 步骤 | 交付 | 状态 |
@@ -150,13 +215,14 @@ schema 目录默认取项目根的 `schemas/`；非 editable 安装可用环境�
 | 1 | 状态机 + `state.json` + `init/run/resume/inspect` | ✅ 已实现 |
 | 2 | 完整 schema 校验（jsonschema）+ 各 id 生成 | ✅ 已实现 |
 | 3 | `LIT` + 检索源 | ✅ OpenAlex + arXiv（仅检索；交叉核对待补） |
-| 4 | `PLAN` 充分性 + 定向阅读 + 深度阅读 | ✅（方案生成/预注册仍是占位） |
-| 5 | `EXP` + 沙箱 | 未开始 |
+| 4 | `PLAN` 充分性 + 定向阅读 + 深度阅读 | ✅（正式方案生成待做；临时 LLM 协议见 §3.2） |
+| 5 | `EXP` + 沙箱 | 未开始（临时 opencode 骨架见 §3.2） |
 | 6 | `DIAG` + 统计 | 未开始 |
 | 7 | `WRITE` + claim 绑定 | 未开始 |
 | 8 | `EVOLVE` + 回归脚本 | 未开始 |
 | 9 | `MEM` + 检索 | 未开始 |
 | 10 | skills 加载器 | ✅ 基础版：LIT/PLAN 的 LLM 调用已注入 |
+| 11 | 本地 Web 控制台 | ✅ 观察/创建/运行/恢复/校验；无远程认证 |
 
 ## 5. 测试策略
 
@@ -167,6 +233,7 @@ schema 目录默认取项目根的 `schemas/`；非 editable 安装可用环境�
 - **schema 测试**：七个 schema 的合法/非法样例、JSONL 行号、条件约束。
 - **ID 测试**：各前缀的递增、补零、非法值忽略。
 - **技能测试**：每个 `SKILL.md` 有 `name`/`description`，门禁 ID 在 `docs/` 中存在。
+- **临时适配器测试**：假 LLM 的坏协议/未知 `evidence_refs` 回退；假 runner 缺 raw/manifest、协议不匹配、改动冻结文件均失败。
 - **端到端**：用 `evals/tasks/` 里最小的任务跑通全链路（离线、零付费）。
 
 ## 6. 不做什么

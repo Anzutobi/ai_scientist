@@ -11,6 +11,12 @@
 - 不做「重跑到结果好看为止」；
 - 不在没有记录的情况下静默降级（换模型、换数据、少跑 seed）。
 
+> **临时适配器（非正式实现）**：`SCIENTIST_EXP_BACKEND=opencode` 时，`OpencodeExpStage`
+> 校验 `plan.sha1` 后启动 `opencode run`，只接受 `experiment/` 下的
+> `manifest.json`、`raw/*.jsonl`、`env.lock`，并在前后比对 `task.yaml` / `plan/` 的哈希。
+> 默认不加 `--auto`。它只做启动与产物校验，不写 gate、不改协议、不替 DIAG 下结论。
+> 正式实现到位后删除 `stages/temp_opencode_exp.py` 即可。
+
 ---
 
 ## 2. 输入

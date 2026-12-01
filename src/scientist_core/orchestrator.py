@@ -18,6 +18,7 @@ from .contracts.loader import (
     now_iso,
     read_json,
     read_yaml,
+    sha1_file,
     sha256_file,
     validate_artifact,
     validate_jsonl,
@@ -330,5 +331,5 @@ def _exp_frozen(run_dir: Path) -> Dict[str, Any]:
     if not sha_path.exists():
         return {"protocol_sha1": None, "protocol_match": None}
     declared = sha_path.read_text(encoding="utf-8").strip()
-    match = sha256_file(protocol_path) == declared if protocol_path.exists() else None
+    match = sha1_file(protocol_path) == declared if protocol_path.exists() else None
     return {"protocol_sha1": declared, "protocol_match": match}

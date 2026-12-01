@@ -1,0 +1,1163 @@
+/* AI Scientist local console. No build step, no external dependencies. */
+'use strict';
+
+const STAGES = ['LIT', 'PLAN', 'EXP', 'DIAG', 'WRITE', 'EVOLVE', 'MEM'];
+const STAGE_LABELS = {
+  LIT: '文献',
+  PLAN: '方案',
+  EXP: '实验',
+  DIAG: '分析',
+  WRITE: '写作',
+  EVOLVE: '迭代',
+  MEM: '记忆',
+};
+const STATUS_META = {
+  RUNNING: { label: '运行中', cls: 'running' },
+  WAITING_HUMAN: { label: '等待人工', cls: 'warn' },
+  BLOCKED: { label: '阻塞', cls: 'fail' },
+  DONE: { label: '已完成', cls: 'ok' },
+  ABORTED: { label: '已中止', cls: 'fail' },
+};
+const DEFAULT_TASK_YAML = `task_id: my-research-task
+question: 在这里写一个可以被实验验证的研究问题。
+domain: machine-learning
+deliverables:
+  - plan
+  - raw_runs
+budget:
+  max_llm_calls: 40
+  max_wall_minutes: 60
+  max_cost_usd: 0
+  max_papers: 15
+  max_reading_rounds: 1
+  max_deep_reads: 2
+  max_deep_read_rounds: 1
+`;
+
+const state = {
+  runs: [],
+  selectedId: null,
+  detail: null,
+  tasks: [],
+  config: null,
+  skills: null,
+  tab: 'overview',
+  filePath: null,
+  fileData: null,
+  fileLoading: false,
+  offline: false,
+  search: '',
+  detailSignature: '',
+  runsSignature: '',
+  polling: null,
+  creating: false,
+};
+
+const ICONS = {
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  refresh: '<path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/>',
+  play: '<path d="M8 5l11 7-11 7z" fill="currentColor" stroke="none"/>',
+  check: '<path d="M20 6L9 17l-5-5"/>',
+  alert: '<path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9L2.8 17a2 2 0 0 0 1.7 3h15a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/>',
+  shield: '<path d="M12 3l7 3v5c0 4.4-2.8 8.3-7 10-4.2-1.7-7-5.6-7-10V6z"/><path d="M9 12l2 2 4-4"/>',
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  file: '<path d="M6 3h8l4 4v14H6z"/><path d="M14 3v5h5"/>',
+  chevron: '<path d="M9 6l6 6-6 6"/>',
+  x: '<path d="M6 6l12 12M18 6L6 18"/>',
+  copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>',
+  download: '<path d="M12 3v12M7 10l5 5 5-5M5 21h14"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/>',
+  spark: '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"/>',
+  terminal: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
+  layers: '<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 12l9 5 9-5M3 16l9 5 9-5"/>',
+};
+
+function icon(name, cls = '') {
+  const body = ICONS[name] || ICONS.info;
+  return `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+}
+
+const $ = (selector, root = document) => root.querySelector(selector);
+const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
+
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (ch) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[ch]));
+}
+
+function asArray(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(2)} MB`;
+}
+
+function formatDate(value) {
+  if (!value) return '—';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  return date.toLocaleString('zh-CN', {
+    month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+  });
+}
+
+function relativeTime(value) {
+  if (!value) return '—';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  const diff = Math.max(0, (Date.now() - date.getTime()) / 1000);
+  if (diff < 45) return '刚刚';
+  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
+  return `${Math.floor(diff / 86400)} 天前`;
+}
+
+function statusMeta(status) {
+  return STATUS_META[status] || { label: status || '未知', cls: '' };
+}
+
+function statusDotClass(status) {
+  const cls = statusMeta(status).cls;
+  if (cls === 'ok') return 'done';
+  if (cls === 'warn') return 'waiting';
+  if (cls === 'fail') return 'fail';
+  if (cls === 'running') return 'running';
+  return '';
+}
+
+function verdictClass(verdict) {
+  const text = String(verdict || '').toUpperCase();
+  if (text === 'PASS') return 'pass';
+  if (text === 'WARN') return 'warn';
+  if (text === 'FAIL') return 'fail';
+  return 'pending';
+}
+
+function verdictIcon(verdict) {
+  const cls = verdictClass(verdict);
+  if (cls === 'pass') return icon('check');
+  if (cls === 'warn') return icon('alert');
+  if (cls === 'fail') return icon('x');
+  return '·';
+}
+
+function showToast(message, kind = 'info') {
+  const root = $('#toast-root');
+  if (!root) return;
+  const el = document.createElement('div');
+  el.className = `toast ${kind}`;
+  el.innerHTML = `<span class="toast-dot"></span><div>${esc(message)}</div>`;
+  root.appendChild(el);
+  window.setTimeout(() => {
+    el.style.opacity = '0';
+    el.style.transition = 'opacity .2s';
+    window.setTimeout(() => el.remove(), 220);
+  }, 4200);
+}
+
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    headers: { 'Content-Type': 'application/json' },
+    ...options,
+  });
+  let data = {};
+  try {
+    data = await response.json();
+  } catch (_) {
+    data = {};
+  }
+  if (!response.ok) {
+    const detail = data.detail ? `：${typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail)}` : '';
+    throw new Error((data.error || `HTTP ${response.status}`) + detail);
+  }
+  return data;
+}
+
+/* ------------------------------------------------------------------ shell */
+
+function renderShell() {
+  $('#app').innerHTML = `
+    <div class="shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-mark">${icon('spark')}</div>
+          <div>
+            <div class="brand-title">AI Scientist</div>
+            <div class="brand-sub">local research runtime</div>
+          </div>
+        </div>
+        <div class="sidebar-body">
+          <div class="sidebar-actions">
+            <button class="btn primary" data-action="new-run">${icon('plus')} 新建运行</button>
+            <button class="icon-btn" data-action="refresh" title="刷新列表">${icon('refresh')}</button>
+          </div>
+          <label class="search">
+            ${icon('search')}
+            <input id="run-search" type="search" placeholder="搜索 run / 问题…" autocomplete="off" value="${esc(state.search)}">
+          </label>
+          <div class="run-list" id="run-list"></div>
+        </div>
+        <div class="sidebar-footer" id="config-footer"></div>
+      </aside>
+      <main class="main"><div id="main-content"></div></main>
+    </div>`;
+}
+
+function renderSidebar() {
+  const list = $('#run-list');
+  const footer = $('#config-footer');
+  if (!list || !footer) return;
+
+  const query = state.search.trim().toLowerCase();
+  const runs = state.runs.filter((run) => {
+    if (!query) return true;
+    return `${run.run_id} ${run.task_id || ''} ${run.question || ''}`.toLowerCase().includes(query);
+  });
+
+  if (!state.runs.length) {
+    list.innerHTML = `<div class="hint">还没有运行记录。点击“新建运行”，用模板或粘贴 task.yaml 开始。</div>`;
+  } else if (!runs.length) {
+    list.innerHTML = `<div class="hint">没有匹配的运行。</div>`;
+  } else {
+    list.innerHTML = runs.map((run) => {
+      const status = statusMeta(run.status);
+      const question = run.question || run.task_id || '未命名任务';
+      const job = run.job;
+      return `
+        <button class="run-item ${run.run_id === state.selectedId ? 'active' : ''}"
+                data-action="select-run" data-id="${esc(run.run_id)}"
+                data-search="${esc(`${run.run_id} ${run.task_id || ''} ${run.question || ''}`.toLowerCase())}">
+          <div class="run-item-top">
+            <span class="dot ${statusDotClass(run.status)}"></span>
+            <span class="run-id">${esc(run.run_id)}</span>
+            <span class="run-stage">${esc(run.stage || '—')}</span>
+          </div>
+          <div class="run-question">${esc(question)}</div>
+          <div class="run-meta">
+            <span>${esc(status.label)}</span>
+            ${job ? `<span>· ${esc(job.mode === 'resume' ? 'resume' : 'run')}</span>` : ''}
+            <span>· ${esc(relativeTime(run.updated_at || run.created_at))}</span>
+            ${gateStrip(run.gate_verdicts || {})}
+          </div>
+        </button>`;
+    }).join('');
+  }
+
+  const config = state.config || {};
+  footer.innerHTML = `
+    <div class="backend-row">
+      <span class="backend-pill">PLAN <b>${esc(config.plan_backend || 'rules')}</b></span>
+      <span class="backend-pill">EXP <b>${esc(config.exp_backend || 'stub')}</b></span>
+      <span class="backend-pill">LLM <b>${config.llm_configured ? 'on' : 'off'}</b></span>
+    </div>
+    <div class="footer-links">
+      <button class="btn ghost" data-action="show-skills">${icon('layers')} 技能 ${state.skills ? state.skills.length : ''}</button>
+      <button class="btn ghost" data-action="show-config">${icon('shield')} 配置</button>
+    </div>`;
+}
+
+function gateStrip(verdicts) {
+  return `<span class="mini-gates">${STAGES.map((stage) => {
+    const verdict = verdicts[stage];
+    return `<span class="gate-mini ${verdict ? verdictClass(verdict) : ''}" title="${esc(stage)} ${esc(verdict || '未运行')}"></span>`;
+  }).join('')}</span>`;
+}
+
+function applyRunFilter() {
+  const query = state.search.trim().toLowerCase();
+  $$('.run-item').forEach((item) => {
+    const text = item.dataset.search || '';
+    item.classList.toggle('hidden', Boolean(query) && !text.includes(query));
+  });
+}
+
+/* ------------------------------------------------------------------ data */
+
+async function boot() {
+  bindEvents();
+  renderShell();
+  try {
+    const [config, tasks, skills] = await Promise.all([
+      api('/api/config'),
+      api('/api/tasks'),
+      api('/api/skills'),
+    ]);
+    state.config = config;
+    state.tasks = tasks.tasks || [];
+    state.skills = skills.skills || [];
+  } catch (error) {
+    showToast(`加载配置失败：${error.message}`, 'error');
+  }
+  await refreshRuns();
+  const saved = localStorage.getItem('scientist.selected');
+  const target = state.runs.find((run) => run.run_id === saved) || state.runs[0];
+  if (target) {
+    await selectRun(target.run_id, { silent: true });
+  } else {
+    renderSidebar();
+    renderMain();
+  }
+  startPolling();
+}
+
+async function refreshRuns() {
+  try {
+    const data = await api('/api/runs');
+    state.runs = data.runs || [];
+    if (state.selectedId && !state.runs.some((run) => run.run_id === state.selectedId)) {
+      state.selectedId = null;
+      state.detail = null;
+    }
+    const signature = JSON.stringify(state.runs);
+    if (signature !== state.runsSignature) {
+      state.runsSignature = signature;
+      renderSidebar();
+      if (!state.selectedId) renderMain();
+    }
+  } catch (error) {
+    showToast(`刷新运行列表失败：${error.message}`, 'error');
+  }
+}
+
+async function selectRun(runId, options = {}) {
+  state.selectedId = runId;
+  state.tab = 'overview';
+  state.filePath = null;
+  state.fileData = null;
+  state.fileLoading = false;
+  state.detail = null;
+  state.detailSignature = '';
+  localStorage.setItem('scientist.selected', runId);
+  renderSidebar();
+  renderMain({ resetScroll: true });
+  await loadDetail(runId, { quiet: Boolean(options.silent) });
+}
+
+async function loadDetail(runId, options = {}) {
+  try {
+    const data = await api(`/api/runs/${encodeURIComponent(runId)}`);
+    if (state.selectedId !== runId) return;
+    const previousJob = state.detail && state.detail.job;
+    const signature = JSON.stringify(data);
+    if (signature === state.detailSignature) return;
+    state.detailSignature = signature;
+    state.detail = data;
+    renderSidebar();
+    renderMain();
+    if (!options.quiet && previousJob && previousJob.status === 'running' && data.job && data.job.status !== 'running') {
+      if (data.job.status === 'error') {
+        showToast(`运行出错：${data.job.error || '未知错误'}`, 'error');
+      } else {
+        showToast(`运行结束：${statusMeta(data.state && data.state.status).label}`, 'ok');
+      }
+    }
+  } catch (error) {
+    if (state.selectedId === runId && !options.quiet) {
+      showToast(`读取 run 详情失败：${error.message}`, 'error');
+    }
+  }
+}
+
+function startPolling() {
+  if (state.polling) window.clearInterval(state.polling);
+  state.polling = window.setInterval(async () => {
+    await refreshRuns();
+    const job = state.detail && state.detail.job;
+    if (state.selectedId && job && job.status === 'running') {
+      await loadDetail(state.selectedId, { quiet: true });
+    }
+  }, 1800);
+}
+
+/* ------------------------------------------------------------------ main */
+
+function renderMain(options = {}) {
+  const root = $('#main-content');
+  if (!root) return;
+  const content = $('.content', root);
+  const scrollTop = options.resetScroll ? 0 : (content ? content.scrollTop : 0);
+
+  if (!state.selectedId) {
+    root.innerHTML = emptyMain();
+    return;
+  }
+  if (!state.detail) {
+    root.innerHTML = loadingMain();
+    return;
+  }
+
+  const detail = state.detail;
+  const runState = detail.state || {};
+  const task = detail.task || {};
+  const status = statusMeta(runState.status);
+  const job = detail.job;
+  const question = cleanText(task.question || '') || `运行 ${detail.run_id}`;
+  const runDisabled = !canRun(runState, job);
+  const resumeVisible = runState.status === 'WAITING_HUMAN' && !(job && job.status === 'running');
+
+  root.innerHTML = `
+    <div class="topbar">
+      <div class="topbar-title">
+        <div class="eyebrow">RUN / ${esc(detail.run_id)}</div>
+        <h1>${esc(question)}</h1>
+        <div class="badges">
+          <span class="badge ${status.cls}">${esc(status.label)}</span>
+          <span class="badge">stage <b>${esc(runState.stage || '—')}</b></span>
+          ${task.task_id ? `<span class="badge">task <b>${esc(task.task_id)}</b></span>` : ''}
+          ${job && job.status === 'running' ? `<span class="badge running">任务 <b>运行中</b></span>` : ''}
+          ${job && job.status === 'error' ? `<span class="badge fail">任务 <b>失败</b></span>` : ''}
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <label class="switch" title="离线模式只跑空阶段，用于验证状态机">
+          <input id="offline-toggle" type="checkbox" ${state.offline ? 'checked' : ''}> 离线
+        </label>
+        <button class="icon-btn" data-action="refresh" title="刷新">${icon('refresh')}</button>
+        <button class="btn" data-action="validate">${icon('shield')} 校验</button>
+        ${resumeVisible ? `<button class="btn primary" data-action="resume">${icon('play')} 人审后继续</button>` : ''}
+        <button class="btn ${resumeVisible ? '' : 'primary'}" data-action="run" ${runDisabled ? 'disabled' : ''}>
+          ${icon('play')} ${job && job.status === 'running' ? '运行中…' : (runState.status === 'DONE' ? '已完成' : '运行')}
+        </button>
+      </div>
+    </div>
+    <nav class="tabs">
+      ${tabButton('overview', '概览')}
+      ${tabButton('files', `文件`, countFiles(detail.files))}
+      ${tabButton('task', '任务')}
+      ${tabButton('logs', '日志', asArray(job && job.events).length || undefined)}
+    </nav>
+    <div class="content">${tabContent(detail)}</div>`;
+
+  if (options.resetScroll) {
+    const next = $('.content', root);
+    if (next) next.scrollTop = 0;
+  } else if (scrollTop) {
+    const next = $('.content', root);
+    if (next) next.scrollTop = scrollTop;
+  }
+}
+
+function canRun(runState, job) {
+  if (job && job.status === 'running') return false;
+  if (runState.status === 'WAITING_HUMAN') return false;
+  if (runState.status === 'DONE' || runState.status === 'BLOCKED' || runState.status === 'ABORTED') return false;
+  return true;
+}
+
+function tabButton(id, label, count) {
+  return `<button class="tab ${state.tab === id ? 'active' : ''}" data-action="tab" data-tab="${id}">
+    ${esc(label)}${count !== undefined ? `<span class="count">${esc(count)}</span>` : ''}
+  </button>`;
+}
+
+function tabContent(detail) {
+  if (state.tab === 'files') return filesTab(detail);
+  if (state.tab === 'task') return taskTab(detail);
+  if (state.tab === 'logs') return logsTab(detail);
+  return overviewTab(detail);
+}
+
+function emptyMain() {
+  const hasRuns = state.runs.length > 0;
+  return `<div class="empty-wrap"><div class="empty-state">
+    <div class="empty-orb"></div>
+    <div class="empty-title">${hasRuns ? '选择一个运行' : '还没有运行'}</div>
+    <div class="empty-sub">
+      ${hasRuns
+        ? '从左侧选择一次运行，查看阶段门禁、历史记录和 experiment/ 产物。'
+        : '从一个 task.yaml 开始：用模板创建，或把任务配置直接粘贴进新建面板。'}
+    </div>
+    <div class="empty-actions">
+      <button class="btn primary" data-action="new-run">${icon('plus')} 新建运行</button>
+      <button class="btn" data-action="refresh">${icon('refresh')} 刷新列表</button>
+    </div>
+  </div></div>`;
+}
+
+function loadingMain() {
+  return `<div class="content">
+    <div class="skeleton" style="height:104px;margin-bottom:18px"></div>
+    <div class="skeleton" style="height:84px;margin-bottom:18px"></div>
+    <div class="skeleton" style="height:300px"></div>
+  </div>`;
+}
+
+/* ------------------------------------------------------------------ overview */
+
+function overviewTab(detail) {
+  const runState = detail.state || {};
+  const metrics = detail.metrics || {};
+  const gates = asArray(detail.gates);
+  const history = asArray(runState.history);
+  return `
+    ${renderStepper(detail)}
+    <section class="section">
+      <div class="stat-grid">
+        ${statCard('当前阶段', runState.stage || '—', `attempts ${JSON.stringify(runState.attempts || {})}`, true)}
+        ${statCard('证据条数', metrics.evidence ?? 0, `候选 ${metrics.candidates ?? 0} 篇`)}
+        ${statCard('门禁', `${metrics.gate_pass || 0} / ${gates.length}`, `warn ${metrics.gate_warn || 0} · fail ${metrics.gate_fail || 0}`)}
+        ${statCard('产物文件', metrics.files ?? 0, `issues ${metrics.issues ?? 0} 条`)}
+      </div>
+    </section>
+    <div class="grid-2">
+      <div class="stack">
+        <section class="section">
+          <div class="section-head">
+            <div>
+              <div class="section-title">门禁</div>
+              <div class="section-sub">阶段结束后写入 gates/，verdict 由编排层计算</div>
+            </div>
+            <span class="section-sub">${gates.length} / ${STAGES.length}</span>
+          </div>
+          <div class="gate-list">${gates.length ? gates.map(renderGate).join('') : emptyCard('尚未产生门禁记录。运行一次流水线后，这里会显示每个阶段的检查项。')}</div>
+        </section>
+      </div>
+      <div class="stack">
+        <section class="section">
+          <div class="section-head">
+            <div>
+              <div class="section-title">历史</div>
+              <div class="section-sub">state.json / history</div>
+            </div>
+          </div>
+          <div class="card timeline">${history.length ? history.slice().reverse().map(renderHistory).join('') : '<div class="hint" style="margin:10px 12px">还没有历史记录。</div>'}</div>
+        </section>
+        ${detail.job ? renderJobCard(detail.job) : ''}
+      </div>
+    </div>`;
+}
+
+function statCard(label, value, sub, small = false) {
+  return `<div class="stat-card">
+    <div class="stat-label">${esc(label)}</div>
+    <div class="stat-value ${small ? 'small' : ''}">${esc(value)}</div>
+    <div class="stat-sub">${esc(sub)}</div>
+  </div>`;
+}
+
+function renderStepper(detail) {
+  const runState = detail.state || {};
+  const gates = Object.fromEntries(asArray(detail.gates).map((gate) => [gate.stage, gate]));
+  const current = runState.stage;
+  return `<section class="section"><div class="card stepper-card">
+    <div class="stepper">
+      ${STAGES.map((stage) => {
+        const gate = gates[stage];
+        const cls = gate ? verdictClass(gate.verdict) : 'pending';
+        const running = current === stage && runState.status === 'RUNNING';
+        return `<div class="stage ${cls} ${running ? 'running current' : ''} ${current === stage ? 'current' : ''}">
+          <div class="stage-dot">${gate ? verdictIcon(gate.verdict) : STAGES.indexOf(stage) + 1}</div>
+          <div class="stage-name">${esc(stage)}</div>
+          <div class="stage-verdict">${gate ? esc(gate.verdict || '—') : esc(STAGE_LABELS[stage])}</div>
+        </div>`;
+      }).join('')}
+    </div>
+    <div class="badges" style="margin-top:20px">
+      <span class="badge">created <b>${esc(formatDate(runState.created_at))}</b></span>
+      <span class="badge">updated <b>${esc(formatDate(runState.updated_at))}</b></span>
+      <span class="badge">supplement <b>${esc(runState.supplement_round ?? 0)}</b></span>
+      <span class="badge">deep read <b>${esc(runState.deep_read_round ?? 0)}</b></span>
+    </div>
+  </div></section>`;
+}
+
+function renderGate(gate, index = 0) {
+  const cls = verdictClass(gate.verdict);
+  const checks = asArray(gate.checks);
+  const artifacts = asArray(gate.artifacts);
+  const files = collectFiles(state.detail && state.detail.files);
+  return `<div class="gate-card card ${index < 2 ? 'open' : ''}" data-gate="${esc(gate.stage)}">
+    <div class="gate-head">
+      <span class="verdict ${cls}">${esc(gate.verdict || '—')}</span>
+      <span class="gate-id">${esc(gate.stage)}</span>
+      <span class="gate-time">${esc(formatDate(gate.at))}</span>
+      <button class="gate-toggle" data-action="toggle-gate" data-stage="${esc(gate.stage)}" title="展开/收起">${icon('chevron')}</button>
+    </div>
+    <div class="gate-body">
+      ${checks.length ? checks.map(renderCheck).join('') : '<div class="check"><span class="check-icon">·</span><div class="check-main"><div class="check-detail">空阶段，无检查项。</div></div></div>'}
+      ${artifacts.length ? `<div class="artifact-row">${artifacts.map((path) => {
+        const exists = files.has(path);
+        return exists
+          ? `<button class="artifact" data-action="open-artifact" data-path="${esc(path)}">${icon('file')} ${esc(path)}</button>`
+          : `<span class="artifact">${icon('file')} ${esc(path)}</span>`;
+      }).join('')}</div>` : ''}
+    </div>
+  </div>`;
+}
+
+function renderCheck(check) {
+  const ok = Boolean(check.ok);
+  const severity = String(check.severity || 'fail');
+  const cls = ok ? 'ok' : (severity === 'warn' ? 'warn' : 'bad');
+  return `<div class="check ${cls}">
+    <span class="check-icon">${ok ? '✓' : (severity === 'warn' ? '!' : '×')}</span>
+    <div class="check-main">
+      <div class="check-id">${esc(check.id || '—')}</div>
+      ${check.detail ? `<div class="check-detail">${esc(check.detail)}</div>` : ''}
+    </div>
+  </div>`;
+}
+
+function renderHistory(entry) {
+  const event = String(entry.event || '');
+  const cls = event === 'PASS' ? 'pass' : event === 'WARN' ? 'warn' : event === 'FAIL' ? 'fail' : '';
+  return `<div class="timeline-item">
+    <span class="timeline-dot ${cls}"></span>
+    <div>
+      <div class="timeline-line">
+        <span class="timeline-stage">${esc(entry.stage || '—')}</span>
+        <span class="timeline-event">${esc(event || '—')}</span>
+        <span class="timeline-time">${esc(formatDate(entry.at))}</span>
+      </div>
+      ${entry.detail ? `<div class="timeline-detail">${esc(entry.detail)}</div>` : ''}
+      ${asArray(entry.issue_ids).length ? `<div class="timeline-detail">issues: ${esc(entry.issue_ids.join(', '))}</div>` : ''}
+    </div>
+  </div>`;
+}
+
+function renderJobCard(job) {
+  const events = asArray(job.events);
+  const cls = job.status === 'error' ? 'fail' : job.status === 'running' ? 'running' : 'ok';
+  return `<section class="section">
+    <div class="section-head">
+      <div>
+        <div class="section-title">当前任务</div>
+        <div class="section-sub">后台线程 / 自动刷新</div>
+      </div>
+      <span class="badge ${cls}">${esc(job.status || '—')}</span>
+    </div>
+    <div class="card" style="padding:14px 16px">
+      <div class="badges" style="margin-top:0">
+        <span class="badge">mode <b>${esc(job.mode || 'run')}</b></span>
+        <span class="badge">events <b>${events.length}</b></span>
+        <span class="badge">started <b>${esc(formatDate(job.started_at))}</b></span>
+      </div>
+      ${job.error ? `<div class="check bad" style="margin-top:10px"><span class="check-icon">×</span><div class="check-main"><div class="check-detail">${esc(job.error)}</div></div></div>` : ''}
+      <div style="margin-top:12px"><button class="btn ghost" data-action="tab" data-tab="logs">${icon('terminal')} 查看日志</button></div>
+    </div>
+  </section>`;
+}
+
+function emptyCard(message) {
+  return `<div class="card" style="padding:22px;color:var(--muted);font-size:12px;line-height:1.6">${esc(message)}</div>`;
+}
+
+/* ------------------------------------------------------------------ files */
+
+function filesTab(detail) {
+  const children = asArray(detail.files && detail.files.children);
+  return `<div class="files-layout">
+    <section class="card tree-panel">
+      ${children.length ? renderTree(children, 0) : '<div class="hint" style="margin:4px">run 目录还是空的。</div>'}
+    </section>
+    <section class="card file-viewer">${renderFileViewer()}</section>
+  </div>`;
+}
+
+function renderTree(nodes, depth) {
+  return nodes.map((node) => {
+    if (node.type === 'dir') {
+      const count = countFiles(node);
+      return `<details class="tree-dir" ${depth < 2 || containsSelected(node) ? 'open' : ''}>
+        <summary>${icon('chevron', 'chev')}${icon('folder')}<span>${esc(node.name || 'run')}</span><span class="file-count">${count}</span></summary>
+        <div class="tree-children">${renderTree(asArray(node.children), depth + 1)}</div>
+      </details>`;
+    }
+    const active = state.filePath === node.path ? 'active' : '';
+    return `<button class="tree-file ${active}" data-action="open-file" data-path="${esc(node.path)}">
+      ${icon('file')}<span>${esc(node.name)}</span><span class="size">${formatBytes(node.size)}</span>
+    </button>`;
+  }).join('');
+}
+
+function containsSelected(node) {
+  if (node.type === 'file') return node.path === state.filePath;
+  return asArray(node.children).some(containsSelected);
+}
+
+function renderFileViewer() {
+  if (state.fileLoading) {
+    return `<div class="file-head"><div class="file-path">读取中…</div></div><div class="code-view"><div class="gutter"></div><pre class="code"> </pre></div>`;
+  }
+  if (!state.fileData) {
+    return `<div class="empty-wrap" style="min-height:360px"><div class="empty-state">
+      <div class="empty-orb" style="width:62px;height:62px;margin-bottom:16px"></div>
+      <div class="empty-title" style="font-size:16px">选择一个文件</div>
+      <div class="empty-sub">左侧是 run 目录的完整快照。点击 JSON / JSONL / Markdown / 日志查看内容。</div>
+    </div></div>`;
+  }
+  const data = state.fileData;
+  const runId = encodeURIComponent(state.selectedId);
+  const filePath = encodeURIComponent(data.path);
+  let content = data.content || '';
+  if (!data.truncated && data.path.endsWith('.json')) {
+    try {
+      content = JSON.stringify(JSON.parse(content), null, 2);
+    } catch (_) {
+      // keep raw JSON if it is incomplete or invalid
+    }
+  }
+  return `<div class="file-head">
+    <div style="min-width:0">
+      <div class="file-path">${esc(data.path)}</div>
+      <div class="file-sub">${formatBytes(data.size)} · ${data.lines ?? '—'} lines · ${esc(data.mime || '')}</div>
+    </div>
+    <div class="file-actions">
+      <button class="icon-btn" data-action="refresh-file" title="重新读取">${icon('refresh')}</button>
+      <button class="icon-btn" data-action="copy-file" title="复制内容">${icon('copy')}</button>
+      <a class="icon-btn" href="/api/runs/${runId}/file?path=${filePath}&download=1" title="下载">${icon('download')}</a>
+    </div>
+  </div>
+  ${data.truncated ? `<div class="truncate-note">文件超过 2 MB，只显示前 2 MB。完整内容请下载。</div>` : ''}
+  ${data.binary
+    ? `<div class="empty-wrap" style="min-height:320px"><div class="empty-state"><div class="empty-title" style="font-size:16px">二进制文件</div><div class="empty-sub">浏览器控制台不预览 ${esc(data.mime || 'binary')}，请使用下载。</div></div></div>`
+    : renderCode(content)}`;
+}
+
+function renderCode(text) {
+  const lines = text.split('\n');
+  if (lines.length <= 2000) {
+    const gutter = lines.map((_, index) => index + 1).join('\n');
+    return `<div class="code-view"><pre class="gutter">${gutter}</pre><pre class="code">${esc(text)}</pre></div>`;
+  }
+  return `<div class="code-view"><pre class="code">${esc(text)}</pre></div>`;
+}
+
+function collectFiles(node, set = new Set()) {
+  if (!node) return set;
+  if (node.type === 'file') {
+    set.add(node.path);
+  } else {
+    asArray(node.children).forEach((child) => collectFiles(child, set));
+  }
+  return set;
+}
+
+function countFiles(node) {
+  if (!node) return 0;
+  if (node.type === 'file') return 1;
+  return asArray(node.children).reduce((total, child) => total + countFiles(child), 0);
+}
+
+async function openFile(path) {
+  if (!state.selectedId) return;
+  const runId = state.selectedId;
+  state.tab = 'files';
+  state.filePath = path;
+  state.fileData = null;
+  state.fileLoading = true;
+  renderMain();
+  try {
+    const data = await api(`/api/runs/${encodeURIComponent(runId)}/file?path=${encodeURIComponent(path)}`);
+    if (state.selectedId === runId && state.filePath === path) state.fileData = data;
+  } catch (error) {
+    showToast(`读取文件失败：${error.message}`, 'error');
+  } finally {
+    if (state.selectedId === runId) {
+      state.fileLoading = false;
+      renderMain();
+    }
+  }
+}
+
+function refreshFile() {
+  if (state.filePath) openFile(state.filePath);
+}
+
+/* ------------------------------------------------------------------ task */
+
+function taskTab(detail) {
+  const task = detail.task || {};
+  const runState = detail.state || {};
+  const budget = task.budget || {};
+  const used = runState.budget_used || {};
+  return `<div class="stack">
+    <section class="section">
+      <div class="section-head">
+        <div><div class="section-title">任务</div><div class="section-sub">task.yaml · 创建后冻结</div></div>
+      </div>
+      <div class="card">
+        <div class="task-question">${esc(cleanText(task.question || '（没有 question 字段）'))}</div>
+        <div class="kv-grid">
+          ${kvCell('task_id', task.task_id)}
+          ${kvCell('domain', task.domain)}
+          ${kvCell('created_at', formatDate(runState.created_at))}
+          ${kvCell('run_id', detail.run_id)}
+          ${kvCell('status', statusMeta(runState.status).label)}
+          ${kvCell('deliverables', asArray(task.deliverables).join(' · ') || '—')}
+        </div>
+      </div>
+    </section>
+    <section class="section">
+      <div class="section-head">
+        <div><div class="section-title">预算</div><div class="section-sub">task.yaml 上限 / state.json 已用</div></div>
+      </div>
+      <div class="card budget-list">
+        ${budgetRow('LLM 调用', used.llm_calls, budget.max_llm_calls)}
+        ${budgetRow('工具调用', used.tool_calls, budget.max_tool_calls)}
+        ${budgetRow('墙钟分钟', used.wall_minutes, budget.max_wall_minutes)}
+        ${budgetRow('成本 USD', used.cost_usd, budget.max_cost_usd)}
+        ${budgetRow('论文数', '—', budget.max_papers)}
+      </div>
+    </section>
+    ${task.background || task.notes ? `<section class="section">
+      <div class="section-head"><div><div class="section-title">背景与备注</div></div></div>
+      <div class="card" style="padding:18px 20px;line-height:1.7;color:var(--muted)">${esc(cleanText(task.background || ''))}${task.notes ? `<div style="margin-top:10px">${esc(cleanText(task.notes))}</div>` : ''}</div>
+    </section>` : ''}
+    <section class="section">
+      <div class="section-head"><div><div class="section-title">原始 YAML</div></div></div>
+      <div class="card">${renderCode(detail.task_yaml || '# task.yaml not found')}</div>
+    </section>
+  </div>`;
+}
+
+function kvCell(key, value) {
+  return `<div class="kv-cell"><div class="kv-key">${esc(key)}</div><div class="kv-value">${esc(value ?? '—')}</div></div>`;
+}
+
+function budgetRow(label, used, max) {
+  const hasMax = Number.isFinite(Number(max)) && max !== undefined && max !== null;
+  const usedNumber = Number(used);
+  const pct = hasMax && Number(max) > 0 && Number.isFinite(usedNumber)
+    ? Math.max(0, Math.min(100, (usedNumber / Number(max)) * 100))
+    : 0;
+  return `<div class="budget-row">
+    <div class="budget-top"><span class="budget-name">${esc(label)}</span><span class="budget-num">${esc(used ?? '—')} / ${esc(max ?? '—')}</span></div>
+    <div class="budget-bar"><div class="budget-fill" style="width:${pct}%"></div></div>
+  </div>`;
+}
+
+/* ------------------------------------------------------------------ logs */
+
+function logsTab(detail) {
+  const job = detail.job;
+  const events = asArray(job && job.events);
+  const history = asArray(detail.state && detail.state.history);
+  return `<div class="grid-2">
+    <section class="section">
+      <div class="section-head">
+        <div><div class="section-title">运行日志</div><div class="section-sub">本次后台任务的实时事件</div></div>
+        ${job ? `<span class="badge ${job.status === 'error' ? 'fail' : job.status === 'running' ? 'running' : 'ok'}">${esc(job.status || '—')}</span>` : ''}
+      </div>
+      <div class="card log-list">
+        ${events.length ? events.map(renderJobEvent).join('') : `<div class="hint" style="margin:8px 0">${job && job.status === 'running' ? '已提交，等待第一个阶段完成…' : '还没有本次后台任务日志。点击右上角“运行”开始。'}</div>`}
+        ${job && job.error ? `<div class="log-row"><span class="log-time">—</span><span class="log-kind abort">ERROR</span><span class="log-msg">${esc(job.error)}</span></div>` : ''}
+      </div>
+    </section>
+    <section class="section">
+      <div class="section-head"><div><div class="section-title">状态历史</div><div class="section-sub">state.json / history</div></div></div>
+      <div class="card timeline" style="padding:10px 14px">${history.length ? history.slice().reverse().map(renderHistory).join('') : '<div class="hint" style="margin:8px 0">还没有状态历史。</div>'}</div>
+    </section>
+  </div>`;
+}
+
+function renderJobEvent(event) {
+  const type = event.type || 'event';
+  const kind = type === 'stage' ? (event.stage || 'stage') : type;
+  let message = '';
+  if (type === 'stage') {
+    message = `${event.stage} ${event.verdict || ''}`;
+    if (event.attempt) message += ` · attempt ${event.attempt}/${event.max_attempts || '?'}`;
+    if (event.status === 'WAITING_HUMAN') message += ' · 等待人工';
+  } else if (type === 'supplement') {
+    message = `证据不足，触发定向补充检索 round ${event.round ?? '?'}`;
+  } else if (type === 'deep_read') {
+    message = `触发深度阅读 round ${event.round ?? '?'}`;
+  } else if (type === 'abort') {
+    message = `运行中止：${event.reason || 'unknown'}`;
+  } else {
+    message = JSON.stringify(event);
+  }
+  return `<div class="log-row">
+    <span class="log-time">${esc(formatDate(event.at).split(' ').pop())}</span>
+    <span class="log-kind ${esc(type)}">${esc(kind)}</span>
+    <span class="log-msg">${esc(message)}</span>
+  </div>`;
+}
+
+/* ------------------------------------------------------------------ modals */
+
+function openModal(html) {
+  $('#modal-root').innerHTML = `<div class="modal-layer"><div class="modal-backdrop" data-action="close-modal"></div><div class="modal">${html}</div></div>`;
+}
+
+function closeModal() {
+  $('#modal-root').innerHTML = '';
+}
+
+function modalShell({ eyebrow = '', title, subtitle = '', body, footer }) {
+  return `<div class="modal-head">
+    <div><div class="eyebrow">${esc(eyebrow)}</div><h2>${esc(title)}</h2>${subtitle ? `<p>${esc(subtitle)}</p>` : ''}</div>
+    <button class="icon-btn" data-action="close-modal" title="关闭">${icon('x')}</button>
+  </div>
+  <div class="modal-body">${body}</div>
+  <div class="modal-foot">${footer || '<button class="btn" data-action="close-modal">关闭</button>'}</div>`;
+}
+
+async function openNewRunModal() {
+  if (!state.tasks.length) {
+    try {
+      const data = await api('/api/tasks');
+      state.tasks = data.tasks || [];
+    } catch (error) {
+      showToast(`读取任务模板失败：${error.message}`, 'error');
+    }
+  }
+  const templates = state.tasks;
+  const config = state.config || {};
+  const body = `<div>
+    <div class="segmented">
+      <label><input type="radio" name="new-run-mode" value="template" checked><span>从模板</span></label>
+      <label><input type="radio" name="new-run-mode" value="yaml"><span>粘贴 YAML</span></label>
+    </div>
+    <div id="new-run-template-pane">
+      ${templates.length ? `<div class="template-list">${templates.map((task, index) => `
+        <label class="template-card ${task.error ? 'invalid' : ''}">
+          <input type="radio" name="new-run-template" value="${esc(task.path)}" ${index === 0 ? 'checked' : ''}>
+          <span class="template-main">
+            <span class="template-id">${esc(task.task_id || task.path)}</span>
+            <span class="template-q">${esc(task.question || task.error || '（无法解析任务）')}</span>
+            <span class="template-path">${esc(task.path)}</span>
+          </span>
+        </label>`).join('')}</div>` : '<div class="hint">没有找到 configs/ 或 evals/tasks/ 下的任务模板。</div>'}
+    </div>
+    <div id="new-run-yaml-pane" hidden>
+      <textarea class="input-area" id="new-run-yaml" spellcheck="false">${esc(DEFAULT_TASK_YAML)}</textarea>
+    </div>
+    <div class="hint">创建后会复制 task.yaml 到 <b>runs/&lt;run_id&gt;/</b>。当前后端：PLAN <b>${esc(config.plan_backend || 'rules')}</b>，EXP <b>${esc(config.exp_backend || 'stub')}</b>。默认不启用 <b>--auto</b>。</div>
+  </div>`;
+  openModal(modalShell({
+    eyebrow: 'new run',
+    title: '新建运行',
+    subtitle: '从现有模板开始，或直接粘贴一份 task.yaml。',
+    body,
+    footer: `<span class="spacer">task.yaml 会先过 task schema 校验</span>
+      <button class="btn" data-action="close-modal">取消</button>
+      <button class="btn primary" data-action="create-run">${icon('plus')} 创建</button>`,
+  }));
+}
+
+async function createRun() {
+  if (state.creating) return;
+  const mode = ($('input[name="new-run-mode"]:checked') || {}).value || 'template';
+  const body = {};
+  if (mode === 'template') {
+    const selected = $('input[name="new-run-template"]:checked');
+    if (!selected) {
+      showToast('请选择一个任务模板', 'warn');
+      return;
+    }
+    body.task_path = selected.value;
+  } else {
+    const yaml = ($('#new-run-yaml') || {}).value || '';
+    if (!yaml.trim()) {
+      showToast('请粘贴 task.yaml', 'warn');
+      return;
+    }
+    body.task_yaml = yaml;
+  }
+  state.creating = true;
+  const button = $('[data-action="create-run"]');
+  if (button) button.disabled = true;
+  try {
+    const result = await api('/api/runs', { method: 'POST', body: JSON.stringify(body) });
+    closeModal();
+    showToast(`已创建 ${result.run_id}`, 'ok');
+    await refreshRuns();
+    await selectRun(result.run_id, { silent: true });
+  } catch (error) {
+    showToast(`创建失败：${error.message}`, 'error');
+  } finally {
+    state.creating = false;
+    const next = $('[data-action="create-run"]');
+    if (next) next.disabled = false;
+  }
+}
+
+async function showConfigModal() {
+  let config = state.config;
+  try {
+    config = await api('/api/config');
+    state.config = config;
+    renderSidebar();
+  } catch (error) {
+    showToast(`读取配置失败：${error.message}`, 'error');
+    return;
+  }
+  const rows = [
+    ['runs_root', config.runs_root],
+    ['project_root', config.project_root],
+    ['SCIENTIST_PLAN_BACKEND', config.plan_backend],
+    ['SCIENTIST_EXP_BACKEND', config.exp_backend],
+    ['LLM configured', config.llm_configured ? 'yes' : 'no'],
+    ['opencode binary', config.opencode_bin],
+    ['opencode auto approve', config.opencode_auto ? 'yes' : 'no'],
+  ];
+  const body = `<div class="kv-list">${rows.map(([key, value]) => `
+    <div class="key">${esc(key)}</div><div class="val">${esc(value)}</div>`).join('')}</div>
+    <div class="hint">默认只监听 127.0.0.1。EXP 的 <b>--auto</b> 默认关闭；需要自动批准时显式设置 <b>SCIENTIST_OPENCODE_AUTO=true</b>。</div>`;
+  openModal(modalShell({ eyebrow: 'runtime', title: '运行配置', subtitle: '来自环境变量与本地服务设置。', body }));
+}
+
+async function showSkillsModal() {
+  let skills = state.skills;
+  try {
+    const data = await api('/api/skills');
+    skills = data.skills || [];
+    state.skills = skills;
+    renderSidebar();
+  } catch (error) {
+    showToast(`读取技能失败：${error.message}`, 'error');
+    return;
+  }
+  const body = skills.length ? skills.map((skill) => `
+    <div class="skill-card">
+      <h4>${esc(skill.name)}</h4>
+      <p>${esc(skill.description || '')}</p>
+      <details><summary>查看 SKILL.md</summary><pre>${esc(skill.body || '')}</pre></details>
+    </div>`).join('') : '<div class="hint">没有找到 skills/ 下的技能。</div>';
+  openModal(modalShell({ eyebrow: 'skills', title: '已加载技能', subtitle: '运行时会按阶段注入到对应 LLM 调用。', body }));
+}
+
+function showResultModal(title, text) {
+  openModal(modalShell({
+    eyebrow: 'validate',
+    title,
+    body: `<pre class="input-area" style="min-height:180px;margin-top:0;white-space:pre-wrap">${esc(text)}</pre>`,
+  }));
+}
+
+/* ------------------------------------------------------------------ actions */
+
+async function startJob(mode) {
+  if (!state.selectedId) return;
+  const button = $(`[data-action="${mode}"]`);
+  if (button) button.disabled = true;
+  try {
+    const result = await api(`/api/runs/${encodeURIComponent(state.selectedId)}/${mode}`, {
+      method: 'POST',
+      body: JSON.stringify({ offline: state.offline, max_steps: 100 }),
+    });
+    state.detail = { ...(state.detail || {}), job: result.job };
+    state.detailSignature = '';
+    renderMain();
+    showToast(mode === 'resume' ? '已恢复运行' : '已提交运行，后台开始推进', 'ok');
+    await loadDetail(state.selectedId, { quiet: true });
+  } catch (error) {
+    showToast(`启动失败：${error.message}`, 'error');
+    if (button) button.disabled = false;
+  }
+}
+
+async function validateRun() {
+  if (!state.selectedId) return;
+  try {
+    const result = await api(`/api/runs/${encodeURIComponent(state.selectedId)}/validate`, { method: 'POST', body: '{}' });
+    const counts = result.counts || {};
+    const lines = Object.keys(counts).length
+      ? Object.entries(counts).sort().map(([name, count]) => `${name.padEnd(10)} ${count} item(s)`).join('\n')
+      : '没有可校验的产物。';
+    showResultModal('产物校验通过', `${lines}\n\nschema validation: OK`);
+  } catch (error) {
+    showResultModal('产物校验失败', error.message);
+  }
+}
+
+function toggleGate(stage) {
+  const card = $$('.gate-card').find((item) => item.dataset.gate === stage);
+  if (card) card.classList.toggle('open');
+}
+
+async function copyCurrentFile() {
+  if (!state.fileData || state.fileData.content == null) return;
+  try {
+    await navigator.clipboard.writeText(state.fileData.content);
+    showToast('已复制到剪贴板', 'ok');
+  } catch (_) {
+    showToast('浏览器拒绝了剪贴板访问', 'warn');
+  }
+}
+
+function cleanText(text) {
+  return String(text || '').replace(/\s+/g, ' ').trim();
+}
+
+function bindEvents() {
+  document.addEventListener('click', async (event) => {
+    const target = event.target.closest('[data-action]');
+    if (!target || target.disabled || target.getAttribute('aria-disabled') === 'true') return;
+    const action = target.dataset.action;
+    if (action !== 'download') event.preventDefault();
+
+    if (action === 'select-run') {
+      await selectRun(target.dataset.id);
+    } else if (action === 'new-run') {
+      openNewRunModal();
+    } else if (action === 'close-modal') {
+      closeModal();
+    } else if (action === 'create-run') {
+      createRun();
+    } else if (action === 'refresh') {
+      await refreshRuns();
+      if (state.selectedId) await loadDetail(state.selectedId);
+      showToast('已刷新', 'ok');
+    } else if (action === 'run' || action === 'resume') {
+      await startJob(action);
+    } else if (action === 'validate') {
+      validateRun();
+    } else if (action === 'tab') {
+      state.tab = target.dataset.tab;
+      renderMain({ resetScroll: true });
+    } else if (action === 'open-file') {
+      openFile(target.dataset.path);
+    } else if (action === 'open-artifact') {
+      openFile(target.dataset.path);
+    } else if (action === 'refresh-file') {
+      refreshFile();
+    } else if (action === 'copy-file') {
+      copyCurrentFile();
+    } else if (action === 'toggle-gate') {
+      toggleGate(target.dataset.stage);
+    } else if (action === 'show-config') {
+      showConfigModal();
+    } else if (action === 'show-skills') {
+      showSkillsModal();
+    }
+  });
+
+  document.addEventListener('input', (event) => {
+    if (event.target.id === 'run-search') {
+      state.search = event.target.value;
+      applyRunFilter();
+    }
+  });
+
+  document.addEventListener('change', (event) => {
+    if (event.target.id === 'offline-toggle') {
+      state.offline = event.target.checked;
+    }
+    if (event.target.name === 'new-run-mode') {
+      const mode = event.target.value;
+      const templatePane = $('#new-run-template-pane');
+      const yamlPane = $('#new-run-yaml-pane');
+      if (templatePane) templatePane.hidden = mode !== 'template';
+      if (yamlPane) yamlPane.hidden = mode !== 'yaml';
+    }
+  });
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') closeModal();
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'r' && state.selectedId) {
+      event.preventDefault();
+      loadDetail(state.selectedId);
+    }
+  });
+}
+
+boot();

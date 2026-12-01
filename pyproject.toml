@@ -22,3 +22,6 @@ package-dir = { "" = "src" }
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["scientist_core*"]
+
+[tool.setuptools.package-data]
+scientist_core = ["web/static/*"]

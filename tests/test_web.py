@@ -1,0 +1,205 @@
+# -*- coding: utf-8 -*-
+"""本地 Web 控制台：静态页、run API、创建/运行/校验、路径边界。"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from scientist_core.contracts.loader import read_json, write_json_atomic  # noqa: E402
+from scientist_core.web.server import create_server  # noqa: E402
+
+TASK_YAML = """\
+task_id: web-test
+question: Does a graph neural network improve node classification accuracy?
+domain: machine-learning
+deliverables:
+  - plan
+budget:
+  max_llm_calls: 4
+  max_wall_minutes: 5
+  max_cost_usd: 0
+  max_papers: 5
+  max_reading_rounds: 0
+  max_deep_reads: 0
+  max_deep_read_rounds: 0
+"""
+
+
+class WebConsoleTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.server = create_server(self.root / "runs", port=0)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self._tmp.cleanup()
+
+    def request(self, method: str, path: str, body=None):
+        data = None
+        headers = {}
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(self.base + path, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                raw = response.read()
+                kind = response.headers.get_content_type()
+                return response.status, raw, kind
+        except urllib.error.HTTPError as error:
+            raw = error.read()
+            return error.code, raw, error.headers.get_content_type()
+
+    def json_request(self, method: str, path: str, body=None):
+        status, raw, _ = self.request(method, path, body)
+        return status, json.loads(raw.decode("utf-8"))
+
+    def create_run(self) -> str:
+        status, payload = self.json_request("POST", "/api/runs", {"task_yaml": TASK_YAML})
+        self.assertEqual(status, 201)
+        return payload["run_id"]
+
+    def wait_for_job(self, run_id: str, timeout: float = 8.0):
+        deadline = time.time() + timeout
+        last = None
+        while time.time() < deadline:
+            status, detail = self.json_request("GET", f"/api/runs/{run_id}")
+            self.assertEqual(status, 200)
+            last = detail
+            job = detail.get("job") or {}
+            if job.get("status") in ("done", "error"):
+                return detail
+            time.sleep(0.05)
+        self.fail(f"job did not finish: {last}")
+
+    def test_static_and_empty_listing(self) -> None:
+        status, raw, kind = self.request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", kind)
+        self.assertIn("AI Scientist", raw.decode("utf-8"))
+
+        status, raw, kind = self.request("GET", "/static/app.js")
+        self.assertEqual(status, 200)
+        self.assertIn("javascript", kind)
+        self.assertIn("renderSidebar", raw.decode("utf-8"))
+
+        status, payload = self.json_request("GET", "/api/runs")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["runs"], [])
+
+        status, payload = self.json_request("GET", "/api/config")
+        self.assertEqual(status, 200)
+        self.assertIn("plan_backend", payload)
+        self.assertEqual(payload["opencode_auto"], False)
+
+    def test_create_detail_file_and_boundaries(self) -> None:
+        run_id = self.create_run()
+        self.assertRegex(run_id, r"^[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{3}$")
+
+        status, listing = self.json_request("GET", "/api/runs")
+        self.assertEqual(status, 200)
+        self.assertEqual(listing["runs"][0]["run_id"], run_id)
+        self.assertEqual(listing["runs"][0]["task_id"], "web-test")
+
+        status, detail = self.json_request("GET", f"/api/runs/{run_id}")
+        self.assertEqual(status, 200)
+        self.assertEqual(detail["task"]["task_id"], "web-test")
+        self.assertIn("question", detail["task_yaml"])
+        self.assertEqual(detail["state"]["stage"], "LIT")
+
+        path = urllib.parse.urlencode({"path": "state.json"})
+        status, payload = self.json_request("GET", f"/api/runs/{run_id}/file?{path}")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["path"], "state.json")
+        self.assertIn(run_id, payload["content"])
+
+        bad = urllib.parse.urlencode({"path": "../../task.yaml"})
+        status, payload = self.json_request("GET", f"/api/runs/{run_id}/file?{bad}")
+        self.assertEqual(status, 400)
+        self.assertIn("traversal", payload["error"])
+
+        missing = urllib.parse.urlencode({"path": "nope.txt"})
+        status, payload = self.json_request("GET", f"/api/runs/{run_id}/file?{missing}")
+        self.assertEqual(status, 404)
+
+    def test_invalid_task_and_unsafe_path(self) -> None:
+        status, payload = self.json_request(
+            "POST", "/api/runs", {"task_yaml": "task_id: bad\nquestion: short\n"}
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("required", payload["error"])
+
+        status, payload = self.json_request(
+            "POST", "/api/runs", {"task_path": "../../etc/passwd.yaml"}
+        )
+        self.assertEqual(status, 403)
+
+    def test_run_offline_validate_and_conflict(self) -> None:
+        run_id = self.create_run()
+
+        status, payload = self.json_request(
+            "POST", f"/api/runs/{run_id}/run", {"offline": True, "max_steps": 100}
+        )
+        self.assertEqual(status, 202)
+        self.assertIn(payload["job"]["status"], ("running", "done"))
+
+        detail = self.wait_for_job(run_id)
+        self.assertEqual(detail["job"]["status"], "done")
+        self.assertEqual(detail["state"]["status"], "DONE")
+        self.assertEqual(len(detail["gates"]), 7)
+        self.assertGreaterEqual(len(detail["job"]["events"]), 7)
+
+        status, payload = self.json_request("POST", f"/api/runs/{run_id}/validate", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["counts"]["task"], 1)
+
+        status, payload = self.json_request(
+            "POST", f"/api/runs/{run_id}/run", {"offline": True}
+        )
+        self.assertEqual(status, 409)
+
+        status, payload = self.json_request(
+            "POST", f"/api/runs/{run_id}/resume", {"offline": True}
+        )
+        self.assertEqual(status, 409)
+
+    def test_resume_from_waiting_human(self) -> None:
+        run_id = self.create_run()
+        state_path = self.root / "runs" / run_id / "state.json"
+        state = read_json(state_path)
+        state["status"] = "WAITING_HUMAN"
+        write_json_atomic(state_path, state)
+
+        status, payload = self.json_request(
+            "POST", f"/api/runs/{run_id}/resume", {"offline": True, "max_steps": 100}
+        )
+        self.assertEqual(status, 202)
+        self.assertIn(payload["job"]["status"], ("running", "done"))
+
+        detail = self.wait_for_job(run_id)
+        self.assertEqual(detail["job"]["status"], "done")
+        self.assertEqual(detail["state"]["status"], "DONE")
+        events = [event.get("stage") for event in detail["job"]["events"]]
+        self.assertIn("LIT", events)
+        self.assertIn("MEM", events)
+
+
+if __name__ == "__main__":
+    unittest.main()

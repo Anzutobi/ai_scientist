@@ -15,6 +15,7 @@ import functools
 import hashlib
 import json
 import os
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable
@@ -100,16 +101,35 @@ def read_yaml(path: Path) -> Dict[str, Any]:
 
 
 def read_json(path: Path) -> Dict[str, Any]:
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-    except FileNotFoundError as exc:
-        raise ContractError(f"file not found: {path}") from exc
-    except json.JSONDecodeError as exc:
-        raise ContractError(f"invalid JSON: {path}: {exc}") from exc
+    data = None
+    for attempt in range(5):
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            break
+        except FileNotFoundError as exc:
+            raise ContractError(f"file not found: {path}") from exc
+        except json.JSONDecodeError as exc:
+            raise ContractError(f"invalid JSON: {path}: {exc}") from exc
+        except PermissionError:
+            # Windows 下另一线程正在 os.replace 时，短暂共享冲突是正常的。
+            if attempt == 4:
+                raise ContractError(f"cannot read file (still locked): {path}")
+            time.sleep(0.03)
     if not isinstance(data, dict):
         raise ContractError(f"top-level object expected: {path}")
     return data
+
+
+def _replace_with_retry(tmp: Path, path: Path, attempts: int = 8) -> None:
+    for attempt in range(attempts):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(0.02)
 
 
 def write_json_atomic(path: Path, data: Dict[str, Any]) -> None:
@@ -119,7 +139,7 @@ def write_json_atomic(path: Path, data: Dict[str, Any]) -> None:
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
         f.write("\n")
-    os.replace(tmp, path)
+    _replace_with_retry(tmp, path)
 
 
 def write_jsonl_atomic(path: Path, rows: Iterable[Dict[str, Any]]) -> int:
@@ -131,16 +151,26 @@ def write_jsonl_atomic(path: Path, rows: Iterable[Dict[str, Any]]) -> int:
         for row in rows:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
             count += 1
-    os.replace(tmp, path)
+    _replace_with_retry(tmp, path)
     return count
 
 
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
+def _hash_file(path: Path, algorithm: str) -> str:
+    digest = hashlib.new(algorithm)
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def sha1_file(path: Path) -> str:
+    """``plan/plan.sha1`` 与 manifest 的 ``protocol_sha1`` 使用 SHA-1。"""
+    return _hash_file(path, "sha1")
+
+
+def sha256_file(path: Path) -> str:
+    """``task_sha1`` 与数据校验和沿用 SHA-256（字段名是历史遗留）。"""
+    return _hash_file(path, "sha256")
 
 
 def load_task(path: Path) -> Dict[str, Any]:

@@ -3,7 +3,9 @@
 > 参考 [OpenScience](https://github.com/synthetic-sciences/openscience) 的「薄运行时（thin runtime）」思路，
 > 为本科毕设设计的半自动、六阶段科研流水线。
 >
-> **当前状态：第 1–4 步 + 基础技能加载器（状态机、schema/ID、LIT 检索、PLAN 充分性/补充/深读）。方案生成仍是 noop 占位；交叉核对与 gap 综合待补。**
+> **当前状态：第 1–4 步 + 基础技能加载器（状态机、schema/ID、LIT 检索、PLAN 充分性/补充/深读）
+> + 本地 Web 控制台。正式方案生成仍是 noop 占位；PLAN/EXP 另有可删除的临时适配器
+> （LLM 协议 / opencode 执行），见 `src/README.md` §3.2 与 [docs/10-web-console.md](docs/10-web-console.md)。**
 > 记忆只作为「有出处的参考」服务于检索与自迭代，不参与评分，也不进论文结论。
 > 本系统不追求完全自主发现；关键方案变更、红线变更和最终交付由人工确认。
 
@@ -78,7 +80,7 @@ task.yaml
 
 | 维度 | OpenScience | 本框架 | 理由 |
 |---|---|---|---|
-| 运行时 | Hono server + Electron + SolidJS 工作台 | 单进程 CLI / Python 包 | 毕设不需要 UI 与多端，复核用文件即可 |
+| 运行时 | Hono server + Electron + SolidJS 工作台 | 单进程 CLI / Python 包 + 本地只读控制台 | 不做远程工作台；浏览器只用于观察和触发本机 run |
 | Agent | 1 个 lead + Explore/Execute 子 agent | 1 个 lead，阶段内串行 | 先验证「流水线」是否成立，再谈并行 |
 | 工具 | shell / LSP / MCP / 54 项科学能力 | shell、Python、HTTP 检索、文件 | 能力少但每个都记 provenance |
 | 技能 | 数百个 skill 包 | 7 个技能包 | 全部阶段方法沉淀为技能，按需加载 |
@@ -87,7 +89,8 @@ task.yaml
 | 评审 | 人工在工作台里看 | 门禁 + 5 类人工确认点（连续失败 / 付费或受限资源 / 协议修订 / 评估口径变更 / 最终交付） | 把「人看什么」固化成检查项 |
 | 迭代 | 会话内自我修正 | 跨 run 的复盘 + 回归验证 | 改动可归因、可回滚 |
 
-**明确不做**：多 agent 辩论、自动投稿、插件生态、远程集群、Web UI、付费全文抓取、在线学习/参数微调。
+**明确不做**：多 agent 辩论、自动投稿、插件生态、远程集群、多租户/远程 Web 工作台、
+付费全文抓取、在线学习/参数微调。Web 控制台只服务本机单人观察。
 记忆只做**文件级检索**，不做向量数据库服务、不做自动知识图谱。
 
 ---
@@ -107,15 +110,16 @@ ai_scientist/
 │   ├── 06-self-iteration.md   自迭代与回归验证
 │   ├── 07-contracts.md        产物契约、目录规范、指标定义
 │   ├── 08-memory.md           记忆：三层结构、写入/检索/淘汰
-│   └── 09-thin-runtime.md     薄运行时：定义与 OpenScience 的落点
+│   ├── 09-thin-runtime.md     薄运行时：定义与 OpenScience 的落点
+│   └── 10-web-console.md      本地 Web 控制台：页面、API、安全边界
 ├── schemas/                   JSON Schema（task / evidence / plan / run / issue / proposal / memory）
 ├── skills/                    可执行技能（文献/方案/执行/分析/写作/迭代/记忆）
 ├── configs/example_task.yaml  任务配置示例
 ├── evals/tasks/               自迭代回归用的固定任务集
 ├── runs/                      每次运行的产物（当前为空）
 ├── memory/                    跨 run 记忆库（episodic / lessons / patterns）
-├── src/scientist_core/        第 1–3 步：状态机 / schema / 检索 / CLI
-└── tests/                     状态机与 init 的单测
+├── src/scientist_core/        状态机 / schema / 检索 / PLAN / 临时适配器 / CLI / Web 控制台
+└── tests/                     契约、状态机、LIT、PLAN、临时适配器与 Web API 的单测
 ```
 
 ---
@@ -126,16 +130,17 @@ ai_scientist/
 2. 想直接实现某个模块：读对应 `docs/0X-*.md` + `docs/07-contracts.md`
 3. 想写论文的方法章节：`00` 的取舍表 + `07` 的指标定义 + `06` 的迭代协议
 4. 想搞清「薄运行时」是什么、OpenScience 怎么体现：[docs/09-thin-runtime.md](docs/09-thin-runtime.md)
-5. 想改记忆：先读 [docs/08-memory.md](docs/08-memory.md) 的三条硬规则
-6. 想改方法或加技能：[skills/README.md](skills/README.md)
+5. 想用浏览器看 run、门禁和产物：[docs/10-web-console.md](docs/10-web-console.md)
+6. 想改记忆：先读 [docs/08-memory.md](docs/08-memory.md) 的三条硬规则
+7. 想改方法或加技能：[skills/README.md](skills/README.md)
 
 ## 7. 下一步（按依赖顺序）
 
 1. ✅ `task.yaml` → `state.json` 的骨架跑通（无模型调用，纯状态机）
 2. ✅ 完整 schema 校验（jsonschema）+ 各 id 生成
 3. ✅ `LIT` 接 OpenAlex + arXiv（检索阶段；交叉核对与 gap 综合待补）
-4. ✅ `PLAN` 证据充分性 + 定向阅读 + 深度阅读（方案生成/预注册待做）
-5. `EXP` 的 manifest/env.lock 与失败分类
+4. ✅ `PLAN` 证据充分性 + 定向阅读 + 深度阅读（正式方案生成/预注册待做）
+5. `EXP` 的 manifest/env.lock 与失败分类（临时 opencode 骨架已可切换）
 6. `DIAG` 的统计与 issues 生成
 7. `WRITE` 的 claim 绑定与自检
 8. `EVOLVE` 的复盘与回归验证——最后做，因为它依赖前五个阶段的产物质量
@@ -150,10 +155,14 @@ py -m scientist_core init --task ../configs/example_task.yaml --runs-root ../run
 py -m scientist_core run --verbose --run ../runs/<run_id>   # run_id 用 init 的输出
 py -m scientist_core validate --run ../runs/<run_id>
 py -m scientist_core inspect ../runs/<run_id>
+py -m scientist_core serve --runs-root ../runs --port 8800 --open
 
 cd ..
 py -m unittest discover -s tests -t .
 ```
+
+浏览器打开 `http://127.0.0.1:8800` 后，可以看 run 列表、阶段门禁、历史、任务预算和
+`experiment/` 产物；也可以从模板/粘贴 YAML 新建运行，后台运行或人审后继续。
 
 `run` 现在会让 LIT 联网检索；没有网络或想只看状态机时用 `run --offline`。
 中文问题会在检索前自动翻译成英文（Google → MyMemory），可用 `--translator none`
@@ -194,6 +203,19 @@ py -m scientist_core skills show literature-review
 
 LIT 的 query planner / claim extraction 会注入 `literature-review`，深度阅读注入
 `experiment-design`；没有技能目录时自动跳过，不影响调用。
+
+正式 PLAN / EXP 还在由其他人实现。需要先跑通 DIAG 时，可用临时适配器：
+
+```powershell
+$env:SCIENTIST_PLAN_BACKEND = "llm"       # 规则评估通过后，LLM 生成 protocol.json
+$env:SCIENTIST_EXP_BACKEND  = "opencode"  # 校验协议哈希后启动 opencode
+$env:SCIENTIST_OPENCODE_AGENT = "general"
+# $env:SCIENTIST_OPENCODE_AUTO = "true"   # 默认关闭；不要随手打开
+```
+
+临时适配器仍遵守原有边界：协议过 schema、`evidence_refs` 必须存在、EXP 不能改
+`task.yaml` / `plan/`，只写 `experiment/`，并把 opencode 输出存到
+`experiment/agent_trace.json`。用法与门禁见 [src/README.md](src/README.md#32-临时-plan--exp-适配器可删除)。
 
 强制只用规则：`--planner rules`（或 `SCIENTIST_PLANNER=rules`）。
 
