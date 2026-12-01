@@ -11,14 +11,17 @@ requires-python = ">=3.10"
 dependencies = [
   "PyYAML>=6.0",
   "jsonschema>=4.0",
+  "openai>=1.0",
+  "python-dotenv>=1.0",
 ]
 
 [project.scripts]
 scientist-core = "scientist_core.cli:main"
+da-worker = "da_worker.cli:main"
 
 [tool.setuptools]
 package-dir = { "" = "src" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
-include = ["scientist_core*"]
+include = ["scientist_core*", "da_worker*"]
