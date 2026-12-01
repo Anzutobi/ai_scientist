@@ -25,3 +25,9 @@ package-dir = { "" = "src" }
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["scientist_core*", "da_worker*"]
+
+[tool.setuptools.package-data]
+da_worker = [
+  "skills/*/SKILL.md",
+  "skills/*/scripts/*.py",
+]
