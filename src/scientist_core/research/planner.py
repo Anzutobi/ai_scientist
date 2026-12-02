@@ -19,7 +19,7 @@ LITERATURE_SYSTEM = """你是 Research Planner 的文献综合模式。只根据
 所有 evidence_refs 必须是输入中出现的 evidence_id 或 paper_id。
 """
 
-HYPOTHESIS_SYSTEM = """你是 Research Planner 的假设生成模式。提出两个可证伪且有文献依据的候选假设。每项简明，避免重复字段解释。
+HYPOTHESIS_SYSTEM = """你是 Research Planner 的假设生成模式。提出 3–5 个可证伪且有文献依据的候选假设。依据证据和预算选择数量，优先覆盖不同机制或实验条件。每项简明，避免重复字段解释。
 每个假设必须给出机制、明确预测、证伪条件、混杂因素、候选数据集/基线/指标、预估成本与可行性/价值说明。
 每项必须含 hypothesis_id (H1 等)、claim、mechanism、novelty_gap、related_evidence_ids、predictions、
 falsification_criteria、confounders、dataset_candidates、baseline_candidates、method_candidates、metric_candidates、
@@ -140,8 +140,8 @@ class ResearchPlanner:
     @staticmethod
     def _validate_hypotheses(hypotheses, valid_ids: set) -> List[Dict[str, Any]]:
         """验证候选的结构、资源声明与引文归属。"""
-        if not isinstance(hypotheses, list) or not 2 <= len(hypotheses) <= 5:
-            raise PlannerError("需要 2–5 个候选假设")
+        if not isinstance(hypotheses, list) or not 3 <= len(hypotheses) <= 5:
+            raise ContractError("新研究需要 3–5 个候选假设")
         normalized = []
         for item in hypotheses:
             hypothesis = dict(item) if isinstance(item, dict) else item

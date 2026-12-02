@@ -55,6 +55,10 @@ class GeneratedExperimentTests(unittest.TestCase):
                 }},
             }
             plan = plan_fixture()
+            plan["hypotheses"].append({
+                **plan["hypotheses"][0], "hypothesis_id": "H3",
+                "claim": "Training with warm-start weights lowers held-out absolute error.",
+            })
             for h in plan["hypotheses"]:
                 h.update(candidate_experiment_id=GENERATED, dataset_candidates=["test.external"],
                          baseline_candidates=["mean"], method_candidates=["warm-start linear"],

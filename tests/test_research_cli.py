@@ -63,6 +63,9 @@ def model_response(messages, config):
         response["benchmark_context"] = "The source provides the metric but no comparable holdout result."
     elif "experiment_catalog" in value:
         hypotheses = plan["hypotheses"]
+        hypotheses.append({**hypotheses[0], "hypothesis_id": "H3",
+                           "claim": "Distance weighting with scaling improves Iris classification.",
+                           "method_candidates": ["knn.standardized_distance"]})
         for hypothesis in hypotheses:
             hypothesis["related_evidence_ids"] = ["ev-001", "doi:10.1000/study-1"]
         response = {"hypotheses": hypotheses}
@@ -121,6 +124,7 @@ class ResearchCliTests(unittest.TestCase):
             self.assertTrue((run / "research/llm_budget.json").is_file())
             tree = read_json(run / "research/tree.json")
             self.assertEqual(tree["status"], "INCONCLUSIVE")
+            self.assertEqual({item["hypothesis_id"] for item in tree["hypotheses"]}, {"H1", "H2", "H3"})
             nodes = [node for node in tree["nodes"] if node["node_type"] == "EXPERIMENT"]
             first_hypothesis = [node for node in nodes if node["hypothesis_id"] == "H1"]
             self.assertEqual([node["spec"]["experiment_kind"] for node in first_hypothesis],

@@ -51,7 +51,7 @@ class PlannerTests(unittest.TestCase):
              "existing_methods": ["KNN"], "existing_baselines": ["raw KNN"],
              "datasets": ["Iris"], "metrics": ["accuracy"], "conflicts": [],
              "unknowns": [], "evidence_refs": ["EV_001"]},
-            {"hypotheses": [hypothesis("H1"), hypothesis("H2")]},
+            {"hypotheses": [hypothesis(f"H{n}") for n in range(1, 4)]},
         ])
         planner = ResearchPlanner(lambda _: next(calls))
         synthesis = planner.synthesize_literature(
@@ -65,6 +65,24 @@ class PlannerTests(unittest.TestCase):
                 [{"evidence_id": "EV_001", "claim": "The test evidence improves accuracy."}],
                 [{"executor_id": "iris_knn"}],
             )
+
+    def test_hypothesis_count_is_repaired_to_supported_range(self):
+        """对过少或过多的候选请求修复，并接受上下界。"""
+        evidence = [{"evidence_id": "EV_001"}, {"evidence_id": "EV_002"}]
+        for invalid, valid in ((2, 3), (6, 5)):
+            with self.subTest(initial=invalid, repaired=valid):
+                calls = iter((invalid, valid))
+                requests = []
+
+                def chat(messages):
+                    """模拟首轮数量错误和接到反馈后的修正。"""
+                    requests.append(messages)
+                    return {"hypotheses": [hypothesis(f"H{n}") for n in range(1, next(calls) + 1)]}
+
+                result = ResearchPlanner(chat).generate_hypotheses(self.brief(), {}, evidence, [])
+                self.assertEqual(len(result), valid)
+                self.assertEqual(len(requests), 2)
+                self.assertIn("3–5 个候选假设", requests[1][-1]["content"])
 
     def test_invalid_hypothesis_fails_schema_validation(self):
         """假设必须包含可执行的预测和证伪条件。"""
