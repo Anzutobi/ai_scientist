@@ -1,0 +1,144 @@
+"""通用 Worker 的真实训练、代码修复、资产快照及可信评价集成测试。"""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import json
+import os
+import unittest
+from unittest.mock import patch
+
+from scientist_core.contracts.loader import now_iso, read_json, write_json_atomic
+from scientist_core.research.execution import SupervisorAdapter
+from scientist_core.research.generated_evaluator import validate_metrics
+from scientist_core.research.manager import ExperimentManager
+from scientist_core.research.models import ResearchBrief
+from scientist_core.research.planner import ResearchPlanner
+from scientist_core.research.resources import GENERATED, generated_entry
+from scientist_core.stages.registry import supervisor_root
+
+from tests.test_research_manager import plan_fixture
+
+BASE = """from statistics import mean
+def predict(train_rows, test_rows, seed, resources):
+    value = mean(row["target"] for row in train_rows)
+    return [value for row in test_rows]
+"""
+CANDIDATE = """import json
+def predict(train_rows, test_rows, seed, resources):
+    with open(resources["weight.json"], encoding="utf-8") as handle:
+        weight = json.load(handle)["weight"]
+    bias = sum(row["target"] - weight * row["features"]["x"] for row in train_rows) / len(train_rows)
+    return [row["x"] * weight + bias for row in test_rows]
+"""
+
+
+@unittest.skipUnless((supervisor_root() / "registry/evaluators.yaml").is_file(), "需要本机 SupervisorSystem")
+class GeneratedExperimentTests(unittest.TestCase):
+    """通过正常 Manager 与真实 Supervisor 验证目录外实验。"""
+
+    def test_generates_repairs_trains_confirms_and_registers_custom_metric(self):
+        """实际执行 Python 源码，修复首轮异常，并复用冻结资产。"""
+        with TemporaryDirectory(prefix="science-gen-") as temporary:
+            root = Path(temporary).resolve()
+            inputs = root / "inputs"
+            inputs.mkdir()
+            (inputs / "public.csv").write_text("x,y\n" + "".join(f"{x},{3*x+2}\n" for x in range(40)),
+                                               encoding="utf-8")
+            (inputs / "weight.json").write_text('{"weight": 3}', encoding="utf-8")
+            data = {
+                "task_type": "regression",
+                "dataset": {"ref": "test.external", "source": "local:public.csv", "format": "csv", "target": "y"},
+                "assets": [{"name": "weight.json", "source": "local:weight.json"}],
+                "metrics": {"custom_error": {
+                    "recipe": "mean_formula", "direction": "minimize", "formula": "abs(pred-target)",
+                    "checks": [{"targets": [3], "predictions": [3], "expected": 0},
+                               {"targets": [3, 4], "predictions": [1, 3], "expected": 1.5}],
+                }},
+            }
+            plan = plan_fixture()
+            for h in plan["hypotheses"]:
+                h.update(candidate_experiment_id=GENERATED, dataset_candidates=["test.external"],
+                         baseline_candidates=["mean"], method_candidates=["warm-start linear"],
+                         metric_candidates=["custom_error"], generated_plan=data)
+            def hypothesis_chat(messages):
+                """检查通用执行能力和资源契约确实对正式 Planner 开放。"""
+                prompt = json.loads(messages[-1]["content"])
+                self.assertEqual(prompt["generated_experiment_capability"]["executor_id"], GENERATED)
+                return {"hypotheses": plan["hypotheses"]}
+
+            brief = ResearchBrief(plan["research_question"], "demo", {}, {})
+            evidence = [{"evidence_id": name} for name in ("PAPER_A", "PAPER_B")]
+            plan["hypotheses"] = ResearchPlanner(hypothesis_chat).generate_hypotheses(
+                brief, plan["literature_synthesis"], evidence, [],
+            )
+            write_json_atomic(root / "plan/research_plan.v1.json", plan)
+            write_json_atomic(root / "plan/recommendation.json", {"recommended_hypothesis_id": "H1", "reason": "Known test hypothesis."})
+            task = {"question": plan["research_question"], "domain": "demo",
+                    "budget": {"max_wall_minutes": 10, "max_cost_usd": 1, "max_tool_calls": 80,
+                               "max_experiment_cells": 12}, "constraints": {}}
+            state = {"created_at": now_iso(), "output_layout": "by_hypothesis"}
+            requested = []
+
+            def worker_chat(messages, *, timeout):
+                """返回生成源码，对第一次候选调用注入真实运行异常。"""
+                payload = json.loads(messages[-1]["content"])
+                requested.append(payload)
+                self.assertNotIn("training_examples", payload["data"])
+                refs = list(root.glob("H1/runs/*/cell-*/evaluator/reference.json"))
+                self.assertFalse(refs)
+                if payload["arm"] == "baseline":
+                    return {"source": BASE}
+                if not payload["previous_error"]:
+                    return {"source": "def predict(*args):\n    raise ValueError('repair me')"}
+                self.assertIn("repair me", payload["previous_error"])
+                self.assertEqual(payload["baseline_code"], BASE)
+                return {"source": CANDIDATE}
+
+            def planner_chat(messages):
+                """调用生产 Planner 的协议解析，确定性替换模型判断。"""
+                args = json.loads(messages[-1]["content"])
+                if "verified_result" in args:
+                    result = args["verified_result"]
+                    return {"scientific_status": "PRELIMINARY_SUPPORT", "recommended_action": "PROMOTE_TO_FEASIBILITY",
+                            "limitations": [], "reasoning_summary": "The generated model improves verified error.",
+                            "supporting_evidence_ids": result["evaluation_ids"], "contradicting_evidence_ids": []}
+                entry = generated_entry(args["hypothesis"])
+                kind = args["experiment_kind"]
+                return {
+                    **{key: entry[key] for key in ("executor_id", "dataset_ref", "split_ref", "baseline_ref", "evaluator_ref")},
+                    "method_ref": "warm-start linear", "primary_metric": "custom_error", "secondary_metrics": [],
+                    "seeds": [9] if kind == "PILOT" else [9, 10, 11],
+                    "controls": {"same_data_split": True, "paired_seed": True},
+                    "resource_budget": {"max_wall_seconds": 90, "max_evaluator_calls": 1},
+                    "promotion_conditions": ["Lower error on paired holdout."], "stop_conditions": ["Budget exhausted."],
+                }
+
+            with patch.dict(os.environ, {"SCIENTIST_RESOURCE_ROOT": str(inputs)}):
+                manager = ExperimentManager(root, state, task, ResearchPlanner(planner_chat),
+                                            SupervisorAdapter(supervisor_root(), worker_chat=worker_chat, offline=True))
+                tree = manager.run()
+                self.assertEqual(manager.run(), tree)
+            self.assertEqual(tree["status"], "FEASIBILITY_COMPLETE", tree)
+            self.assertEqual([value["arm"] for value in requested], ["baseline", "candidate", "candidate"])
+            nodes = [node for node in tree["nodes"] if node.get("spec")]
+            self.assertEqual([node["status"] for node in nodes], ["VERIFIED", "VERIFIED"])
+            for node in nodes:
+                self.assertAlmostEqual(node["result"]["metrics"]["candidate_custom_error"], 0)
+            pilot, confirmation = [root / "H1/runs" / node["run_id"] for node in nodes]
+            self.assertEqual(read_json(pilot / "resources/manifest.json"), read_json(confirmation / "resources/manifest.json"))
+            registration = read_json(pilot / "evaluator_registration.json")
+            self.assertEqual(registration["status"], "APPROVED")
+            self.assertEqual(registration["metric_definitions"], data["metrics"])
+            self.assertTrue((pilot / "code/attempts/candidate-1.txt").is_file())
+            self.assertEqual(read_json(confirmation / "worker_implementation.json")["provider"], "pilot_snapshot")
+            self.assertIn("模型编写的完整 Python 源码", (root / "总览.md").read_text(encoding="utf-8"))
+
+
+class GeneratedMetricTests(unittest.TestCase):
+    """检查结构化指标和错误公式的评分边界。"""
+
+    def test_custom_formula_rejects_python_attributes(self):
+        """通用评价公式只能表述算术，不能访问 Python 对象字段。"""
+        fields = {"custom": {"recipe": "mean_formula", "formula": "pred.real", "direction": "minimize",
+                             "checks": [{"targets": [0], "predictions": [2], "expected": 2}] * 2}}
+        with self.assertRaisesRegex(ValueError, "自定义指标"):
+            validate_metrics(fields, "regression")

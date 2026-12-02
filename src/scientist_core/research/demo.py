@@ -1,6 +1,7 @@
 """用固定研究设计演示本地 CPU 训练、Supervisor 核验和进展报告。"""
 from __future__ import annotations
 
+from functools import partial
 from importlib.util import find_spec
 from pathlib import Path
 import sys
@@ -12,11 +13,13 @@ from .. import orchestrator
 from ..contracts.loader import ContractError, now_iso, read_yaml, validate_artifact, write_json_atomic
 from ..stages.base import Check, GateResult
 from ..stages.registry import supervisor_root
+from .budget import BudgetError, ResearchChat
 from .catalog import experiment_entry
 from .execution import ExecutionError, SupervisorAdapter
 from .layout import overview_path
 from .manager import ExperimentManager
 from .report import write_report
+from .resources import GENERATED, generated_entry
 
 PROJECT = Path(__file__).resolve().parents[3]
 DEMOS = {
@@ -39,24 +42,26 @@ NOTE = "本地演示使用预置候选与固定判断规则，省略在线检索
 class DemoPlanner:
     """把固定示例设计交给真实 Manager，并按示例预登记条件判断结果。"""
 
-    def __init__(self, entry: dict, minimum: float) -> None:
-        """记录示例的数据目录条目和预登记改善下限。"""
-        self.entry, self.minimum = entry, minimum
+    def __init__(self, minimum: float) -> None:
+        """记录示例预登记的改善下限。"""
+        self.minimum = minimum
 
     def design_pilot(self, brief, hypothesis, research_id, catalog, experiment_id, kind, previous, **context) -> dict:
         """为示例候选生成可交给真实 Supervisor 的配对实验协议。"""
-        data = self.entry
+        data = catalog[0]
         primary, secondary = data["metrics"]
         fixed_refs = ("executor_id", "dataset_ref", "dataset_name", "split_ref", "baseline_ref",
                       "evaluator_ref", "task_type", "metric_directions")
         return {
             **{key: data[key] for key in fixed_refs},
+            **({"generated_plan": hypothesis["generated_plan"]} if "generated_plan" in hypothesis else {}),
             "schema_version": 1, "experiment_id": experiment_id, "hypothesis_id": hypothesis["hypothesis_id"],
             "experiment_kind": kind, "research_question": brief.research_question,
             "method_ref": hypothesis["method_candidates"][0],
             "primary_metric": primary, "secondary_metrics": [secondary], "min_effect": self.minimum,
             "seeds": [42] if kind == "PILOT" else [42, 43, 44],
-            "resource_budget": {"max_wall_seconds": 90, "max_evaluator_calls": len(data["metrics"])},
+            "resource_budget": {"max_wall_seconds": 180 if data["executor_id"] == GENERATED else 90,
+                                "max_evaluator_calls": len(data["metrics"])},
             "controls": {"same_data_split": True, "paired_seed": True},
             "promotion_conditions": [f"{primary} 朝更优方向的平均改善至少为 {self.minimum:g}。"],
             "stop_conditions": ["当前实验的改善量低于预置条件时，尝试下一个候选。"],
@@ -80,7 +85,8 @@ class DemoPlanner:
         }
 
 
-def _seed_plan(root: Path, run_id: str, question: str, entry: dict, candidates: tuple) -> None:
+def _seed_plan(root: Path, run_id: str, question: str, entry: dict, candidates: tuple,
+               external: dict | None = None) -> None:
     """写入标明来源的固定候选和演示推荐，供 Manager 正常读取。"""
     case_ref = "LOCAL_DEMO_DESIGN"
     hypotheses = [{
@@ -95,6 +101,7 @@ def _seed_plan(root: Path, run_id: str, question: str, entry: dict, candidates: 
         **{name: {"score": 0.5, "reason": "固定本地示例，适合检验训练与核验流程。"}
            for name in ("feasibility", "performance_value", "discovery_value")},
         "candidate_experiment_id": entry["executor_id"],
+        **({"generated_plan": external} if external else {}),
     } for index, (method, claim) in enumerate(candidates, 1)]
     plan = {
         "schema_version": 1, "research_id": run_id, "research_question": question,
@@ -105,25 +112,87 @@ def _seed_plan(root: Path, run_id: str, question: str, entry: dict, candidates: 
     validate_artifact("research_plan", plan)
     write_json_atomic(root / "plan" / "research_plan.v1.json", plan)
     write_json_atomic(root / "plan" / "recommendation.json", {
-        "recommended_hypothesis_id": "H1", "reason": "固定示例优先比较随机森林与登记基线。",
+        "recommended_hypothesis_id": "H1", "reason": "固定示例优先验证第一个候选模型。",
         "risks": [], "evidence_refs": [case_ref],
     })
 
 
+def _pretrained_demo() -> tuple:
+    """给通用 Worker 一个真实的公开 BERT 对照和微调任务。"""
+    model = "google/bert_uncased_L-2_H-128_A-2"
+    revision = "30b0a37ccaaa32f332884b96992754e246e48c5f"
+    dataset_revision = "00ea8ccb7a54b4e3780a3e51aa3f80361ff849c0"
+    plan = {
+        "task_type": "classification", "packages": ["torch", "transformers", "safetensors"],
+        "dataset": {"ref": "SetFit SST2", "format": "jsonl", "target": "label", "features": ["text"],
+                    "max_rows": 72, "revision": dataset_revision,
+                    "source": f"https://huggingface.co/datasets/SetFit/sst2/resolve/{dataset_revision}/train.jsonl"},
+        "assets": [{"name": name, "source": f"https://huggingface.co/{model}/resolve/{revision}/{name}",
+                    "revision": revision, "license": "Apache-2.0"}
+                   for name in ("config.json", "vocab.txt", "model.safetensors")],
+        "metrics": {"accuracy": {"recipe": "accuracy", "direction": "maximize"},
+                    "macro_f1": {"recipe": "macro_f1", "direction": "maximize"}},
+    }
+    common = ("本地小型 Google BERT，torch.manual_seed(seed)，从 config/vocab/safetensors 加载，"
+              "使用 BertTokenizer 和 BertModel，CLS 接线性层，AdamW 训练一轮，CPU、batch=8、长度至多32")
+    baseline = common + "。冻结 BERT，仅训练线性层，学习率 0.001。"
+    candidates = (
+        (common + "。微调 BERT 和线性层，学习率 0.001。",
+         "全模型微调能改善固定样本情感分类的准确率。"),
+        (common + "。仅微调 BERT 最后一层和线性层，学习率 0.001。",
+         "微调最后一层能改善固定样本情感分类的准确率。"),
+    )
+    return "小型预训练 BERT 的微调能否改善英文短句情感分类？", baseline, candidates, plan, 0.01
+
+
 def run_demo(name: str, output: Path | None) -> int:
     """启动本机演示，保留真实实验与可直接打开的报告。"""
-    if find_spec("sklearn") is None:
+    if name in DEMOS and find_spec("sklearn") is None:
         print('请在当前 Python 环境安装项目研究依赖  python -m pip install -e ".[research]"', file=sys.stderr)
         return 2
     from ..study_cli import _progress
 
-    executor_id, question, candidates, minimum = DEMOS[name]
-    entry = experiment_entry(executor_id)
+    external = None
+    if name == "generated":
+        question = "公开红酒质量数据上，自编的二阶岭回归能改善线性对照的质量评分预测吗？"
+        baseline = "用 NumPy 实现带截距的线性岭回归，alpha=1，标准化仅用训练集"
+        candidates = (
+            ("用 NumPy 实现二阶特征岭回归，alpha=1", "二阶特征的岭回归能改善红酒质量预测。"),
+            ("用 NumPy 实现 9 邻居的距离加权回归", "距离加权回归能改善红酒质量评分预测。"),
+        )
+        external = {
+            "task_type": "regression", "packages": ["numpy"], "dataset": {
+                "ref": "UCI Wine Quality Red", "format": "csv", "target": "quality", "delimiter": ";",
+                "source": "https://archive.ics.uci.edu/ml/machine-learning-databases/wine-quality/winequality-red.csv",
+                "license": "CC BY 4.0",
+            }, "metrics": {
+                "mae": {"recipe": "mae", "direction": "minimize"},
+                "clipped_mae": {
+                    "recipe": "mean_formula", "formula": "min(2, abs(pred - target))", "direction": "minimize",
+                    "checks": [
+                        {"targets": [0, 0], "predictions": [1, 5], "expected": 1.5},
+                        {"targets": [2, 3], "predictions": [2, 3], "expected": 0},
+                    ],
+                },
+            },
+        }
+        minimum = 0.02
+    elif name == "pretrained":
+        question, baseline, candidates, external, minimum = _pretrained_demo()
+    if external:
+        entry = generated_entry({"generated_plan": external, "baseline_candidates": [baseline],
+                                 "dataset_candidates": [external["dataset"]["ref"]],
+                                 "method_candidates": [method for method, _ in candidates]})
+    else:
+        executor_id, question, candidates, minimum = DEMOS[name]
+        entry = experiment_entry(executor_id)
     task = read_yaml(PROJECT / "configs" / "feasibility_task.yaml")
-    task.update(task_id=f"local-demo-{name}", question=question, notes=NOTE, deliverables=["raw_runs", "analysis_report"])
+    note = ("固定问题和实验设计。Worker 使用已配置的 LLM 编写代码，并在本机训练、预测。"
+            if external else NOTE)
+    task.update(task_id=f"local-demo-{name}", question=question, notes=note, deliverables=["raw_runs", "analysis_report"])
     task.pop("background", None)
-    task["constraints"].update(offline=True, no_paid_apis=True)
-    task["budget"].update(max_cost_usd=0, max_wall_minutes=10)
+    task["constraints"].update(offline=not external, no_paid_apis=not external)
+    task["budget"].update(max_cost_usd=1.0 if external else 0, max_wall_minutes=10)
     output = output.expanduser().resolve() if output else PROJECT / "runs" / "demo"
     with TemporaryDirectory(prefix="scientist-demo-") as temporary:
         source = Path(temporary) / "task.yaml"
@@ -133,14 +202,16 @@ def run_demo(name: str, output: Path | None) -> int:
     state["stage"] = "EXP"
     root = orchestrator.name_research_run(root, state, f"{entry['dataset_name']}本地演示")
     print(f"本地训练示例 · {entry['dataset_name']}")
-    print(NOTE)
-    _seed_plan(root, state["run_id"], question, entry, candidates)
+    print(note)
+    _seed_plan(root, state["run_id"], question, entry, candidates, external)
     tree = None
     try:
-        tree = ExperimentManager(root, state, task, DemoPlanner(entry, minimum),
-                                 SupervisorAdapter(supervisor_root()), on_event=_progress).run()
+        chat = partial(ResearchChat(root).request, max_tokens=2048 if name == "pretrained" else 1536) if external else None
+        tree = ExperimentManager(root, state, task, DemoPlanner(minimum),
+                                 SupervisorAdapter(supervisor_root(), worker_chat=chat),
+                                 on_event=_progress).run()
         state.update(status="DONE", stage="DONE")
-    except (ExecutionError, ContractError, OSError) as exc:
+    except (BudgetError, ExecutionError, ContractError, OSError) as exc:
         state["status"] = "BLOCKED"
         gate = orchestrator.build_gate("EXP", GateResult(checks=[Check("DEMO-EXP", False, detail=str(exc))]))
         write_json_atomic(root / "gates" / orchestrator.GATE_FILES["EXP"], gate)

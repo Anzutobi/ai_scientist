@@ -1,0 +1,55 @@
+{
+ "$schema": "http://json-schema.org/draft-07/schema#",
+ "type": "object", "additionalProperties": false, "required": ["task_type", "dataset", "metrics"],
+ "properties": {
+  "task_type": {"enum": ["classification", "regression", "structured"]},
+  "dataset": {
+   "type": "object", "additionalProperties": false, "required": ["ref", "source", "format", "target"],
+   "properties": {
+    "ref": {"type": "string", "minLength": 1, "maxLength": 150},
+    "source": {"$ref": "#/definitions/source"}, "fallback_sources": {"$ref": "#/definitions/alternatives"},
+    "format": {"enum": ["csv", "json", "jsonl"]},
+    "target": {"type": "string", "minLength": 1},
+    "features": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+    "max_rows": {"type": "integer", "minimum": 12},
+    "delimiter": {"enum": [",", ";", "\t"]},
+    "revision": {"type": "string"}, "license": {"type": "string"}, "sha256": {"$ref": "#/definitions/hash"}
+   }
+  },
+  "assets": {"type": "array", "maxItems": 20, "items": {
+   "type": "object", "additionalProperties": false, "required": ["name", "source"],
+   "properties": {
+    "name": {"type": "string", "pattern": "^(?!(?i:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\\.|$))[A-Za-z0-9][A-Za-z0-9_.-]{0,78}[A-Za-z0-9_-]$"},
+    "source": {"$ref": "#/definitions/source"}, "fallback_sources": {"$ref": "#/definitions/alternatives"}, "revision": {"type": "string"},
+    "license": {"type": "string"}, "sha256": {"$ref": "#/definitions/hash"}
+   }
+  }},
+  "packages": {"type": "array", "maxItems": 20, "uniqueItems": true, "items": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,79}$"}},
+  "metrics": {"type": "object", "minProperties": 1, "maxProperties": 5,
+   "propertyNames": {"pattern": "^[a-z][a-z0-9_]{0,35}$"},
+   "additionalProperties": {
+    "type": "object", "additionalProperties": false, "required": ["recipe", "direction"],
+    "properties": {
+     "recipe": {"enum": ["accuracy", "macro_f1", "balanced_accuracy", "mae", "rmse", "exact_match", "mean_formula"]},
+     "direction": {"enum": ["maximize", "minimize"]},
+     "formula": {"type": "string", "minLength": 1, "maxLength": 200},
+     "checks": {"type": "array", "minItems": 2, "maxItems": 8, "items": {
+      "type": "object", "additionalProperties": false, "required": ["targets", "predictions", "expected"],
+      "properties": {
+       "targets": {"type": "array", "minItems": 1, "maxItems": 20},
+       "predictions": {"type": "array", "minItems": 1, "maxItems": 20},
+       "expected": {"type": "number"}
+      }
+     }}
+    },
+    "if": {"properties": {"recipe": {"const": "mean_formula"}}},
+    "then": {"required": ["formula", "checks"]}
+   }
+  }
+ },
+ "definitions": {
+  "source": {"type": "string", "pattern": "^(https://|local:).+", "maxLength": 1600},
+  "alternatives": {"type": "array", "maxItems": 3, "uniqueItems": true, "items": {"$ref": "#/definitions/source"}},
+  "hash": {"type": "string", "pattern": "^[A-Fa-f0-9]{64}$"}
+ }
+}

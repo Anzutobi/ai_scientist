@@ -11,6 +11,7 @@
     "performance_value", "discovery_value", "candidate_experiment_id"
   ],
   "properties": {
+    "generated_plan": {"type": "object"},
     "hypothesis_id": {"type": "string", "pattern": "^H[1-9][0-9]*$"},
     "claim": {"type": "string", "minLength": 12},
     "mechanism": {"type": "string", "minLength": 8},

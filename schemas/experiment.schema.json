@@ -11,13 +11,14 @@
     "promotion_conditions", "stop_conditions", "source_plan_version"
   ],
   "properties": {
+    "generated_plan": {"type": "object"},
     "schema_version": {"const": 1},
     "experiment_id": {"type": "string", "minLength": 8},
     "hypothesis_id": {"type": "string", "pattern": "^H[1-9][0-9]*$"},
     "experiment_kind": {"enum": ["PILOT", "CONFIRMATION"]},
     "research_question": {"type": "string", "minLength": 8},
     "executor_id": {"type": "string", "minLength": 1},
-    "task_type": {"enum": ["classification", "regression"]},
+    "task_type": {"enum": ["classification", "regression", "structured"]},
     "dataset_ref": {"type": "string", "minLength": 1},
     "dataset_name": {"type": "string", "minLength": 1},
     "split_ref": {"type": "string", "minLength": 1},

@@ -8,6 +8,7 @@ import sys
 
 from ..contracts.loader import read_json, sha256_file, write_json_atomic
 from .layout import filesystem_path
+from .resources import GENERATED
 
 
 def check_protocol(directory: Path) -> None:
@@ -27,15 +28,23 @@ def verify_cell(cell: Path, external_root: Path, research_id: str, experiment_id
     import yaml
 
     cell = filesystem_path(cell)
-    registry_path = external_root / "registry/evaluators.yaml"
     spec = read_json(cell.parent / "experiment_spec.json")
-    registry = yaml.safe_load(registry_path.read_text(encoding="utf-8"))["evaluators"]
-    entry = next((e for e in registry if e["evaluator_ref"] == spec["evaluator_ref"]), None)
-    if not entry or entry["status"] != "APPROVED":
-        raise ValueError("实验评价器未获注册批准")
-    plugin = (external_root / entry["implementation"]).resolve()
-    if not plugin.is_relative_to((external_root / "src/evaluators").resolve()):
-        raise ValueError("评价器实现路径越界")
+    generated = spec["executor_id"] == GENERATED
+    if generated:
+        registry_path = cell.parent / "evaluator_registration.json"
+        entry = read_json(registry_path)
+        plugin = cell.parent / "code/generated_evaluator.py"
+        if entry["evaluator_ref"] != spec["evaluator_ref"] or entry["status"] != "APPROVED":
+            raise ValueError("实验级评价登记与协议不匹配")
+    else:
+        registry_path = external_root / "registry/evaluators.yaml"
+        registry = yaml.safe_load(registry_path.read_text(encoding="utf-8"))["evaluators"]
+        entry = next((row for row in registry if row["evaluator_ref"] == spec["evaluator_ref"]), None)
+        if not entry or entry["status"] != "APPROVED":
+            raise ValueError("实验评价器未获注册批准")
+        plugin = (external_root / entry["implementation"]).resolve()
+        if not plugin.is_relative_to((external_root / "src/evaluators").resolve()):
+            raise ValueError("评价器实现路径越界")
     paths = (cell.parent / "runtime_protocol.yaml", cell / "evaluator_input.json",
              cell.parent / "worker_task.md")
     run_dir = cell / "supervisor" / run_id
@@ -44,8 +53,10 @@ def verify_cell(cell: Path, external_root: Path, research_id: str, experiment_id
         evaluator_code_path=plugin, task_spec_path=cell.parent / "task_spec.json",
         evaluator_registration={**entry, "registry_sha256": sha256_file(registry_path)},
     )
-    gateway.manifest.update(worker_type="registered_experiment", training_runs=1,
+    gateway.manifest.update(worker_type="generated_python" if generated else "registered_experiment", training_runs=1,
                             research_id=research_id, parent_run_id=cell.parent.name)
+    if generated:
+        gateway.manifest["sandbox"] = "worker_subprocess_under_host_account"
     gateway.ledger.append("EXPERIMENT_CELL", research_id=research_id, experiment_id=experiment_id, run_id=run_id)
 
     def request(tool_name: str, **arguments) -> dict:

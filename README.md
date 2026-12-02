@@ -55,6 +55,25 @@ Iris 示例对比 KNN 与随机森林、标准化逻辑回归。Diabetes 示例�
 
 数据集、基线、候选方法和指标的登记表位于 [catalog.py](src/scientist_core/research/catalog.py)。监督平台的批准评价器清单位于 `SupervisorSystem/registry/evaluators.yaml`，评价实现位于 `SupervisorSystem/src/evaluators/builtin/`。Iris 等内置小数据文件位于当前 Conda 环境的 `Lib/site-packages/sklearn/datasets/data/`。
 
+### 运行目录外的 Python 实验
+
+正式 `study` 入口支持 `python.generated.v1`。输入一个可实证的问题，Planner 可根据证据提出公开数据、基线、算法、模型文件和评价规则。可以在背景里补充数据链接、目标列、官方划分或预算约束。系统保存下载记录和哈希，Worker 写出实际训练代码，失败时用运行日志触发有上限的修复。监督端用留出参考值独立计算指标，评价器、模型代码和评分记录都可以从本次运行的 `总览.md` 追溯。
+
+可直接试跑公开 UCI 数据上的 NumPy 回归。这个示例使用已配置的模型编写代码，上限 1 美元。实际支出由端点单价和用量决定。
+
+~~~powershell
+python -m scientist_core demo generated
+~~~
+
+`demo pretrained` 演示公开小型 BERT 权重的冻结对照与微调，要求训练解释器安装 PyTorch、Transformers 和 safetensors。可以为训练单独指定解释器。该解释器同样用于正式研究中的通用 Worker。
+
+~~~powershell
+$env:SCIENTIST_WORKER_PYTHON = "你的训练环境中 python.exe 的绝对路径"
+python -m scientist_core demo pretrained
+~~~
+
+如要使用自己的 CSV、JSON 或 JSONL 文件，将 `SCIENTIST_RESOURCE_ROOT` 设置为授权目录，并在研究背景提供 `local:文件名`、特征和目标字段。公开文件可以提供 HTTPS 链接。新指标可以用实验级的评价配方或经过示例验证的数值公式。Worker 的 Python 子进程按本机账户权限运行，并保留源码、训练日志、预测及时间限制。需要更强的文件、进程或网络隔离时，应将训练解释器部署在独立受限环境。
+
 ### 首次配置
 
 本机可使用已有的 `AIScientist` 环境。首次安装项目时，在仓库根目录执行以下命令。
@@ -71,7 +90,7 @@ python -m pip install -e ".[research]"
 ### Planner、Worker 与 Manager 如何协作
 
 - **Planner** 从带原文位置的文献证据提出候选、设计评估条件，结合本实验的指标方向、基线、可比 benchmark 和已核验数据判断下一步。
-- **Worker** 根据实验协议生成两组模型构造代码，并训练基线和候选方法。当前登记了五个 scikit-learn 数据集，覆盖表格分类、手写数字分类和回归，含逻辑回归、决策树、随机森林、SVM、MLP、KNN 和岭回归等方法。模型构造及参数由登记表和实验协议约束。其他数据集、任务类型或算法需要登记相应的执行与评价能力。
+- **Worker** 在内置路线训练登记模型。在通用路线读取冻结的数据和资产，编写基线与候选的完整 Python 训练代码，执行并按日志修复。确认实验复用通过核验的源码、资源和依赖版本。
 - **Supervisor** 负责可信评价、产物核验和审计。确认实验沿用预实验的模型代码，在预留数据上重复验证。
 - **Manager** 筛选可执行候选、分配预算和维护研究树。科学判断默认由 Planner 提供，Manager 通过可替换的决策接口校验核验引用、实验阶段和状态迁移，再执行晋升、切换或终止。
 

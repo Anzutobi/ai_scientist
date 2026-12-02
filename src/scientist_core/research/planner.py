@@ -6,9 +6,10 @@ import json
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
 from ..capabilities import llm
-from ..contracts.loader import validate_artifact
+from ..contracts.loader import ContractError, load_schema, validate_artifact
 from .budget import BudgetError
 from .models import ResearchBrief
+from .resources import GENERATED, GENERATED_CAPABILITY, generated_entry
 
 ChatJson = Callable[[List[Dict[str, str]]], Dict[str, Any]]
 
@@ -18,12 +19,17 @@ LITERATURE_SYSTEM = """你是 Research Planner 的文献综合模式。只根据
 所有 evidence_refs 必须是输入中出现的 evidence_id 或 paper_id。
 """
 
-HYPOTHESIS_SYSTEM = """你是 Research Planner 的假设生成模式。提出 2 到 5 个可证伪且有文献依据的候选假设。
+HYPOTHESIS_SYSTEM = """你是 Research Planner 的假设生成模式。提出两个可证伪且有文献依据的候选假设。每项简明，避免重复字段解释。
 每个假设必须给出机制、明确预测、证伪条件、混杂因素、候选数据集/基线/指标、预估成本与可行性/价值说明。
 每项必须含 hypothesis_id (H1 等)、claim、mechanism、novelty_gap、related_evidence_ids、predictions、
 falsification_criteria、confounders、dataset_candidates、baseline_candidates、method_candidates、metric_candidates、
-expected_cost (wall_minutes、api_cost_usd)、feasibility、performance_value、discovery_value (各含 0–1 的 score 和 reason)。
-candidate_experiment_id 只能使用输入中的实验目录 ID 或 unsupported。related_evidence_ids 只能引用输入证据 ID。
+expected_cost 对象只能含 wall_minutes、api_cost_usd 两个数值字段。
+feasibility、performance_value、discovery_value 各含 0–1 的 score 和理由 reason。
+四种 *_candidates 与 predictions、falsification_criteria、confounders 都是字符串数组，不能使用嵌套对象。
+使用通用执行器时，dataset_candidates 必须恰当引用 dataset.ref，metric_candidates 只能使用 metrics 的键。
+不得添加 schema 未知字段，不要给未发现的模型或数据编造链接。
+candidate_experiment_id 可以使用登记目录、python.generated.v1 或 unsupported。related_evidence_ids 只能引用输入证据 ID。
+目录不适用时，优先使用 python.generated.v1，给出能回答问题的可执行实验与 generated_plan。数据需要公开直达链接或用户授权文件，避免虚构资源。
 如果已有证据不足，明确把缺项写入 novelty_gap 和 confounders，不要把未知内容写成事实。
 只返回 JSON 对象，格式为 {"hypotheses": [...]}。
 """
@@ -34,7 +40,8 @@ RECOMMEND_SYSTEM = """你是 Research Planner 的假设评议模式。比较候�
 """
 
 PILOT_SYSTEM = """你是 Research Planner 的实验设计模式。按输入指定类型设计 Pilot 或确认实验。
-必须从输入的实验目录选择 executor_id、dataset_ref、baseline、候选方法、evaluator 和指标。
+使用输入的实验目录选择 executor_id、dataset_ref、split_ref、baseline_ref、method_ref、evaluator_ref 和指标。
+python.generated.v1 的目录项来自当前假设，沿用其数据引用与算法，generated_plan 由系统注入。
 对照组与干预组必须使用同一数据划分、评价器和配对随机种子。Pilot 只提供可行性信号，不能宣称最终证实。
 返回 executor_id、dataset_ref、split_ref、baseline_ref、method_ref、evaluator_ref、
 primary_metric、secondary_metrics、benchmark_context、seeds、
@@ -107,24 +114,48 @@ class ResearchPlanner:
         """生成并逐条校验有预测、反证条件和来源的候选假设。"""
         evidence_rows = list(evidence)
         valid_ids = {row.get("evidence_id") or row.get("paper_id") for row in evidence_rows}
-        payload = self._ask(HYPOTHESIS_SYSTEM, {
+        context = {
+            "generated_experiment_capability": GENERATED_CAPABILITY,
+            "generated_plan_schema": load_schema("generated_plan"),
+            "candidate_schema": load_schema("hypothesis"),
             "research_question": brief.research_question,
             "background": brief.background,
             "budget": dict(brief.budget),
             "hard_constraints": dict(brief.hard_constraints),
             "literature_synthesis": dict(synthesis),
-            "abstract_evidence": _compact([row for row in evidence_rows if row.get("evidence_id")][:30], 700),
-            "paper_enrichment": _compact([row for row in evidence_rows if row.get("paper_id")][:12], 700),
+            "abstract_evidence": _compact([row for row in evidence_rows if row.get("evidence_id")][:12], 470),
+            "paper_enrichment": _compact([row for row in evidence_rows if row.get("paper_id")][:6], 560),
             "experiment_catalog": list(experiment_catalog),
-        })
-        hypotheses = payload.get("hypotheses")
+        }
+        for attempt in range(2):
+            payload = self._ask(HYPOTHESIS_SYSTEM, context)
+            try:
+                return self._validate_hypotheses(payload.get("hypotheses"), valid_ids)
+            except (ContractError, KeyError, TypeError, ValueError) as exc:
+                if attempt:
+                    raise PlannerError(f"候选假设未通过结构校验 · {exc}") from exc
+                context["format_feedback"] = str(exc)[:1500]
+        raise PlannerError("未生成候选假设")
+
+    @staticmethod
+    def _validate_hypotheses(hypotheses, valid_ids: set) -> List[Dict[str, Any]]:
+        """验证候选的结构、资源声明与引文归属。"""
         if not isinstance(hypotheses, list) or not 2 <= len(hypotheses) <= 5:
             raise PlannerError("需要 2–5 个候选假设")
-        for hypothesis in hypotheses:
+        normalized = []
+        for item in hypotheses:
+            hypothesis = dict(item) if isinstance(item, dict) else item
+            if isinstance(hypothesis, dict) and isinstance(hypothesis.get("expected_cost"), dict):
+                cost = hypothesis["expected_cost"]
+                hypothesis["expected_cost"] = {key: cost[key] for key in ("wall_minutes", "api_cost_usd") if key in cost}
             validate_artifact("hypothesis", hypothesis, source="Planner hypothesis")
+            if hypothesis["candidate_experiment_id"] == GENERATED:
+                validate_artifact("generated_plan", hypothesis.get("generated_plan"), source="Planner resources")
+                generated_entry(hypothesis)
             if not set(hypothesis["related_evidence_ids"]) <= valid_ids:
                 raise PlannerError("hypothesis cited an unknown evidence ID")
-        return hypotheses
+            normalized.append(hypothesis)
+        return normalized
 
     def recommend_hypothesis(
         self, hypotheses: List[Mapping[str, Any]], synthesis: Mapping[str, Any], budget: Mapping[str, Any]
@@ -178,15 +209,60 @@ class ResearchPlanner:
         })
         if kind == "CONFIRMATION" and previous is not None:
             payload = {**previous, **{key: payload.get(key) for key in ("seeds", "resource_budget")}}
-        entry = next((item for item in entries if item["executor_id"] == payload.get("executor_id")), {})
-        for key in ("task_type", "dataset_name", "metric_directions"):
+        if len(entries) == 1 and entries[0]["executor_id"] == GENERATED:
+            entry = entries[0]
+            fixed = ("executor_id", "dataset_ref", "split_ref", "baseline_ref", "evaluator_ref")
+            payload.update({key: entry[key] for key in fixed})
+            if payload.get("method_ref") not in entry["method_refs"]:
+                payload["method_ref"] = entry["method_refs"][0]
+            self._bind_generated_protocol(payload, entry, kind, previous)
+        else:
+            entry = next((item for item in entries if item["executor_id"] == payload.get("executor_id")), {})
+        for key in ("task_type", "dataset_name"):
             if key in entry:
                 payload[key] = entry[key]
+        if "metric_directions" in entry:
+            selected = {payload.get("primary_metric"), *(payload.get("secondary_metrics") or [])}
+            payload["metric_directions"] = {
+                key: value for key, value in entry["metric_directions"].items() if key in selected
+            }
+        if payload.get("executor_id") == GENERATED:
+            payload["generated_plan"] = hypothesis["generated_plan"]
         payload.update(schema_version=1, hypothesis_id=hypothesis["hypothesis_id"],
                        source_plan_version="RP_v1", experiment_id=experiment_id,
                        experiment_kind=kind, research_question=brief.research_question)
         validate_artifact("experiment", payload, source="Planner PilotSpec")
         return payload
+
+    @staticmethod
+    def _bind_generated_protocol(payload: dict, entry: Mapping[str, Any], kind: str,
+                                 previous: Mapping[str, Any] | None) -> None:
+        """冻结由执行器决定的配对、种子和评价计数，保留已提出的科学指标。"""
+        available = entry["metrics"]
+        primary = payload.get("primary_metric")
+        payload["primary_metric"] = primary if primary in available else available[0]
+        secondary = payload.get("secondary_metrics")
+        payload["secondary_metrics"] = list(dict.fromkeys(
+            name for name in (secondary if isinstance(secondary, list) else [])
+            if isinstance(name, str) and name in available and name != payload["primary_metric"]
+        ))
+        proposed = payload.get("seeds")
+        seeds = list(dict.fromkeys(seed for seed in (proposed if isinstance(proposed, list) else [])
+                                  if type(seed) is int and 0 <= seed < 2**32))
+        if kind == "CONFIRMATION" and previous:
+            first = previous["seeds"][0]
+            defaults = [(first + offset) % (2**32) for offset in (1, 2, 3)]
+            unique = list(dict.fromkeys([first, *seeds, *defaults]))
+            payload["seeds"] = unique[:max(3, min(5, len(seeds)))]
+        else:
+            payload["seeds"] = seeds[:1] or [42]
+        payload["controls"] = {**(payload.get("controls") or {}), "same_data_split": True, "paired_seed": True}
+        resources = payload.get("resource_budget") or {}
+        wall = resources.get("max_wall_seconds")
+        payload["resource_budget"] = {
+            "max_wall_seconds": max(entry["minimum_wall_seconds"], wall) if type(wall) is int else 180,
+            "max_evaluator_calls": 1 + len(payload["secondary_metrics"]),
+        }
 
     def analyze_experiment(
         self, experiment: Mapping[str, Any], verified_result: Mapping[str, Any], research_context: Mapping[str, Any]
@@ -220,7 +296,7 @@ class ResearchPlanner:
         self.calls += 1
         try:
             response = self._chat_json([
-                {"role": "system", "content": system_prompt},
+                {"role": "system", "content": system_prompt + "\n只返回一个 JSON 对象。"},
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
             ])
         except BudgetError:

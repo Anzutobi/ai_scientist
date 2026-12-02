@@ -27,8 +27,8 @@ def build_parser() -> argparse.ArgumentParser:
     study.add_argument("--resume", type=Path, help="继续或查看已有研究文件夹")
     study.set_defaults(func=cmd_study)
 
-    demo = sub.add_parser("demo", help="运行无需 API key 的本地训练示例")
-    demo.add_argument("dataset", nargs="?", choices=("iris", "diabetes"), default="iris", help="示例数据集")
+    demo = sub.add_parser("demo", help="运行内置或模型生成的本地训练示例")
+    demo.add_argument("dataset", nargs="?", choices=("iris", "diabetes", "generated", "pretrained"), default="iris", help="示例数据集")
     demo.add_argument("--output", type=Path, help="示例结果保存目录，默认在项目的 runs/demo 下")
     demo.set_defaults(func=cmd_demo)
 

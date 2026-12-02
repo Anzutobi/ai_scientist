@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 USER_AGENT = "scientist_core/0.1 (research orchestration skeleton)"
@@ -110,6 +111,8 @@ def chat_json_with_usage(
     cfg = cfg or config_from_env()
     if not cfg.base_url or not cfg.model:
         raise LLMError("SCIENTIST_LLM_BASE_URL / SCIENTIST_LLM_MODEL are not set")
+    if enable_thinking is None and urlsplit(cfg.base_url).hostname == "api.deepseek.com":
+        enable_thinking = False
     data = _chat_completion(messages, cfg, True, enable_thinking, None, retry_unsupported=False)
     choices = data.get("choices") or []
     if not choices:
@@ -178,7 +181,10 @@ def _chat_completion(
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
     if enable_thinking is not None:
-        payload["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
+        if urlsplit(cfg.base_url or "").hostname == "api.deepseek.com":
+            payload["thinking"] = {"type": "enabled" if enable_thinking else "disabled"}
+        else:
+            payload["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
     try:
         return _post_json(_chat_url(cfg.base_url or ""), payload, cfg, timeout=cfg.timeout)
     except LLMError as exc:
@@ -187,6 +193,7 @@ def _chat_completion(
         fallback = dict(payload)
         fallback.pop("response_format", None)
         fallback.pop("chat_template_kwargs", None)
+        fallback.pop("thinking", None)
         return _post_json(_chat_url(cfg.base_url or ""), fallback, cfg, timeout=cfg.timeout)
 
 

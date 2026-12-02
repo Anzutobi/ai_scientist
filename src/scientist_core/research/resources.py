@@ -1,0 +1,235 @@
+"""发现并冻结可执行实验的数据、权重和其他输入。"""
+from __future__ import annotations
+
+import csv
+import ipaddress
+import json
+import math
+import os
+from pathlib import Path
+import random
+import shutil
+import socket
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+from ..contracts.loader import read_json, sha256_file, validate_artifact, write_json_atomic
+
+GENERATED = "python.generated.v1"
+GENERATED_CAPABILITY = {
+    "executor_id": GENERATED,
+    "scope": "按研究问题生成完整的 Python 训练代码，并准备外部数据和可选预训练权重",
+    "resource_contract": """generated_plan 必填 task_type(classification/regression/structured)、dataset、metrics，可选 assets、packages。
+dataset 包含 ref、source、format(csv/json/jsonl)、target。CSV 可选 delimiter。可用 features 显式指定输入列，max_rows 固定抽样上限。
+source 为公开直达 HTTPS URL 或 local:相对路径。可提供 fallback_sources 作为同版本的镜像。不将目标别名或泄漏标签的列列为 features。
+assets 每项含 name、source，可选 revision、sha256、license；使用明确文件链接提供权重、tokenizer 等。packages 为依赖导入名列表。
+metrics 为指标名到定义的映射，定义含 recipe、direction。recipe 允许 accuracy、macro_f1、balanced_accuracy、mae、rmse、exact_match、mean_formula。
+mean_formula 对每对数值用 pred、target、算术和 abs/min/max，随后取均值，须提交至少两组 targets/predictions/expected 校验。
+dataset_candidates 包含 dataset.ref，metric_candidates 包含指标名。baseline_candidates 和 method_candidates 提供明确且不同的方法方案。""",
+}
+
+
+def generated_entry(hypothesis: dict) -> dict:
+    """把本次假设动态解析成可调度的实验能力描述。"""
+    config = hypothesis["generated_plan"]
+    dataset = config["dataset"]
+    if not hypothesis["baseline_candidates"]:
+        raise ValueError("通用实验缺少对照方法")
+    baseline = hypothesis["baseline_candidates"][0]
+    methods = [name for name in hypothesis["method_candidates"] if name != baseline]
+    if dataset["ref"] not in hypothesis["dataset_candidates"] or not methods:
+        raise ValueError("通用实验需要已引用的数据及不同于基线的候选方法")
+    return {
+        "executor_id": GENERATED, "dataset_ref": dataset["ref"], "dataset_name": dataset["ref"],
+        "task_type": config["task_type"], "split_ref": "generated-holdout-v1", "baseline_ref": baseline,
+        "method_refs": methods, "evaluator_ref": "generated.metrics.v1", "metrics": list(config["metrics"]),
+        "metric_directions": {name: value["direction"] for name, value in config["metrics"].items()},
+        "minimum_wall_seconds": 5,
+    }
+
+
+def _public_url(url: str) -> None:
+    """检查公开、匿名的 HTTPS 地址。"""
+    address = urlsplit(url)
+    if (address.scheme != "https" or not address.hostname or address.username
+            or address.password or address.port not in {443, None}):
+        raise ValueError("实验资源需要匿名公开 HTTPS 链接")
+    infos = socket.getaddrinfo(address.hostname, 443, type=socket.SOCK_STREAM)
+    if any(not ipaddress.ip_address(item[4][0]).is_global for item in infos):
+        raise ValueError("实验资源地址未解析到公网")
+
+
+class _PublicRedirect(HTTPRedirectHandler):
+    """跳转资源同样使用公开 HTTPS。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        """检查跳转地址后继续下载。"""
+        _public_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _fetch(source: str, target: Path, root: Path | None, limit: int, deadline: float) -> int:
+    """按时间与字节上限保存公开下载或已授权的本地文件。"""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("资源准备超过实验时限")
+    if source.startswith("local:"):
+        if root is None:
+            raise ValueError("本地资源需要配置 SCIENTIST_RESOURCE_ROOT")
+        original = (root / source.removeprefix("local:")).resolve()
+        if not original.is_relative_to(root) or not original.is_file():
+            raise ValueError("本地资源不存在或位于授权目录之外")
+        incoming = original.open("rb")
+    else:
+        _public_url(source)
+        incoming = build_opener(_PublicRedirect()).open(
+            Request(source, headers={"User-Agent": "AI-Scientist/1.0"}), timeout=min(remaining, 20))
+    count = 0
+    with incoming, target.open("xb") as handle:
+        while batch := incoming.read(min(1024 * 1024, max(1, limit - count + 1))):
+            count += len(batch)
+            if count > limit:
+                raise ValueError("实验资源超过文件容量额度")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("资源准备超过实验时限")
+            handle.write(batch)
+    return count
+
+
+def prepare_resources(directory: Path, spec: dict, *, deadline: float, byte_limit: int,
+                      offline: bool, pilot: Path | None) -> dict:
+    """冻结原始输入并记录来源，确认轮复制经过验证的预实验资源。"""
+    config = spec["generated_plan"]
+    validate_artifact("generated_plan", config)
+    folder = directory / "resources"
+    (folder / "assets").mkdir(parents=True)
+    if pilot is not None:
+        manifest = read_json(pilot / "resources/manifest.json")
+        verify_resources(pilot, manifest)
+        if sum(item["bytes"] for item in manifest["files"]) > byte_limit:
+            raise ValueError("冻结实验资源超过当前容量预算")
+        for item in manifest["files"]:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("确认实验复制资源超时")
+            shutil.copyfile(pilot / "resources" / item["path"], folder / item["path"])
+    else:
+        requested = [(config["dataset"], "dataset")] + [
+            (asset, f"assets/{asset['name']}") for asset in config.get("assets", [])
+        ]
+        if len({name.casefold() for _, name in requested}) != len(requested):
+            raise ValueError("实验资产文件名重复")
+        raw = os.environ.get("SCIENTIST_RESOURCE_ROOT")
+        root = Path(raw).expanduser().resolve() if raw else None
+        files = []
+        for resource, relative in requested:
+            record = _prepare_file(resource, folder / relative, root, byte_limit, deadline, offline)
+            byte_limit -= record["bytes"]
+            files.append({"path": relative, **record})
+        manifest = {"files": files}
+    write_json_atomic(folder / "manifest.json", manifest)
+    return manifest
+
+
+def _prepare_file(resource: dict, destination: Path, root: Path | None, limit: int,
+                  deadline: float, offline: bool) -> dict:
+    """依次尝试资源与镜像，只记录实际取得且校验通过的来源。"""
+    errors = []
+    for source in [resource["source"], *resource.get("fallback_sources", [])]:
+        if offline and not source.startswith("local:"):
+            errors.append("离线约束禁止下载")
+            continue
+        try:
+            count = _fetch(source, destination, root, limit, deadline)
+            digest = sha256_file(destination)
+            if resource.get("sha256") and resource["sha256"].lower() != digest:
+                raise ValueError("资源校验和不匹配")
+        except (OSError, ValueError) as exc:
+            destination.unlink(missing_ok=True)
+            if isinstance(exc, TimeoutError) and time.monotonic() >= deadline:
+                raise
+            error = (f"HTTP {exc.code}" if isinstance(exc, HTTPError) else "网络连接失败"
+                     if isinstance(exc, URLError) else str(exc))
+            errors.append(error)
+            continue
+        return {"source": source, "revision": resource.get("revision"), "license": resource.get("license"),
+                "sha256": digest, "bytes": count}
+    raise ValueError(f"无法准备资源 {destination.name} · " + "；".join(errors))
+
+
+def verify_resources(directory: Path, manifest: dict) -> None:
+    """校验实际保存的数据和资产与清单一致。"""
+    folder = (directory / "resources").resolve()
+    for resource in manifest["files"]:
+        path = (folder / resource["path"]).resolve()
+        if not path.is_relative_to(folder) or sha256_file(path) != resource["sha256"]:
+            raise ValueError("实验资源已更改")
+
+
+def _scalar(value: str):
+    """读取 CSV 的有限数值，保留其他文本字段。"""
+    try:
+        parsed = json.loads(value)
+        if type(parsed) in (float, int, bool) and math.isfinite(parsed):
+            return parsed
+    except (ValueError, OverflowError):
+        pass
+    return value
+
+
+def load_rows(directory: Path, config: dict) -> tuple[list[dict], list, dict]:
+    """解析结构化样本，移除留出特征中的目标字段。"""
+    dataset = config["dataset"]
+    with (directory / "resources/dataset").open(encoding="utf-8-sig", newline="") as handle:
+        if dataset["format"] == "csv":
+            rows = [{key: _scalar(value) for key, value in row.items() if isinstance(key, str) and value is not None}
+                    for row in csv.DictReader(handle, delimiter=dataset.get("delimiter", ","))]
+        elif dataset["format"] == "jsonl":
+            rows = [json.loads(line) for line in handle if line.strip()]
+        else:
+            rows = json.load(handle)
+    target = dataset["target"]
+    if not isinstance(rows, list) or len(rows) < 12 or any(not isinstance(row, dict) or target not in row for row in rows):
+        raise ValueError("数据应为至少 12 条含指定目标字段的记录")
+    if dataset.get("max_rows", len(rows)) < len(rows):
+        indexes = sorted(random.Random(2026).sample(range(len(rows)), dataset["max_rows"]))
+        rows = [rows[index] for index in indexes]
+    names = dataset.get("features")
+    if names and (target in names or any(not set(names) <= row.keys() for row in rows)):
+        raise ValueError("数据缺少指定特征列，或特征包含目标字段")
+    features = [{key: value for key, value in row.items() if key != target and (not names or key in names)}
+                for row in rows]
+    if any(not row for row in features):
+        raise ValueError("数据记录缺少输入特征")
+    targets = [row[target] for row in rows]
+    labels = {}
+    if config["task_type"] == "classification":
+        names = [json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False) for value in targets]
+        labels = dict(zip(sorted(set(names)), range(len(set(names)))))
+        if len(labels) < 2:
+            raise ValueError("分类数据至少需要两个类别")
+        targets = [labels[name] for name in names]
+    elif config["task_type"] == "regression":
+        targets = [float(target) for target in targets]
+    json.dumps(features, allow_nan=False)
+    json.dumps(targets, allow_nan=False)
+    return features, targets, labels
+
+
+def split_rows(targets: list, kind: str, seed: int, classification: bool) -> tuple[list[int], list[int]]:
+    """划分独立确认集，每个种子为两组训练准备相同划分。"""
+    groups = {}
+    for index, target in enumerate(targets):
+        groups.setdefault(target if classification else 0, []).append(index)
+    train, evaluation = [], []
+    for indexes in groups.values():
+        random.Random(2026).shuffle(indexes)
+        if len(indexes) < 3 and classification:
+            raise ValueError("分层实验每个类别至少需要 3 条样本")
+        width = max(1, len(indexes) // 5)
+        confirmation, development = indexes[:width], indexes[width:]
+        random.Random(seed).shuffle(development)
+        train.extend(development[width:])
+        evaluation.extend(development[:width] if kind == "PILOT" else confirmation)
+    return sorted(train), sorted(evaluation)

@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 from ..capabilities import llm
@@ -60,9 +61,9 @@ class ResearchChat:
 
     def __call__(self, messages: list[dict]) -> dict:
         """先扣调用额度并预留费用，成功后按服务端用量结算。"""
-        return self.request(messages)
+        return self.request(messages, max_tokens=4096)
 
-    def request(self, messages: list[dict], timeout: float | None = None) -> dict:
+    def request(self, messages: list[dict], timeout: float | None = None, *, max_tokens: int | None = None) -> dict:
         """执行共享模型调用，可进一步限定单次实验剩余时间。"""
         budget = self.task["budget"]
         state = read_json(self.run_dir / "state.json")
@@ -74,16 +75,28 @@ class ResearchChat:
             raise BudgetError("模型调用时间预算已耗尽")
         book = read_json(self.path) if self.path.exists() else {"calls": 0, "cost_usd": 0.0}
         input_bound = len(json.dumps(messages, ensure_ascii=False).encode("utf-8")) * 2 + 1024
-        reserve = self._cost(input_bound, self.config.max_tokens)
+        output_limit = min(self.config.max_tokens, max_tokens) if max_tokens is not None else self.config.max_tokens
+        reserve = self._cost(input_bound, output_limit)
         if book["calls"] >= budget["max_llm_calls"] or book["cost_usd"] + reserve > budget["max_cost_usd"]:
             raise BudgetExhausted("模型调用次数或费用预算不足")
         book["calls"] += 1
         book["cost_usd"] += reserve
         write_json_atomic(self.path, book)
         try:
-            reply, usage = llm.chat_json_with_usage(messages, replace(self.config, timeout=request_timeout))
+            reply, usage = llm.chat_json_with_usage(messages, replace(self.config, timeout=request_timeout, max_tokens=output_limit))
         except llm.LLMError as exc:
-            raise BudgetError("模型调用失败，请核对端点配置和模型服务状态") from exc
+            cause = exc.__cause__
+            if isinstance(cause, HTTPError):
+                reason = f"HTTP {cause.code}"
+            elif isinstance(cause, TimeoutError):
+                reason = "请求超时"
+            elif str(exc).startswith("LLM returned empty content"):
+                reason = "模型返回空内容，可能达到输出 token 上限"
+            elif str(exc).startswith("LLM did not return valid JSON"):
+                reason = "模型返回的内容不符合 JSON 契约"
+            else:
+                reason = "网络或响应格式异常"
+            raise BudgetError(f"模型调用失败（{reason}），请核对端点配置和模型服务状态") from exc
         if usage["prompt_tokens"] and usage["completion_tokens"]:
             actual = self._cost(usage["prompt_tokens"], usage["completion_tokens"])
             book["cost_usd"] = max(0.0, book["cost_usd"] - reserve + actual)

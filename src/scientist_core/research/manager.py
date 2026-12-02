@@ -14,6 +14,7 @@ from .models import ResearchBrief
 from .policy import DecisionPolicy, PlannerRecommendationPolicy, TransitionError
 from .planner import PlannerError, ResearchPlanner
 from .report import write_report
+from .resources import GENERATED, generated_entry
 
 TERMINAL = {"FEASIBILITY_COMPLETE", "BUDGET_EXHAUSTED", "INCONCLUSIVE"}
 
@@ -71,13 +72,13 @@ class ExperimentManager:
             self._execute(tree, hypothesis, node)
 
     def _initialize(self, plan: dict) -> dict:
-        """按证据、成本和已登记实验筛选候选，并保存初始队列。"""
+        """按证据、成本及可准备的内置或通用资源筛选候选。"""
         budget = self.budget
         recommendation = read_json(self.root / "plan" / "recommendation.json")
         hypotheses = []
         for spec in plan["hypotheses"]:
             validate_artifact("hypothesis", spec)
-            entry = experiment_entry(spec["candidate_experiment_id"])
+            entry = self._entry(spec)
             cost = spec["expected_cost"]
             max_dataset_bytes = float(self.brief.hard_constraints.get("max_dataset_gb", 1)) * 1e9
             viable = bool(
@@ -86,7 +87,7 @@ class ExperimentManager:
                 and entry["baseline_ref"] in spec["baseline_candidates"]
                 and set(entry["method_refs"]) & set(spec["method_candidates"])
                 and set(entry["metrics"]) & set(spec["metric_candidates"])
-                and max_dataset_bytes >= entry["dataset_bytes"]
+                and max_dataset_bytes >= entry.get("dataset_bytes", 1)
                 and cost["wall_minutes"] <= remaining_seconds(self.state, self.task) / 60
                 and cost["api_cost_usd"] <= budget["max_cost_usd"]
             )
@@ -120,7 +121,7 @@ class ExperimentManager:
                          self.budget.get("max_tool_calls", 250) - limits["tool_calls_reserved"]}
         brief = ResearchBrief(self.brief.research_question, self.brief.domain,
                               available, self.brief.hard_constraints, self.brief.background)
-        entry = experiment_entry(hypothesis["candidate_experiment_id"])
+        entry = self._entry(hypothesis)
         if entry is None:
             raise PlannerError("当前假设的实验任务已不在登记表中")
         spec = self.planner.design_pilot(brief, hypothesis, tree["research_id"], [entry], experiment_id,
@@ -146,6 +147,17 @@ class ExperimentManager:
         self._save(tree, "EXPERIMENT_RESERVED", experiment_id)
         return node
 
+    @staticmethod
+    def _entry(hypothesis: dict) -> dict | None:
+        """解析已登记实验或由本次假设声明的资源组合。"""
+        if hypothesis["candidate_experiment_id"] != GENERATED:
+            return experiment_entry(hypothesis["candidate_experiment_id"])
+        try:
+            validate_artifact("generated_plan", hypothesis.get("generated_plan"))
+            return generated_entry(hypothesis)
+        except (ContractError, KeyError, TypeError, ValueError):
+            return None
+
     def _benchmark_evidence(self, hypothesis: dict) -> list[dict]:
         """向实验设计提供候选引用的原文基准、指标与比较设置。"""
         path = self.root / "literature" / "paper_evidence.jsonl"
@@ -155,15 +167,17 @@ class ExperimentManager:
                               hypothesis["related_evidence_ids"])
 
     def _validate_spec(self, spec: dict, hypothesis: dict, previous: dict | None) -> tuple[int, int]:
-        """限制实验只能使用登记的数据、方法、划分和评价口径。"""
-        entry = experiment_entry(spec["executor_id"])
+        """核对本次假设冻结的数据、方法、划分和评价口径。"""
+        entry = self._entry(hypothesis)
         keys = ("dataset_ref", "split_ref", "baseline_ref", "evaluator_ref")
         if (not entry or spec["executor_id"] != hypothesis["candidate_experiment_id"]
                 or any(spec[key] != entry[key] for key in keys)
                 or spec["method_ref"] not in entry["method_refs"]
                 or spec.get("task_type", entry["task_type"]) != entry["task_type"]
                 or spec["dataset_ref"] not in hypothesis.get("dataset_candidates", [])
-                or spec["baseline_ref"] not in hypothesis.get("baseline_candidates", [])):
+                or spec["baseline_ref"] not in hypothesis.get("baseline_candidates", [])
+                or (spec["executor_id"] == GENERATED
+                    and spec.get("generated_plan") != hypothesis.get("generated_plan"))):
             raise PlannerError("实验方案引用了未登记或不匹配的资源")
         metrics = [spec["primary_metric"], *spec["secondary_metrics"]]
         seeds = spec["seeds"]
@@ -185,7 +199,7 @@ class ExperimentManager:
         if confirmation:
             pilot = previous["spec"]
             comparable = (*keys, "method_ref", "primary_metric", "secondary_metrics", "min_effect",
-                          "promotion_conditions", "benchmark_context")
+                          "promotion_conditions", "benchmark_context", "generated_plan")
             if any(spec.get(key) != pilot.get(key) for key in comparable) or seeds[0] != pilot["seeds"][0]:
                 raise PlannerError("确认必须沿用 Pilot 的方法与指标，首个种子使用预留确认集")
         return len(seeds) * 2, len(seeds) * 2 * (policy["max_evaluator_calls"] + 2)

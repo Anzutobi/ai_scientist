@@ -1,6 +1,6 @@
 """EXP 入口，在原编排器中推进研究循环。"""
+from functools import partial
 from pathlib import Path
-from importlib.util import find_spec
 
 from ..contracts.loader import ContractError
 from ..research.budget import BudgetError, ResearchChat
@@ -24,14 +24,18 @@ class ResearchExperimentStage:
 
     def run(self, ctx: StageContext) -> GateResult:
         """执行已规划的候选，遇到缺配置或契约异常时保留检查点。"""
-        if find_spec("sklearn") is None:
-            return GateResult(checks=[Check("RESEARCH-EXP-DEPENDENCY", False,
-                                            detail="请安装项目的 research 可选依赖组")])
+        constraints = ctx.task.get("constraints", {})
         try:
             chat = ResearchChat(ctx.run_dir)
             manager = ExperimentManager(
                 ctx.run_dir, dict(ctx.state), dict(ctx.task),
-                ResearchPlanner(chat), SupervisorAdapter(self.supervisor_root, worker_chat=chat.request),
+                ResearchPlanner(chat), SupervisorAdapter(
+                    self.supervisor_root, worker_chat=chat.request,
+                    generated_chat=partial(chat.request, max_tokens=2048),
+                    max_resource_bytes=int(constraints.get("max_dataset_gb", 1) * 10**9),
+                    offline=constraints.get("offline", False),
+                    max_repairs=ctx.task["budget"].get("max_retries_per_stage", 1),
+                ),
                 on_event=ctx.on_event,
             )
             tree = manager.run()

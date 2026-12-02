@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import List
 
 from ..capabilities.paper_enrichment import enrichment_summary
@@ -62,14 +63,26 @@ class ResearchPlanStage:
                     Check("RESEARCH-ENRICHMENT", True, detail="deep-read requested"),
                     Check("RESEARCH-ENRICHMENT-COVERAGE", False, "warn", ", ".join(sorted(missing))),
                 ], artifacts=["plan/reading_request.json"])
-            _clear_request(plan_dir)
-            return _blocked(plan_dir, summary, missing)
+            background = ctx.task.get("background", "")
+            explicit_source = re.search(r"(?:https://|local:)[^\s]+", background)
+            if not evidence or not explicit_source:
+                _clear_request(plan_dir)
+                return _blocked(plan_dir, summary, missing)
+            write_json_atomic(plan_dir / "literature_enrichment.json", {
+                **summary, "status": "EXPLORATORY_WITH_EXPLICIT_SOURCE",
+                "missing_experiment_fields": sorted(missing),
+            })
         _clear_request(plan_dir)
         try:
             chat = ResearchChat(ctx.run_dir)
             planner = ResearchPlanner(chat)
             brief = ResearchBrief.from_task(ctx.task)
             synthesis = _load_synthesis(planner, brief, evidence, enrichments, plan_dir)
+            if missing:
+                caveat = "全文暂缺以下字段，实验采用明确提供的资源与本地配对基线 · " + ", ".join(sorted(missing))
+                if caveat not in synthesis["unknowns"]:
+                    synthesis["unknowns"].append(caveat)
+                    write_json_atomic(plan_dir / "literature_synthesis.json", synthesis)
             hypotheses = _load_hypotheses(planner, brief, synthesis, [*evidence, *enrichments], plan_dir)
             plan = {
                 "schema_version": 1, "research_id": ctx.state["run_id"],
@@ -89,6 +102,8 @@ class ResearchPlanStage:
             return GateResult(checks=[
                 Check("RESEARCH-PLAN", True, detail=f"{len(hypotheses)} hypotheses"),
                 Check("RESEARCH-PLAN-REFERENCES", True),
+                Check("RESEARCH-ENRICHMENT-COVERAGE", not missing, "warn",
+                      "仍缺全文字段 · " + ", ".join(sorted(missing)) if missing else ""),
             ], artifacts=[
                 "plan/literature_enrichment.json", "plan/literature_synthesis.json", "plan/research_plan.v1.json",
                 "plan/recommendation.json", "plan/hypothesis_pool.jsonl", "plan/hypotheses.md",

@@ -34,6 +34,7 @@ SCHEMA_FILES = {
     "research_plan": "research_plan.schema.json",
     "hypothesis": "hypothesis.schema.json",
     "experiment": "experiment.schema.json",
+    "generated_plan": "generated_plan.schema.json",
     "run_assessment": "run_assessment.schema.json",
     "research_tree": "research_tree.schema.json",
     "paper_evidence": "paper_evidence.schema.json",

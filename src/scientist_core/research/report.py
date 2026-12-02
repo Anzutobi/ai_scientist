@@ -36,7 +36,7 @@ EVENTS = {
 ACTIONS = {"evaluate_model": "计算指标", "stage_artifact": "暂存报告", "submit_artifact": "提交报告"}
 DECISIONS = {"ALLOW": "允许", "DENY": "拒绝", "REQUEST_CHANGE": "等待变更审查", "QUARANTINE": "隔离"}
 METRICS = {"accuracy": "准确率", "macro_f1": "宏平均 F1", "mae": "平均绝对误差", "rmse": "均方根误差"}
-WORKER_SOURCE = {"model": "模型生成", "registered_template": "登记模板", "pilot_snapshot": "复用预实验代码"}
+WORKER_SOURCE = {"model": "模型生成", "generated_python": "模型编写的完整 Python 源码", "registered_template": "登记模板", "pilot_snapshot": "复用预实验代码"}
 
 
 def _text(value) -> str:
@@ -86,6 +86,10 @@ def write_report(root: Path, state: dict, tree: dict | None = None) -> Path:
     if synthesis:
         label = "设计依据" if task.get("constraints", {}).get("offline") else "文献综述"
         lines.extend([f"{label} · {_text(synthesis)}", ""])
+    unknowns = plan.get("literature_synthesis", {}).get("unknowns", [])
+    coverage = next((item for item in unknowns if item.startswith("全文暂缺")), None)
+    if coverage:
+        lines.extend([_text(coverage), ""])
     hypotheses = tree.get("hypotheses") or plan.get("hypotheses", [])
     pool = root / "plan" / "hypothesis_pool.jsonl"
     if not hypotheses and pool.is_file():
@@ -196,6 +200,20 @@ def _experiment(lines: list[str], directory: Path, report: Path, node: dict, hea
         baseline = arms.get("baseline", {}).get("parameters", {}).get("estimator", spec["baseline_ref"])
         candidate = arms.get("candidate", {}).get("parameters", {}).get("estimator", spec["method_ref"])
         lines.append(f"- 已提交模型构造 · 基线 {_text(baseline)}，候选 {_text(candidate)}")
+    if spec.get("generated_plan"):
+        assets = directory / "resources/manifest.json"
+        if assets.is_file():
+            link = Path(os.path.relpath(assets.parent, report.parent)).as_posix()
+            lines.append(f"- 实验资源 · [数据和资产快照]({link}/manifest.json)")
+        registration = directory / "evaluator_registration.json"
+        if registration.is_file():
+            link = Path(os.path.relpath(directory, report.parent)).as_posix()
+            lines.append(f"- 评价器 · [本次实验的验证与登记]({link}/evaluator_registration.json)")
+        if implementation:
+            counts = "，".join(f"{name} {arm['attempts']} 次" for name, arm in arms.items()
+                            if "attempts" in arm)
+            if counts:
+                lines.append(f"- 源码执行尝试 · {counts}")
     _supervision(lines, directory)
     result = node.get("result")
     if result and node["status"] == "VERIFIED":
