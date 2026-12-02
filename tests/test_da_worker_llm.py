@@ -28,6 +28,22 @@ class FakeSdk:
         self.chat = SimpleNamespace(completions=self.completions)
 
 
+class SequenceCompletions:
+    def __init__(self, responses: list[Any]):
+        self.responses = iter(responses)
+        self.calls: list[dict[str, Any]] = []
+
+    def create(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        return next(self.responses)
+
+
+class SequenceSdk:
+    def __init__(self, responses: list[Any]):
+        self.completions = SequenceCompletions(responses)
+        self.chat = SimpleNamespace(completions=self.completions)
+
+
 def response_with(
     content: Any = '{"action": "answer"}',
     model: Any = "deepseek-flash",
@@ -88,8 +104,9 @@ class DeepSeekFlashClientTests(unittest.TestCase):
         client = DeepSeekFlashClient(
             self.config, sdk_client=FakeSdk(response_with("not json"))
         )
-        with self.assertRaises(LLMError):
+        with self.assertRaises(LLMError) as raised:
             client.complete_json(self.messages)
+        self.assertIn("after retry", str(raised.exception))
 
     def test_non_object_json_fails(self) -> None:
         client = DeepSeekFlashClient(
@@ -108,6 +125,51 @@ class DeepSeekFlashClientTests(unittest.TestCase):
                 )
                 with self.assertRaises(LLMError):
                     client.complete_json(self.messages)
+
+    def test_fenced_json_is_accepted(self) -> None:
+        client = DeepSeekFlashClient(
+            self.config,
+            sdk_client=FakeSdk(
+                response_with('```json\n{"action": "answer"}\n```')
+            ),
+        )
+
+        result = client.complete_json(self.messages)
+
+        self.assertEqual(result.data, {"action": "answer"})
+
+    def test_json_with_surrounding_prose_is_accepted(self) -> None:
+        client = DeepSeekFlashClient(
+            self.config,
+            sdk_client=FakeSdk(
+                response_with(
+                    'I will inspect the data.\n{"action": "run_python"}\n'
+                )
+            ),
+        )
+
+        result = client.complete_json(self.messages)
+
+        self.assertEqual(result.data, {"action": "run_python"})
+
+    def test_malformed_json_is_retried_once(self) -> None:
+        sdk = SequenceSdk(
+            [
+                response_with("not json"),
+                response_with('{"action": "answer"}'),
+            ]
+        )
+        client = DeepSeekFlashClient(self.config, sdk_client=sdk)
+
+        result = client.complete_json(self.messages)
+
+        self.assertEqual(result.data, {"action": "answer"})
+        self.assertEqual(len(sdk.completions.calls), 2)
+        retry_messages = sdk.completions.calls[1]["messages"]
+        self.assertEqual(retry_messages[:2], self.messages)
+        self.assertEqual(retry_messages[2]["role"], "assistant")
+        self.assertEqual(retry_messages[2]["content"], "not json")
+        self.assertEqual(retry_messages[3]["role"], "user")
 
     def test_sdk_exception_is_redacted(self) -> None:
         error = RuntimeError(

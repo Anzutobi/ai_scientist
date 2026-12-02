@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, Mapping, Optional, Sequence
 
@@ -11,6 +12,18 @@ from .configuration import DeepSeekConfig
 
 class LLMError(RuntimeError):
     """Raised when the model request or response is invalid."""
+
+
+class _MalformedJSON(LLMError):
+    """Internal signal that structured output should be retried."""
+
+
+_MAX_JSON_ATTEMPTS = 2
+_JSON_RETRY_INSTRUCTION = (
+    "Your previous response was not a valid JSON object. Return exactly one "
+    "JSON object with the requested action fields. Do not include Markdown "
+    "fences, commentary, or any text outside the object."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,9 +83,43 @@ class DeepSeekFlashClient:
         self, messages: Sequence[Mapping[str, str]]
     ) -> LLMResponse:
         normalized = _normalize_messages(messages)
+        request_messages = normalized
+        for attempt in range(_MAX_JSON_ATTEMPTS):
+            response = self._request(request_messages)
+            content, model, finish_reason, usage, request_id = (
+                _response_parts(response, self._config.model)
+            )
+            try:
+                data = _decode_json_object(content)
+            except _MalformedJSON as exc:
+                if attempt + 1 < _MAX_JSON_ATTEMPTS:
+                    request_messages = [
+                        *normalized,
+                        {"role": "assistant", "content": content},
+                        {"role": "user", "content": _JSON_RETRY_INSTRUCTION},
+                    ]
+                    continue
+                raise LLMError(
+                    "DeepSeek did not return valid JSON after retry"
+                ) from exc
+
+            return LLMResponse(
+                data=data,
+                content=content,
+                model=model,
+                finish_reason=finish_reason,
+                usage=usage,
+                request_id=request_id,
+            )
+
+        raise LLMError("DeepSeek did not return valid JSON")
+
+    def _request(
+        self, messages: Sequence[Mapping[str, str]]
+    ) -> Any:
         request = {
             "model": self._config.model,
-            "messages": normalized,
+            "messages": messages,
             "response_format": {"type": "json_object"},
             "reasoning_effort": self._config.reasoning_effort,
             "extra_body": {
@@ -84,58 +131,82 @@ class DeepSeekFlashClient:
             },
             "stream": False,
         }
-
         try:
-            response = self._client.chat.completions.create(**request)
+            return self._client.chat.completions.create(**request)
         except Exception as exc:
             detail = _safe_error(exc, self._config.api_key)
             raise LLMError(f"DeepSeek request failed: {detail}") from exc
 
-        try:
-            choices = _field(response, "choices")
-            if not isinstance(choices, Sequence) or isinstance(
-                choices, (str, bytes)
-            ) or not choices:
-                raise LLMError("DeepSeek returned no choices")
-            choice = choices[0]
-            message = _field(choice, "message")
-            content = _field(message, "content")
-            if not isinstance(content, str) or not content.strip():
-                raise LLMError("DeepSeek returned empty content")
-            try:
-                data = json.loads(content)
-            except json.JSONDecodeError as exc:
-                raise LLMError("DeepSeek did not return valid JSON") from exc
-            if not isinstance(data, dict):
-                raise LLMError("DeepSeek JSON response must be an object")
 
-            model = _field(response, "model") or self._config.model
-            finish_reason = _field(choice, "finish_reason")
-            usage = _usage_dict(_field(response, "usage"))
-            request_id = _field(response, "_request_id") or _field(
-                response, "id"
-            )
-            if not isinstance(model, str) or not model.strip():
-                model = self._config.model
-            if finish_reason is not None and not isinstance(
-                finish_reason, str
-            ):
-                finish_reason = str(finish_reason)
-            if request_id is not None and not isinstance(request_id, str):
-                request_id = str(request_id)
-            return LLMResponse(
-                data=data,
-                content=content,
-                model=model,
-                finish_reason=finish_reason,
-                usage=usage,
-                request_id=request_id,
-            )
-        except LLMError:
-            raise
-        except Exception as exc:
-            detail = _safe_error(exc, self._config.api_key)
-            raise LLMError(f"invalid DeepSeek response: {detail}") from exc
+def _response_parts(
+    response: Any, configured_model: str
+) -> tuple[str, str, Optional[str], Dict[str, Any], Optional[str]]:
+    try:
+        choices = _field(response, "choices")
+        if not isinstance(choices, Sequence) or isinstance(
+            choices, (str, bytes)
+        ) or not choices:
+            raise LLMError("DeepSeek returned no choices")
+        choice = choices[0]
+        message = _field(choice, "message")
+        content = _field(message, "content")
+        if not isinstance(content, str) or not content.strip():
+            raise LLMError("DeepSeek returned empty content")
+
+        model = _field(response, "model") or configured_model
+        finish_reason = _field(choice, "finish_reason")
+        usage = _usage_dict(_field(response, "usage"))
+        request_id = _field(response, "_request_id") or _field(response, "id")
+        if not isinstance(model, str) or not model.strip():
+            model = configured_model
+        if finish_reason is not None and not isinstance(finish_reason, str):
+            finish_reason = str(finish_reason)
+        if request_id is not None and not isinstance(request_id, str):
+            request_id = str(request_id)
+        return content, model, finish_reason, usage, request_id
+    except LLMError:
+        raise
+    except Exception as exc:
+        raise LLMError(
+            f"invalid DeepSeek response: {type(exc).__name__}"
+        ) from exc
+
+
+def _decode_json_object(content: str) -> Dict[str, Any]:
+    missing = object()
+    try:
+        decoded: Any = json.loads(content)
+    except json.JSONDecodeError:
+        decoded = missing
+    if decoded is not missing:
+        if not isinstance(decoded, dict):
+            raise LLMError("DeepSeek JSON response must be an object")
+        return decoded
+
+    decoder = json.JSONDecoder()
+    for candidate in _json_candidates(content):
+        try:
+            decoded, _ = decoder.raw_decode(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(decoded, dict):
+            return decoded
+    raise _MalformedJSON("DeepSeek did not return valid JSON")
+
+
+def _json_candidates(content: str) -> list[str]:
+    text = content.lstrip("\ufeff").strip()
+    candidates: list[str] = []
+    for match in re.finditer(
+        r"```(?:json)?\s*(.*?)```",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    ):
+        candidates.append(match.group(1).strip())
+
+    for match in re.finditer(r"\{", text):
+        candidates.append(text[match.start() :])
+    return candidates
 
 
 def _build_sdk_client(config: DeepSeekConfig) -> Any:
