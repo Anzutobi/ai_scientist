@@ -8,5 +8,5 @@ dist/
 .dev/
 
 # 运行产物（保留目录占位）
-runs/*
+*runs/*
 !runs/.gitkeep
