@@ -73,7 +73,8 @@ class InitTest(unittest.TestCase):
         day = date(2026, 11, 24)
         (self.runs_root / "2026-11-24-004").mkdir(parents=True)
         (self.runs_root / "2026-11-24-002").mkdir()
-        self.assertEqual(next_run_id(self.runs_root, today=day), "2026-11-24-005")
+        (self.runs_root / "2026-11-24-006_表格分类").mkdir()
+        self.assertEqual(next_run_id(self.runs_root, today=day), "2026-11-24-007")
 
     def test_invalid_task_is_rejected_before_creating_dirs(self) -> None:
         broken = TASK_YAML.replace("budget:\n", "budget_broken:\n")

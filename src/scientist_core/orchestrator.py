@@ -95,6 +95,21 @@ def save_state(run_dir: Path, state: Dict[str, Any]) -> None:
     write_json_atomic(Path(run_dir) / "state.json", state)
 
 
+def name_research_run(run_dir: Path, state: dict, title: str) -> Path:
+    """在任何阶段启动前设置任务目录名，保留内部运行编号。"""
+    from .research.layout import GROUPED_LAYOUT, title_slug
+
+    title = title_slug(title)
+    state.update(study_title=title, output_layout=GROUPED_LAYOUT)
+    save_state(run_dir, state)
+    named_dir = run_dir.with_name(f"{state['run_id']}_{title}")
+    try:
+        return run_dir.rename(named_dir)
+    except OSError:
+        # Windows 目录可能正在被查看，原目录仍可启动和恢复。
+        return run_dir
+
+
 def append_history(
     state: Dict[str, Any],
     stage: str,

@@ -38,7 +38,9 @@ def model_response(messages, config):
     system = messages[0]["content"]
     value = json.loads(messages[-1]["content"]) if messages[-1]["content"].startswith(("{", "[")) else {}
     plan = plan_fixture()
-    if "baseline_method" in value:
+    if "目录标题" in system:
+        response = {"title": "Iris：KNN 标准化"}
+    elif "baseline_method" in value:
         response = {arm: source_for(value[f"{arm}_method"]) for arm in ("baseline", "candidate")}
     elif "verified_result" in value:
         result = value["verified_result"]
@@ -114,15 +116,25 @@ class ResearchCliTests(unittest.TestCase):
                 path.read_text(encoding="utf-8") for path in (run / "gates").glob("*.json")
             ])
             self.assertEqual(exit_code, 2)
+            self.assertEqual(state["study_title"], "Iris-KNN-标准化")
+            self.assertEqual(run.name, state["run_id"] + "_Iris-KNN-标准化")
+            self.assertTrue((run / "research/llm_budget.json").is_file())
             tree = read_json(run / "research/tree.json")
             self.assertEqual(tree["status"], "INCONCLUSIVE")
             nodes = [node for node in tree["nodes"] if node["node_type"] == "EXPERIMENT"]
             first_hypothesis = [node for node in nodes if node["hypothesis_id"] == "H1"]
             self.assertEqual([node["spec"]["experiment_kind"] for node in first_hypothesis],
-                             ["PILOT", "CONFIRMATION"])
+                             ["PILOT", "CONFIRMATION"], [
+                                 (node["status"], node.get("error"), node.get("result", {}).get("metrics"))
+                                 for node in nodes
+                             ])
             self.assertTrue(all(node["status"] == "VERIFIED" for node in nodes))
             self.assertLessEqual(tree["budget"]["cells_used"], 12)
-            report = (run / "research/feasibility.md").read_text(encoding="utf-8")
+            report = (run / "总览.md").read_text(encoding="utf-8")
+            self.assertIn("[H1](H1/假设.md)", report)
+            self.assertIn("[H2](H2/假设.md)", report)
+            self.assertTrue((run / "H2/假设.md").is_file())
+            self.assertIn("尚未启动实验", (run / "H2/假设.md").read_text(encoding="utf-8"))
             self.assertIn("预先登记的晋升条件", report)
             self.assertIn("no comparable holdout result", report)
             self.assertIn("**推荐 H1**", report)
@@ -132,14 +144,18 @@ class ResearchCliTests(unittest.TestCase):
             self.assertIn("Supervisor 交付回执 · 已批准 × 2", report)
             self.assertIn("Worker 完成 2 组训练", report)
             self.assertIn("复用预实验代码", report)
-            self.assertIn(str(run / "research/feasibility.md"), output.getvalue())
+            self.assertIn(str(run / "总览.md"), output.getvalue())
             self.assertIn("正在运行预实验", output.getvalue())
             self.assertIn("正在运行确认实验", output.getvalue())
             self.assertIn("已通过核验", output.getvalue())
             self.assertFalse((run / "gates/05_write.json").exists())
             pilot, confirmation = [
-                run / "experiment" / "runs" / item["run_id"] for item in first_hypothesis
+                run / "H1" / "runs" / item["run_id"] for item in first_hypothesis
             ]
+            hypothesis = (run / "H1/假设.md").read_text(encoding="utf-8")
+            for directory in (pilot, confirmation):
+                self.assertIn(f"runs/{directory.name}/experiment_spec.json", hypothesis)
+                self.assertIn(f"H1/runs/{directory.name}/worker_implementation.json", report)
             pilot_code = read_json(pilot / "worker_implementation.json")
             confirmation_code = read_json(confirmation / "worker_implementation.json")
             self.assertEqual(confirmation_code["provider"], "pilot_snapshot")

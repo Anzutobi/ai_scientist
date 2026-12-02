@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 
 from ..contracts.loader import read_json, sha256_file, write_json_atomic
+from .layout import filesystem_path
 
 
 def check_protocol(directory: Path) -> None:
@@ -25,6 +26,7 @@ def verify_cell(cell: Path, external_root: Path, research_id: str, experiment_id
     from executor.agent.tool_interface import dispatch_function_call
     import yaml
 
+    cell = filesystem_path(cell)
     registry_path = external_root / "registry/evaluators.yaml"
     spec = read_json(cell.parent / "experiment_spec.json")
     registry = yaml.safe_load(registry_path.read_text(encoding="utf-8"))["evaluators"]

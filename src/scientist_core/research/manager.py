@@ -8,6 +8,7 @@ from ..contracts.loader import ContractError, now_iso, read_json, validate_artif
 from .budget import BudgetError, BudgetExhausted, remaining_seconds
 from .catalog import experiment_entry
 from .execution import ExecutionError, SupervisorAdapter
+from .layout import experiment_directory
 from .literature_refs import benchmark_rows
 from .models import ResearchBrief
 from .policy import DecisionPolicy, PlannerRecommendationPolicy, TransitionError
@@ -192,7 +193,7 @@ class ExperimentManager:
     def _execute(self, tree: dict, hypothesis: dict, node: dict) -> None:
         """仅将 Supervisor 批准并复核过的结果交给 Planner。"""
         spec = node["spec"]
-        directory = self.root / "experiment" / "runs" / node["run_id"]
+        directory = experiment_directory(self.root, self.state, node)
         try:
             if node["status"] == "PLANNED" and not directory.exists():
                 node["status"] = "RUNNING"
@@ -201,8 +202,11 @@ class ExperimentManager:
                     self.on_event({"type": "experiment_started", "experiment_id": spec["experiment_id"],
                                    "experiment_kind": spec["experiment_kind"]})
                 if "pilot_run_id" in node:
-                    result = self.supervisor.execute(tree["research_id"], spec, directory,
-                                                     pilot_directory=directory.parent / node["pilot_run_id"])
+                    pilot = {**node, "run_id": node["pilot_run_id"]}
+                    result = self.supervisor.execute(
+                        tree["research_id"], spec, directory,
+                        pilot_directory=experiment_directory(self.root, self.state, pilot),
+                    )
                 else:
                     result = self.supervisor.execute(tree["research_id"], spec, directory)
             else:
@@ -297,7 +301,7 @@ class ExperimentManager:
         """复核已登记为 VERIFIED 的结果，再生成面向研究者的总览。"""
         for node in tree["nodes"]:
             if node.get("status") == "VERIFIED":
-                result = self.supervisor.collect(self.root / "experiment" / "runs" / node["run_id"], node["spec"])
+                result = self.supervisor.collect(experiment_directory(self.root, self.state, node), node["spec"])
                 if result != node["result"]:
                     raise ExecutionError("FAILED_POLICY", "研究树中的结果与监督产物不一致")
         write_report(self.root, self.state, tree)

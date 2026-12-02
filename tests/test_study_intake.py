@@ -30,7 +30,8 @@ class StudyIntakeTests(unittest.TestCase):
             from scientist_core.research.budget import BudgetError
 
             with patch("scientist_core.stages.research_literature.ResearchChat",
-                       side_effect=BudgetError("测试模型配置缺失")) as chat:
+                       side_effect=BudgetError("测试模型配置缺失")) as chat, \
+                 patch("scientist_core.research.naming.ResearchChat", side_effect=BudgetError("未配置模型")):
                 with patch("builtins.input", side_effect=[
                     "太短", "怎样改善表格分类的泛化表现？", "", "只用公开数据",
                     "nan", "20", "0", f'"{destination}"', "",
@@ -43,7 +44,8 @@ class StudyIntakeTests(unittest.TestCase):
                 self.assertEqual(task["budget"]["max_cost_usd"], 0)
                 self.assertTrue(task["constraints"]["no_paid_apis"])
                 self.assertIn(f'study --resume "{run}"', output.getvalue())
-                report = (run / "research" / "feasibility.md").read_text(encoding="utf-8")
+                self.assertTrue(run.name.endswith("_怎样改善表格分类的泛化表现"))
+                report = (run / "总览.md").read_text(encoding="utf-8")
                 self.assertIn("文献检索待处理 · 测试模型配置缺失", report)
                 self.assertIn("尚未启动实验", report)
                 calls_before = chat.call_count

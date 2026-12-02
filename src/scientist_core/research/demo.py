@@ -14,8 +14,9 @@ from ..stages.base import Check, GateResult
 from ..stages.registry import supervisor_root
 from .catalog import experiment_entry
 from .execution import ExecutionError, SupervisorAdapter
+from .layout import overview_path
 from .manager import ExperimentManager
-from .report import REPORT_PATH, write_report
+from .report import write_report
 
 PROJECT = Path(__file__).resolve().parents[3]
 DEMOS = {
@@ -130,6 +131,7 @@ def run_demo(name: str, output: Path | None) -> int:
         root = orchestrator.create_run(source, output)
     state = orchestrator.load_state(root)
     state["stage"] = "EXP"
+    root = orchestrator.name_research_run(root, state, f"{entry['dataset_name']}本地演示")
     print(f"本地训练示例 · {entry['dataset_name']}")
     print(NOTE)
     _seed_plan(root, state["run_id"], question, entry, candidates)
@@ -145,7 +147,7 @@ def run_demo(name: str, output: Path | None) -> int:
         print(f"示例暂停 · {exc}", file=sys.stderr)
     orchestrator.save_state(root, state)
     write_report(root, state, tree)
-    print(f"运行总览      {root / REPORT_PATH}")
+    print(f"运行总览      {overview_path(root, state)}")
     if tree is None:
         return 2
     verified = sum(node["status"] == "VERIFIED" for node in tree["nodes"] if node.get("spec"))

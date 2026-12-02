@@ -134,9 +134,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         research_status = read_json(args.run / "research" / "tree.json").get("status")
         print(f"research={research_status}")
     if args.research:
-        from .research.report import REPORT_PATH
+        from .research.layout import overview_path
 
-        report = (args.run / REPORT_PATH).resolve()
+        report = overview_path(args.run, state).resolve()
         if report.is_file():
             print(f"运行总览      {report}")
     if state["status"] == "WAITING_HUMAN":

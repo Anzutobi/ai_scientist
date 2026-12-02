@@ -14,6 +14,7 @@ import yaml
 
 from ..contracts.loader import read_json, sha256_file, validate_artifact, write_json_atomic
 from .catalog import experiment_entry, load_dataset
+from .layout import filesystem_path
 from .worker_agent import prepare_implementation
 
 SOURCE_FILES = ("worker.py", "worker_agent.py", "supervisor_bridge.py", "execution.py", "manager.py", "catalog.py")
@@ -131,7 +132,7 @@ class SupervisorAdapter:
                 if metric in entry["metric_directions"]
             }}
         try:
-            return self._collect(directory, spec)
+            return self._collect(filesystem_path(directory), spec)
         except (KeyError, TypeError, ValueError) as exc:
             raise ExecutionError("FAILED_POLICY", "核验产物格式不合法") from exc
 

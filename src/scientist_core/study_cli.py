@@ -11,7 +11,9 @@ import yaml
 
 from . import orchestrator
 from .contracts.loader import ContractError, read_json, read_yaml
-from .research.report import REPORT_PATH, write_report
+from .research.layout import overview_path
+from .research.naming import study_title
+from .research.report import write_report
 
 PROJECT = Path(__file__).resolve().parents[2]
 STAGES = {"LIT": "查找并阅读文献", "PLAN": "整理证据与设计实验", "EXP": "运行并核验实验"}
@@ -92,7 +94,13 @@ def _interview() -> Path | None:
     state = orchestrator.load_state(run_dir)
     state["workflow"] = "research"
     orchestrator.save_state(run_dir, state)
-    return run_dir
+    print("正在整理任务标题……", flush=True)
+    try:
+        title = study_title(run_dir, question, task["domain"])
+    except KeyboardInterrupt:
+        print(f'继续研究  python -m scientist_core study --resume "{run_dir}"')
+        raise
+    return orchestrator.name_research_run(run_dir, state, title)
 
 
 def _number(label: str, default: float, minimum: float) -> float:
@@ -150,8 +158,9 @@ def _summarize(run_dir: Path, state: dict) -> int:
         print("\n" + OUTCOMES.get(outcome, "本次运行已结束。"))
         if tree.get("termination_reason"):
             print(tree["termination_reason"])
-    if (run_dir / REPORT_PATH).is_file():
-        print(f"运行总览      {run_dir / REPORT_PATH}")
+    report = overview_path(run_dir, state)
+    if report.is_file():
+        print(f"运行总览      {report}")
     print(f"完整文件夹    {run_dir}")
     counts = orchestrator.validate_artifacts(run_dir)
     print(f"已核对 {sum(counts.values())} 条已生成记录的文件格式。")

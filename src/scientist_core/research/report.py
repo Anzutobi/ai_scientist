@@ -3,11 +3,11 @@ from __future__ import annotations
 
 from collections import Counter
 import json
+import os
 from pathlib import Path
 
 from ..contracts.loader import read_json, read_yaml
-
-REPORT_PATH = "research/feasibility.md"
+from .layout import GROUPED_LAYOUT, experiment_directory, filesystem_path, hypothesis_directory, overview_path
 OUTCOMES = {
     "RUNNING": "运行中", "WAITING_HUMAN": "等待处理", "DONE": "流程已结束",
     "ABORTED": "达到时间上限", "BLOCKED": "运行受阻", "RESEARCHING": "研究进行中",
@@ -63,7 +63,10 @@ def write_report(root: Path, state: dict, tree: dict | None = None) -> Path:
     plan = _optional_json(root / "plan" / "research_plan.v1.json")
     recommendation = _optional_json(root / "plan" / "recommendation.json")
     outcome = tree.get("status")
-    lines = ["# AI Scientist 运行总览", "",
+    file = overview_path(root, state)
+    grouped = state.get("output_layout") == GROUPED_LAYOUT
+    title = state.get("study_title")
+    lines = [f"# {_text(title)} · 运行总览" if title else "# AI Scientist 运行总览", "",
              f"**研究问题**　{_text(task.get('question') or tree.get('research_question') or '未记录')}", "",
              f"- **运行编号**　{_text(state.get('run_id') or tree.get('research_id') or root.name)}"]
     if state.get("status"):
@@ -90,7 +93,9 @@ def write_report(root: Path, state: dict, tree: dict | None = None) -> Path:
     if hypotheses:
         lines.extend(["| 编号 | 候选假设 | 最新状态 |", "| --- | --- | --- |"])
         for hypothesis in hypotheses:
-            lines.append(f"| {hypothesis['hypothesis_id']} | {_text(hypothesis['claim'])} "
+            identifier = hypothesis["hypothesis_id"]
+            label = f"[{identifier}]({identifier}/假设.md)" if grouped else identifier
+            lines.append(f"| {label} | {_text(hypothesis['claim'])} "
                          f"| {_label(hypothesis.get('status', 'CANDIDATE'))} |")
     else:
         lines.append("尚未生成候选假设。")
@@ -125,27 +130,57 @@ def write_report(root: Path, state: dict, tree: dict | None = None) -> Path:
     nodes = [node for node in tree.get("nodes", []) if node.get("spec")]
     if not nodes:
         lines.append("尚未启动实验。")
-    for node in nodes:
-        _experiment(lines, root, node)
+    if grouped:
+        for hypothesis in hypotheses:
+            identifier = hypothesis["hypothesis_id"]
+            branch = [node for node in nodes if node["hypothesis_id"] == identifier]
+            _write_hypothesis(root, state, hypothesis, branch)
+            if branch:
+                lines.extend([f"### {identifier} · {_text(hypothesis['claim'])}", ""])
+            for node in branch:
+                _experiment(lines, experiment_directory(root, state, node), file, node, heading="####")
+    else:
+        for node in nodes:
+            _experiment(lines, experiment_directory(root, state, node), file, node)
     if nodes:
         lines.extend(["", "## 结果适用范围", "",
                       "结论适用于本次数据、对照方法和留出划分。"
                       "多次训练可能共享样本，表内平均分用于可行性判断。"])
 
-    path = root / REPORT_PATH
+    _write_markdown(file, lines)
+    return file
+
+
+def _write_markdown(path: Path, lines: list[str]) -> None:
+    """原子替换总览或假设索引，避免中断后留下半份报告。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
     temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
     temporary.replace(path)
-    return path
 
 
-def _experiment(lines: list[str], root: Path, node: dict) -> None:
+def _write_hypothesis(root: Path, state: dict, hypothesis: dict, nodes: list[dict]) -> None:
+    """在对应假设下写入主张、状态和每轮实验链接。"""
+    identifier = hypothesis["hypothesis_id"]
+    path = hypothesis_directory(root, identifier) / "假设.md"
+    lines = [f"# {identifier} · {_text(hypothesis['claim'])}", "",
+             f"- 当前状态 · {_label(hypothesis.get('status', 'CANDIDATE'))}",
+             "- [返回任务总览](../总览.md)", "", "## 实验运行", ""]
+    for node in nodes:
+        directory = experiment_directory(root, state, node)
+        name = f"{node['node_id']} · {_label(node['spec']['experiment_kind'])}"
+        link = directory.relative_to(path.parent).as_posix()
+        target = f"[{name}]({link}/experiment_spec.json)" if (directory / "experiment_spec.json").is_file() else name
+        lines.append(f"- {target} · {_label(node['status'])}")
+    if not nodes:
+        lines.append("尚未启动实验。")
+    _write_markdown(path, lines)
+
+
+def _experiment(lines: list[str], directory: Path, report: Path, node: dict, heading: str = "###") -> None:
     """呈现实验协议、训练交付和 Planner 对已核验结果的判断。"""
     spec = node["spec"]
-    run_id = node["run_id"]
-    directory = root / "experiment" / "runs" / run_id
-    lines.extend([f"### {node['node_id']} · {_label(spec['experiment_kind'])} · {_label(node['status'])}", "",
+    lines.extend([f"{heading} {node['node_id']} · {_label(spec['experiment_kind'])} · {_label(node['status'])}", "",
                   f"- 数据 · {_text(spec.get('dataset_name', spec['dataset_ref']))}",
                   f"- 比较 · {spec['baseline_ref']} → {spec['method_ref']}",
                   f"- 评价器 · {spec['evaluator_ref']}　种子 · {', '.join(map(str, spec['seeds']))}"])
@@ -153,7 +188,7 @@ def _experiment(lines: list[str], root: Path, node: dict) -> None:
         lines.append(f"- 停止原因 · {_text(node['error'])}")
     implementation = _optional_json(directory / "worker_implementation.json")
     if implementation:
-        link = f"../experiment/runs/{run_id}"
+        link = Path(os.path.relpath(directory, report.parent)).as_posix()
         provider = implementation.get("provider")
         lines.append(f"- Worker 交付 · {WORKER_SOURCE.get(provider, '模型构造代码')}　"
                      f"[模型构造与参数]({link}/worker_implementation.json)　[训练记录与预测]({link}/)")
@@ -194,7 +229,7 @@ def _supervision(lines: list[str], directory: Path) -> None:
     predictions = 0
     trained = 0
     incomplete_ledgers = 0
-    for cell in sorted(directory.glob("cell-*")):
+    for cell in sorted(filesystem_path(directory).glob("cell-*")):
         receipt = _optional_json(cell / "receipt.json")
         if receipt:
             receipts[receipt["state"]] += 1

@@ -5,6 +5,7 @@ from importlib.util import find_spec
 from ..contracts.loader import ContractError
 from ..research.budget import BudgetError, ResearchChat
 from ..research.execution import ExecutionError, SupervisorAdapter
+from ..research.layout import overview_path
 from ..research.manager import ExperimentManager
 from ..research.planner import PlannerError, ResearchPlanner
 from .base import Check, GateResult, StageContext
@@ -15,7 +16,7 @@ class ResearchExperimentStage:
 
     name = "EXP"
     reads = ("plan/",)
-    writes = ("experiment/", "research/")
+    writes = ("research/", "H*/", "总览.md")
 
     def __init__(self, supervisor_root: Path) -> None:
         """记录操作者指定的监督项目位置。"""
@@ -39,5 +40,5 @@ class ResearchExperimentStage:
         complete = tree["status"] == "FEASIBILITY_COMPLETE"
         return GateResult(
             checks=[Check("RESEARCH-EXP", complete, "warn", tree["status"] + " " + tree["termination_reason"])],
-            artifacts=["research/tree.json", "research/feasibility.md"],
+            artifacts=["research/tree.json", overview_path(ctx.run_dir, ctx.state).relative_to(ctx.run_dir).as_posix()],
         )

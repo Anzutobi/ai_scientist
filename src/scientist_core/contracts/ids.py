@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
 
 RUN_ID_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-(\d{3})$")
+RUN_DIRECTORY_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-(\d{3,})(?:_.+)?$")
 
 # artifact -> (prefix, minimum width, field name, separator)
 ID_SPECS = {
@@ -45,7 +46,7 @@ def next_run_id(runs_root: Path, today: date | None = None) -> str:
         for child in runs_root.iterdir():
             if not child.is_dir():
                 continue
-            m = RUN_ID_RE.match(child.name)
+            m = RUN_DIRECTORY_RE.fullmatch(child.name)
             if m and m.group(1) == day:
                 used = max(used, int(m.group(2)))
     return f"{day}-{used + 1:03d}"
