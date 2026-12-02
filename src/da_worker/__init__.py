@@ -20,7 +20,15 @@ from .contracts import (
     parse_action,
 )
 from .executor import ExecutionError, PythonExecutor, SkillExecutor
+from .generator import ActionFormatError, DeepSeekGenerator, GeneratorError
 from .llm import DeepSeekFlashClient, LLMError, LLMResponse
+from .loop import (
+    DispatchingExecutor,
+    GeneratorLoop,
+    LoopError,
+    LoopResult,
+    LoopStatus,
+)
 from .protocols import Executor, Generator, LLMClient, Reviewer
 from .prompting import (
     ChatMessage,
@@ -45,6 +53,7 @@ from .workspace import (
 
 __all__ = [
     "Action",
+    "ActionFormatError",
     "AnswerAction",
     "ChatMessage",
     "ConfigurationError",
@@ -53,13 +62,20 @@ __all__ = [
     "DEEPSEEK_MODEL",
     "DeepSeekConfig",
     "DeepSeekFlashClient",
+    "DeepSeekGenerator",
+    "DispatchingExecutor",
     "ExecutionResult",
     "ExecutionError",
     "Executor",
     "Generator",
+    "GeneratorError",
+    "GeneratorLoop",
     "LLMClient",
     "LLMError",
     "LLMResponse",
+    "LoopError",
+    "LoopResult",
+    "LoopStatus",
     "PreparedWorkspace",
     "PromptError",
     "PromptLimits",

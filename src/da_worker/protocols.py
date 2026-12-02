@@ -10,10 +10,13 @@ from .contracts import (
     AnswerAction,
     ExecutionResult,
     ReviewResult,
+    RunRequest,
     RunPythonAction,
     RunSkillAction,
 )
 from .llm import LLMResponse
+from .skill_registry import SkillRegistry
+from .workspace import PreparedWorkspace
 
 ExecutableAction = RunPythonAction | RunSkillAction
 
@@ -33,8 +36,9 @@ class Generator(Protocol):
     def next_action(
         self,
         *,
-        question: str,
-        workspace: Path,
+        request: RunRequest,
+        prepared: PreparedWorkspace,
+        skills: SkillRegistry,
         history: Sequence[Mapping[str, Any]],
     ) -> Action:
         ...
