@@ -18,9 +18,9 @@ dependencies = [
 [project.scripts]
 da-worker = "da_worker.cli:main"
 
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["da_worker*"]
+[tool.setuptools]
+packages = ["da_worker"]
+package-dir = { da_worker = "." }
 
 [tool.setuptools.package-data]
 da_worker = [
