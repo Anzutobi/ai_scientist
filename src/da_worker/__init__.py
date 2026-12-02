@@ -19,7 +19,7 @@ from .contracts import (
     RunStatus,
     parse_action,
 )
-from .executor import ExecutionError, PythonExecutor
+from .executor import ExecutionError, PythonExecutor, SkillExecutor
 from .llm import DeepSeekFlashClient, LLMError, LLMResponse
 from .protocols import Executor, Generator, LLMClient, Reviewer
 from .prompting import (
@@ -74,6 +74,7 @@ __all__ = [
     "SKILL_FILENAME",
     "Skill",
     "SkillError",
+    "SkillExecutor",
     "SkillRegistry",
     "SkillTool",
     "WorkspaceError",

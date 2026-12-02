@@ -67,6 +67,7 @@ class PublicApiTests(unittest.TestCase):
     "SKILL_FILENAME",
     "Skill",
     "SkillError",
+            "SkillExecutor",
     "SkillRegistry",
     "SkillTool",
             "WorkspaceError",
