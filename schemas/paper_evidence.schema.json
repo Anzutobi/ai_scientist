@@ -1,0 +1,47 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.local/ai_scientist/paper_evidence.schema.json",
+  "title": "PaperEvidence",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["paper_id", "title", "source_url", "fulltext_status", "extraction_status", "fields", "unknown_fields"],
+  "properties": {
+    "paper_id": {"type": "string", "minLength": 1},
+    "title": {"type": "string", "minLength": 1},
+    "source_url": {"type": "string", "minLength": 1},
+    "fulltext_status": {"enum": ["ok", "partial", "unavailable", "error"]},
+    "extraction_status": {"enum": ["ABSTRACT_EXTRACTED", "FULLTEXT_EXTRACTED", "PARTIAL", "UNAVAILABLE"]},
+    "fields": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["methods", "baselines", "datasets", "metrics", "experimental_design", "reported_results", "limitations"],
+      "properties": {
+        "methods": {"$ref": "#/definitions/field_evidence_list"},
+        "baselines": {"$ref": "#/definitions/field_evidence_list"},
+        "datasets": {"$ref": "#/definitions/field_evidence_list"},
+        "metrics": {"$ref": "#/definitions/field_evidence_list"},
+        "experimental_design": {"$ref": "#/definitions/field_evidence_list"},
+        "reported_results": {"$ref": "#/definitions/field_evidence_list"},
+        "limitations": {"$ref": "#/definitions/field_evidence_list"}
+      }
+    },
+    "unknown_fields": {"type": "array", "items": {"type": "string"}},
+    "extracted_at": {"type": ["string", "null"]}
+  },
+  "definitions": {
+    "field_evidence_list": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["value", "quote", "locator", "evidence_level"],
+        "properties": {
+          "value": {"type": "string", "minLength": 1},
+          "quote": {"type": "string", "minLength": 12},
+          "locator": {"type": "string", "minLength": 1},
+          "evidence_level": {"const": "FULLTEXT_QUOTED"}
+        }
+      }
+    }
+  }
+}

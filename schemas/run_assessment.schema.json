@@ -1,0 +1,22 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.local/ai_scientist/run_assessment.schema.json",
+  "title": "RunAssessment",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "assessment_id", "run_id", "experiment_id", "verification_status", "scientific_status", "metrics", "supporting_evidence_ids", "contradicting_evidence_ids", "limitations", "recommended_action", "reasoning_summary"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "assessment_id": {"type": "string", "minLength": 8},
+    "run_id": {"type": "string", "minLength": 8},
+    "experiment_id": {"type": "string", "minLength": 8},
+    "verification_status": {"enum": ["VERIFIED", "QUARANTINED", "FAILED_ENGINEERING", "FAILED_POLICY"]},
+    "scientific_status": {"enum": ["PRELIMINARY_SUPPORT", "CONTRADICTED", "INCONCLUSIVE"]},
+    "metrics": {"type": "object", "additionalProperties": {"type": "number"}},
+    "supporting_evidence_ids": {"type": "array", "items": {"type": "string"}},
+    "contradicting_evidence_ids": {"type": "array", "items": {"type": "string"}},
+    "limitations": {"type": "array", "items": {"type": "string"}},
+    "recommended_action": {"enum": ["PROMOTE_TO_FEASIBILITY", "REVISE_EXPERIMENT", "SWITCH_HYPOTHESIS", "TERMINATE_INCONCLUSIVE", "REPAIR_AND_RETRY"]},
+    "reasoning_summary": {"type": "string", "minLength": 8}
+  }
+}

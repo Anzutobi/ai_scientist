@@ -17,6 +17,7 @@ from scientist_core.capabilities.deep_read import (  # noqa: E402
     split_sections,
 )
 from scientist_core.capabilities.search import Paper  # noqa: E402
+from scientist_core.capabilities.paper_enrichment import build_paper_evidence
 
 HTML = """
 <html><body>
@@ -98,6 +99,20 @@ class DeepReadTest(unittest.TestCase):
         self.assertEqual(result.status, "partial")
         self.assertEqual(result.provider, "sections")
         self.assertTrue(result.sections)
+
+    def test_paper_evidence_requires_verbatim_source(self) -> None:
+        """保留基线的真实位置，拒绝模型补造的基准数据。"""
+        def chat(_messages):
+            return {"methods": ["message passing"], "field_evidence": [
+                {"field": "baselines", "value": "MLP",
+                 "quote": "We compare GNN against MLP with 3 seeds"},
+                {"field": "datasets", "value": "Cora", "quote": "We evaluated on Cora."},
+            ]}
+
+        result = deep_read(make_paper(), use_llm=True, chat=chat, fetch_text=lambda *_: HTML)
+        evidence = build_paper_evidence(result)
+        self.assertEqual(evidence["fields"]["baselines"][0]["locator"], "section:4 Experimental Setup")
+        self.assertIn("datasets", evidence["unknown_fields"])
 
     def test_unavailable_fulltext(self) -> None:
         def fail(url, timeout):

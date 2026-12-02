@@ -13,6 +13,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from ..capabilities.claim_extraction import ClaimExtraction, extract_claims, fallback_extraction
 from ..capabilities.deep_read import DeepReadResult, deep_read
+from ..capabilities.paper_enrichment import build_paper_evidence
 from ..capabilities.query_planner import QueryPlan, plan_query
 from ..capabilities.quality import assess_quality
 from ..capabilities.ranking import rank_papers
@@ -164,13 +165,21 @@ class LiteratureStage:
                 break
 
         index_path = lit_dir / "deep_read_index.json"
+        evidence_path = lit_dir / "paper_evidence.jsonl"
         index: Dict[str, Dict[str, object]] = {}
+        paper_evidence: Dict[str, Dict[str, object]] = {
+            str(item.get("paper_id")): item
+            for item in _read_jsonl(evidence_path)
+            if item.get("paper_id")
+        }
         if index_path.exists():
             existing = read_json(index_path)
             index = {str(item.get("paper_key")): item for item in existing.get("items", [])}
         for result in results:
             index[result.paper_key] = result.to_dict()
+            paper_evidence[result.paper_key] = build_paper_evidence(result)
         write_json_atomic(index_path, {"items": list(index.values())})
+        write_jsonl_atomic(evidence_path, paper_evidence.values())
 
         consumed = ctx.path("plan", f"reading_request.deep_read-{round_no}.json")
         if consumed.exists():
@@ -194,6 +203,7 @@ class LiteratureStage:
         ]
         artifacts = [
             "literature/deep_read_index.json",
+            "literature/paper_evidence.jsonl",
             "literature/deep_reads/",
         ]
         return GateResult(checks=checks, artifacts=artifacts)

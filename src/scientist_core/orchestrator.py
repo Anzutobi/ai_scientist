@@ -286,6 +286,7 @@ def inspect(run_dir: Path) -> Dict[str, Any]:
 ARTIFACT_SPECS = (
     ("task", "task.yaml", "yaml"),
     ("evidence", "literature/evidence.jsonl", "jsonl"),
+    ("paper_evidence", "literature/paper_evidence.jsonl", "jsonl"),
     ("plan", "plan/protocol.json", "json"),
     ("run", "experiment/manifest.json", "json"),
     ("issue", "analysis/issues.jsonl", "jsonl"),

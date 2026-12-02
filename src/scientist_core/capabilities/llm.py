@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -40,6 +41,7 @@ class LLMConfig:
 
 
 def config_from_env() -> LLMConfig:
+    _load_project_env()
     return LLMConfig(
         base_url=(os.environ.get("SCIENTIST_LLM_BASE_URL") or "").strip() or None,
         model=(os.environ.get("SCIENTIST_LLM_MODEL") or "").strip() or None,
@@ -48,6 +50,23 @@ def config_from_env() -> LLMConfig:
         temperature=_env_float("SCIENTIST_LLM_TEMPERATURE", 0.0),
         max_tokens=int(_env_float("SCIENTIST_LLM_MAX_TOKENS", 1024)),
     )
+
+
+def _load_project_env(env_path: Optional[Path] = None) -> None:
+    """只将仓库根目录 .env 中未设置的变量载入当前进程。"""
+    env_path = env_path or Path(__file__).resolve().parents[3] / ".env"
+    if not env_path.is_file():
+        return
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        name, value = stripped.split("=", 1)
+        name, value = name.strip(), value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("\"", "'"):
+            value = value[1:-1]
+        if name.startswith("SCIENTIST_LLM_") and value:
+            os.environ.setdefault(name, value)
 
 
 def is_configured(cfg: Optional[LLMConfig] = None) -> bool:

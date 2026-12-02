@@ -34,7 +34,8 @@ USEFUL_SECTIONS = ("method", "approach", "experimental", "experiment", "evaluati
 SYSTEM_PROMPT = """You read method and experiment sections of a paper.
 Return JSON only:
 {"methods": [], "baselines": [], "datasets": [], "metrics": [],
- "experimental_design": [], "useful_methods": [], "limitations": []}
+ "experimental_design": [], "useful_methods": [], "limitations": [],
+ "field_evidence": [{"field": "baselines", "value": "...", "quote": "exact text from the paper"}]}
 
 Rules:
 - Use only the provided text; no external knowledge.
@@ -42,6 +43,8 @@ Rules:
 - experimental_design: comparisons, ablations, controls, evaluation protocol.
 - useful_methods: methods or design choices that could be reused in a new experiment.
 - Do not invent numbers, datasets, or citations.
+- For each extracted method, baseline, dataset, metric, result, or limitation, include a field_evidence item with a verbatim quote from the supplied text.
+- Omit a field_evidence item when the exact supporting text is unavailable.
 - Do not include explanations or markdown.
 
 detailed thinking off
@@ -75,6 +78,7 @@ class DeepReadResult:
     useful_methods: List[str] = field(default_factory=list)
     limitations: List[str] = field(default_factory=list)
     sections: List[Dict[str, str]] = field(default_factory=list)
+    field_evidence: List[Dict[str, str]] = field(default_factory=list)
     error: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
@@ -92,6 +96,7 @@ class DeepReadResult:
             "useful_methods": list(self.useful_methods),
             "limitations": list(self.limitations),
             "sections": list(self.sections),
+            "field_evidence": list(self.field_evidence),
             "error": self.error,
         }
 
@@ -177,13 +182,14 @@ def deep_read(
         try:
             chat_fn = chat or (lambda messages: llm.chat_json(messages, enable_thinking=False))
             payload = chat_fn(_messages(paper, excerpt, skill_context_text))
-            return _from_payload(paper, payload, sections, provider="llm")
+            return _from_payload(paper, payload, sections, provider="llm", source_text=full.text)
         except Exception as exc:
             return _from_payload(
-                paper, {}, sections, provider="sections", error=f"llm: {exc}"
+                paper, {}, sections, provider="sections", source_text=full.text,
+                error=f"llm: {exc}"
             )
 
-    return _from_payload(paper, {}, sections, provider="sections")
+    return _from_payload(paper, {}, sections, provider="sections", source_text=full.text)
 
 
 def split_sections(text: str) -> List[Dict[str, str]]:
@@ -244,6 +250,7 @@ def _from_payload(
     payload: Dict[str, Any],
     sections: List[Dict[str, str]],
     provider: str,
+    source_text: str = "",
     error: Optional[str] = None,
 ) -> DeepReadResult:
     def items(key: str) -> List[str]:
@@ -254,6 +261,7 @@ def _from_payload(
 
     methods = items("methods")
     experimental_design = items("experimental_design")
+    field_evidence = _verified_field_evidence(payload, source_text, sections)
     status = "ok" if provider == "llm" and (methods or experimental_design) else "partial"
 
     return DeepReadResult(
@@ -270,8 +278,70 @@ def _from_payload(
         useful_methods=items("useful_methods"),
         limitations=items("limitations"),
         sections=[{"name": s["name"], "text": s["text"][:1000]} for s in sections[:8]],
+        field_evidence=field_evidence,
         error=error,
     )
+
+
+def _verified_field_evidence(
+    payload: Dict[str, Any], source_text: str, sections: List[Dict[str, str]]
+) -> List[Dict[str, str]]:
+    """仅保留能在全文中找到逐字引文的结构化字段及位置。"""
+    items = payload.get("field_evidence") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        return []
+    allowed = {
+        "methods", "baselines", "datasets", "metrics", "experimental_design",
+        "reported_results", "limitations",
+    }
+    normalized_text = _normalize_source_text(source_text)
+    verified = []
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        field_name = str(item.get("field") or "").strip()
+        value = str(item.get("value") or "").strip()
+        quote = str(item.get("quote") or "").strip()
+        normalized_quote = _normalize_source_text(quote)
+        if (
+            field_name not in allowed
+            or len(value) < 2
+            or len(normalized_quote) < 12
+            or normalized_quote not in normalized_text
+        ):
+            continue
+        identity = (field_name, value.casefold(), normalized_quote)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        verified.append({
+            "field": field_name,
+            "value": value,
+            "quote": quote,
+            "locator": _locate_quote(source_text, quote, sections),
+        })
+    return verified[:40]
+
+
+def _normalize_source_text(text: str) -> str:
+    """统一空白符，便于验证 PDF/HTML 文本中的原句。"""
+    return " ".join((text or "").split()).casefold()
+
+
+def _locate_quote(text: str, quote: str, sections: List[Dict[str, str]]) -> str:
+    """优先定位 PDF 页码，其次使用真实章节或提取文本行号。"""
+    normalized_quote = _normalize_source_text(quote)
+    pages = re.split(r"\[\[PAGE (\d+)\]\]", text)
+    for number, page in zip(pages[1::2], pages[2::2]):
+        if normalized_quote in _normalize_source_text(page):
+            return "page:" + number
+    for section in sections:
+        if section["name"] not in {"preamble", "full text"} and normalized_quote in _normalize_source_text(section["text"]):
+            return "section:" + section.get("name", "unknown")
+    tokens = normalized_quote.split()
+    match = re.search(r"\s+".join(map(re.escape, tokens)), text.casefold())
+    return f"line:{text.count(chr(10), 0, match.start()) + 1}" if match else "fulltext"
 
 
 def _urls(paper: Paper) -> List[tuple[str, str]]:
@@ -321,9 +391,10 @@ def _pdf_to_text(data: bytes) -> str:
         raise FullTextError("pypdf not installed") from exc
     reader = PdfReader(io.BytesIO(data))
     pages = []
-    for page in reader.pages[:60]:
+    for page_number, page in enumerate(reader.pages[:60], start=1):
         try:
-            pages.append(page.extract_text() or "")
+            page_text = page.extract_text() or ""
+            pages.append(f"[[PAGE {page_number}]]\n{page_text}")
         except Exception:
             continue
     return "\n".join(pages)
