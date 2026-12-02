@@ -47,14 +47,18 @@ class PlannerRecommendationPolicy:
                 )
             if stage == "PILOT":
                 return Transition(action, "PROMISING")
+        if (action in {"REVISE_EXPERIMENT", "REPAIR_AND_RETRY"} and stage == "PILOT"
+                and scientific == "CONTRADICTED" and assessment.get("contradicting_evidence_ids")):
+            return Transition("SWITCH_HYPOTHESIS", "CONTRADICTED")
         if action in {"REVISE_EXPERIMENT", "REPAIR_AND_RETRY"} and stage == "PILOT":
             return Transition(action, "ACTIVE")
         if action in {"SWITCH_HYPOTHESIS", "TERMINATE_INCONCLUSIVE"}:
-            contradicted = (stage == "CONFIRMATION" and scientific == "CONTRADICTED"
+            contradicted = (scientific == "CONTRADICTED"
                             and assessment.get("contradicting_evidence_ids"))
             status = "CONTRADICTED" if contradicted else "INCONCLUSIVE"
             if action == "TERMINATE_INCONCLUSIVE":
-                return Transition(action, status, "INCONCLUSIVE",
-                                  "Planner 根据已核验结果建议结束研究，现有证据不足以确认假设。")
+                reason = ("Planner 根据已核验的反向证据建议结束研究。"
+                          if contradicted else "Planner 根据已核验结果建议结束研究，现有证据不足以确认假设。")
+                return Transition(action, status, "INCONCLUSIVE", reason)
             return Transition(action, status)
         raise TransitionError(f"action {action!r} is not valid in {stage!r}")

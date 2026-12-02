@@ -17,6 +17,15 @@
     "contradicting_evidence_ids": {"type": "array", "items": {"type": "string"}},
     "limitations": {"type": "array", "items": {"type": "string"}},
     "recommended_action": {"enum": ["PROMOTE_TO_FEASIBILITY", "REVISE_EXPERIMENT", "SWITCH_HYPOTHESIS", "TERMINATE_INCONCLUSIVE", "REPAIR_AND_RETRY"]},
+    "protocol_change_request": {
+      "type": "object", "additionalProperties": false,
+      "required": ["field_path", "reason", "proposed_value"],
+      "properties": {
+        "field_path": {"type": "string", "minLength": 1},
+        "reason": {"type": "string", "minLength": 8},
+        "proposed_value": {}
+      }
+    },
     "reasoning_summary": {"type": "string", "minLength": 8}
   }
 }

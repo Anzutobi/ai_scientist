@@ -16,7 +16,7 @@ from .resources import load_rows, split_rows
 DEFAULT_WORKER_REPAIRS = 5
 
 WORKER_PROMPT = """你是科研实验 Worker。针对 arm 写完整 Python 源码，只返回 JSON 对象 {"source":"..."}。如果具备 protocol_version 且锁定协议确实无法执行，可改为返回
-{"protocol_change":{"reason":"具体原因","field":"申请修订的字段","proposal":"建议"} }，等待审理。
+{"protocol_change":{"reason":"具体原因","field_path":"resource_budget.max_wall_seconds","proposed_value":240} }。字段路径和建议值必须精确，等待审理。
 实现 predict(train_rows, test_rows, seed, resources)。train_rows 的行格式 {"features":{...},"target":...}；
 test_rows 每行只有特征字典。返回与 test_rows 顺序一致的 Python 标量或 JSON 结构列表。分类返回整数标签，回归返回有限数值。
 训练代码可自行定义训练算法、函数和类，使用标准库及声明过的已安装依赖。使用明确指定的输入特征。禁止下载、安装依赖、执行 shell 或读取参考标签。
@@ -27,6 +27,10 @@ resources 是文件名到本地路径的映射。需要预训练权重或 tokeni
 
 class GeneratedWorkerError(RuntimeError):
     """训练源码或预测无法按通用协议执行。"""
+
+
+class WorkerRepairExhausted(GeneratedWorkerError):
+    """同一训练代码经过允许的五次修复后仍无法运行。"""
 
 
 def _environment() -> dict:
@@ -108,8 +112,10 @@ def prepare_cells(directory: Path, spec: dict, manifest: dict) -> tuple[dict, di
 def train(directory: Path, spec: dict, manifest: dict, profile: dict, chat, deadline: float,
           pilot: Path | None, max_repairs: int) -> None:
     """执行每个臂的源码，失败时保留原始代码和日志供模型修复。"""
+    max_repairs = max(0, min(max_repairs, DEFAULT_WORKER_REPAIRS))
     if not chat and pilot is None:
         raise GeneratedWorkerError("通用 Worker 需要共享 LLM 接口")
+    max_repairs = max(0, min(int(max_repairs), DEFAULT_WORKER_REPAIRS))
     code_dir = directory / "code"
     attempts = code_dir / "attempts"
     attempts.mkdir()
@@ -155,12 +161,15 @@ print(json.dumps({"python": sys.version.split()[0], "versions": versions, "missi
                     }, ensure_ascii=False)},
                 ], timeout=deadline - time.monotonic())
                 change = reply.get("protocol_change") if isinstance(reply, dict) else None
-                if spec.get("protocol_binding") and isinstance(change, dict) and all(
-                    isinstance(change.get(key), str) and change[key].strip()
-                    for key in ("reason", "field", "proposal")
-                ):
+                if (spec.get("protocol_binding") and isinstance(change, dict)
+                        and isinstance(change.get("reason"), str) and change["reason"].strip()
+                        and isinstance(change.get("field_path", change.get("field")), str)
+                        and ("proposed_value" in change or "proposal" in change)):
                     raise ProtocolChangeRequested({
-                        **{key: change[key][:600] for key in ("reason", "field", "proposal")},
+                        "reason": change["reason"][:600],
+                        "field_path": change.get("field_path", change.get("field")),
+                        "proposed_value": change.get("proposed_value", change.get("proposal")),
+                        "value_is_exact": "proposed_value" in change,
                         "arm": arm, "requested_by": "worker",
                     })
                 source = reply.get("source", "") if isinstance(reply, dict) else ""
@@ -185,7 +194,10 @@ print(json.dumps({"python": sys.version.split()[0], "versions": versions, "missi
             arms[arm] = {"method_ref": method, "source": f"code/{approved.name}", "attempts": attempt}
             break
         else:
-            raise GeneratedWorkerError(f"{arm} 在预算内未完成训练 · {failures[-1]}")
+            raise WorkerRepairExhausted(
+                f"{arm} 在初次尝试及 {max_repairs} 次修复后仍未完成训练，"
+                f"当前方向受执行条件限制 · 最后失败条件：{failures[-1]}"
+            )
     write_json_atomic(directory / "worker_implementation.json", {
         "provider": "pilot_snapshot" if pilot else "generated_python", "arms": arms, "source_hashes": hashes,
     })

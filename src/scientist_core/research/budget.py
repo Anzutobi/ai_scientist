@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import time
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
@@ -21,6 +23,14 @@ class BudgetError(RuntimeError):
 
 class BudgetExhausted(BudgetError):
     """研究预算已不足，停止调度新工作。"""
+
+
+class CallRetryExhausted(BudgetError):
+    """同一模型请求连续失败，当前研究方向无法在现有条件下继续。"""
+
+
+MAX_CALL_RETRIES = 5
+RETRYABLE_HTTP_STATUSES = {408, 425, 429, 500, 502, 503, 504}
 
 
 def remaining_seconds(state: dict, task: dict) -> float:
@@ -64,46 +74,108 @@ class ResearchChat:
         return self.request(messages, max_tokens=4096)
 
     def request(self, messages: list[dict], timeout: float | None = None, *, max_tokens: int | None = None) -> dict:
-        """执行共享模型调用，可进一步限定单次实验剩余时间。"""
+        """执行模型请求，最多重试五次并持久化失败次数及费用预留。"""
         budget = self.task["budget"]
-        state = read_json(self.run_dir / "state.json")
-        seconds = remaining_seconds(state, self.task)
-        if seconds <= 0:
-            raise BudgetExhausted("研究时间预算已耗尽")
-        request_timeout = min(seconds, self.config.timeout, timeout if timeout is not None else seconds)
-        if request_timeout <= 0:
-            raise BudgetError("模型调用时间预算已耗尽")
         book = read_json(self.path) if self.path.exists() else {"calls": 0, "cost_usd": 0.0}
-        input_bound = len(json.dumps(messages, ensure_ascii=False).encode("utf-8")) * 2 + 1024
         output_limit = min(self.config.max_tokens, max_tokens) if max_tokens is not None else self.config.max_tokens
-        reserve = self._cost(input_bound, output_limit)
-        if book["cost_usd"] + reserve > budget["max_cost_usd"]:
-            raise BudgetExhausted("剩余 API 费用预算不足以预留下一次模型请求")
-        book["calls"] += 1
-        book["cost_usd"] += reserve
-        write_json_atomic(self.path, book)
-        try:
-            reply, usage = llm.chat_json_with_usage(messages, replace(self.config, timeout=request_timeout, max_tokens=output_limit))
-        except llm.LLMError as exc:
-            cause = exc.__cause__
-            if isinstance(cause, HTTPError):
-                reason = f"HTTP {cause.code}"
-            elif isinstance(cause, TimeoutError):
-                reason = "请求超时"
-            elif str(exc).startswith("LLM returned empty content"):
-                reason = "模型返回空内容，可能达到输出 token 上限"
-            elif str(exc).startswith("LLM did not return valid JSON"):
-                reason = "模型返回的内容不符合 JSON 契约"
-            else:
-                reason = "网络或响应格式异常"
-            raise BudgetError(f"模型调用失败（{reason}），请核对端点配置和模型服务状态") from exc
-        if usage["prompt_tokens"] and usage["completion_tokens"]:
-            actual = self._cost(usage["prompt_tokens"], usage["completion_tokens"])
-            book["cost_usd"] = max(0.0, book["cost_usd"] - reserve + actual)
+        request_key = hashlib.sha256(json.dumps(
+            {"messages": messages, "max_tokens": output_limit}, ensure_ascii=False,
+            sort_keys=True, separators=(",", ":"),
+        ).encode("utf-8")).hexdigest()
+        failed_requests = book.setdefault("failed_requests", {})
+        failure_record = failed_requests.get(request_key, 0)
+        if isinstance(failure_record, dict):
+            failed_attempts = int(failure_record.get("attempts", 0))
+            last_failure = failure_record.get("last_failure", "未知模型服务错误")
+            terminal_failure = bool(failure_record.get("terminal"))
+        else:
+            failed_attempts = int(failure_record)
+            last_failure = "模型请求在之前的运行中连续失败"
+            terminal_failure = False
+        if terminal_failure:
+            raise self._retry_exhausted(last_failure, terminal=True)
+        if failed_attempts > MAX_CALL_RETRIES:
+            raise self._retry_exhausted(last_failure)
+        input_bound = len(json.dumps(messages, ensure_ascii=False).encode("utf-8")) * 2 + 1024
+
+        while failed_attempts <= MAX_CALL_RETRIES:
+            state = read_json(self.run_dir / "state.json")
+            seconds = remaining_seconds(state, self.task)
+            if seconds <= 0:
+                raise BudgetExhausted("研究时间预算已耗尽")
+            request_timeout = min(seconds, self.config.timeout, timeout if timeout is not None else seconds)
+            if request_timeout <= 0:
+                raise BudgetError("模型调用时间预算已耗尽")
+            reserve = self._cost(input_bound, output_limit)
+            if book["cost_usd"] + reserve > budget["max_cost_usd"]:
+                raise BudgetExhausted("剩余 API 费用预算不足以预留下一次模型请求")
+            book["calls"] += 1
+            book["cost_usd"] += reserve
             write_json_atomic(self.path, book)
-            if book["cost_usd"] > budget["max_cost_usd"]:
-                raise BudgetExhausted("供应商报告的实际用量超过费用预算，已停止后续调用")
-        return reply
+            try:
+                reply, usage = llm.chat_json_with_usage(
+                    messages, replace(self.config, timeout=request_timeout, max_tokens=output_limit)
+                )
+            except llm.LLMError as exc:
+                failed_attempts += 1
+                last_failure = self._failure_reason(exc)
+                terminal_failure = not self._is_retryable(exc)
+                failed_requests[request_key] = {
+                    "attempts": failed_attempts, "last_failure": last_failure,
+                    "terminal": terminal_failure,
+                }
+                write_json_atomic(self.path, book)
+                if terminal_failure:
+                    raise self._retry_exhausted(last_failure, terminal=True) from exc
+                if failed_attempts > MAX_CALL_RETRIES:
+                    raise self._retry_exhausted(last_failure) from exc
+                time.sleep(min(0.25 * (2 ** (failed_attempts - 1)), 2.0))
+                continue
+
+            failed_requests.pop(request_key, None)
+            if usage["prompt_tokens"] and usage["completion_tokens"]:
+                actual = self._cost(usage["prompt_tokens"], usage["completion_tokens"])
+                book["cost_usd"] = max(0.0, book["cost_usd"] - reserve + actual)
+                if book["cost_usd"] > budget["max_cost_usd"]:
+                    write_json_atomic(self.path, book)
+                    raise BudgetExhausted("供应商报告的实际用量超过费用预算，已停止后续调用")
+            write_json_atomic(self.path, book)
+            return reply
+        raise self._retry_exhausted(last_failure)
+
+    @staticmethod
+    def _retry_exhausted(reason: str, *, terminal: bool = False) -> CallRetryExhausted:
+        """保留导致请求不可继续的服务条件。"""
+        if terminal:
+            return CallRetryExhausted(
+                f"模型服务返回不可重试错误；当前方向受服务条件限制，最后失败条件：{reason}"
+            )
+        return CallRetryExhausted(
+            f"同一模型请求连续失败六次，已用完五次重试；"
+            f"当前方向受模型服务条件限制，最后失败条件：{reason}"
+        )
+
+    @staticmethod
+    def _is_retryable(error: llm.LLMError) -> bool:
+        """只对可恢复的网络、限流和服务端状态自动重试。"""
+        cause = error.__cause__
+        if isinstance(cause, HTTPError):
+            return cause.code in RETRYABLE_HTTP_STATUSES
+        return True
+
+    @staticmethod
+    def _failure_reason(error: llm.LLMError) -> str:
+        """把底层服务异常压缩成可写入研究记录的条件说明。"""
+        cause = error.__cause__
+        if isinstance(cause, HTTPError):
+            return f"HTTP {cause.code}"
+        if isinstance(cause, TimeoutError):
+            return "请求超时"
+        if str(error).startswith("LLM returned empty content"):
+            return "模型返回空内容，可能达到输出 token 上限"
+        if str(error).startswith("LLM did not return valid JSON"):
+            return "模型返回内容不符合 JSON 契约"
+        return "网络或响应格式异常"
 
     def _cost(self, input_tokens: int, output_tokens: int) -> float:
         """按保守单价估算一次调用费用。"""

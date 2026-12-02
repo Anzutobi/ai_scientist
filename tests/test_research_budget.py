@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from urllib.error import HTTPError
 import unittest
 from unittest.mock import patch
 
@@ -15,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from scientist_core.capabilities import llm
-from scientist_core.research.budget import BudgetError, BudgetExhausted, ResearchChat
+from scientist_core.research.budget import (BudgetError, BudgetExhausted, CallRetryExhausted,
+                                            MAX_CALL_RETRIES, ResearchChat)
 
 
 def make_run(root: Path, *, no_paid: bool = False, calls: int = 1, max_cost: float = .25):
@@ -94,6 +96,42 @@ class ResearchBudgetTests(unittest.TestCase):
                 with self.assertRaisesRegex(BudgetExhausted, "费用预算不足"):
                     client([{"role": "system", "content": "planner"}])
                 chat.assert_not_called()
+
+    def test_one_model_request_stops_after_five_retries_with_condition(self):
+        """六次失败包含首次请求和五次重试，并保留失败条件。"""
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {
+            "SCIENTIST_LLM_BASE_URL": "http://127.0.0.1:8080/v1",
+            "SCIENTIST_LLM_MODEL": "local-test",
+        }, clear=True):
+            client = ResearchChat(make_run(Path(temporary), calls=1))
+            with patch.object(llm, "chat_json_with_usage", side_effect=llm.LLMError("service unavailable")) as chat, \
+                    patch("scientist_core.research.budget.time.sleep"):
+                with self.assertRaisesRegex(CallRetryExhausted, "最后失败条件：网络或响应格式异常"):
+                    client([{"role": "system", "content": "same request"}])
+                self.assertEqual(chat.call_count, MAX_CALL_RETRIES + 1)
+                with self.assertRaisesRegex(CallRetryExhausted, "五次重试"):
+                    client([{"role": "system", "content": "same request"}])
+                self.assertEqual(chat.call_count, MAX_CALL_RETRIES + 1)
+
+    def test_non_retryable_http_error_stops_without_replaying_request(self):
+        """HTTP 400 是请求条件错误，记录后不对相同内容重复付费调用。"""
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {
+            "SCIENTIST_LLM_BASE_URL": "https://api.example/v1",
+            "SCIENTIST_LLM_MODEL": "test-model", "SCIENTIST_LLM_API_KEY": "test-key",
+            "SCIENTIST_LLM_INPUT_USD_PER_MILLION": "1",
+            "SCIENTIST_LLM_OUTPUT_USD_PER_MILLION": "1",
+        }, clear=True):
+            client = ResearchChat(make_run(Path(temporary)))
+            http_error = HTTPError("https://api.example/v1", 400, "Bad Request", {}, None)
+            model_error = llm.LLMError("HTTP 400")
+            model_error.__cause__ = http_error
+            with patch.object(llm, "chat_json_with_usage", side_effect=model_error) as chat:
+                messages = [{"role": "system", "content": "bad request"}]
+                with self.assertRaisesRegex(CallRetryExhausted, "不可重试错误.*HTTP 400"):
+                    client(messages)
+                with self.assertRaisesRegex(CallRetryExhausted, "不可重试错误.*HTTP 400"):
+                    client(messages)
+                self.assertEqual(chat.call_count, 1)
 
 
 if __name__ == "__main__":

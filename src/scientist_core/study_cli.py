@@ -22,6 +22,7 @@ OUTCOMES = {
     "PROTOCOL_BLOCKED": "当前协议待处理，尚未获得可核验的实验结果。",
     "FEASIBILITY_COMPLETE": "完成可行性研究，确认实验结果支持在当前范围内继续。",
     "INCONCLUSIVE": "研究已结束，现有实验不足以得出明确结论。",
+    "CONDITIONS_LIMITED": "研究方向受当前资源或执行条件限制，已记录具体条件。",
     "BUDGET_EXHAUSTED": "预算已用尽，已保存目前的结果。",
 }
 

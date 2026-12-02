@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from scientist_core.contracts.loader import now_iso, validate_artifact
 from scientist_core.research.manager import ExperimentManager
+from scientist_core.research.execution import ExecutionError
 from scientist_core.research.planner import PlannerError
 from tests.test_research_planner import hypothesis
 
@@ -176,14 +177,38 @@ class ManagerTests(unittest.TestCase):
                          ["PILOT", "CONFIRMATION"])
         self.assertEqual(tree["hypotheses"][0]["hypothesis_id"], "H1")
 
-    def test_budget_stops_before_reserving_confirmation(self):
-        """一次 Pilot 用尽全部 cell 额度后，不创建确认 Run。"""
+    def test_resource_budget_marks_direction_infeasible_before_reserving_confirmation(self):
+        """运行资源不足时标记方向条件不可行，不把它写成科学反证。"""
         self.task["budget"]["max_experiment_cells"] = 2
         task = {"budget": self.task["budget"], "constraints": {}}
         manager = ExperimentManager(self.root, manager_state(), task, FakePlanner(), FakeSupervisor())
         tree = manager.run()
-        self.assertEqual(tree["status"], "BUDGET_EXHAUSTED")
+        self.assertEqual(tree["status"], "CONDITIONS_LIMITED")
         self.assertEqual(len([node for node in tree["nodes"] if node.get("spec")]), 1)
+        self.assertEqual(tree["hypotheses"][0]["status"], "INFEASIBLE_RESOURCE")
+        self.assertIn("至少需要 6 个实验单元", tree["hypotheses"][0]["failure_reason"])
+
+    def test_estimated_cost_over_remaining_budget_is_condition_failure(self):
+        """预算预估超限只终止调度方向，并保留超限原因。"""
+        self.task["budget"]["max_cost_usd"] = 0.001
+        tree = self.manager(FakePlanner(), FakeSupervisor()).run()
+        self.assertEqual(tree["status"], "CONDITIONS_LIMITED")
+        self.assertEqual([item["status"] for item in tree["hypotheses"]],
+                         ["INFEASIBLE_RESOURCE", "INFEASIBLE_RESOURCE"])
+        self.assertIn("剩余 API 预算", tree["termination_reason"])
+        self.assertFalse(any(node.get("spec") for node in tree["nodes"]))
+
+    def test_repeated_worker_repair_failure_is_recorded_as_conditions_limited(self):
+        """Worker 修复耗尽后结束受影响方向并保存最后执行条件。"""
+        class RepairExhaustedSupervisor(FakeSupervisor):
+            def execute(self, research_id, spec, directory, pilot_directory=None):
+                raise ExecutionError("FAILED_CONDITIONS", "五次修复后仍有未定义变量")
+
+        supervisor = RepairExhaustedSupervisor()
+        tree = self.manager(FakePlanner(), supervisor).run()
+        self.assertEqual(tree["status"], "CONDITIONS_LIMITED")
+        self.assertTrue(all(item["status"] == "FAILED_CONDITIONS" for item in tree["hypotheses"]))
+        self.assertIn("未定义变量", tree["termination_reason"])
 
     def test_applies_planner_recommendation_without_reinterpreting_metric(self):
         """经理按 Planner 的可行性判断推进，不用单一主指标阈值复判。"""
@@ -207,6 +232,45 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(tree["status"], "FEASIBILITY_COMPLETE")
         self.assertEqual([node["hypothesis_id"] for node in tree["nodes"] if "spec" in node],
                          ["H1", "H2", "H2"])
+
+    def test_verified_pilot_can_contradict_a_hypothesis(self):
+        """Pilot 反向结果达到 Planner 判定标准时可结束该假设分支。"""
+        class FalsifyingPlanner(FakePlanner):
+            def analyze_experiment(self, spec, result, context):
+                assessment = super().analyze_experiment(spec, result, context)
+                if spec["hypothesis_id"] == "H1":
+                    assessment.update(
+                        scientific_status="CONTRADICTED", recommended_action="SWITCH_HYPOTHESIS",
+                        supporting_evidence_ids=[],
+                        contradicting_evidence_ids=result["evaluation_ids"],
+                        reasoning_summary="核验后的预实验结果满足预注册反驳条件。",
+                    )
+                return assessment
+
+        tree = self.manager(FalsifyingPlanner(), FakeSupervisor()).run()
+        h1 = next(item for item in tree["hypotheses"] if item["hypothesis_id"] == "H1")
+        self.assertEqual(h1["status"], "CONTRADICTED")
+        self.assertEqual(tree["status"], "FEASIBILITY_COMPLETE")
+        h1_run = next(node for node in tree["nodes"] if node.get("hypothesis_id") == "H1" and node.get("spec"))
+        self.assertEqual(h1_run["spec"]["experiment_kind"], "PILOT")
+        self.assertEqual(h1_run["assessment"]["scientific_status"], "CONTRADICTED")
+
+    def test_execution_condition_retries_stop_at_five(self):
+        """同一假设的工程调用最多重试五次，之后记录条件限制。"""
+        from scientist_core.research.execution import ExecutionError
+
+        class FailingSupervisor(FakeSupervisor):
+            def execute(self, research_id, spec, directory, pilot_directory=None):
+                self.runs.append(spec["experiment_id"])
+                raise ExecutionError("FAILED_ENGINEERING", "可执行环境依赖缺失")
+
+        self.task["budget"]["max_retries_per_stage"] = 100
+        tree = self.manager(FakePlanner(), FailingSupervisor()).run()
+        failed_runs = [node for node in tree["nodes"] if node.get("status") == "FAILED_ENGINEERING"]
+        h1 = next(item for item in tree["hypotheses"] if item["hypothesis_id"] == "H1")
+        self.assertEqual(len(failed_runs), 6)
+        self.assertEqual(h1["status"], "FAILED_CONDITIONS")
+        self.assertIn("最后条件：可执行环境依赖缺失", h1["failure_reason"])
 
     def test_terminate_ends_the_study(self):
         """Planner 终止研究时，后续候选保留在队列里。"""

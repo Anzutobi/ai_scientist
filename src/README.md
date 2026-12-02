@@ -1,6 +1,6 @@
-# src/ —— 代码与实现顺序
+# src/ —— 代码结构与实现状态
 
-**第 1–3 步已实现**：状态机、完整 JSON Schema 校验/ID 生成、LIT 的 OpenAlex + arXiv 检索。其余阶段仍是空实现，按 §4 的顺序替换。
+当前有两条入口。`python -m scientist_core study` 执行面向研究者的 LIT → PLAN → EXP 流程；`init/run/resume` 保留通用阶段状态机，后续论文撰写、误差分析、自迭代和记忆阶段仍按 §4 表格实现。
 
 规范在 `../docs/`，方法在 `../skills/`，产物契约在 `../schemas/`；这里只放代码。
 
@@ -11,6 +11,7 @@ src/scientist_core/
 ├── __init__.py
 ├── __main__.py           python -m scientist_core
 ├── cli.py                init / run / resume / inspect / validate      ✅
+├── study_cli.py          study 访谈、恢复与结果摘要                 ✅
 ├── orchestrator.py       状态机、gate 落盘、history、产物校验          ✅
 ├── contracts/
 │   ├── loader.py         YAML/JSON、原子写入、JSON Schema 校验        ✅
@@ -20,6 +21,9 @@ src/scientist_core/
 │   ├── stubs.py          空阶段（离线/未实现阶段）           ✅
 │   ├── literature.py     LIT：检索 + 自动抽取               ✅
 │   ├── plan.py           PLAN：充分性评估 + 补充请求         ✅
+│   ├── research_literature.py 研究模式 LIT，复用文献管线与预算账本 ✅
+│   ├── research_plan.py       研究模式 PLAN，生成假设与计划       ✅
+│   ├── research_experiment.py 研究模式 EXP，接入 Manager 与 Supervisor ✅
 │   └── registry.py       选择 live / stub 阶段               ✅
 └── capabilities/
     ├── search.py         OpenAlex / arXiv 检索               ✅
@@ -31,9 +35,21 @@ src/scientist_core/
     ├── quality.py        证据质量分级（同行评审/预印本/撤稿）  ✅
     ├── sufficiency.py    PLAN 的证据充分性评估                 ✅
     ├── deep_read.py      全文抓取 + 方法/实验设计抽取          ✅
-    ├── skills.py         SKILL.md 加载与按阶段注入             ✅
-    └── （规划：sandbox / files / memory / stats）
+    └── skills.py         SKILL.md 加载与按阶段注入             ✅
+└── research/
+    ├── planner.py        文献综合、假设、实验设计与结果评估       ✅
+    ├── manager.py        研究树、预算调度、协议状态与分支结论      ✅
+    ├── protocol_management.py 硬规则、独立审稿、版本与变更审核    ✅
+    ├── execution.py      Worker 执行、Evaluator 对接与结果核验      ✅
+    ├── generated_worker.py / worker_agent.py 生成或登记式模型实现 ✅
+    ├── supervisor_bridge.py 连接外部 SupervisorSystem Gateway    ✅
+    ├── budget.py         LLM 费用账本与单次调用重试                ✅
+    ├── policy.py         Planner 建议到假设状态迁移                 ✅
+    ├── catalog.py / resources.py 数据、方法与指标执行能力          ✅
+    └── report.py         总览、协议与运行产物索引                   ✅
 ```
+
+`study` 入口由 `study_cli.py` 启动现有 `orchestrator.py`，依次调用三个研究阶段。`ExperimentManager` 负责候选和协议状态，`ProtocolManagement` 审核 Charter、评价和实验草案，`SupervisorAdapter` 与外部 SupervisorSystem 执行和核验实验。
 
 测试在 `../tests/`：
 
@@ -144,6 +160,8 @@ schema 目录默认取项目根的 `schemas/`；非 editable 安装可用环境�
 `SCIENTIST_SCHEMAS` 指向它。`jsonschema` 已是运行时依赖。
 
 ## 4. 实现顺序（每步都能单独验收）
+
+下表描述通用六阶段编排器，不代表 `study` 研究主线的完成状态。研究模式的 Planner、协议审核、实验 Manager 和 Supervisor 适配位于 `research/`，入口位于 `study_cli.py` 与 `stages/research_*.py`。
 
 | 步骤 | 交付 | 状态 |
 |---|---|---|

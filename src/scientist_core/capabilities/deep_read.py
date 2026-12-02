@@ -390,18 +390,25 @@ def _html_to_text(html: str) -> str:
 
 
 def _pdf_to_text(data: bytes) -> str:
+    if not isinstance(data, (bytes, bytearray)) or b"%PDF-" not in data[:1024]:
+        raise FullTextError("downloaded response is not a PDF: missing %PDF- header")
+    if b"%%EOF" not in data[-1024:]:
+        raise FullTextError("truncated PDF response: missing %%EOF marker")
     try:
         from pypdf import PdfReader
     except ImportError as exc:
         raise FullTextError("pypdf not installed") from exc
-    reader = PdfReader(io.BytesIO(data))
-    pages = []
-    for page_number, page in enumerate(reader.pages[:60], start=1):
-        try:
-            page_text = page.extract_text() or ""
-            pages.append(f"[[PAGE {page_number}]]\n{page_text}")
-        except Exception:
-            continue
+    try:
+        reader = PdfReader(io.BytesIO(data))
+        pages = []
+        for page_number, page in enumerate(reader.pages[:60], start=1):
+            try:
+                page_text = page.extract_text() or ""
+                pages.append(f"[[PAGE {page_number}]]\n{page_text}")
+            except Exception:
+                continue
+    except Exception as exc:
+        raise FullTextError(f"invalid or truncated PDF ({type(exc).__name__}): {exc}") from exc
     return "\n".join(pages)
 
 

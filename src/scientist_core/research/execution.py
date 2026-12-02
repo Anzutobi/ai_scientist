@@ -15,7 +15,8 @@ import yaml
 from ..contracts.loader import read_json, sha256_file, validate_artifact, write_json_atomic
 from .catalog import experiment_entry, load_dataset
 from .generated_evaluator import validate_metrics
-from .generated_worker import DEFAULT_WORKER_REPAIRS, GeneratedWorkerError, prepare_cells, train
+from .generated_worker import (DEFAULT_WORKER_REPAIRS, GeneratedWorkerError, WorkerRepairExhausted,
+                               prepare_cells, train)
 from .layout import filesystem_path
 from .protocol_management import verify_binding
 from .resources import GENERATED, prepare_resources, verify_resources
@@ -148,6 +149,8 @@ class SupervisorAdapter:
                 write_json_atomic(cell / "evaluator/reference.json", reference)
         except (subprocess.TimeoutExpired, TimeoutError) as exc:
             raise ExecutionError("TIMED_OUT", "通用训练或资源准备超时") from exc
+        except WorkerRepairExhausted as exc:
+            raise ExecutionError("FAILED_CONDITIONS", str(exc)) from exc
         except (GeneratedWorkerError, ArithmeticError, OSError, TypeError, ValueError) as exc:
             raise ExecutionError("FAILED_ENGINEERING", str(exc)) from exc
         return self._verify_run(research_id, spec, directory, deadline)

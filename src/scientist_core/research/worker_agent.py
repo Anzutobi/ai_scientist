@@ -8,6 +8,7 @@ from typing import Callable
 
 from ..contracts.loader import sha256_file, write_json_atomic
 from .catalog import build_method_source, model_config
+from .protocol_management import ProtocolChangeRequested
 
 PARAMETER_OPTIONS = {
     "KNeighborsClassifier": {"n_neighbors": (3, 5, 7, 9), "weights": ("uniform", "distance")},
@@ -25,7 +26,9 @@ PARAMETER_OPTIONS = {
 
 
 PROMPT = """你是科学实验 Worker。根据研究问题、冻结假设、数据集说明和 method_ref，生成 baseline 与 candidate 两组 sklearn 模型构造代码。
-输出两个 Python 单赋值语句，变量必须名为 model。允许直接构造 ExperimentSpec 已指定的 estimator，或使用
+输出两个 Python 单赋值语句，变量必须名为 model。若绑定协议确实无法执行，可只返回
+{"protocol_change":{"reason":"具体原因","field_path":"resource_budget.max_wall_seconds","proposed_value":240}}。
+允许直接构造 ExperimentSpec 已指定的 estimator，或使用
 make_pipeline(StandardScaler(), estimator)。沿用 baseline_template 的基线参数，候选参数只能从 candidate_parameter_options 中选择。
 模型族必须与 method_ref 中的模型族、任务类型和是否标准化一致。
 代码不得 import、访问文件/网络、生成函数或循环、修改数据拆分、指标、模型方法 ID 或评价器。
@@ -75,6 +78,15 @@ def prepare_implementation(directory: Path, spec: dict, chat: Callable | None = 
                 "candidate_parameter_options": {} if preprocessing_only else parameter_options(refs["candidate"]),
             }, ensure_ascii=False)},
         ])
+        change = response.get("protocol_change") if isinstance(response, dict) else None
+        if (spec.get("protocol_binding") and isinstance(change, dict)
+                and isinstance(change.get("reason"), str) and change["reason"].strip()
+                and isinstance(change.get("field_path"), str) and change["field_path"].strip()
+                and "proposed_value" in change):
+            raise ProtocolChangeRequested({
+                "reason": change["reason"][:600], "field_path": change["field_path"],
+                "proposed_value": change["proposed_value"], "requested_by": "worker",
+            })
         if not isinstance(response, dict) or set(response) != set(refs):
             raise WorkerError("Worker must return baseline and candidate code")
         sources = response

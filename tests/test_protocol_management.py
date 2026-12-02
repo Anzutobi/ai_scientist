@@ -7,11 +7,12 @@ from unittest.mock import patch
 
 from scientist_core.capabilities.search import Paper, SearchReport
 from scientist_core.contracts.loader import ContractError, now_iso, read_json, write_json_atomic
+from scientist_core.research.budget import CallRetryExhausted
 from scientist_core.research.generated_worker import train
 from scientist_core.research.manager import ExperimentManager
 from scientist_core.research.protocol_management import ProtocolChangeRequested, ProtocolManagement, digest
 from scientist_core.research.resources import GENERATED, generated_entry
-from tests.test_research_manager import FakePlanner, FakeSupervisor, plan_fixture
+from tests.test_research_manager import FakePlanner, FakeSupervisor, experiment, plan_fixture
 
 APPROVE = {"verdict": "APPROVED", "reason": "设计和已核对的证据支持有限范围的试验。",
            "issues": [], "evidence_refs": []}
@@ -159,6 +160,19 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(tree["budget"]["cells_used"], 0)
         self.assertFalse(self.supervisor.runs)
 
+    def test_exhausted_charter_model_request_records_conditions_limit(self):
+        """任务边界审查的模型请求耗尽重试后留下服务条件。"""
+        class FailingCharter:
+            def charter(self):
+                raise CallRetryExhausted("最后失败条件：HTTP 503")
+
+        manager = ExperimentManager(self.root, self.state, self.task, FakePlanner(), self.supervisor,
+                                    protocol=FailingCharter())
+        tree = manager.run()
+        self.assertEqual(tree["status"], "CONDITIONS_LIMITED")
+        self.assertIn("HTTP 503", tree["termination_reason"])
+        self.assertTrue(all(item["status"] == "FAILED_CONDITIONS" for item in tree["hypotheses"]))
+
     def test_worker_can_request_revision_without_submitting_code(self):
         """Worker 按运行绑定提出请求，当前执行不提交预测或模型。"""
         import time
@@ -171,8 +185,9 @@ class ProtocolTests(unittest.TestCase):
         def worker(messages, *, timeout):
             """确认 Worker 收到目前版本并给出变更请求。"""
             self.assertEqual(json.loads(messages[-1]["content"])["protocol_version"], 1)
-            return {"protocol_change": {"reason": "Data fields absent", "field": "dataset",
-                                        "proposal": "Change input columns"}}
+            return {"protocol_change": {"reason": "Data fields absent",
+                                        "field_path": "generated_plan.dataset.source",
+                                        "proposed_value": "builtin:sklearn.iris"}}
 
         with self.assertRaises(ProtocolChangeRequested) as caught:
             train(self.root, spec, {}, {}, worker, time.monotonic() + 10, None, 1)
@@ -190,7 +205,8 @@ class ProtocolTests(unittest.TestCase):
             invocations.append(spec)
             if len(invocations) == 1:
                 raise ProtocolChangeRequested({"reason": "Paired code needs more time.",
-                                               "field": "resource_budget", "proposal": "Increase wall limit."})
+                                               "field_path": "resource_budget.max_wall_seconds",
+                                               "proposed_value": 150, "requested_by": "worker"})
             return original(research_id, spec, directory, **kwargs)
 
         supervisor.execute = execute
@@ -202,7 +218,7 @@ class ProtocolTests(unittest.TestCase):
                 """为后续预实验生成调整后的独立草案。"""
                 draft = super().design_pilot(*args, **kwargs)
                 feedback = kwargs.get("protocol_feedback", {})
-                if feedback.get("worker_request"):
+                if feedback.get("change_request"):
                     draft["resource_budget"]["max_wall_seconds"] = 150
                 return draft
 
@@ -217,6 +233,89 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(amended["draft"]["resource_budget"]["max_wall_seconds"], 150)
         self.assertEqual(amended["context"]["amendment"]["base_version"], 1)
         self.assertEqual(amended["context"]["amendment"]["requested_by"], "worker")
+
+    def test_planner_can_request_a_reviewed_protocol_amendment(self):
+        """Planner 的字段请求经 Validator 批准后才绑定到后续运行。"""
+        class AmendmentPlanner(FakePlanner):
+            def __init__(self):
+                super().__init__()
+                self.assessments = 0
+
+            def design_pilot(self, *args, **kwargs):
+                spec = super().design_pilot(*args, **kwargs)
+                request = kwargs.get("protocol_feedback", {}).get("change_request")
+                if request:
+                    spec["resource_budget"]["max_wall_seconds"] = request["proposed_value"]
+                return spec
+
+            def analyze_experiment(self, *args, **kwargs):
+                assessment = super().analyze_experiment(*args, **kwargs)
+                self.assessments += 1
+                if self.assessments == 1:
+                    assessment.update(
+                        recommended_action="REVISE_EXPERIMENT", scientific_status="INCONCLUSIVE",
+                        supporting_evidence_ids=[],
+                        protocol_change_request={
+                            "field_path": "resource_budget.max_wall_seconds",
+                            "reason": "下一轮配对实验需要更长执行时间。",
+                            "proposed_value": 150,
+                        },
+                    )
+                return assessment
+
+        manager = self.manager(AmendmentPlanner(), lambda _: APPROVE)
+        tree = manager.run()
+        nodes = [node for node in tree["nodes"] if node.get("spec")]
+        self.assertEqual(tree["status"], "FEASIBILITY_COMPLETE")
+        self.assertEqual([node["spec"]["experiment_kind"] for node in nodes],
+                         ["PILOT", "PILOT", "CONFIRMATION"])
+        amendment = read_json(self.root / nodes[1]["spec"]["protocol_binding"]["path"])
+        self.assertEqual(amendment["context"]["amendment"]["requested_by"], "planner")
+        self.assertEqual(amendment["context"]["amendment"]["request"]["proposed_value"], 150)
+        self.assertEqual(amendment["draft"]["resource_budget"]["max_wall_seconds"], 150)
+
+    def test_same_amendment_is_rejected_after_two_requests(self):
+        """相同字段从同一旧值改成同一新值最多能申请两次。"""
+        manager = self.manager(FakePlanner(), lambda _: APPROVE)
+        tree = manager._initialize(self.plan)
+        candidate = tree["hypotheses"][0]
+        base = experiment("PILOT", [42])
+        request = {"requested_by": "planner", "field_path": "resource_budget.max_wall_seconds",
+                   "reason": "为配对实验延长执行时间。", "proposed_value": 150}
+        first = manager._record_amendment(tree, candidate, request, base, 0)
+        second = manager._record_amendment(tree, candidate, request, base, 0)
+        self.assertEqual((first["request_count"], second["request_count"]), (1, 2))
+        with self.assertRaisesRegex(ContractError, "超过两次上限"):
+            manager._record_amendment(tree, candidate, request, base, 0)
+
+    def test_protocol_generation_revisions_are_counted_per_field(self):
+        """同一位置最多退修两次，另一个字段仍有自己的修订额度。"""
+        manager = self.manager(FakePlanner(), lambda _: APPROVE)
+        tree = manager._initialize(self.plan)
+        candidate = tree["hypotheses"][0]
+        review = {"kind": "experiment", "issues": [
+            {"field": "controls", "reason": "缺少配对说明", "action": "补充说明"},
+        ]}
+        self.assertIsNotNone(manager._revision_feedback(tree, candidate, review))
+        self.assertIsNotNone(manager._revision_feedback(tree, candidate, review))
+        self.assertIsNone(manager._revision_feedback(tree, candidate, review))
+        other = {"kind": "experiment", "issues": [
+            {"field": "seeds", "reason": "重复次数不足", "action": "修订次数"},
+        ]}
+        self.assertIsNotNone(manager._revision_feedback(tree, candidate, other))
+
+    def test_legacy_saved_revision_assessment_remains_readable(self):
+        """旧版运行记录中的 REVISE_EXPERIMENT 无请求字段时仍可恢复。"""
+        from scientist_core.contracts.loader import validate_artifact
+
+        assessment = {
+            "schema_version": 1, "assessment_id": "run-0001-assessment", "run_id": "run-0001",
+            "experiment_id": "EXP0001-H1", "verification_status": "VERIFIED",
+            "scientific_status": "INCONCLUSIVE", "metrics": {"delta_accuracy": 0.0},
+            "supporting_evidence_ids": [], "contradicting_evidence_ids": [], "limitations": [],
+            "recommended_action": "REVISE_EXPERIMENT", "reasoning_summary": "需要调整实验条件。",
+        }
+        validate_artifact("run_assessment", assessment)
 
     def test_after_result_metrics_require_human_review_even_if_latest_run_failed(self):
         """任何已开放的结果都会约束后续改指标，包括已有失败试验时。"""

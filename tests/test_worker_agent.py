@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from scientist_core.contracts.loader import read_json
+from scientist_core.research.protocol_management import ProtocolChangeRequested
 from scientist_core.research.worker_agent import WorkerError, compile_source, prepare_implementation, source_for
 from scientist_core.research.worker import train_cell
 
@@ -86,6 +87,20 @@ class WorkerAgentTests(unittest.TestCase):
             compile_source(source, "regression.ridge", "classification")
         with self.assertRaises(WorkerError):
             compile_source("model = Ridge(alpha=[])", "regression.ridge", "regression")
+
+    def test_registered_worker_can_request_a_reviewed_protocol_change(self):
+        """Worker 只能提交字段和原因，Manager 收到请求后暂停当前运行。"""
+        spec = {"baseline_ref": "knn.raw", "method_ref": "knn.standardized",
+                "protocol_binding": {"version": 1}}
+        request = {"protocol_change": {
+            "reason": "执行时间不足以完成配对训练。",
+            "field_path": "resource_budget.max_wall_seconds", "proposed_value": 240,
+        }}
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaises(ProtocolChangeRequested) as caught:
+                prepare_implementation(Path(temporary), spec, lambda _: request)
+            self.assertEqual(caught.exception.request["field_path"], "resource_budget.max_wall_seconds")
+            self.assertEqual(caught.exception.request["proposed_value"], 240)
 
 
 if __name__ == "__main__":

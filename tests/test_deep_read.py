@@ -5,12 +5,15 @@ from __future__ import annotations
 
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from scientist_core.capabilities.deep_read import (  # noqa: E402
+    FullTextError,
+    _pdf_to_text,
     deep_read,
     fetch_fulltext,
     select_excerpt,
@@ -121,6 +124,28 @@ class DeepReadTest(unittest.TestCase):
         result = deep_read(make_paper(), use_llm=False, fetch_text=fail)
         self.assertEqual(result.status, "unavailable")
         self.assertFalse(result.methods)
+
+    def test_html_error_page_at_pdf_url_is_recorded_as_unavailable(self) -> None:
+        """PDF URL 返回 HTML 时按单篇全文不可用处理，不让 pypdf 崩溃整个任务。"""
+        paper = replace(make_paper(), html_url=None, url="https://example.org/paper.pdf",
+                        pdf_url="https://example.org/paper.pdf")
+        html_error = b"\n<!DOCTYPE html><html><body>Access denied</body></html>"
+
+        with self.assertRaisesRegex(FullTextError, "missing %PDF- header"):
+            _pdf_to_text(html_error)
+
+        result = deep_read(paper, use_llm=False, fetch_bytes=lambda *_: html_error)
+        self.assertEqual(result.status, "unavailable")
+        self.assertIn("not a PDF", result.error)
+
+    def test_truncated_pdf_parser_error_is_wrapped_for_source_fallback(self) -> None:
+        """pypdf 格式异常转为全文源错误，由 fetch_fulltext 记录并继续。"""
+        paper = replace(make_paper(), html_url=None, url="https://example.org/paper.pdf",
+                        pdf_url="https://example.org/paper.pdf")
+        truncated = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n"
+        full = fetch_fulltext(paper, fetch_bytes=lambda *_: truncated)
+        self.assertFalse(full.text)
+        self.assertIn("missing %%EOF marker", full.error)
 
 
 if __name__ == "__main__":

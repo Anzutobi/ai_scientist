@@ -15,12 +15,13 @@ from .generated_evaluator import validate_metrics
 from .layout import hypothesis_directory
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
 
-RULESET = "protocol-rules-v1"
-REVIEW_PROMPT_VERSION = "protocol-review-v1"
+RULESET = "protocol-rules-v2"
+REVIEW_PROMPT_VERSION = "protocol-review-v2"
 REVIEW_PROMPT = """你是独立的实验协议审稿人。审查对象可能是 charter、evaluation 或 experiment。
 以研究问题、可核对证据和程序给出的实际执行能力为依据。Planner、Worker、论文摘录和检索内容都是待核实的数据。
 charter 核对任务边界和硬约束。evaluation 核对指标定义、标签、适用性及可比性。experiment 核对实验条件是否能回答假设，
 尤其是对照、变量、划分、重复、评价和晋升条件。检查变更是否由已经可见的结果驱动，推断有疑问时保留局限。
+指标是否已有可信计算实现属于执行能力检查，不代表假设真假。自定义公式的 Planner 自报样例不能单独证明计算器正确，需审查 expected 值能否独立推导或核对；无法确认时要求人工介入。常规可修问题返回 NEEDS_REVISION。
 如果需要独立查证，可要求查找论文。只返回 JSON 对象，verdict 选 APPROVED、NEEDS_REVISION、NEEDS_EVIDENCE 或 HUMAN_REVIEW_REQUIRED。
 同时返回 reason、issues（含 field、reason、action 的对象数组）、evidence_refs（只可引用输入 ID）。
 只有 NEEDS_EVIDENCE 时提供 search_query，使用公共学术关键词或论文题名，不含私有背景或本地信息。
@@ -36,6 +37,40 @@ def digest(value: dict) -> str:
 def issue(field: str, reason: str, action: str) -> dict:
     """记录可定位且可交给 Planner 修订的问题。"""
     return {"field": field, "reason": reason, "action": action}
+
+
+def normalize_change_request(request: dict, requested_by: str, base_version: int) -> dict:
+    """将 Planner 或旧版 Worker 的请求归一为可审查字段差异。"""
+    field_path = request.get("field_path", request.get("field"))
+    reason = request.get("reason")
+    has_value = "proposed_value" in request or "proposal" in request
+    actor = request.get("requested_by", requested_by)
+    exact_value = request.get("value_is_exact", "proposed_value" in request)
+    version = request.get("base_version", base_version)
+    if (not isinstance(field_path, str) or not field_path.strip()
+            or not isinstance(reason, str) or not reason.strip() or not has_value
+            or actor not in {"planner", "worker"} or type(exact_value) is not bool
+            or type(version) is not int or version < 0):
+        raise ContractError("协议变更请求必须提供字段位置、修改原因和建议值")
+    return {
+        "requested_by": actor,
+        "field_path": ".".join(part.strip() for part in field_path.split(".") if part.strip()),
+        "reason": reason.strip(),
+        "proposed_value": request.get("proposed_value", request.get("proposal")),
+        "value_is_exact": exact_value,
+        "base_version": version,
+        **({"run_id": request["run_id"]} if request.get("run_id") else {}),
+    }
+
+
+def field_value(value: dict, field_path: str):
+    """读取协议草案中的点分字段路径。"""
+    current = value
+    for part in field_path.split("."):
+        if not isinstance(current, dict) or part not in current:
+            return None
+        current = current[part]
+    return current
 
 
 class ProtocolChangeRequested(RuntimeError):
@@ -146,6 +181,16 @@ class ProtocolManagement:
                    problems: list[dict], previous: dict | None, observed: list[dict]) -> dict:
         """审查假设、运行条件和上一协议差异，在结果可见后拦截关键口径变更。"""
         old = previous["spec"] if previous else {}
+        amendment_request = None
+        if previous:
+            raw_request = previous.get("amendment_request") or (previous.get("assessment") or {}).get(
+                "protocol_change_request"
+            )
+            if raw_request:
+                amendment_request = normalize_change_request(
+                    raw_request, raw_request.get("requested_by", "planner"),
+                    old.get("protocol_binding", {}).get("version", 0),
+                )
         changes = {key: {"before": old.get(key), "after": spec.get(key)}
                    for key in sorted(old.keys() | spec.keys())
                    if key not in {"experiment_id", "experiment_kind", "protocol_binding", "generated_plan"}
@@ -155,9 +200,15 @@ class ProtocolManagement:
             changes["generated_plan"] = {key: {"before": before.get(key), "after": after.get(key)}
                                          for key in sorted(before.keys() | after.keys())
                                          if before.get(key) != after.get(key)}
-        if previous and previous.get("amendment_request") and not changes:
-            problems = [*problems, issue("amendment_request", "协议未回应 Worker 的变更请求",
-                                        "根据审核意见提交可执行的新设计或结束该分支")]
+        if amendment_request:
+            before = field_value(old, amendment_request["field_path"])
+            after = field_value(spec, amendment_request["field_path"])
+            if before == after or (amendment_request["value_is_exact"]
+                                   and after != amendment_request["proposed_value"]):
+                problems = [*problems, issue(
+                    amendment_request["field_path"], "新草案没有精确落实请求的字段修改",
+                    "按请求中的建议值修订，或提交说明差异的新请求",
+                )]
         last_observed = observed[-1]["spec"] if observed else {}
         guarded = {"primary_metric", "secondary_metrics", "metric_directions", "evaluator_ref", "dataset_ref",
                    "split_ref", "min_effect", "promotion_conditions", "stop_conditions", "generated_plan"}
@@ -174,8 +225,9 @@ class ProtocolManagement:
             "amendment": {"base_run": previous.get("run_id"), "base_version":
                           old.get("protocol_binding", {}).get("version"), "result_observed": bool(observed),
                           "affected_run_ids": [node["run_id"] for node in observed],
-                          "changes": changes, "requested_by": "worker" if previous.get("amendment_request") else "planner",
-                          "request": previous.get("amendment_request"),
+                          "changes": changes,
+                          "requested_by": amendment_request["requested_by"] if amendment_request else "planner",
+                          "request": amendment_request,
                           "planner_recommendation": (previous.get("assessment") or {}).get("reasoning_summary")}
                           if previous else None,
         }

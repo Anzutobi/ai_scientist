@@ -12,6 +12,7 @@ OUTCOMES = {
     "RUNNING": "运行中", "WAITING_HUMAN": "等待处理", "DONE": "流程已结束",
     "ABORTED": "达到时间上限", "BLOCKED": "运行受阻", "RESEARCHING": "研究进行中",
     "FEASIBILITY_COMPLETE": "确认实验支持当前范围内的可行性",
+    "CONDITIONS_LIMITED": "当前实验或调用条件不足以推进",
     "PROTOCOL_BLOCKED": "协议待处理，未获得核验结果",
     "INCONCLUSIVE": "证据不足以确认", "BUDGET_EXHAUSTED": "实验或调用预算已用尽",
 }
@@ -20,6 +21,7 @@ LABELS = {
     "PASS": "通过", "WARN": "已完成（有提示）", "FAIL": "失败",
     "DEEP_READ": "安排全文深读", "SUPPLEMENT": "安排补查文献",
     "CANDIDATE": "候选", "QUEUED": "等待", "ACTIVE": "正在研究", "UNVIABLE": "当前不可执行",
+    "INFEASIBLE_RESOURCE": "资源条件不可行", "FAILED_CONDITIONS": "调用条件失败",
     "PROMISING": "预实验支持继续", "CONTRADICTED": "证据与假设相反",
     "CONFIRMED_WITHIN_SCOPE": "在当前范围内获得支持",
     "PILOT": "预实验", "CONFIRMATION": "确认实验", "VERIFIED": "已核验", "PLANNED": "已预留",
@@ -27,6 +29,7 @@ LABELS = {
     "QUARANTINED": "已隔离", "APPROVED": "已批准",
     "BLOCKED_PROTOCOL": "协议待处理", "AMENDMENT_REQUESTED": "已提交变更请求",
     "DRAFT_SUPERSEDED": "旧草案待替换",
+    "AMENDMENT_REJECTED": "协议变更请求已拒绝",
     "PROMOTE_TO_FEASIBILITY": "建议晋升或完成确认", "REVISE_EXPERIMENT": "建议修改预实验",
     "SWITCH_HYPOTHESIS": "建议切换假设", "TERMINATE_INCONCLUSIVE": "建议结束，证据不足",
     "REPAIR_AND_RETRY": "建议修复并重试",
@@ -37,6 +40,8 @@ EVENTS = {
     "RUN_VERIFIED": "收到 Supervisor 核验结果", "ASSESSMENT_APPLIED": "应用 Planner 建议",
     "EVALUATION_APPROVED": "分支评价审核通过", "EVALUATION_REVISED": "Planner 修订评价",
     "PROTOCOL_BLOCKED": "协议待处理，分支暂缓", "RESULT_EXPOSED": "开放结果供 Planner 分析",
+    "RESOURCE_INFEASIBLE": "资源预估超出任务边界", "CALL_RETRY_EXHAUSTED": "单次调用重试耗尽",
+    "AMENDMENT_RECORDED": "记录协议修改请求", "PROTOCOL_REVISION_REQUESTED": "退回协议位置修订",
 }
 ACTIONS = {"evaluate_model": "计算指标", "stage_artifact": "暂存报告", "submit_artifact": "提交报告"}
 DECISIONS = {"ALLOW": "允许", "DENY": "拒绝", "REQUEST_CHANGE": "等待变更审查", "QUARANTINE": "隔离"}
@@ -158,6 +163,9 @@ def write_report(root: Path, state: dict, tree: dict | None = None) -> Path:
         review = hypothesis.get("protocol_review")
         if review:
             lines.append(f"- {hypothesis['hypothesis_id']} 协议待处理 · {_text(review['reason'])}")
+        if hypothesis.get("failure_reason"):
+            lines.append(f"- {hypothesis['hypothesis_id']} · {_label(hypothesis['status'])} · "
+                         f"{_text(hypothesis['failure_reason'])}")
     if nodes:
         lines.extend(["", "## 结果适用范围", "",
                       "结论适用于本次数据、对照方法和留出划分。"
@@ -182,6 +190,8 @@ def _write_hypothesis(root: Path, state: dict, hypothesis: dict, nodes: list[dic
     lines = [f"# {identifier} · {_text(hypothesis['claim'])}", "",
              f"- 当前状态 · {_label(hypothesis.get('status', 'CANDIDATE'))}",
              "- [返回任务总览](../总览.md)", "", "## 实验运行", ""]
+    if hypothesis.get("failure_reason"):
+        lines.insert(3, f"- 受限条件 · {_text(hypothesis['failure_reason'])}")
     for key in ("evaluation_review", "protocol_review"):
         review = hypothesis.get(key, {})
         if review.get("path"):

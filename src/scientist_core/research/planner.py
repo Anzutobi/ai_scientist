@@ -59,7 +59,9 @@ ASSESSMENT_SYSTEM = """你是 Research Planner 的实验评价模式。只能基
 Pilot 结果只允许标为 PRELIMINARY_SUPPORT、CONTRADICTED 或 INCONCLUSIVE，不写成最终科学结论。
 推荐动作只能是 PROMOTE_TO_FEASIBILITY、REVISE_EXPERIMENT、SWITCH_HYPOTHESIS、TERMINATE_INCONCLUSIVE 或 REPAIR_AND_RETRY。修订与重试建议只用于 Pilot。
 只返回 scientific_status、recommended_action、supporting_evidence_ids、contradicting_evidence_ids、
-limitations 和 reasoning_summary。证据 ID 只能引用核验记录中的 ID，建议晋升时至少引用一条。
+ limitations、reasoning_summary，以及可选 protocol_change_request。使用 REVISE_EXPERIMENT 时必须给出
+ protocol_change_request，含 field_path、reason 和 proposed_value，明确希望修改的协议位置、原因和 JSON 新值。
+证据 ID 只能引用核验记录中的 ID，建议晋升时至少引用一条。
 使用预登记的评价标准，解释相对基线的差值、方向、一致性和领域实际意义。仅在 benchmark 可比时参考其分数。
 improvement 指按登记方向换算的改善量，正值表示改善。用每组种子的配对成绩核查改善是否一致。
 单次 Pilot 信号可以支持确认实验，不能充当确认结果。
@@ -68,6 +70,11 @@ improvement 指按登记方向换算的改善量，正值表示改善。用每�
 
 class PlannerError(RuntimeError):
     """Planner 缺少 API 配置或模型输出未通过契约校验。"""
+
+    def __init__(self, message: str, field_path: str = "experiment") -> None:
+        """保留可供 Validator 与字段级修订计数使用的问题位置。"""
+        self.field_path = field_path
+        super().__init__(message)
 
 
 class ResearchPlanner:
@@ -320,6 +327,8 @@ class ResearchPlanner:
                        assessment_id=f"{verified_result['run_id']}-assessment",
                        experiment_id=experiment["experiment_id"], verification_status="VERIFIED",
                        metrics=verified_result["metrics"])
+        if payload["recommended_action"] == "REVISE_EXPERIMENT" and not payload.get("protocol_change_request"):
+            raise PlannerError("REVISE_EXPERIMENT 必须明确提供字段、原因和建议值")
         validate_artifact("run_assessment", payload, source="Planner RunAssessment")
         valid_ids = set(verified_result["evaluation_ids"])
         cited = set(payload["supporting_evidence_ids"] + payload["contradicting_evidence_ids"])
