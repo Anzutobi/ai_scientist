@@ -12,7 +12,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from scientist_core.capabilities.llm import LLMConfig, _load_project_env, config_from_env
+from scientist_core.capabilities.llm import LLMConfig, _load_project_env, config_from_env, is_configured
 
 
 class LLMConfigTest(unittest.TestCase):
@@ -42,6 +42,12 @@ class LLMConfigTest(unittest.TestCase):
             base_url="https://api.example/v1", model="shared-model", api_key="shared-key",
             timeout=60.0, temperature=0.0, max_tokens=1024,
         ))
+        self.assertTrue(is_configured(config))
+
+    def test_uncredentialed_remote_endpoint_is_not_configured(self) -> None:
+        """空模板 key 不会让检索误认为远程 Worker 可调用。"""
+        config = LLMConfig("https://api.example/v1", "shared-model", "", 60, 0, 1024)
+        self.assertFalse(is_configured(config))
 
 
 if __name__ == "__main__":

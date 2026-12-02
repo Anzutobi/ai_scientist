@@ -71,7 +71,12 @@ def _load_project_env(env_path: Optional[Path] = None) -> None:
 
 def is_configured(cfg: Optional[LLMConfig] = None) -> bool:
     cfg = cfg or config_from_env()
-    return bool(cfg.base_url and cfg.model)
+    if not cfg.base_url or not cfg.model:
+        return False
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(cfg.base_url)
+    return parsed.scheme != "https" or bool(cfg.api_key)
 
 
 def chat(
@@ -86,30 +91,7 @@ def chat(
     if not cfg.base_url or not cfg.model:
         raise LLMError("SCIENTIST_LLM_BASE_URL / SCIENTIST_LLM_MODEL are not set")
 
-    payload: Dict[str, Any] = {
-        "model": cfg.model,
-        "messages": messages,
-        "temperature": cfg.temperature,
-        "max_tokens": max_tokens or cfg.max_tokens,
-        "stream": False,
-    }
-    if json_mode:
-        payload["response_format"] = {"type": "json_object"}
-    if enable_thinking is not None:
-        # llama.cpp / Ling 支持该字段；OpenAI 等服务不传即可
-        payload["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
-
-    try:
-        data = _post_json(_chat_url(cfg.base_url), payload, cfg, timeout=cfg.timeout)
-    except LLMError as exc:
-        # 有些服务不支持 response_format / chat_template_kwargs：去掉后重试一次
-        if "HTTP 400" not in str(exc):
-            raise
-        fallback = dict(payload)
-        fallback.pop("response_format", None)
-        fallback.pop("chat_template_kwargs", None)
-        data = _post_json(_chat_url(cfg.base_url), fallback, cfg, timeout=cfg.timeout)
-
+    data = _chat_completion(messages, cfg, json_mode, enable_thinking, max_tokens)
     choices = data.get("choices") or []
     if not choices:
         raise LLMError("LLM returned no choices")
@@ -117,6 +99,30 @@ def chat(
     if not content.strip():
         raise LLMError("LLM returned empty content")
     return content
+
+
+def chat_json_with_usage(
+    messages: List[Dict[str, str]],
+    cfg: Optional[LLMConfig] = None,
+    enable_thinking: Optional[bool] = None,
+) -> tuple[Dict[str, Any], Dict[str, int]]:
+    """返回结构化 JSON 与供应商报告的输入/输出 token 计数。"""
+    cfg = cfg or config_from_env()
+    if not cfg.base_url or not cfg.model:
+        raise LLMError("SCIENTIST_LLM_BASE_URL / SCIENTIST_LLM_MODEL are not set")
+    data = _chat_completion(messages, cfg, True, enable_thinking, None, retry_unsupported=False)
+    choices = data.get("choices") or []
+    if not choices:
+        raise LLMError("LLM returned no choices")
+    content = (choices[0].get("message") or {}).get("content") or ""
+    if not content.strip():
+        raise LLMError("LLM returned empty content")
+    raw_usage = data.get("usage") or {}
+    usage = {
+        "prompt_tokens": _nonnegative_int(raw_usage.get("prompt_tokens")),
+        "completion_tokens": _nonnegative_int(raw_usage.get("completion_tokens")),
+    }
+    return parse_json(content), usage
 
 
 def chat_json(
@@ -151,6 +157,42 @@ def _chat_url(base_url: str) -> str:
     if not url.endswith("/chat/completions"):
         url += "/chat/completions"
     return url
+
+
+def _chat_completion(
+    messages: List[Dict[str, str]],
+    cfg: LLMConfig,
+    json_mode: bool,
+    enable_thinking: Optional[bool],
+    max_tokens: Optional[int],
+    retry_unsupported: bool = True,
+) -> Dict[str, Any]:
+    """发送一次标准 chat-completions 请求，并兼容不支持 JSON mode 的端点。"""
+    payload: Dict[str, Any] = {
+        "model": cfg.model,
+        "messages": messages,
+        "temperature": cfg.temperature,
+        "max_tokens": max_tokens or cfg.max_tokens,
+        "stream": False,
+    }
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
+    if enable_thinking is not None:
+        payload["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
+    try:
+        return _post_json(_chat_url(cfg.base_url or ""), payload, cfg, timeout=cfg.timeout)
+    except LLMError as exc:
+        if not retry_unsupported or "HTTP 400" not in str(exc):
+            raise
+        fallback = dict(payload)
+        fallback.pop("response_format", None)
+        fallback.pop("chat_template_kwargs", None)
+        return _post_json(_chat_url(cfg.base_url or ""), fallback, cfg, timeout=cfg.timeout)
+
+
+def _nonnegative_int(value: Any) -> int:
+    """校验供应商 usage 返回的 token 数。"""
+    return value if type(value) is int and value >= 0 else 0
 
 
 def _post_json(url: str, payload: Dict[str, Any], cfg: LLMConfig, timeout: float) -> Dict[str, Any]:

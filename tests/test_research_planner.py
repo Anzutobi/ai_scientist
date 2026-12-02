@@ -1,0 +1,110 @@
+"""Research Planner 的结构化结果、证据边界与调用预算测试。"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import sys
+from pathlib import Path
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from scientist_core.contracts.loader import ContractError, validate_artifact
+from scientist_core.research.models import ResearchBrief
+from scientist_core.research.planner import PlannerError, ResearchPlanner
+
+
+def hypothesis(identifier: str = "H1") -> dict:
+    """构造测试用的完整结构化假设。"""
+    return {
+        "hypothesis_id": identifier,
+        "claim": "Feature standardization improves nearest-neighbor accuracy.",
+        "mechanism": "Scaling features prevents large units dominating Euclidean distance.",
+        "novelty_gap": "Existing results leave the preprocessing contribution uncertain.",
+        "related_evidence_ids": ["EV_001", "EV_002"],
+        "predictions": ["The paired accuracy improvement will exceed the preregistered threshold."],
+        "falsification_criteria": ["Confirmation accuracy change stays below the registered threshold."],
+        "confounders": ["Seed variability"],
+        "dataset_candidates": ["sklearn.iris"],
+        "baseline_candidates": ["knn.raw"],
+        "method_candidates": ["knn.standardized"],
+        "metric_candidates": ["accuracy", "macro_f1"],
+        "expected_cost": {"wall_minutes": 1.0, "api_cost_usd": 0.05},
+        "feasibility": {"score": 0.8, "reason": "Available CPU and data."},
+        "performance_value": {"score": 0.4, "reason": "A measurable accuracy outcome."},
+        "discovery_value": {"score": 0.7, "reason": "Tests a controlled preprocessing factor."},
+        "candidate_experiment_id": "iris_knn",
+    }
+
+
+class PlannerTests(unittest.TestCase):
+    """测试 Planner 的来源约束、实验 Schema 和共享调用器。"""
+
+    def brief(self):
+        return ResearchBrief("Does scaling improve classifier accuracy?", "machine-learning",
+                             {"max_wall_minutes": 20}, {})
+
+    def test_rejects_hypothesis_with_unknown_paper(self):
+        """不接受模型引用到 LIT 没有返回的文献 ID。"""
+        calls = iter([
+            {"summary": "Studies compare preprocessing.", "research_gaps": [],
+             "existing_methods": ["KNN"], "existing_baselines": ["raw KNN"],
+             "datasets": ["Iris"], "metrics": ["accuracy"], "conflicts": [],
+             "unknowns": [], "evidence_refs": ["EV_001"]},
+            {"hypotheses": [hypothesis("H1"), hypothesis("H2")]},
+        ])
+        planner = ResearchPlanner(lambda _: next(calls))
+        synthesis = planner.synthesize_literature(
+            self.brief(),
+            [{"evidence_id": "EV_001", "claim": "The test evidence improves accuracy."}],
+            [],
+        )
+        with self.assertRaisesRegex(PlannerError, "unknown evidence ID"):
+            planner.generate_hypotheses(
+                self.brief(), synthesis,
+                [{"evidence_id": "EV_001", "claim": "The test evidence improves accuracy."}],
+                [{"executor_id": "iris_knn"}],
+            )
+
+    def test_invalid_hypothesis_fails_schema_validation(self):
+        """假设必须包含可执行的预测和证伪条件。"""
+        item = hypothesis()
+        item["falsification_criteria"] = []
+        with self.assertRaises(ContractError):
+            validate_artifact("hypothesis", item)
+
+    def test_pilot_output_is_clamped_and_schema_checked(self):
+        """模型不能改变 Manager 传入的假设 ID、预算类型和实验来源。"""
+        calls = iter([{
+            "executor_id": "iris_knn", "dataset_ref": "sklearn.iris",
+            "split_ref": "stratified-holdout-v1", "baseline_ref": "knn.raw",
+            "method_ref": "knn.standardized", "evaluator_ref": "builtin.classification.v1",
+            "primary_metric": "accuracy", "secondary_metrics": ["macro_f1"],
+            "min_effect": 0.02, "seeds": [42],
+            "resource_budget": {"max_wall_seconds": 60, "max_evaluator_calls": 2},
+            "controls": {"same_data_split": True, "paired_seed": True},
+            "promotion_conditions": ["Pilot clears the minimum effect."],
+            "stop_conditions": ["Budget limit is reached."],
+        }])
+        result = ResearchPlanner(lambda _: next(calls)).design_pilot(
+            self.brief(), hypothesis(), "2026-11-30-001", [
+                {"executor_id": "iris_knn", "dataset_ref": "sklearn.iris",
+                 "split_ref": "stratified-holdout-v1", "baseline_ref": "knn.raw",
+                 "method_refs": ["knn.standardized"], "evaluator_ref": "builtin.classification.v1",
+                 "metrics": ["accuracy", "macro_f1"]},
+            ], "EXP001-H1", "PILOT",
+        )
+        self.assertEqual(result["hypothesis_id"], "H1")
+        self.assertEqual(result["experiment_id"], "EXP001-H1")
+        self.assertEqual(result["experiment_kind"], "PILOT")
+
+    def test_rejects_analysis_without_approved_supervisor_result(self):
+        """Planner 不分析 Worker 自报或隔离的结果。"""
+        with self.assertRaisesRegex(PlannerError, "unverified"):
+            ResearchPlanner(lambda _: {}).analyze_experiment(
+                {"experiment_id": "EXP001-H1"}, {"verification_status": "QUARANTINED"}, {},
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

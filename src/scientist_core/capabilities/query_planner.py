@@ -83,10 +83,11 @@ def plan_query(
     translator: Optional[Callable[..., Translation]] = None,
     chat: Optional[Callable[[List[Dict[str, str]]], Dict[str, Any]]] = None,
     skill_context_text: Optional[str] = None,
+    respect_env: bool = True,
 ) -> QueryPlan:
     """生成检索计划。``planner`` 取 ``auto|llm|rules``。"""
     question = " ".join(question.split())
-    planner = (os.environ.get("SCIENTIST_PLANNER") or planner).lower()
+    planner = ((os.environ.get("SCIENTIST_PLANNER") if respect_env else None) or planner).lower()
     translate_fn = translator or translate_to_english
 
     use_llm = planner == "llm" or (planner == "auto" and llm.is_configured())

@@ -43,7 +43,7 @@ def build_paper_evidence(result: DeepReadResult) -> Dict[str, Any]:
     return {
         "paper_id": result.paper_key,
         "title": result.title,
-        "source_url": result.url,
+        "source_url": result.fulltext_url or result.url,
         "fulltext_status": result.status,
         "extraction_status": extraction_status,
         "fields": fields,

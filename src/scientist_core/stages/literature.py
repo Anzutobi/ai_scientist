@@ -54,14 +54,17 @@ class LiteratureStage:
         initial_cap = max(1, max_papers - reserve)
         per_source = max(3, max_papers // 2) if len(self.sources) > 1 else max_papers
 
-        plan = self.planner(question, domain=str(ctx.task.get("domain") or ""))
         request_path = ctx.path("plan", "reading_request.json")
-        round_no = int(ctx.state.get("supplement_round", 0)) or int(
-            ctx.state.get("deep_read_round", 0)
-        )
-        if request_path.exists() and round_no > 0:
-            return self._run_supplement(ctx, request_path, round_no, max_papers)
+        if request_path.exists():
+            from ..contracts.loader import read_json
 
+            request = read_json(request_path)
+            counter = "deep_read_round" if request.get("mode") == "deep_read" else "supplement_round"
+            round_no = int(ctx.state.get(counter, 0))
+            if round_no > 0:
+                return self._run_supplement(ctx, request_path, round_no, max_papers)
+
+        plan = self.planner(question, domain=str(ctx.task.get("domain") or ""))
         report = self.searcher(
             query=question,
             limit_per_source=per_source,

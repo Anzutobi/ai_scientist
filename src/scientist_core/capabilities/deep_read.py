@@ -78,8 +78,9 @@ class DeepReadResult:
     useful_methods: List[str] = field(default_factory=list)
     limitations: List[str] = field(default_factory=list)
     sections: List[Dict[str, str]] = field(default_factory=list)
-    field_evidence: List[Dict[str, str]] = field(default_factory=list)
     error: Optional[str] = None
+    field_evidence: List[Dict[str, str]] = field(default_factory=list)
+    fulltext_url: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -97,6 +98,7 @@ class DeepReadResult:
             "limitations": list(self.limitations),
             "sections": list(self.sections),
             "field_evidence": list(self.field_evidence),
+            "fulltext_url": self.fulltext_url,
             "error": self.error,
         }
 
@@ -182,14 +184,15 @@ def deep_read(
         try:
             chat_fn = chat or (lambda messages: llm.chat_json(messages, enable_thinking=False))
             payload = chat_fn(_messages(paper, excerpt, skill_context_text))
-            return _from_payload(paper, payload, sections, provider="llm", source_text=full.text)
+            return _from_payload(paper, payload, sections, provider="llm", source_text=full.text,
+                                 fulltext_url=full.url)
         except Exception as exc:
             return _from_payload(
                 paper, {}, sections, provider="sections", source_text=full.text,
-                error=f"llm: {exc}"
+                fulltext_url=full.url, error=f"llm: {exc}"
             )
 
-    return _from_payload(paper, {}, sections, provider="sections", source_text=full.text)
+    return _from_payload(paper, {}, sections, provider="sections", source_text=full.text, fulltext_url=full.url)
 
 
 def split_sections(text: str) -> List[Dict[str, str]]:
@@ -251,6 +254,7 @@ def _from_payload(
     sections: List[Dict[str, str]],
     provider: str,
     source_text: str = "",
+    fulltext_url: str = "",
     error: Optional[str] = None,
 ) -> DeepReadResult:
     def items(key: str) -> List[str]:
@@ -280,6 +284,7 @@ def _from_payload(
         sections=[{"name": s["name"], "text": s["text"][:1000]} for s in sections[:8]],
         field_evidence=field_evidence,
         error=error,
+        fulltext_url=fulltext_url,
     )
 
 

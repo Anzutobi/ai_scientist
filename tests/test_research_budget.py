@@ -1,0 +1,75 @@
+"""共享 LLM 调用账户的硬预算和模型身份检查。"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from scientist_core.capabilities import llm
+from scientist_core.research.budget import BudgetError, ResearchChat
+
+
+def make_run(root: Path, *, no_paid: bool = False, calls: int = 1, max_cost: float = .25):
+    """写入满足 task/run 核心契约的隔离配置。"""
+    run = root / "run-001"
+    (run / "research").mkdir(parents=True)
+    task = {
+        "task_id": "budget-test-001", "question": "Test a bounded research question.",
+        "domain": "machine-learning", "deliverables": ["plan"],
+        "constraints": {"no_paid_apis": no_paid, "must_use_local_model": False},
+        "budget": {"max_llm_calls": calls, "max_wall_minutes": 60,
+                   "max_cost_usd": max_cost, "max_reading_rounds": 0,
+                   "max_deep_reads": 0, "max_deep_read_rounds": 0, "max_papers": 5},
+        "model": {"id": "shared-model"},
+    }
+    (run / "task.yaml").write_text(yaml.safe_dump(task), encoding="utf-8")
+    stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    (run / "state.json").write_text('{"created_at":"' + stamp + '"}', encoding="utf-8")
+    return run
+
+
+class ResearchBudgetTests(unittest.TestCase):
+    """确保所有 Planner/Worker 模式都经过同一预算门禁。"""
+
+    def test_remote_endpoint_requires_bearer_key_and_https(self):
+        """不因默认 API key 留空而回退至意外的明文远程请求。"""
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {}, clear=True):
+            run = make_run(Path(temporary))
+            os.environ.update({
+                "SCIENTIST_LLM_BASE_URL": "https://api.example/v1",
+                "SCIENTIST_LLM_MODEL": "deepseek-chat",
+            })
+            with self.assertRaises(BudgetError):
+                ResearchChat(run)
+
+    def test_shared_call_uses_one_persisted_limit(self):
+        """Planner 和 Worker 的模型回调累积计数，不会各自重置额度。"""
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {}, clear=True):
+            run = make_run(Path(temporary), calls=1)
+            os.environ.update({
+                "SCIENTIST_LLM_BASE_URL": "http://127.0.0.1:8080/v1",
+                "SCIENTIST_LLM_MODEL": "local-test",
+            })
+            client = ResearchChat(run)
+            with patch.object(llm, "chat_json_with_usage",
+                              return_value=({"hypothesis_id": "H1"}, {"prompt_tokens": 20, "completion_tokens": 5})):
+                self.assertEqual(client([{"role": "system", "content": "planner"}])["hypothesis_id"], "H1")
+                self.assertEqual(ResearchChat(run).path, client.path)
+                with self.assertRaises(BudgetError):
+                    ResearchChat(run)([{"role": "system", "content": "worker"}])
+            book = __import__("json").loads(client.path.read_text(encoding="utf-8"))
+            self.assertEqual(book["calls"], 1)
+            self.assertEqual(book["cost_usd"], 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

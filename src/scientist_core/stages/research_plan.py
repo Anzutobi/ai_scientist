@@ -1,0 +1,186 @@
+"""ResearchPlan 阶段，缺少全文证据时先请求深读。"""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import List
+
+from ..capabilities.paper_enrichment import enrichment_summary
+from ..capabilities.sufficiency import evaluate
+from ..contracts.loader import (ContractError, now_iso, read_json, validate_artifact,
+                                write_json_atomic, write_jsonl_atomic)
+from ..research.budget import BudgetError, ResearchChat, remaining_seconds
+from ..research.catalog import CATALOG
+from ..research.models import ResearchBrief
+from ..research.planner import PlannerError, ResearchPlanner
+from .base import Check, GateResult, StageContext
+from .plan import (_build_deep_read_request, _build_request, _read_deep_reads,
+                   _read_json_if_exists, _read_jsonl, _remaining_slots)
+
+
+class ResearchPlanStage:
+    """保留现有 LIT 深读闭环，新增证据约束下的假设规划。"""
+    name = "PLAN"
+    reads = ("task.yaml", "literature/")
+    writes = ("plan/",)
+
+    def run(self, ctx: StageContext) -> GateResult:
+        """校验深读字段覆盖，随后综合文献并生成结构化候选假设。"""
+        plan_dir, literature = ctx.path("plan"), ctx.path("literature")
+        plan_dir.mkdir(parents=True, exist_ok=True)
+        evidence = _read_jsonl(literature / "evidence.jsonl")
+        enrichments = _read_jsonl(literature / "paper_evidence.jsonl")
+        budget = ctx.task["budget"]
+        deep_reads = _read_deep_reads(literature / "deep_read_index.json")
+        query = _read_json_if_exists(literature / "query_plan.json")
+        evaluation = evaluate(evidence, query)
+        supplement_round = ctx.state.get("supplement_round", 0)
+        slots = _remaining_slots(ctx, budget, evidence)
+        if (not evaluation.search_sufficient and slots and supplement_round < budget.get("max_reading_rounds", 1)
+                and remaining_seconds(dict(ctx.state), ctx.task) > budget["max_wall_minutes"] * 6):
+            request = _build_request(ctx, evaluation, query, supplement_round + 1, slots)
+            write_json_atomic(plan_dir / "reading_request.json", request)
+            return GateResult(checks=[Check("RESEARCH-LIT-SUPPLEMENT", False, "warn")],
+                              artifacts=["plan/reading_request.json"])
+        summary = enrichment_summary(enrichments)
+        write_json_atomic(plan_dir / "literature_enrichment.json", summary)
+        missing = {
+            name for name in ("methods", "baselines", "datasets", "metrics")
+            if not any(row.get("fields", {}).get(name) for row in enrichments)
+        }
+        if missing:
+            request = _build_deep_read_request(
+                ctx, int(ctx.task["budget"].get("max_deep_reads", 2)),
+                int(ctx.state.get("deep_read_round", 0)) + 1, deep_reads,
+            )
+            rounds = int(ctx.task["budget"].get("max_deep_read_rounds", 1))
+            current = int(ctx.state.get("deep_read_round", 0))
+            if request and current < rounds and remaining_seconds(dict(ctx.state), ctx.task) > budget["max_wall_minutes"] * 6:
+                write_json_atomic(plan_dir / "reading_request.json", request)
+                return GateResult(checks=[
+                    Check("RESEARCH-ENRICHMENT", True, detail="deep-read requested"),
+                    Check("RESEARCH-ENRICHMENT-COVERAGE", False, "warn", ", ".join(sorted(missing))),
+                ], artifacts=["plan/reading_request.json"])
+            _clear_request(plan_dir)
+            return _blocked(plan_dir, summary, missing)
+        _clear_request(plan_dir)
+        try:
+            chat = ResearchChat(ctx.run_dir)
+            planner = ResearchPlanner(chat)
+            brief = ResearchBrief.from_task(ctx.task)
+            synthesis = _load_synthesis(planner, brief, evidence, enrichments, plan_dir)
+            hypotheses = _load_hypotheses(planner, brief, synthesis, [*evidence, *enrichments], plan_dir)
+            plan = {
+                "schema_version": 1, "research_id": ctx.state["run_id"],
+                "research_question": brief.research_question, "literature_synthesis": synthesis,
+                "hypotheses": hypotheses, "created_at": now_iso(),
+            }
+            validate_artifact("research_plan", plan)
+            recommendation_path = plan_dir / "recommendation.json"
+            recommendation = (read_json(recommendation_path) if recommendation_path.exists()
+                              else planner.recommend_hypothesis(hypotheses, synthesis, brief.budget))
+            _validate_recommendation(recommendation, hypotheses, synthesis)
+            if not recommendation_path.exists():
+                write_json_atomic(recommendation_path, recommendation)
+            if not (plan_dir / "research_plan.v1.json").exists():
+                write_json_atomic(plan_dir / "research_plan.v1.json", plan)
+            _write_hypotheses_markdown(plan_dir / "hypotheses.md", hypotheses, recommendation)
+            return GateResult(checks=[
+                Check("RESEARCH-PLAN", True, detail=f"{len(hypotheses)} hypotheses"),
+                Check("RESEARCH-PLAN-REFERENCES", True),
+            ], artifacts=[
+                "plan/literature_synthesis.json", "plan/research_plan.v1.json",
+                "plan/recommendation.json", "plan/hypothesis_pool.jsonl", "plan/hypotheses.md",
+            ])
+        except (BudgetError, PlannerError, ContractError, ValueError) as exc:
+            return GateResult(checks=[Check("RESEARCH-PLAN", False, detail=str(exc))])
+
+
+def _load_synthesis(planner, brief, evidence, enrichments, plan_dir):
+    """首次创建并核验文献综合，恢复时重用保存结果。"""
+    path = plan_dir / "literature_synthesis.json"
+    if path.exists():
+        return read_json(path)
+    result = planner.synthesize_literature(brief, evidence, enrichments)
+    source_ids = {str(row[key]) for row in [*evidence, *enrichments]
+                  for key in ("evidence_id", "paper_id") if row.get(key)}
+    if not set(result["evidence_refs"]) <= source_ids:
+        raise PlannerError("literature synthesis cited an unknown evidence ID")
+    write_json_atomic(path, result)
+    return result
+
+
+def _load_hypotheses(planner, brief, synthesis, evidence, plan_dir):
+    """核对候选 ID 与所有引用，再保存假设池。"""
+    path = plan_dir / "hypothesis_pool.jsonl"
+    if path.exists():
+        hypotheses = _read_jsonl(path)
+    else:
+        hypotheses = planner.generate_hypotheses(brief, synthesis, evidence, CATALOG)
+    valid_ids = {row.get("evidence_id") or row.get("paper_id") for row in evidence}
+    for item in hypotheses:
+        validate_artifact("hypothesis", item)
+        if not set(item["related_evidence_ids"]) <= valid_ids:
+            raise PlannerError(f"{item['hypothesis_id']} cites an unknown evidence ID")
+    if len({item["hypothesis_id"] for item in hypotheses}) != len(hypotheses):
+        raise PlannerError("假设 ID 重复")
+    if not path.exists():
+        write_jsonl_atomic(path, hypotheses)
+    return hypotheses
+
+
+def _validate_recommendation(recommendation, hypotheses, synthesis):
+    """确保 Planner 推荐来自候选池，引用的证据来自综合结果。"""
+    valid = {item["hypothesis_id"] for item in hypotheses}
+    refs = set(synthesis["evidence_refs"])
+    if recommendation["recommended_hypothesis_id"] not in valid:
+        raise PlannerError("recommended hypothesis is outside the candidate pool")
+    if not set(recommendation["evidence_refs"]) <= refs:
+        raise PlannerError("recommendation cited evidence outside the literature synthesis")
+
+
+def _clear_request(plan_dir: Path) -> None:
+    """删除已消费的活动深读请求。"""
+    request = plan_dir / "reading_request.json"
+    if request.exists():
+        request.unlink()
+
+
+def _blocked(plan_dir: Path, summary: dict, missing: set[str]) -> GateResult:
+    """写明全文字段缺项并暂停 Planner，避免仅凭摘要猜实验配置。"""
+    write_json_atomic(plan_dir / "literature_enrichment.json", {
+        **summary, "status": "WAITING_FOR_EVIDENCE", "missing_experiment_fields": sorted(missing),
+    })
+    (plan_dir / "evidence_blocker.md").write_text(
+        "# 实验信息缺失\n\n尚未在可核对的全文证据中找到：" + ", ".join(sorted(missing))
+        + "。系统暂停在证据门禁，未生成实验假设。\n", encoding="utf-8",
+    )
+    return GateResult(checks=[Check("RESEARCH-ENRICHMENT-COVERAGE", False, detail=", ".join(sorted(missing)))],
+                      artifacts=["plan/literature_enrichment.json", "plan/evidence_blocker.md"])
+
+
+def _write_hypotheses_markdown(path: Path, hypotheses: List[dict], recommendation: dict) -> None:
+    """生成人工可读的假设比较表并列出 Planner 推荐。"""
+    lines = [
+        "# 候选研究假设", "",
+        "| ID | 可行性 | 性能价值 | 科学发现价值 | 成本（分钟） |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for item in hypotheses:
+        lines.append(
+            f"| {item['hypothesis_id']} | {item['feasibility']['score']:.2f} | "
+            f"{item['performance_value']['score']:.2f} | {item['discovery_value']['score']:.2f} | "
+            f"{item['expected_cost']['wall_minutes']:.1f} |"
+        )
+        lines.extend([
+            "", f"## {item['hypothesis_id']}", "", item["claim"], "",
+            f"- 机制：{item['mechanism']}",
+            f"- 创新依据：{item['novelty_gap']}",
+            f"- 预测：{'；'.join(item['predictions'])}",
+            f"- 证伪条件：{'；'.join(item['falsification_criteria'])}",
+            f"- 文献证据：{', '.join(item['related_evidence_ids'])}", "",
+        ])
+    lines.extend([
+        f"Manager 后续评估将考虑 Planner 推荐 {recommendation['recommended_hypothesis_id']}。",
+        f"推荐理由：{recommendation['reason']}", "",
+    ])
+    path.write_text("\n".join(lines), encoding="utf-8")
