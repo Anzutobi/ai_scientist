@@ -4,7 +4,7 @@
 
 ## 启动可行性研究
 
-在项目根目录打开终端。激活已经配置好的 Conda 环境后，每次研究只需运行这一条命令。
+在项目根目录配置好 Python 环境、模型 API 和同级 SupervisorSystem 后，启动研究只需运行这一条命令。首次安装和不使用 Conda 的 venv 步骤见[功能说明与上手指南](docs/10-first-workflow.md)。
 
 ~~~powershell
 python -m scientist_core study
@@ -92,12 +92,7 @@ python -m scientist_core study --data "D:\我的数据\samples.csv"
 
 ### 首次配置
 
-本机可使用已有的 `AIScientist` 环境。首次安装项目时，在仓库根目录执行以下命令。
-
-~~~powershell
-conda activate AIScientist
-python -m pip install -e ".[research]"
-~~~
+依赖范围见根目录 `requirements.txt`。可使用已有 Conda 环境，也可按[上手指南](docs/10-first-workflow.md#3-不使用-conda-的安装方式)创建 Python 3.12 `venv`。
 
 已有 `.env` 时直接编辑。首次配置时复制 `.env.example` 为项目根目录的 `.env`，填写接口地址、模型名及 `SCIENTIST_LLM_API_KEY`。文献提取、Planner 和 Worker 共用这一组模型配置。远程端点还需要在同一文件配置每百万输入和输出 token 的美元单价，供程序核对任务预算。本地零费用端点可以在访谈中把 API 预算填为 `0`。
 

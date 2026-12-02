@@ -1,0 +1,16 @@
+# Runtime dependencies for ai_scientist plus the connected SupervisorSystem.
+# Python 3.12 is the recommended shared runtime.
+numpy>=2.2,<3
+pandas>=2.2,<3
+scipy>=1.14,<2
+scikit-learn>=1.6,<2
+pydantic>=2.10,<3
+PyYAML>=6.0,<7
+jsonschema>=4.0,<5
+pypdf>=5,<7
+datasets>=3.2,<6
+huggingface-hub>=0.28,<3
+requests>=2.32,<3
+rich>=13.9,<16
+python-dotenv>=1.0,<2
+pyarrow>=18,<27

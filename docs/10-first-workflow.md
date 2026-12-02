@@ -1,84 +1,171 @@
-# 首轮可行性研究
+# AI Scientist V1 功能说明与上手指南
 
-## 角色与边界
+本文面向首次运行项目的同学，概括当前已接通的研究流程、输入与产物位置，以及不使用 Conda 的安装方式。它描述的是可运行的早期原型，不代表任意领域、任意模型和任意研究问题都已自动化。
 
-| 角色或模块 | 职责 |
-| --- | --- |
-| Planner | 组织查询，综合文献，提出 H1–H5 候选，给出科学推荐，设计实验，并分析 Supervisor 核验后的结果。不同模式共用同一个 DeepSeek/OpenAI-compatible endpoint 和 API key。 |
-| Paper Enrichment | 调用现有全文深读模块，为方法、baseline、数据集和指标保留逐字段原文引句与章节或页码；字段未知时标出缺项。它是服务模块，不是独立 Agent。 |
-| Manager | 作为确定性程序维护 Research Tree、候选状态、预算、Run 和终止规则。Manager 自己不调用模型，也不替 Planner 判断科学价值。 |
-| Worker | 用同一模型 endpoint 为预先登记的实验生成两组 KNN 模型构造代码，源码限定为当前登记 sklearn 构造器，经 AST 白名单和方法参数核验后训练。训练目录只有训练标签与评估特征，没有评估标签。 |
-| Supervisor | 通过本地 SupervisorSystem 的 ToolGateway、PolicyEngine、登记 Evaluator、ArtifactGate 和 Ledger 执行评价、批准或隔离结果。 |
+## 1. 当前能做什么
 
-正常流程为研究问题和预算 → LIT 检索 → Paper Enrichment → Planner 综合与提出假设 → Manager 筛选并选择单一活跃假设 → Planner 设计 Pilot → Manager 预留资源 → Worker 训练基线与候选 → Supervisor 可信评价并批准产物 → Planner 评估 → Manager 更新进展树。Pilot 有达到预设效果阈值的信号时，系统申请预留确认集上的确认实验。确认结果足够积极则以 FEASIBILITY_COMPLETE 结束。没有候选、依据或预算时系统记录 INCONCLUSIVE 或 BUDGET_EXHAUSTED，不会伪造成功。
+`python -m scientist_core study` 从研究问题和资源预算开始，串起以下研究主线：
 
-Paper Writer、论文和图表、自进化以及跨任务经验记忆不属于本轮毕业设计交付范围。
+1. 检索 OpenAlex 和 arXiv 文献，整理摘要和证据。需要方法细节时尝试获取开放全文。
+2. Planner 综合证据，生成候选假设、证伪预期和实验候选，并给出研究方向建议。
+3. Manager 检查数据、指标、实验能力和预算，维护假设分支与运行状态。
+4. 协议管理流程验证可执行规则，并请独立审稿模式检查实验设计。需要修改时记录字段和意见，审核通过后才绑定新协议版本。
+5. Worker 执行登记式机器学习实验，或按受限的数据、算法和评价契约生成 Python 训练实现。
+6. 同级 `SupervisorSystem` 独立计算指标、检查提交和审计实验产物。Planner 根据核验结果决定继续确认、切换假设或结束研究。
 
-## 当前可执行实验
+当前较成熟的可复现路径是 CPU 分类和回归实验。预登记实验目录见 [catalog.py](../src/scientist_core/research/catalog.py)。通用 Worker 当前面向受限的分类、回归和结构化预测契约，自定义数值指标也受限于执行器支持的安全配方。运行结束后会生成中文总览、假设状态、实验协议、训练记录和 Supervisor 核验记录。
 
-V1 研究 Worker 注册了 sklearn.iris 的三分类模板、knn.raw 基线、标准化、距离加权和两者组合。Primary 与 secondary metrics 为 accuracy 和 macro_f1。监督端复用现有 builtin.classification.v1。
+项目尚未提供专门的长文本生成训练与故事质量评估流程。特别是“预训练模型经微调后，哪种模型生成的武侠或网文故事最好”需要生成任务数据、可复用的文本生成训练器和经过验证的文本质量评估协议。目前不能把通用 Worker 描述理解成该研究已经可端到端执行。
 
-这条路径可测通研究计划、假设、配对实验、真实训练、可信评价、审计和进展树。Iris 上的方法比较只是端到端系统测试。完成运行不证明特定研究方法有普适创新。新增数据集或算法前，需要按相同调用契约添加固定 Worker 适配并由 Supervisor 核验。
+V1 也不能保证每个研究问题都能找到合适且开放的文献、数据或指标。证据门禁、数据约束、调用服务错误或资源预算都可能令某个分支停在待处理状态。失败运行本身是系统能力边界的记录，不代表科学假设已被否定。
 
-未安装 Docker。Worker 只运行登记分类模板、受限的模型构造表达式和有时间上限的子进程，不执行任意命令。此配置没有容器级 CPU、内存、文件系统与网络隔离能力。
+## 2. 输入与配置
 
-确认实验固定留出一部分数据，然后在该集合上重复不同训练划分。结果是限定 Iris 数据集和本次拆分的可行性证据，不能代替多数据集验证。预算耗尽前若未满足晋升条件，会明确报告不确定结论。
+新任务通过访谈提供研究问题、领域、可选背景、最长运行时间、模型 API 费用上限和结果目录。也可以用 `--data` 选择本地 CSV、JSON 或 JSONL 数据。文件会复制到本次运行目录并记录 SHA-256，恢复运行时不依赖原文件路径。
 
-## 环境和 API
+首次设置模型端点时，从 `.env.example` 复制项目根目录的 `.env`，填写：
 
-从项目根目录激活复用的 Conda 环境，按需安装研究实验依赖，并为项目创建私有配置副本。
+```dotenv
+SCIENTIST_LLM_BASE_URL=https://你的模型服务/v1
+SCIENTIST_LLM_MODEL=模型名称
+SCIENTIST_LLM_API_KEY=你的密钥
+SCIENTIST_LLM_INPUT_USD_PER_MILLION=输入单价
+SCIENTIST_LLM_OUTPUT_USD_PER_MILLION=输出单价
+```
 
-~~~powershell
-conda activate AIScientist
-python -m pip install -e ".[research]"
-Copy-Item .env.example .env
-Copy-Item configs/feasibility_task.yaml runs/my-feasibility-task.yaml
-$env:SCIENTIST_SUPERVISOR_ROOT = "E:\本科毕设\SupervisorSystem"
-~~~
+本地 HTTP 模型服务通常不需要 API key。费用单价按服务商公布的美元/百万 token 填写。真实密钥只保存在本地 `.env`，不要提交到 Git。
 
-如果项目根目录的 .env 已存在，编辑现有文件即可。运行 Planner、摘要/全文抽取和 Worker 的模型调用共用以下三个变量。真实密钥只写入这个被 Git 忽略的文件。
+交互访谈提供任务级运行时间和费用上限。详细检索轮次、论文数量、训练单元和 Worker 修复次数可在 [feasibility_task.yaml](../configs/feasibility_task.yaml) 中调整。每个任务启动时都会保存不可变的 `task.yaml` 快照。改变研究问题或预算时应创建新任务。
 
-~~~dotenv
-SCIENTIST_LLM_BASE_URL=
-SCIENTIST_LLM_MODEL=
-SCIENTIST_LLM_API_KEY=
-~~~
+## 3. 不使用 Conda 的安装方式
 
-填写研究问题、领域、预算和数据约束。远程 API 需要填写当前模型的最高适用单价，单位为每百万输入或输出 token 的美元。
+推荐使用 Python 3.12，与当前 SupervisorSystem 的环境声明一致。AI Scientist 本身在 `pyproject.toml` 声明 Python 3.10 及以上，但集成运行时还依赖同级 SupervisorSystem，使用 Python 3.12 更容易保持兼容。
 
-~~~dotenv
-SCIENTIST_LLM_INPUT_USD_PER_MILLION=
-SCIENTIST_LLM_OUTPUT_USD_PER_MILLION=
-~~~
+在 Windows PowerShell 的项目根目录执行：
 
-有连接配置但没有远程 API key 时，系统不会向 HTTPS 远程端点发请求。本地 HTTP 服务允许不配置 key。任务模板明确把 no_paid_apis 和 must_use_local_model 设为 false，研究的限额仍取自任务 YAML。
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+python -m pip install -e .
+```
 
-## 启动与恢复
+若系统没有 `py` 启动器，可用 Python 3.12 的完整路径替换 `py -3.12`。PowerShell 执行策略阻止激活脚本时，不必更改系统策略，直接调用虚拟环境解释器：
 
-~~~powershell
-python -m scientist_core init --task runs/my-feasibility-task.yaml --runs-root runs
-$run = "runs\这里替换为 init 输出的目录名"
-python -m scientist_core run --research --verbose --run $run
-python -m scientist_core inspect $run
-python -m scientist_core validate --run $run
-~~~
+```powershell
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install -e .
+```
 
-若终端提示 WAITING_HUMAN，先查看当前 gates 下的检查结果。修正密钥、服务或项目路径后执行 resume --run $run，再运行 run --research --verbose --run $run。任务问题和预算以 init 时的快照为准，调整后请创建新运行。已核验实验可以通过审计哈希检查点恢复。未完成的监督调用会被视为失败，Manager 在额度允许时为重试生成新的实验节点和运行 ID，并保留旧产物。
+Linux 或 macOS 可使用：
 
-研究命令只有在可行性条件满足并写出 FEASIBILITY_COMPLETE 时返回成功。出现 INCONCLUSIVE、BUDGET_EXHAUSTED、缺少 Supervisor 或 API 配置、全文字段不足等情况时，会保留可检查的状态并以非零状态提示。
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+python -m pip install -e .
+```
 
-## 重要产物
+`requirements.txt` 包含本项目与 SupervisorSystem 运行时共用的 Python 依赖范围。独立开发或修改 SupervisorSystem 时，它自己的 `requirements-lock.txt` 和 `environment.yml` 才是精确锁定环境的来源。安装依赖不会安装 PyTorch、Transformers 等大型训练框架。只有任务确实声明这些包时，才在训练解释器中另行安装。可通过 `SCIENTIST_WORKER_PYTHON` 指向单独的训练 Python，主运行环境仍负责调度和调用 Supervisor。
 
-- literature/paper_evidence.jsonl 保存带引文和位置的 PaperEvidence。无法确认的字段保留为 unknown。
-- plan/literature_synthesis.json、hypothesis_pool.jsonl 与 recommendation.json 保存 Planner 的文献综合、候选假设和科学推荐。
-- research/tree.json 保存活跃假设、预算、实验节点、核验结果、Planner 分析和状态转换事件。
-- research/llm_budget.json 保存跨 Planner 和 Worker 模式共用的模型调用数与保守费用预留。
-- experiment/runs/ 保存研究方案快照、Runtime Protocol、数据/代码哈希、预测、EvaluationRecord、ArtifactGate 回执、监督审计和实验环境。
-- research/feasibility.md 汇总核验结果、终止原因、有限的适用范围与局限。
-- DIAG、WRITE、EVOLVE、MEM 不包含在本次研究运行中。
+集成实验还要求本机可以访问 SupervisorSystem 源码目录，其中应有 `src/supervisor/gateway/tool_gateway.py`、`src/executor/agent/tool_interface.py` 和 `registry/evaluators.yaml`。默认路径是与 `ai_scientist` 并列的 `SupervisorSystem` 目录。如路径不同，在 PowerShell 设置：
 
-集成测试用固定的文献输入和模型响应驱动 CLI，同时执行真实的 CPU Iris 训练，并调用 SupervisorSystem 的分类 Evaluator、ArtifactGate 与 Ledger。
+```powershell
+$env:SCIENTIST_SUPERVISOR_ROOT = "D:\项目\SupervisorSystem"
+```
 
-~~~powershell
+这个连接组件目前是源码目录集成，不是通过 PyPI 安装的包。
+
+## 4. 启动、查看和恢复
+
+确认虚拟环境已经激活、依赖安装完成、SupervisorSystem 路径可用，并配置了 `.env` 后，在项目根目录启动：
+
+```powershell
+python -m scientist_core study
+```
+
+访谈时先描述具体、可测量的问题。若有现成 CSV、JSON 或 JSONL 数据，可直接指定：
+
+```powershell
+python -m scientist_core study --data "D:\数据\samples.csv"
+```
+
+系统会打印本次运行文件夹。如果任务暂停，复制终端显示的继续命令，或运行：
+
+```powershell
+python -m scientist_core study --resume "D:\项目\ai_scientist\runs\完整任务目录名"
+```
+
+只查看状态和门禁时使用 `inspect`，校验已有产物时使用 `validate`：
+
+```powershell
+python -m scientist_core inspect "runs\完整任务目录名"
+python -m scientist_core validate --run "runs\完整任务目录名"
+```
+
+试跑不需要联网检索的本地核验路径：
+
+```powershell
+python -m scientist_core demo iris
+python -m scientist_core demo diabetes
+```
+
+这些演示使用固定假设和已登记评价器，适合检查本机 Worker、Supervisor 和审计链路，不等同于 Planner 发现新研究结论。
+
+## 5. 结果在哪里
+
+默认根目录为项目内 `runs/`。每个 `study` 有一个独立目录，名称包含日期、序号和任务短标题：
+
+```text
+runs/
+└── <日期编号>_<任务标题>/
+    ├── 总览.md
+    ├── task.yaml
+    ├── gates/
+    ├── literature/
+    ├── plan/
+    ├── research/
+    │   ├── tree.json
+    │   ├── llm_budget.json
+    │   └── protocols/
+    ├── H1/
+    │   ├── 假设.md
+    │   ├── protocols/
+    │   └── runs/<实验运行编号>/
+    └── H2/
+```
+
+建议先从任务根目录的 `总览.md` 查看推荐、状态、核验成绩和终止原因。`literature/` 保存检索与全文证据，`plan/` 保存文献综合、假设候选和推荐，`research/tree.json` 保存分支状态及事件。`H*/protocols/` 保存审核意见和版本，`H*/runs/` 保存实验方案、Worker 代码、数据资源清单、预测、EvaluationRecord、ArtifactGate 回执和审计记录。失败或待处理原因还会写入相应 gate、审核 JSON 和总览。
+
+本机数据、模型下载和任务结果位于 `runs/`，默认由 `.gitignore` 排除，不会跟随代码提交。
+
+## 6. 运行状态如何解释
+
+`FEASIBILITY_COMPLETE` 表示当前注册实验在限定数据、基线和划分范围内通过了预实验和确认实验。它不是跨数据集或跨领域的普遍证明。`INCONCLUSIVE` 表示实验完成但证据不足。`BUDGET_EXHAUSTED` 表示任务级时间或费用余额不足。`CONDITIONS_LIMITED` 表示候选超出资源边界或可重试调用耗尽。`PROTOCOL_BLOCKED` 表示协议需要修订或人工审查。`WAITING_HUMAN` 表示阶段门禁失败后需要查看记录再恢复。
+
+暂停后先打开总览和 `gates/`，再检查对应的 `literature/`、`plan/` 或 `H*/protocols/` 文件。系统会保留已核验结果和失败原因。任务输入快照固定后不能原位改问题或预算。
+
+## 7. 当前限制与建议改进
+
+- **文献检索和全文访问。** OpenAlex、arXiv、出版方 PDF 和模型 API 可能返回限流、访问拒绝、HTML 错误页或不兼容响应。当前会保留可用证据和失败状态，但没有统一的人机复核工作台，也没有针对争议文献的多来源人工确认界面。
+- **审核与人工介入。** 协议意见和 `WAITING_HUMAN` 会保存到文件并显示在总览中，人工根据字段、证据和原因判断后再恢复。尚未实现可编辑的审核面板、逐项批准控件或 Reviewer 不确定性队列。
+- **环境隔离和复现。** Worker 运行于本机进程，生成代码的执行依赖本机账户权限。默认没有容器级 CPU、内存、文件和网络隔离，也没有完整锁定 CUDA、驱动和跨平台依赖。受限任务应使用独立虚拟环境或容器，并记录模型、数据和依赖版本。
+- **研究任务类型。** 当前主要面向机器学习分类、回归和有限结构化预测。故事生成、偏好评估、生物实验、物理仿真等任务需要专用 Worker、Evaluator、数据契约和领域审核策略。
+- **科学结论质量。** Planner 提出和评价假设仍依赖模型判断。需要通过领域专家标注、基准任务、统计审查和多数据集复现，测量假设质量、审稿一致性、错误放行率及确认实验可靠性。
+- **后续阶段。** 当前 `study` 交付到 EXP 和研究总览。通用编排器中的 DIAG、WRITE、EVOLVE、MEM 仍未形成此研究主线的完整交付流程。
+- **调度与成本。** 当前单个活跃假设串行推进，费用按模型用量估算并记录。并行资源调度、精确的 GPU 费用计量和跨机器任务恢复仍待扩展。
+
+项目架构和角色边界见 [README.md](../README.md) 与 [总体架构说明](../AI_Scientist_平台现有总体架构与开发实施文档.md)。文件组织、模块状态和通用编排器实现顺序见 [src/README.md](../src/README.md)。门禁、状态机和预算原则见 [docs/00-overview.md](00-overview.md)。字段和运行产物契约见 [docs/07-contracts.md](07-contracts.md)。协议审查、修订上限及 Amendment 机制见 [Protocol_Management_Design_v1.1.md](../Protocol_Management_Design_v1.1.md)。
+
+## 8. 开发验证
+
+在已安装依赖的环境中运行项目测试：
+
+```powershell
 python -m unittest discover -s tests -t .
-~~~
+```
+
+测试覆盖状态机、Schema、检索和深读、研究树调度、协议审核、Worker 和 Supervisor 集成。通过自动化测试说明预设场景满足代码契约，不代表任意新领域的科研结论都已验证。
