@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "da-worker"
+version = "0.1.0"
+description = "Data-analysis worker with a locked scientific Python environment."
+requires-python = ">=3.10"
+dependencies = [
+  "PyYAML>=6.0",
+  "openai>=1.60",
+  "python-dotenv>=1.0",
+  "numpy>=2.0",
+  "pandas>=2.2",
+]
+
+[project.scripts]
+da-worker = "da_worker.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["da_worker*"]
+
+[tool.setuptools.package-data]
+da_worker = [
+  "prompts/*.txt",
+  "skills/*/SKILL.md",
+  "skills/*/scripts/*.py",
+]
