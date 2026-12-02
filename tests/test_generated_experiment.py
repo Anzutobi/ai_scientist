@@ -36,7 +36,7 @@ class GeneratedExperimentTests(unittest.TestCase):
     """通过正常 Manager 与真实 Supervisor 验证目录外实验。"""
 
     def test_generates_repairs_trains_confirms_and_registers_custom_metric(self):
-        """实际执行 Python 源码，修复首轮异常，并复用冻结资产。"""
+        """连续 5 次真实失败后仍能修复成功，确认轮复用冻结资产。"""
         with TemporaryDirectory(prefix="science-gen-") as temporary:
             root = Path(temporary).resolve()
             inputs = root / "inputs"
@@ -77,9 +77,11 @@ class GeneratedExperimentTests(unittest.TestCase):
                                "max_experiment_cells": 12}, "constraints": {}}
             state = {"created_at": now_iso(), "output_layout": "by_hypothesis"}
             requested = []
+            candidate_calls = 0
 
             def worker_chat(messages, *, timeout):
-                """返回生成源码，对第一次候选调用注入真实运行异常。"""
+                """逐轮核对上一版运行错误，第六次提交可运行源码。"""
+                nonlocal candidate_calls
                 payload = json.loads(messages[-1]["content"])
                 requested.append(payload)
                 self.assertNotIn("training_examples", payload["data"])
@@ -87,10 +89,12 @@ class GeneratedExperimentTests(unittest.TestCase):
                 self.assertFalse(refs)
                 if payload["arm"] == "baseline":
                     return {"source": BASE}
-                if not payload["previous_error"]:
-                    return {"source": "def predict(*args):\n    raise ValueError('repair me')"}
-                self.assertIn("repair me", payload["previous_error"])
+                candidate_calls += 1
                 self.assertEqual(payload["baseline_code"], BASE)
+                if candidate_calls > 1:
+                    self.assertIn(f"repair failure {candidate_calls - 1}", payload["previous_error"])
+                if candidate_calls <= 5:
+                    return {"source": f"def predict(*args):\n    raise ValueError('repair failure {candidate_calls}')"}
                 return {"source": CANDIDATE}
 
             def planner_chat(messages):
@@ -118,7 +122,7 @@ class GeneratedExperimentTests(unittest.TestCase):
                 tree = manager.run()
                 self.assertEqual(manager.run(), tree)
             self.assertEqual(tree["status"], "FEASIBILITY_COMPLETE", tree)
-            self.assertEqual([value["arm"] for value in requested], ["baseline", "candidate", "candidate"])
+            self.assertEqual([value["arm"] for value in requested], ["baseline"] + ["candidate"] * 6)
             nodes = [node for node in tree["nodes"] if node.get("spec")]
             self.assertEqual([node["status"] for node in nodes], ["VERIFIED", "VERIFIED"])
             for node in nodes:
@@ -128,7 +132,9 @@ class GeneratedExperimentTests(unittest.TestCase):
             registration = read_json(pilot / "evaluator_registration.json")
             self.assertEqual(registration["status"], "APPROVED")
             self.assertEqual(registration["metric_definitions"], data["metrics"])
-            self.assertTrue((pilot / "code/attempts/candidate-1.txt").is_file())
+            self.assertTrue((pilot / "code/attempts/candidate-5.txt").is_file())
+            implementation = read_json(pilot / "worker_implementation.json")
+            self.assertEqual(implementation["arms"]["candidate"]["attempts"], 6)
             self.assertEqual(read_json(confirmation / "worker_implementation.json")["provider"], "pilot_snapshot")
             self.assertIn("模型编写的完整 Python 源码", (root / "总览.md").read_text(encoding="utf-8"))
 

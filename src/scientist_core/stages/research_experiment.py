@@ -5,6 +5,7 @@ from pathlib import Path
 from ..contracts.loader import ContractError
 from ..research.budget import BudgetError, ResearchChat
 from ..research.execution import ExecutionError, SupervisorAdapter
+from ..research.generated_worker import DEFAULT_WORKER_REPAIRS
 from ..research.layout import overview_path
 from ..research.manager import ExperimentManager
 from ..research.planner import PlannerError, ResearchPlanner
@@ -34,7 +35,7 @@ class ResearchExperimentStage:
                     generated_chat=partial(chat.request, max_tokens=2048),
                     max_resource_bytes=int(constraints.get("max_dataset_gb", 1) * 10**9),
                     offline=constraints.get("offline", False),
-                    max_repairs=ctx.task["budget"].get("max_retries_per_stage", 1),
+                    max_repairs=ctx.task["budget"].get("max_worker_repairs", DEFAULT_WORKER_REPAIRS),
                 ),
                 on_event=ctx.on_event,
             )

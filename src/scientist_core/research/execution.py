@@ -15,7 +15,7 @@ import yaml
 from ..contracts.loader import read_json, sha256_file, validate_artifact, write_json_atomic
 from .catalog import experiment_entry, load_dataset
 from .generated_evaluator import validate_metrics
-from .generated_worker import GeneratedWorkerError, prepare_cells, train
+from .generated_worker import DEFAULT_WORKER_REPAIRS, GeneratedWorkerError, prepare_cells, train
 from .layout import filesystem_path
 from .resources import GENERATED, prepare_resources, verify_resources
 from .worker_agent import prepare_implementation
@@ -38,7 +38,7 @@ class SupervisorAdapter:
     """把登记好的固定训练任务接入外部 SupervisorSystem。"""
 
     def __init__(self, root: Path, worker_chat: Callable | None = None, *,
-                 max_resource_bytes: int = 10**9, offline: bool = False, max_repairs: int = 1,
+                 max_resource_bytes: int = 10**9, offline: bool = False, max_repairs: int = DEFAULT_WORKER_REPAIRS,
                  generated_chat: Callable | None = None) -> None:
         """读取监督项目中已批准的评价器登记，供执行前校验。"""
         self.root = root.resolve()

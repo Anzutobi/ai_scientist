@@ -12,6 +12,8 @@ import time
 from ..contracts.loader import ContractError, read_json, sha256_file, write_json_atomic
 from .resources import load_rows, split_rows
 
+DEFAULT_WORKER_REPAIRS = 5
+
 WORKER_PROMPT = """你是科研实验 Worker。针对 arm 写完整 Python 源码，只返回 JSON 对象 {"source":"..."}。
 实现 predict(train_rows, test_rows, seed, resources)。train_rows 的行格式 {"features":{...},"target":...}；
 test_rows 每行只有特征字典。返回与 test_rows 顺序一致的 Python 标量或 JSON 结构列表。分类返回整数标签，回归返回有限数值。
