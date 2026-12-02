@@ -1,0 +1,159 @@
+"""面向研究者的终端访谈与结果摘要。"""
+from __future__ import annotations
+
+import math
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+import yaml
+
+from . import orchestrator
+from .contracts.loader import ContractError, read_json, read_yaml
+
+PROJECT = Path(__file__).resolve().parents[2]
+STAGES = {"LIT": "查找并阅读文献", "PLAN": "整理证据与设计实验", "EXP": "运行并核验实验"}
+OUTCOMES = {
+    "FEASIBILITY_COMPLETE": "完成可行性研究，确认实验结果支持在当前范围内继续。",
+    "INCONCLUSIVE": "研究已结束，现有实验不足以得出明确结论。",
+    "BUDGET_EXHAUSTED": "预算已用尽，已保存目前的结果。",
+}
+
+
+def start(existing: Path | None = None) -> int:
+    """新建任务，或使用同一入口恢复和查看已有研究。"""
+    run_dir = None
+    try:
+        run_dir = existing.expanduser().resolve() if existing else _interview()
+        if run_dir is None:
+            return 0
+        print(f"\n本次研究文件夹  {run_dir}")
+        print(f"初始任务协议    {run_dir / 'task.yaml'}")
+        if existing:
+            state = orchestrator.load_state(run_dir)
+            if state.get("workflow") != "research":
+                raise orchestrator.OrchestratorError("请选择由研究入口创建的运行文件夹")
+            if state["status"] == "WAITING_HUMAN":
+                orchestrator.resume(run_dir)
+            elif state["status"] in {"DONE", "ABORTED"}:
+                return _summarize(run_dir, state)
+        state = orchestrator.run(run_dir, research=True, on_event=_progress)
+        return _summarize(run_dir, state)
+    except (EOFError, KeyboardInterrupt):
+        print("\n已停止。")
+        if run_dir:
+            print(f'继续研究  python -m scientist_core study --resume "{run_dir}"')
+        return 130
+    except (ContractError, orchestrator.OrchestratorError, OSError, ValueError) as exc:
+        print(f"\n无法继续研究。{exc}", file=sys.stderr)
+        return 2
+
+
+def _interview() -> Path | None:
+    """问清问题和可选背景后，将默认预算与输出位置交给研究者确认。"""
+    task = read_yaml(PROJECT / "configs" / "feasibility_task.yaml")
+    print("您好，欢迎使用 AI Scientist。")
+    while True:
+        question = input("您想探索什么问题？\n> ").strip()
+        if len(question) >= 8:
+            break
+        print("请再具体一点，例如您想比较哪些方法，或者想改善什么结果。")
+    background = input("您有想补充的背景吗？例如已有数据、参考论文或研究范围（直接回车可跳过）。\n> ").strip()
+    if background.rstrip("。！.!").casefold() not in {"", "无", "没有", "没什么补充", "没什么补充的", "暂无", "none"}:
+        task["background"] = background
+    else:
+        task.pop("background", None)
+    budget = task["budget"]
+    budget["max_wall_minutes"] = _number("最多运行多少分钟", budget["max_wall_minutes"], 1)
+    budget["max_cost_usd"] = _number("模型 API 费用上限（美元，0 表示仅用零费用端点）", budget["max_cost_usd"], 0)
+    task["constraints"]["no_paid_apis"] = budget["max_cost_usd"] == 0
+    default_root = PROJECT / "runs"
+    folder = input(f"结果想保存到哪个文件夹？（回车使用 {default_root}）\n> ").strip()
+    runs_root = Path(folder.strip('"')).expanduser().resolve() if folder else default_root
+    task.update(question=question, task_id=f"study-{uuid4().hex[:12]}")
+    print(f"\n研究问题  {question}")
+    print(f"时间上限  {budget['max_wall_minutes']:g} 分钟")
+    print(f"费用上限  {budget['max_cost_usd']:g} 美元")
+    print(f"保存位置  {runs_root}")
+    if input("按回车开始研究，输入 q 取消。\n> ").strip().casefold() not in {"", "y", "yes", "是"}:
+        print("已取消。")
+        return None
+    with TemporaryDirectory(prefix="scientist-task-") as temporary:
+        source = Path(temporary) / "task.yaml"
+        source.write_text(yaml.safe_dump(task, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        run_dir = orchestrator.create_run(source, runs_root)
+    state = orchestrator.load_state(run_dir)
+    state["workflow"] = "research"
+    orchestrator.save_state(run_dir, state)
+    return run_dir
+
+
+def _number(label: str, default: float, minimum: float) -> float:
+    """读取可留空的有限非负预算，输入错误时重新询问。"""
+    while True:
+        value = input(f"{label}？（回车使用 {default:g}）\n> ").strip()
+        if not value:
+            return default
+        try:
+            amount = float(value)
+        except ValueError:
+            amount = math.nan
+        if math.isfinite(amount) and amount >= minimum:
+            return amount
+        print(f"请输入不小于 {minimum:g} 的数字，或按回车使用默认值。")
+
+
+def _progress(event: dict) -> None:
+    """展示当前实际工作和已经写入的检查点。"""
+    kind = event["type"]
+    if kind == "stage_started":
+        stage = event["stage"]
+        print(f"正在{STAGES[stage]}……", flush=True)
+    elif kind == "experiment_started":
+        label = "预实验" if event["experiment_kind"] == "PILOT" else "确认实验"
+        print(f"正在运行{label} {event['experiment_id']}，训练基线和候选方法。", flush=True)
+    elif kind == "experiment_verified":
+        print(f"实验 {event['experiment_id']} 已通过核验，正在分析结果。", flush=True)
+    elif kind == "supplement":
+        print("现有资料不足，正在补查相关文献。", flush=True)
+    elif kind == "deep_read":
+        print("正在阅读论文原文，核对数据、对照方法和评价指标。", flush=True)
+    elif kind == "stage" and event["verdict"] == "FAIL" and event["status"] != "WAITING_HUMAN":
+        print("本阶段遇到问题，正在按任务设置重试。", flush=True)
+
+
+def _summarize(run_dir: Path, state: dict) -> int:
+    """用中文呈现终态、原因、产物核对和可直接使用的继续命令。"""
+    tree_path = run_dir / "research" / "tree.json"
+    tree = read_json(tree_path) if tree_path.is_file() else {}
+    outcome = tree.get("status")
+    if state["status"] == "WAITING_HUMAN":
+        print(f"\n研究暂停于「{STAGES.get(state['stage'], state['stage'])}」。")
+        gate = read_json(run_dir / "gates" / orchestrator.GATE_FILES[state["stage"]])
+        for check in gate["checks"]:
+            if not check["ok"] and check["severity"] == "fail" and check.get("detail"):
+                print(f"  {check['detail']}")
+            if check["id"] == "RESEARCH-MODEL-BUDGET":
+                print(f"模型设置文件  {PROJECT / '.env'}")
+                print(f"配置示例      {PROJECT / '.env.example'}")
+        print(f'解决上述问题后运行  python -m scientist_core study --resume "{run_dir}"')
+    elif state["status"] == "ABORTED":
+        print("\n研究达到时间上限，已保存目前的文件。")
+    else:
+        print("\n" + OUTCOMES.get(outcome, "本次运行已结束。"))
+        if tree.get("termination_reason"):
+            print(tree["termination_reason"])
+    for label, relative in (
+        ("可行性报告", "research/feasibility.md"),
+        ("研究进度", "research/tree.json"),
+        ("研究计划", "plan/research_plan.v1.json"),
+        ("文献证据", "literature/paper_evidence.jsonl"),
+        ("实验产物", "experiment/runs"),
+    ):
+        if (run_dir / relative).exists():
+            print(f"{label}    {run_dir / relative}")
+    print(f"完整文件夹    {run_dir}")
+    counts = orchestrator.validate_artifacts(run_dir)
+    print(f"已核对 {sum(counts.values())} 条已生成记录的文件格式。")
+    return 0 if state["status"] == "DONE" and outcome == "FEASIBILITY_COMPLETE" else 2

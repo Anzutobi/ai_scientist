@@ -173,7 +173,9 @@ def run(
         if stage not in registry:
             raise OrchestratorError(f"no stage implementation for {stage}")
 
-        ctx = StageContext(run_dir=run_dir, task=task, state=dict(state))
+        ctx = StageContext(run_dir=run_dir, task=task, state=dict(state), on_event=on_event)
+        if research:
+            _emit(on_event, type="stage_started", stage=stage)
         result = registry[stage].run(ctx)
 
         gate = build_gate(stage, result, _exp_frozen(run_dir) if stage == "EXP" and not research else None)

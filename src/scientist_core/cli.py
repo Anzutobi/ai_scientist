@@ -23,6 +23,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="scientist_core", description="AI Scientist 状态机骨架")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    study = sub.add_parser("study", help="交互填写研究问题并启动可行性研究")
+    study.add_argument("--resume", type=Path, help="继续或查看已有研究文件夹")
+    study.set_defaults(func=cmd_study)
+
     p_init = sub.add_parser("init", help="校验 task 并创建 run 目录")
     p_init.add_argument("--task", type=Path, required=True, help="task.yaml 路径")
     p_init.add_argument("--runs-root", type=Path, default=Path("runs"), help="run 根目录")
@@ -94,6 +98,13 @@ def cmd_init(args: argparse.Namespace) -> int:
     run_dir = orchestrator.create_run(args.task, args.runs_root)
     print(f"created {run_dir}")
     return 0
+
+
+def cmd_study(args: argparse.Namespace) -> int:
+    """通过中文访谈启动或恢复研究。"""
+    from .study_cli import start
+
+    return start(args.resume)
 
 
 def cmd_run(args: argparse.Namespace) -> int:

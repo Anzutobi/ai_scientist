@@ -31,6 +31,7 @@ class ResearchExperimentStage:
             manager = ExperimentManager(
                 ctx.run_dir, dict(ctx.state), dict(ctx.task),
                 ResearchPlanner(chat), SupervisorAdapter(self.supervisor_root, worker_chat=chat.request),
+                on_event=ctx.on_event,
             )
             tree = manager.run()
         except (ContractError, BudgetError, PlannerError, ExecutionError, OSError) as exc:

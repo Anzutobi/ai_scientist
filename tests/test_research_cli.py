@@ -9,11 +9,9 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-import yaml
-
 from scientist_core.capabilities.search import Paper, SearchReport
 from scientist_core.cli import main
-from scientist_core.contracts.loader import now_iso, read_json
+from scientist_core.contracts.loader import now_iso, read_json, read_yaml
 from scientist_core.research.worker_agent import source_for
 from tests.test_research_manager import experiment, plan_fixture
 
@@ -44,6 +42,10 @@ def model_response(messages, config):
         response = {arm: source_for(value[f"{arm}_method"]) for arm in ("baseline", "candidate")}
     elif "verified_result" in value:
         result = value["verified_result"]
+        if not result["cells"] or not all(row["evaluation_ids"] for row in result["cells"]):
+            raise AssertionError("Planner should receive the verified scores for each paired run")
+        if not value["research_context"]["benchmark_evidence"]:
+            raise AssertionError("Planner should receive benchmark evidence linked to the hypothesis")
         positive = result["metrics"]["delta_accuracy"] >= value["experiment_spec"]["min_effect"]
         response = {
             "scientific_status": "PRELIMINARY_SUPPORT" if positive else "INCONCLUSIVE",
@@ -56,6 +58,7 @@ def model_response(messages, config):
         kind = value["experiment_kind"]
         response = experiment(kind, [42] if kind == "PILOT" else [42, 43, 44],
                               value["hypothesis"]["hypothesis_id"])
+        response["benchmark_context"] = "The source provides the metric but no comparable holdout result."
     elif "experiment_catalog" in value:
         hypotheses = plan["hypotheses"]
         for hypothesis in hypotheses:
@@ -87,25 +90,25 @@ class ResearchCliTests(unittest.TestCase):
     """通过正式命令行路径覆盖阶段推进、真实训练和诚实的终止状态。"""
 
     def test_verified_pilot_and_confirmation(self):
-        """固定检索和模型响应，真实执行 Pilot、确认和后续候选。"""
-        with TemporaryDirectory(prefix="scientist-full-") as temporary, redirect_stdout(StringIO()):
+        """固定检索和模型响应，真实执行预实验和确认实验。"""
+        with TemporaryDirectory(prefix="scientist-full-") as temporary, redirect_stdout(StringIO()) as output:
             root = Path(temporary)
-            task = yaml.safe_load((ROOT / "configs/feasibility_task.yaml").read_text(encoding="utf-8"))
-            task["question"] = "Does standardization improve KNN accuracy on the Iris dataset?"
-            task["budget"]["max_deep_reads"] = 1
-            task_path = root / "task.yaml"
-            task_path.write_text(yaml.safe_dump(task), encoding="utf-8")
-            runs = root / "runs"
-            self.assertEqual(main(["init", "--task", str(task_path), "--runs-root", str(runs)]), 0)
-            run = next(runs.iterdir())
+            runs = root / "研究产物"
+            question = "在 Iris 数据集上标准化能改善 KNN 分类准确率吗？"
             with patch.dict(os.environ, {
                 "SCIENTIST_LLM_BASE_URL": "http://127.0.0.1:9999/v1",
                 "SCIENTIST_LLM_MODEL": "test-model",
                 "SCIENTIST_SUPERVISOR_ROOT": str(SUPERVISOR),
             }), patch("scientist_core.stages.literature.search_all", side_effect=search), \
                  patch("scientist_core.capabilities.deep_read._fetch_text", return_value=HTML), \
-                 patch("scientist_core.capabilities.llm.chat_json_with_usage", side_effect=model_response):
-                exit_code = main(["run", "--research", "--run", str(run)])
+                 patch("scientist_core.capabilities.llm.chat_json_with_usage", side_effect=model_response), \
+                 patch("builtins.input", side_effect=[question, "没什么补充的", "", "", str(runs), ""]):
+                exit_code = main(["study"])
+            run = next(runs.iterdir()).resolve()
+            task = read_yaml(run / "task.yaml")
+            self.assertEqual(task["question"], question)
+            self.assertNotIn("background", task)
+            self.assertEqual(task["budget"]["max_wall_minutes"], 90)
             state = read_json(run / "state.json")
             self.assertEqual(state["status"], "DONE", [
                 path.read_text(encoding="utf-8") for path in (run / "gates").glob("*.json")
@@ -119,6 +122,18 @@ class ResearchCliTests(unittest.TestCase):
                              ["PILOT", "CONFIRMATION"])
             self.assertTrue(all(node["status"] == "VERIFIED" for node in nodes))
             self.assertLessEqual(tree["budget"]["cells_used"], 12)
-            self.assertTrue((run / "research/feasibility.md").is_file())
+            report = (run / "research/feasibility.md").read_text(encoding="utf-8")
+            self.assertIn("预先登记的晋升条件", report)
+            self.assertIn("no comparable holdout result", report)
+            self.assertIn(str(run / "research/feasibility.md"), output.getvalue())
+            self.assertIn("正在运行预实验", output.getvalue())
+            self.assertIn("正在运行确认实验", output.getvalue())
+            self.assertIn("已通过核验", output.getvalue())
             self.assertFalse((run / "gates/05_write.json").exists())
-            self.assertEqual(main(["validate", "--run", str(run)]), 0)
+            pilot, confirmation = [
+                run / "experiment" / "runs" / item["run_id"] for item in first_hypothesis
+            ]
+            pilot_code = read_json(pilot / "worker_implementation.json")
+            confirmation_code = read_json(confirmation / "worker_implementation.json")
+            self.assertEqual(confirmation_code["provider"], "pilot_snapshot")
+            self.assertEqual(confirmation_code["source_hashes"], pilot_code["source_hashes"])

@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Protocol, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Protocol, Tuple
 
 
 @dataclass(frozen=True)
@@ -57,6 +57,7 @@ class StageContext:
     run_dir: Path
     task: Mapping[str, Any]
     state: Mapping[str, Any]
+    on_event: Callable[[dict], None] | None = None
 
     def path(self, *parts: str) -> Path:
         return self.run_dir.joinpath(*parts)

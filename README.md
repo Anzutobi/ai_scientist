@@ -1,11 +1,51 @@
 # AI Scientist（简化骨架）
 
-> 参考 [OpenScience](https://github.com/synthetic-sciences/openscience) 的「薄运行时（thin runtime）」思路，
-> 默认保留既有文件契约科研流水线，研究模式聚焦一次可行性实验闭环。
-> 项目在现有 LIT/PLAN 框架内增加 Planner、确定性 Manager、受限 Worker 和 Supervisor 监督的首轮可行性实验流程。
-> 首轮只交付到可行性研究结论，Paper Writer、自我进化和跨任务记忆留给后续开发。
+首轮科研流程从研究问题和预算出发，经过文献检索、候选假设、预实验及确认实验，交付有核验依据的可行性报告。架构参考 OpenScience 的薄运行时思路。[OpenScience](https://github.com/synthetic-sciences/openscience)
 
-> 研究模式只在预算、全文证据、模型配置、资源路径或执行核验未通过时暂停；人类提供问题、预算和硬约束。
+## 启动可行性研究
+
+在项目根目录打开终端。激活已经配置好的 Conda 环境后，每次研究只需运行这一条命令。
+
+~~~powershell
+python -m scientist_core study
+~~~
+
+终端会先请你描述研究问题，再询问可选背景、时间预算、API 费用上限和结果保存位置。可选项按回车使用默认值。确认后，程序会自动创建本次研究文件夹，保存初始任务协议，依次运行文献、计划和实验阶段并检查生成的文件。
+
+终端会显示本次研究文件夹的完整路径，默认创建在项目根目录的 `runs` 下。可以直接打开终端列出的文件。
+
+| 文件 | 内容 |
+| --- | --- |
+| `task.yaml` | 初始研究问题、背景及预算 |
+| `literature/paper_evidence.jsonl` | 从全文提取的证据及其原文位置 |
+| `plan/research_plan.v1.json` | 文献综合、候选假设及研究计划 |
+| `research/feasibility.md` | 可行性结论、终止原因及局限 |
+| `research/tree.json` | 各假设的实验进展、核验结果及 Planner 判断 |
+| `experiment/runs/` | 模型构造代码、实验协议、预测、真实评价记录与核验回执 |
+
+如果研究暂停，终端会显示原因和完整的继续命令。解决问题后复制该命令即可从原文件夹继续。已结束的运行也可以用同一命令查看摘要。
+
+### 首次配置
+
+本机可使用已有的 `AIScientist` 环境。首次安装项目时，在仓库根目录执行以下命令。
+
+~~~powershell
+conda activate AIScientist
+python -m pip install -e ".[research]"
+~~~
+
+已有 `.env` 时直接编辑。首次配置时复制 `.env.example` 为项目根目录的 `.env`，填写接口地址、模型名及 `SCIENTIST_LLM_API_KEY`。文献提取、Planner 和 Worker 共用这一组模型配置。远程端点还需要在同一文件配置每百万输入和输出 token 的美元单价，供程序核对任务预算。本地零费用端点可以在访谈中把 API 预算填为 `0`。
+
+应用会自动查找同级项目目录中的 `SupervisorSystem`。如果另外存放，可在启动终端设置环境变量 `SCIENTIST_SUPERVISOR_ROOT` 指向其根目录。
+
+### Planner、Worker 与 Manager 如何协作
+
+- **Planner** 从带原文位置的文献证据提出候选、设计评估条件，结合本实验的指标方向、基线、可比 benchmark 和已核验数据判断下一步。
+- **Worker** 根据实验协议生成两组模型构造代码，并训练基线和候选方法。当前登记了五个 scikit-learn 数据集，覆盖表格分类、手写数字分类和回归，含逻辑回归、决策树、随机森林、SVM、MLP、KNN 和岭回归等方法。模型构造及参数由登记表和实验协议约束。其他数据集、任务类型或算法需要登记相应的执行与评价能力。
+- **Supervisor** 负责可信评价、产物核验和审计。确认实验沿用预实验的模型代码，在预留数据上重复验证。
+- **Manager** 筛选可执行候选、分配预算和维护研究树。科学判断默认由 Planner 提供，Manager 通过可替换的决策接口校验核验引用、实验阶段和状态迁移，再执行晋升、切换或终止。
+
+以下各节介绍项目架构与开发接口。
 
 ---
 
@@ -128,13 +168,13 @@ ai_scientist/
 4. 想搞清「薄运行时」是什么、OpenScience 怎么体现：[docs/09-thin-runtime.md](docs/09-thin-runtime.md)
 5. 想改记忆：先读 [docs/08-memory.md](docs/08-memory.md) 的三条硬规则
 6. 想改方法或加技能：[skills/README.md](skills/README.md)
-7. 想运行可行性研究：[docs/10-first-workflow.md](docs/10-first-workflow.md)
+7. 想运行可行性研究，见本页的[启动可行性研究](#启动可行性研究)。
 
 ## 7. 后续阶段
 
 首轮完整可行性工作流包含 LIT、PLAN 和 EXP。DIAG、Paper Writer、跨任务记忆和自进化属于后续扩展。
 
-### 兼容模式及基础检索
+### 开发调试与独立文献检索
 
 ```bash
 cd src
@@ -191,7 +231,7 @@ LIT 的 query planner / claim extraction 会注入 `literature-review`，深度�
 
 强制只用规则：`--planner rules`（或 `SCIENTIST_PLANNER=rules`）。
 
-普通 run 与 run --offline 保留兼容行为。一次完整可行性研究需使用 --research，并通过 HypothesisPool 和研究树门禁核验。
+普通 run 与 run --offline 是面向开发和调试的兼容入口。日常可行性研究通过本页开头的交互命令启动。
 
 
 想从任意目录运行，先在 `ai_scientist/` 下执行一次：
