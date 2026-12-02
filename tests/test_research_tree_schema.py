@@ -40,8 +40,8 @@ class ResearchSchemaTests(unittest.TestCase):
             "created_at": "2026-11-30T12:00:00Z",
         })
 
-    def test_experiment_schema_requires_minimum_effect_and_paired_conditions(self):
-        """Pilot 不能省略预注册最小效果阈值。"""
+    def test_experiment_schema_accepts_task_specific_effect_and_requires_conditions(self):
+        """实验需要预登记条件，原生单位的可选效果阈值可以大于一。"""
         item = {
             "schema_version": 1, "experiment_id": "EXP001-H1", "hypothesis_id": "H1",
             "experiment_kind": "PILOT", "research_question": "Does scaling change Iris accuracy?",
@@ -55,7 +55,8 @@ class ResearchSchemaTests(unittest.TestCase):
             "stop_conditions": ["Stop after budget exhaustion."], "source_plan_version": "RP_v1",
         }
         validate_artifact("experiment", item)
-        item.pop("min_effect")
+        validate_artifact("experiment", {**item, "min_effect": 2.5})
+        item.pop("promotion_conditions")
         with self.assertRaises(ContractError):
             validate_artifact("experiment", item)
 

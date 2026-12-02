@@ -14,6 +14,7 @@ class ResearchBrief:
     domain: str
     budget: Mapping[str, Any]
     hard_constraints: Mapping[str, Any]
+    background: str = ""
 
     @classmethod
     def from_task(cls, task: Mapping[str, Any]) -> "ResearchBrief":
@@ -23,4 +24,5 @@ class ResearchBrief:
             domain=str(task.get("domain", "")).strip(),
             budget=dict(task.get("budget", {}) or {}),
             hard_constraints=dict(task.get("constraints", {}) or {}),
+            background=str(task.get("background", "")).strip(),
         )

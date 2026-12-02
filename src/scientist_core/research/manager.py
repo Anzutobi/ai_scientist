@@ -2,27 +2,33 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Callable
 
 from ..contracts.loader import ContractError, now_iso, read_json, validate_artifact, write_json_atomic
 from .budget import BudgetError, BudgetExhausted, remaining_seconds
-from .catalog import CATALOG
+from .catalog import experiment_entry
 from .execution import ExecutionError, SupervisorAdapter
+from .literature_refs import benchmark_rows
 from .models import ResearchBrief
+from .policy import DecisionPolicy, PlannerRecommendationPolicy, TransitionError
 from .planner import PlannerError, ResearchPlanner
 
 TERMINAL = {"FEASIBILITY_COMPLETE", "BUDGET_EXHAUSTED", "INCONCLUSIVE"}
 
 
 class ExperimentManager:
-    """执行确定性的状态规则，科学建议由 Planner 提供。"""
+    """维护研究进度；研究判断通过可替换策略接口应用 Planner 建议。"""
 
     def __init__(self, root: Path, state: dict, task: dict, planner: ResearchPlanner,
-                 supervisor: SupervisorAdapter) -> None:
-        """绑定当前 EXP 运行的文件、预算和依赖。"""
+                 supervisor: SupervisorAdapter, decision_policy: DecisionPolicy | None = None,
+                 on_event: Callable[[dict], None] | None = None) -> None:
+        """绑定实验服务、进度回调以及默认采用 Planner 建议的决策策略。"""
         self.root = root.resolve()
         self.state, self.task = state, task
         self.brief = ResearchBrief.from_task(task)
         self.planner, self.supervisor = planner, supervisor
+        self.decision_policy = decision_policy or PlannerRecommendationPolicy()
+        self.on_event = on_event
         self.path = self.root / "research" / "tree.json"
         self.budget = task["budget"]
 
@@ -65,20 +71,20 @@ class ExperimentManager:
     def _initialize(self, plan: dict) -> dict:
         """按证据、成本和已登记实验筛选候选，并保存初始队列。"""
         budget = self.budget
-        catalog = {row["executor_id"]: row for row in CATALOG}
         recommendation = read_json(self.root / "plan" / "recommendation.json")
         hypotheses = []
         for spec in plan["hypotheses"]:
             validate_artifact("hypothesis", spec)
-            entry = catalog.get(spec["candidate_experiment_id"])
+            entry = experiment_entry(spec["candidate_experiment_id"])
             cost = spec["expected_cost"]
+            max_dataset_bytes = float(self.brief.hard_constraints.get("max_dataset_gb", 1)) * 1e9
             viable = bool(
                 entry and spec["related_evidence_ids"]
                 and entry["dataset_ref"] in spec["dataset_candidates"]
                 and entry["baseline_ref"] in spec["baseline_candidates"]
                 and set(entry["method_refs"]) & set(spec["method_candidates"])
                 and set(entry["metrics"]) & set(spec["metric_candidates"])
-                and self.brief.hard_constraints.get("max_dataset_gb", 1) * 1e9 >= entry["dataset_bytes"]
+                and max_dataset_bytes >= entry["dataset_bytes"]
                 and cost["wall_minutes"] <= remaining_seconds(self.state, self.task) / 60
                 and cost["api_cost_usd"] <= budget["max_cost_usd"]
             )
@@ -111,9 +117,14 @@ class ExperimentManager:
                      "remaining_experiment_tool_calls":
                          self.budget.get("max_tool_calls", 250) - limits["tool_calls_reserved"]}
         brief = ResearchBrief(self.brief.research_question, self.brief.domain,
-                              available, self.brief.hard_constraints)
-        spec = self.planner.design_pilot(brief, hypothesis, tree["research_id"], CATALOG, experiment_id,
-                                         kind, previous and previous.get("spec"))
+                              available, self.brief.hard_constraints, self.brief.background)
+        entry = experiment_entry(hypothesis["candidate_experiment_id"])
+        if entry is None:
+            raise PlannerError("当前假设的实验任务已不在登记表中")
+        spec = self.planner.design_pilot(brief, hypothesis, tree["research_id"], [entry], experiment_id,
+                                         kind, previous and previous.get("spec"),
+                                         previous_assessment=previous and previous.get("assessment"),
+                                         benchmark_evidence=self._benchmark_evidence(hypothesis))
         cells, tools = self._validate_spec(spec, hypothesis, previous)
         if (cells > remaining_cells or tools > available["remaining_experiment_tool_calls"]
                 or spec["resource_budget"]["max_wall_seconds"] > remaining_seconds(self.state, self.task)):
@@ -127,23 +138,39 @@ class ExperimentManager:
             "hypothesis_id": hypothesis["hypothesis_id"], "status": "PLANNED",
             "run_id": f"{tree['research_id']}-{experiment_id}-R01", "spec": spec,
         }
+        if kind == "CONFIRMATION":
+            node["pilot_run_id"] = previous.get("pilot_run_id", previous["run_id"])
         tree["nodes"].append(node)
         self._save(tree, "EXPERIMENT_RESERVED", experiment_id)
         return node
 
+    def _benchmark_evidence(self, hypothesis: dict) -> list[dict]:
+        """向实验设计提供候选引用的原文基准、指标与比较设置。"""
+        path = self.root / "literature" / "paper_evidence.jsonl"
+        if not path.is_file():
+            return []
+        return benchmark_rows(path, self.root / "literature" / "evidence.jsonl",
+                              hypothesis["related_evidence_ids"])
+
     def _validate_spec(self, spec: dict, hypothesis: dict, previous: dict | None) -> tuple[int, int]:
         """限制实验只能使用登记的数据、方法、划分和评价口径。"""
-        entry = next((r for r in CATALOG if r["executor_id"] == spec["executor_id"]), None)
+        entry = experiment_entry(spec["executor_id"])
         keys = ("dataset_ref", "split_ref", "baseline_ref", "evaluator_ref")
         if (not entry or spec["executor_id"] != hypothesis["candidate_experiment_id"]
                 or any(spec[key] != entry[key] for key in keys)
-                or spec["method_ref"] not in entry["method_refs"]):
+                or spec["method_ref"] not in entry["method_refs"]
+                or spec.get("task_type", entry["task_type"]) != entry["task_type"]
+                or spec["dataset_ref"] not in hypothesis.get("dataset_candidates", [])
+                or spec["baseline_ref"] not in hypothesis.get("baseline_candidates", [])):
             raise PlannerError("实验方案引用了未登记或不匹配的资源")
         metrics = [spec["primary_metric"], *spec["secondary_metrics"]]
         seeds = spec["seeds"]
         policy = spec["resource_budget"]
         confirmation = spec["experiment_kind"] == "CONFIRMATION"
         if (policy["max_wall_seconds"] < entry["minimum_wall_seconds"]
+                or any(spec.get("metric_directions", entry["metric_directions"]).get(metric)
+                       != entry["metric_directions"].get(metric)
+                       for metric in metrics)
                 or not set(metrics) <= set(entry["metrics"])
                 or not set(metrics) <= set(hypothesis["metric_candidates"])
                 or spec["method_ref"] not in hypothesis.get("method_candidates", [])
@@ -155,8 +182,9 @@ class ExperimentManager:
             raise PlannerError("实验的指标、随机种子或配对对照不符合 V1 契约")
         if confirmation:
             pilot = previous["spec"]
-            comparable = (*keys, "method_ref", "primary_metric", "secondary_metrics", "min_effect")
-            if any(spec[key] != pilot[key] for key in comparable) or seeds[0] != pilot["seeds"][0]:
+            comparable = (*keys, "method_ref", "primary_metric", "secondary_metrics", "min_effect",
+                          "promotion_conditions", "benchmark_context")
+            if any(spec.get(key) != pilot.get(key) for key in comparable) or seeds[0] != pilot["seeds"][0]:
                 raise PlannerError("确认必须沿用 Pilot 的方法与指标，首个种子使用预留确认集")
         return len(seeds) * 2, len(seeds) * 2 * (policy["max_evaluator_calls"] + 2)
 
@@ -168,7 +196,14 @@ class ExperimentManager:
             if node["status"] == "PLANNED" and not directory.exists():
                 node["status"] = "RUNNING"
                 self._save(tree, "RUN_STARTED", node["run_id"])
-                result = self.supervisor.execute(tree["research_id"], spec, directory)
+                if self.on_event:
+                    self.on_event({"type": "experiment_started", "experiment_id": spec["experiment_id"],
+                                   "experiment_kind": spec["experiment_kind"]})
+                if "pilot_run_id" in node:
+                    result = self.supervisor.execute(tree["research_id"], spec, directory,
+                                                     pilot_directory=directory.parent / node["pilot_run_id"])
+                else:
+                    result = self.supervisor.execute(tree["research_id"], spec, directory)
             else:
                 result = self.supervisor.collect(directory, spec)
         except BudgetError as error:
@@ -186,33 +221,54 @@ class ExperimentManager:
                 self._close_branch(tree, hypothesis)
             self._save(tree, node["status"], node["run_id"])
             return
+        if result.get("verification_status") != "VERIFIED":
+            raise ExecutionError("FAILED_POLICY", "Supervisor 尚未核验实验结果")
         if node["status"] != "VERIFIED":
             node.update(status="VERIFIED", result=result)
             self._save(tree, "RUN_VERIFIED", node["run_id"])
         elif node["result"] != result:
             raise ExecutionError("FAILED_POLICY", "核验后的结果已改变")
+        if self.on_event:
+            self.on_event({"type": "experiment_verified", "experiment_id": spec["experiment_id"]})
         assessment_path = directory / "assessment.json"
         if assessment_path.is_file():
             assessment = read_json(assessment_path)
             validate_artifact("run_assessment", assessment)
-            if assessment["run_id"] != node["run_id"] or assessment["metrics"] != result["metrics"]:
-                raise ExecutionError("FAILED_POLICY", "评估检查点与核验结果不一致")
         else:
-            assessment = self.planner.analyze_experiment(spec, result, {"hypothesis": hypothesis})
+            assessment = self.planner.analyze_experiment(spec, result, {
+                "hypothesis": hypothesis, "background": self.brief.background,
+                "benchmark_evidence": self._benchmark_evidence(hypothesis),
+                "remaining_wall_seconds": int(remaining_seconds(self.state, self.task)),
+                "remaining_experiment_cells": self.budget.get("max_experiment_cells", 24)
+                - tree["budget"]["cells_used"],
+                "verified_history": [
+                    {"experiment_kind": item["spec"]["experiment_kind"],
+                     "metrics": item["result"]["metrics"], "run_id": item["run_id"]}
+                    for item in tree["nodes"] if item.get("assessment")
+                    and item.get("hypothesis_id") == hypothesis["hypothesis_id"]
+                ][-3:],
+            })
+            validate_artifact("run_assessment", assessment)
+        if (assessment.get("verification_status") != "VERIFIED"
+                or assessment.get("run_id") != node["run_id"]
+                or assessment.get("experiment_id") != spec["experiment_id"]
+                or assessment.get("metrics") != result["metrics"]
+                or not set(assessment["supporting_evidence_ids"] + assessment["contradicting_evidence_ids"])
+                <= set(result["evaluation_ids"])):
+            raise ExecutionError("FAILED_POLICY", "科学评估与核验结果不一致")
+        try:
+            transition = self.decision_policy.decide(spec, assessment)
+        except TransitionError as exc:
+            raise PlannerError(str(exc)) from exc
+        if not assessment_path.is_file():
             write_json_atomic(assessment_path, assessment)
         node["assessment"] = assessment
-        metric = "delta_" + spec["primary_metric"]
-        positive = result["metrics"][metric] >= spec["min_effect"]
-        action = assessment["recommended_action"]
-        if (positive and assessment["scientific_status"] == "PRELIMINARY_SUPPORT"
-                and action == "PROMOTE_TO_FEASIBILITY"):
-            if spec["experiment_kind"] == "CONFIRMATION":
-                hypothesis["status"] = "CONFIRMED_WITHIN_SCOPE"
-                self._finish(tree, "FEASIBILITY_COMPLETE", "登记方法在该任务的配对确认实验中给出积极信号")
-                return
-            hypothesis["status"] = "PROMISING"
-        elif action != "REVISE_EXPERIMENT" or spec["experiment_kind"] == "CONFIRMATION":
-            self._close_branch(tree, hypothesis)
+        hypothesis["status"] = transition.hypothesis_status
+        if transition.tree_status:
+            self._finish(tree, transition.tree_status, transition.termination_reason or transition.action)
+            return
+        if transition.hypothesis_status in {"INCONCLUSIVE", "CONTRADICTED"}:
+            tree["current_hypothesis_id"] = None
         self._save(tree, "ASSESSMENT_APPLIED", node["run_id"])
 
     def _close_branch(self, tree: dict, hypothesis: dict) -> None:
@@ -253,9 +309,17 @@ class ExperimentManager:
             if result != node["result"]:
                 raise ExecutionError("FAILED_POLICY", "研究树中的结果与监督产物不一致")
             assessment = node.get("assessment", {})
-            lines.extend([f"### {node['node_id']} · {node['spec']['experiment_kind']}", "",
-                          f"运行 ID：{node['run_id']}",
-                          *[f"- {key}：{value:.6f}" for key, value in result["metrics"].items()],
+            spec = node["spec"]
+            kind = "预实验" if spec["experiment_kind"] == "PILOT" else "确认实验"
+            lines.extend([f"### {node['node_id']} · {kind}", "",
+                          f"运行编号 · {node['run_id']}", "",
+                          f"数据 · {spec.get('dataset_name', spec['dataset_ref'])}",
+                          f"基线 · {spec['baseline_ref']}",
+                          f"候选方法 · {spec['method_ref']}", "",
+                          "预先登记的晋升条件",
+                          *[f"- {condition}" for condition in spec["promotion_conditions"]], "",
+                          f"文献基准 · {spec.get('benchmark_context') or '实验协议未记录基准可比性。'}", "",
+                          *[f"- {key} · {value:.6f}" for key, value in result["metrics"].items()],
                           *[f"- 评价记录：{ref}" for ref in result["evaluation_ids"]],
                           assessment.get("reasoning_summary", "已核验，科学评估尚未完成。"),
                           *assessment.get("limitations", []), ""])

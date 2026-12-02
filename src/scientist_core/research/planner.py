@@ -34,19 +34,24 @@ RECOMMEND_SYSTEM = """你是 Research Planner 的假设评议模式。比较候�
 """
 
 PILOT_SYSTEM = """你是 Research Planner 的实验设计模式。按输入指定类型设计 Pilot 或确认实验。
-必须从输入的实验目录选择 executor_id、数据集、baseline、evaluator 和指标。
+必须从输入的实验目录选择 executor_id、dataset_ref、baseline、候选方法、evaluator 和指标。
 对照组与干预组必须使用同一数据划分、评价器和配对随机种子。Pilot 只提供可行性信号，不能宣称最终证实。
-返回 executor_id、dataset_ref、split_ref、baseline_ref、method_ref、evaluator_ref、primary_metric、
-secondary_metrics、min_effect（预先指定的正向最小效果）、seeds、resource_budget (max_wall_seconds、max_evaluator_calls，每个 cell 的评价次数等于指标数)、
+返回 executor_id、dataset_ref、split_ref、baseline_ref、method_ref、evaluator_ref、
+primary_metric、secondary_metrics、benchmark_context、seeds、
+resource_budget (max_wall_seconds、max_evaluator_calls，每个 cell 的评价次数等于指标数)、
 controls (same_data_split、paired_seed 为 true)、promotion_conditions、stop_conditions。
-Pilot 恰用一个种子，确认使用 3–5 个不同种子且第一个等于 Pilot 种子。确认沿用 Pilot 的方法、数据、基线、指标和 min_effect。
+Pilot 恰用一个种子；确认只需返回 seeds 和 resource_budget，使用 3–5 个不同种子，首个与 Pilot 相同。
+benchmark_context 应说明基准是否与本实验的数据划分、指标及基线可比。缺少可比数值时，写明局限。可选的 min_effect 用实验指标的原生单位表示最小有意义改善。
 """
 
 ASSESSMENT_SYSTEM = """你是 Research Planner 的实验评价模式。只能基于已通过 Supervisor 核验的 EvaluationRecord 和实验协议作判断。
 Pilot 结果只允许标为 PRELIMINARY_SUPPORT、CONTRADICTED 或 INCONCLUSIVE，不写成最终科学结论。
-推荐动作只能是 PROMOTE_TO_FEASIBILITY、REVISE_EXPERIMENT、SWITCH_HYPOTHESIS、TERMINATE_INCONCLUSIVE 或 REPAIR_AND_RETRY。
+推荐动作只能是 PROMOTE_TO_FEASIBILITY、REVISE_EXPERIMENT、SWITCH_HYPOTHESIS、TERMINATE_INCONCLUSIVE 或 REPAIR_AND_RETRY。修订与重试建议只用于 Pilot。
 只返回 scientific_status、recommended_action、supporting_evidence_ids、contradicting_evidence_ids、
-limitations 和 reasoning_summary。证据 ID 只能引用核验记录中的 ID；量化判断应遵守实验预定阈值。
+limitations 和 reasoning_summary。证据 ID 只能引用核验记录中的 ID，建议晋升时至少引用一条。
+使用预登记的评价标准，解释相对基线的差值、方向、一致性和领域实际意义。仅在 benchmark 可比时参考其分数。
+improvement 指按登记方向换算的改善量，正值表示改善。用每组种子的配对成绩核查改善是否一致。
+单次 Pilot 信号可以支持确认实验，不能充当确认结果。
 """
 
 
@@ -76,6 +81,7 @@ class ResearchPlanner:
         payload = self._ask(LITERATURE_SYSTEM, {
             "research_question": brief.research_question,
             "domain": brief.domain,
+            "background": brief.background,
             "evidence": _compact(rows[:30], 900),
             "paper_enrichment": _compact(enriched[:12], 1200),
         })
@@ -103,6 +109,7 @@ class ResearchPlanner:
         valid_ids = {row.get("evidence_id") or row.get("paper_id") for row in evidence_rows}
         payload = self._ask(HYPOTHESIS_SYSTEM, {
             "research_question": brief.research_question,
+            "background": brief.background,
             "budget": dict(brief.budget),
             "hard_constraints": dict(brief.hard_constraints),
             "literature_synthesis": dict(synthesis),
@@ -150,18 +157,31 @@ class ResearchPlanner:
         experiment_id: str,
         kind: str,
         previous: Mapping[str, Any] | None = None,
+        *,
+        previous_assessment: Mapping[str, Any] | None = None,
+        benchmark_evidence: Iterable[Mapping[str, Any]] = (),
     ) -> Dict[str, Any]:
         """为活跃假设设计 Pilot，并将结果校验为 ExperimentSpec。"""
+        entries = list(catalog)
         payload = self._ask(PILOT_SYSTEM, {
             "research_id": research_id,
             "research_question": brief.research_question,
+            "background": brief.background,
             "hypothesis": dict(hypothesis),
             "resource_budget": dict(brief.budget),
             "hard_constraints": dict(brief.hard_constraints),
-            "experiment_catalog": list(catalog),
+            "experiment_catalog": entries,
             "experiment_kind": kind,
             "previous_experiment": previous,
+            "previous_assessment": previous_assessment,
+            "benchmark_evidence": _compact(benchmark_evidence, 500),
         })
+        if kind == "CONFIRMATION" and previous is not None:
+            payload = {**previous, **{key: payload.get(key) for key in ("seeds", "resource_budget")}}
+        entry = next((item for item in entries if item["executor_id"] == payload.get("executor_id")), {})
+        for key in ("task_type", "dataset_name", "metric_directions"):
+            if key in entry:
+                payload[key] = entry[key]
         payload.update(schema_version=1, hypothesis_id=hypothesis["hypothesis_id"],
                        source_plan_version="RP_v1", experiment_id=experiment_id,
                        experiment_kind=kind, research_question=brief.research_question)
@@ -174,9 +194,14 @@ class ResearchPlanner:
         """只分析已核验的 run，返回供 Manager 检查的状态建议。"""
         if verified_result.get("verification_status") != "VERIFIED":
             raise PlannerError("Planner cannot assess an unverified experiment")
+        evidence = {key: verified_result[key] for key in ("run_id", "metrics", "evaluation_ids")}
+        evidence["cells"] = [
+            {key: cell[key] for key in ("arm", "seed", "metrics", "evaluation_ids")}
+            for cell in verified_result.get("cells", [])
+        ]
         payload = self._ask(ASSESSMENT_SYSTEM, {
             "experiment_spec": dict(experiment),
-            "verified_result": {key: verified_result[key] for key in ("run_id", "metrics", "evaluation_ids")},
+            "verified_result": evidence,
             "research_context": dict(research_context),
         })
         payload.update(schema_version=1, run_id=verified_result["run_id"],

@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from scientist_core.contracts.loader import read_json
-from scientist_core.research.worker_agent import prepare_implementation, source_for
+from scientist_core.research.worker_agent import WorkerError, compile_source, prepare_implementation, source_for
 from scientist_core.research.worker import train_cell
 
 
@@ -74,9 +74,18 @@ class WorkerAgentTests(unittest.TestCase):
             source = source_for("knn.standardized")
             for change in (source.replace("neighbors=5", "neighbors=7"), source + "\nprint(1)"):
                 result = {"baseline": source_for("knn.raw"), "candidate": change}
-                with self.assertRaisesRegex(ValueError, "冻结方案"):
+                with self.assertRaises(WorkerError):
                     prepare_implementation(root, spec, lambda _: result)
                 self.assertFalse((root / "worker_implementation.json").exists())
+
+    def test_worker_can_choose_bounded_candidate_parameters(self):
+        """Worker 可在登记模型族内提出参数，不能将分类器用于回归。"""
+        source = "model = Ridge(alpha=10)"
+        self.assertEqual(compile_source(source, "regression.ridge", "regression")["params"]["alpha"], 10)
+        with self.assertRaises(WorkerError):
+            compile_source(source, "regression.ridge", "classification")
+        with self.assertRaises(WorkerError):
+            compile_source("model = Ridge(alpha=[])", "regression.ridge", "regression")
 
 
 if __name__ == "__main__":

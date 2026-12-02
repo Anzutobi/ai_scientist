@@ -40,6 +40,12 @@ def make_run(root: Path, *, no_paid: bool = False, calls: int = 1, max_cost: flo
 class ResearchBudgetTests(unittest.TestCase):
     """确保所有 Planner/Worker 模式都经过同一预算门禁。"""
 
+    def setUp(self):
+        """测试只读取用例提供的环境变量，与本地模型配置隔离。"""
+        project_env = patch.object(llm, "_load_project_env")
+        project_env.start()
+        self.addCleanup(project_env.stop)
+
     def test_remote_endpoint_requires_bearer_key_and_https(self):
         """不因默认 API key 留空而回退至意外的明文远程请求。"""
         with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {}, clear=True):
@@ -47,6 +53,12 @@ class ResearchBudgetTests(unittest.TestCase):
             os.environ.update({
                 "SCIENTIST_LLM_BASE_URL": "https://api.example/v1",
                 "SCIENTIST_LLM_MODEL": "deepseek-chat",
+            })
+            with self.assertRaises(BudgetError):
+                ResearchChat(run)
+            os.environ.update({
+                "SCIENTIST_LLM_BASE_URL": "http://api.example/v1",
+                "SCIENTIST_LLM_API_KEY": "test-key",
             })
             with self.assertRaises(BudgetError):
                 ResearchChat(run)

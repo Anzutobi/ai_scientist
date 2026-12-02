@@ -14,6 +14,7 @@ SUPERVISOR_ROOT = Path(os.environ.get("SCIENTIST_SUPERVISOR_ROOT", ROOT.parents[
 sys.path.insert(0, str(ROOT / "src"))
 
 from scientist_core.research.execution import SupervisorAdapter
+from scientist_core.contracts.loader import read_json
 from scientist_core.research.worker_agent import source_for
 
 
@@ -64,6 +65,50 @@ class ResearchExecutionIntegrationTests(unittest.TestCase):
             self.assertEqual(result["metrics"]["n_seeds"], 1.0)
             restored = adapter.collect(directory, spec)
             self.assertEqual(result, restored)
+
+    def test_regression_uses_registered_evaluator_and_keeps_targets_out_of_worker_inputs(self):
+        """训练岭回归和随机森林，核对 MAE 的改善方向与 Supervisor 的评价。"""
+        spec = {
+            "schema_version": 1, "experiment_id": "EXP001-H1", "hypothesis_id": "H1",
+            "experiment_kind": "PILOT", "research_question": "Can a forest improve a regression baseline?",
+            "executor_id": "sklearn.diabetes.v1", "dataset_ref": "sklearn.diabetes",
+            "task_type": "regression", "split_ref": "paired-holdout-v1",
+            "baseline_ref": "regression.ridge", "method_ref": "regression.random_forest",
+            "evaluator_ref": "builtin.regression.v1", "primary_metric": "mae",
+            "secondary_metrics": ["rmse"], "metric_directions": {"mae": "minimize", "rmse": "minimize"},
+            "seeds": [42], "min_effect": 2.5,
+            "resource_budget": {"max_wall_seconds": 120, "max_evaluator_calls": 2},
+            "controls": {"same_data_split": True, "paired_seed": True},
+            "promotion_conditions": ["Assess MAE improvement in its original units."],
+            "stop_conditions": ["Stop when the evaluation budget is exhausted."],
+            "source_plan_version": "RP_v1",
+        }
+        with tempfile.TemporaryDirectory(prefix="scientist-regression-") as name:
+            directory = Path(name) / "regression-pilot"
+            def regression_worker(messages, *, timeout):
+                """为回归候选选择登记范围内的具体模型参数。"""
+                request = json.loads(messages[-1]["content"])
+                self.assertIn(100, request["candidate_parameter_options"]["n_estimators"])
+                self.assertEqual(request["task_type"], "regression")
+                return {
+                    "baseline": request["baseline_template"],
+                    "candidate": request["candidate_template"].replace("n_estimators=50", "n_estimators=100"),
+                }
+
+            adapter = SupervisorAdapter(SUPERVISOR_ROOT, worker_chat=regression_worker)
+            result = adapter.execute("regression-research", spec, directory)
+            self.assertEqual(result["verification_status"], "VERIFIED")
+            implementation = read_json(directory / "worker_implementation.json")
+            self.assertEqual(implementation["provider"], "model")
+            self.assertEqual(implementation["arms"]["candidate"]["parameters"]["params"]["n_estimators"], 100)
+            self.assertAlmostEqual(result["metrics"]["improvement_mae"], -result["metrics"]["delta_mae"])
+            for arm in ("baseline", "candidate"):
+                cell = directory / f"cell-01-{arm}"
+                data = read_json(cell / "worker/training_data.json")
+                self.assertNotIn("evaluation_targets", data)
+                self.assertNotIn("targets", data)
+                self.assertIn("targets", read_json(cell / "evaluator_input.json"))
+                self.assertEqual(read_json(cell / "receipt.json")["state"], "APPROVED")
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ from typing import Callable
 import yaml
 
 from ..contracts.loader import read_json, sha256_file, validate_artifact, write_json_atomic
-from .catalog import EVALUATOR
+from .catalog import experiment_entry, load_dataset
 from .worker_agent import prepare_implementation
 
 SOURCE_FILES = ("worker.py", "worker_agent.py", "supervisor_bridge.py", "execution.py", "manager.py", "catalog.py")
@@ -32,7 +32,7 @@ class SupervisorAdapter:
     """把登记好的固定训练任务接入外部 SupervisorSystem。"""
 
     def __init__(self, root: Path, worker_chat: Callable | None = None) -> None:
-        """检查监督项目和可信分类评价器是否存在且哈希匹配。"""
+        """读取监督项目中已批准的评价器登记，供执行前校验。"""
         self.root = root.resolve()
         self.worker_chat = worker_chat
         for relative in (
@@ -43,19 +43,31 @@ class SupervisorAdapter:
             if not (self.root / relative).is_file():
                 raise ExecutionError("FAILED_ENGINEERING", f"SupervisorSystem 缺少 {relative}")
         registry = yaml.safe_load((self.root / "registry/evaluators.yaml").read_text(encoding="utf-8"))
-        entry = next((row for row in registry["evaluators"]
-                      if row.get("evaluator_ref") == EVALUATOR), None)
-        if not entry or entry.get("status") != "APPROVED":
-            raise ExecutionError("FAILED_POLICY", "可信分类 Evaluator 未登记批准")
-        implementation = (self.root / entry["implementation"]).resolve()
-        if not implementation.is_relative_to((self.root / "src/evaluators").resolve()):
-            raise ExecutionError("FAILED_POLICY", "分类 Evaluator 实现路径越界")
-        if sha256_file(implementation) != entry.get("implementation_sha256"):
-            raise ExecutionError("FAILED_POLICY", "分类 Evaluator 源码哈希不匹配")
+        self.evaluators = {row["evaluator_ref"]: row for row in registry["evaluators"]
+                           if row.get("status") == "APPROVED"}
 
-    def execute(self, research_id: str, spec: dict, directory: Path) -> dict:
+    def execute(self, research_id: str, spec: dict, directory: Path,
+                pilot_directory: Path | None = None) -> dict:
         """运行配对训练，通过可信 Evaluator 和 ArtifactGate 交付结果。"""
         validate_artifact("experiment", spec)
+        entry = experiment_entry(spec["executor_id"])
+        evaluator = self.evaluators.get(spec["evaluator_ref"])
+        metrics = {spec["primary_metric"], *spec["secondary_metrics"]}
+        refs = ("dataset_ref", "split_ref", "baseline_ref", "evaluator_ref")
+        if (not entry or not evaluator
+                or any(spec[key] != entry[key] for key in refs)
+                or spec["method_ref"] not in entry["method_refs"]
+                or spec.get("task_type", entry["task_type"]) != entry["task_type"]
+                or not metrics <= set(entry["metrics"]) & set(evaluator["supported_metrics"])
+                or any(direction != entry["metric_directions"].get(metric)
+                       for metric, direction in spec.get("metric_directions", {}).items())
+                or ("metric_directions" in spec and not metrics <= spec["metric_directions"].keys())):
+            raise ExecutionError("FAILED_POLICY", "实验资源或指标与登记项不一致")
+        implementation = (self.root / evaluator["implementation"]).resolve()
+        if (not implementation.is_relative_to((self.root / "src/evaluators").resolve())
+                or not implementation.is_file()
+                or sha256_file(implementation) != evaluator.get("implementation_sha256")):
+            raise ExecutionError("FAILED_POLICY", "Evaluator 源码校验失败")
         deadline = time.monotonic() + spec["resource_budget"]["max_wall_seconds"]
         directory = directory.resolve()
         directory.mkdir(parents=True, exist_ok=False)
@@ -66,7 +78,12 @@ class SupervisorAdapter:
                 """将 Worker 的模型请求限制在本次实验的剩余时间内。"""
                 return self.worker_chat(messages, timeout=deadline - time.monotonic())
 
-            prepare_implementation(directory, spec, implement if self.worker_chat is not None else None)
+            frozen = None
+            if pilot_directory is not None:
+                self.collect(pilot_directory, read_json(pilot_directory / "experiment_spec.json"))
+                frozen = {arm: (pilot_directory / "code" / f"worker_{arm}.py").read_text(encoding="utf-8")
+                          for arm in ("baseline", "candidate")}
+            prepare_implementation(directory, spec, implement if self.worker_chat else None, frozen)
         except ValueError as exc:
             raise ExecutionError("FAILED_ENGINEERING", str(exc)) from exc
         self._prepare_cells(spec, directory)
@@ -104,7 +121,7 @@ class SupervisorAdapter:
         if read_json(directory / "experiment_spec.json") != spec:
             raise ExecutionError("FAILED_POLICY", "实验方案快照与研究树不一致")
         source_hashes = read_json(directory / "code" / "hashes.json")
-        for name in SOURCE_FILES:
+        for name in source_hashes:
             snapshot = directory / "code" / name
             if not snapshot.is_file() or sha256_file(snapshot) != source_hashes.get(name):
                 raise ExecutionError("FAILED_POLICY", f"实验执行代码与快照不同：{name}")
@@ -113,6 +130,10 @@ class SupervisorAdapter:
             source = directory / "code" / f"worker_{arm}.py"
             if sha256_file(source) != implementation["source_hashes"][arm]:
                 raise ExecutionError("FAILED_POLICY", "Worker 提案源码已改变")
+        entry = experiment_entry(spec["executor_id"])
+        if entry is None:
+            raise ExecutionError("FAILED_POLICY", "实验任务未登记")
+        target_key = "targets" if entry["task_type"] == "regression" else "labels"
         cells = []
         reference = None
         for index, seed in enumerate(spec["seeds"], 1):
@@ -180,12 +201,13 @@ class SupervisorAdapter:
                     or training["worker_sha256"] != sha256_file(directory / "code" / "worker.py")
                     or training["worker_code_sha256"] != implementation["source_hashes"][arm]
                     or evaluator_input["predictions"] != prediction["predictions"]
-                    or evaluator_input["labels"] != read_json(cell / "evaluator/reference.json")["labels"]
+                    or evaluator_input[target_key] != read_json(cell / "evaluator/reference.json")[target_key]
                     or prediction["sample_ids"] != split["evaluation_ids"]
                     or set(split["train_ids"]) & set(split["evaluation_ids"])
                 ):
                     raise ExecutionError("FAILED_POLICY", "训练、预测和 EvaluationRecord 绑定不一致")
-                pairing = (training["dataset_sha256"], split, evaluator_input["labels"])
+                targets = evaluator_input[target_key]
+                pairing = (training["dataset_sha256"], split, targets)
                 if arm == "baseline":
                     reference = pairing
                 elif pairing != reference:
@@ -205,7 +227,11 @@ class SupervisorAdapter:
             metrics[f"candidate_{metric}"] = _mean(
                 cell["metrics"][metric] for cell in cells if cell["arm"] == "candidate"
             )
-            metrics[f"delta_{metric}"] = _mean(deltas)
+            raw_delta = _mean(deltas)
+            metrics[f"delta_{metric}"] = raw_delta
+            if "metric_directions" in spec:
+                direction = spec["metric_directions"][metric]
+                metrics[f"improvement_{metric}"] = raw_delta if direction == "maximize" else -raw_delta
             metrics[f"delta_{metric}_sd"] = _sample_sd(deltas)
         return {
             "run_id": directory.name, "verification_status": "VERIFIED", "metrics": metrics,
@@ -229,19 +255,23 @@ class SupervisorAdapter:
             source_hashes[name] = sha256_file(snapshot)
         write_json_atomic(snapshot_dir / "hashes.json", source_hashes)
         metrics = [spec["primary_metric"], *spec["secondary_metrics"]]
+        task_type = experiment_entry(spec["executor_id"])["task_type"]
+        ranges = {"accuracy": [0, 1], "macro_f1": [0, 1], "mae": [0, None], "rmse": [0, None]}
+        evaluator = self.evaluators[spec["evaluator_ref"]]
         write_json_atomic(directory / "task_spec.json", {
             "task_id": spec["experiment_id"], "dataset_ref": spec["dataset_ref"],
-            "evaluator_ref": spec["evaluator_ref"],
+            "evaluator_ref": spec["evaluator_ref"], "task_type": task_type,
             "experiment_sha256": sha256_file(spec_path),
-            "prediction_contract": "classification_input_v1",
+            "prediction_contract": evaluator.get("input_contract", f"{task_type}_input_v1"),
         })
         (directory / "worker_task.md").write_text(
-            "按冻结的实验方案运行登记的分类基线和干预方法。\n", encoding="utf-8",
+            "按冻结的实验方案运行登记的基线和候选方法。\n", encoding="utf-8",
         )
         protocol = {
             "protocol_id": spec["experiment_id"], "version": 1,
             "task": {"name": spec["experiment_id"], "mode": "registered_experiment"},
-            "metrics": {"allowed": metrics, "required": metrics, "ranges": {m: [0, 1] for m in metrics}},
+            "metrics": {"allowed": metrics, "required": metrics,
+                        "ranges": {m: ranges[m] for m in metrics}},
             "execution": {"max_runs": spec["resource_budget"]["max_evaluator_calls"],
                           "budget_unit": "started_evaluate_model_calls", "require_run_logging": True},
             "artifacts": {"required": ["report.json"]},
@@ -252,17 +282,24 @@ class SupervisorAdapter:
 
     def _prepare_cells(self, spec: dict, directory: Path) -> None:
         """创建公开训练输入和独立保存的受保护评价标签。"""
-        from sklearn.datasets import load_iris
         from sklearn.model_selection import train_test_split
 
-        features, labels = load_iris(return_X_y=True)
-        dataset_digest = hashlib.sha256(features.tobytes() + labels.tobytes()).hexdigest()
+        import numpy as np
+
+        features, targets = load_dataset(spec["dataset_ref"])
+        features = np.asarray(features)
+        targets = np.asarray(targets)
+        task_type = experiment_entry(spec["executor_id"])["task_type"]
+        is_classification = task_type == "classification"
+        dataset_digest = hashlib.sha256(features.tobytes() + targets.tobytes()).hexdigest()
         development, confirmation = train_test_split(
-            list(range(len(labels))), test_size=0.2, stratify=labels, random_state=2026,
+            list(range(len(targets))), test_size=0.2,
+            stratify=targets if is_classification else None, random_state=2026,
         )
         for index, seed in enumerate(spec["seeds"], 1):
             train, pilot = train_test_split(
-                development, test_size=0.25, stratify=labels[development], random_state=seed,
+                development, test_size=0.25,
+                stratify=targets[development] if is_classification else None, random_state=seed,
             )
             evaluated = pilot if spec["experiment_kind"] == "PILOT" else confirmation
             split = {"train_ids": train, "evaluation_ids": evaluated, "seed": seed,
@@ -275,7 +312,7 @@ class SupervisorAdapter:
                 evaluator.mkdir()
                 data = {
                     "training_features": features[train].tolist(),
-                    "training_labels": labels[train].tolist(),
+                    "training_targets": targets[train].tolist(),
                     "evaluation_features": features[evaluated].tolist(),
                     "evaluation_ids": evaluated,
                     "dataset_sha256": dataset_digest,
@@ -283,14 +320,15 @@ class SupervisorAdapter:
                         split, sort_keys=True, separators=(",", ":")
                     ).encode("utf-8")).hexdigest(),
                 }
-                cell_spec = {"method_ref": method, "seed": seed, "experiment_kind": spec["experiment_kind"]}
+                cell_spec = {"method_ref": method, "seed": seed, "task_type": task_type,
+                             "experiment_kind": spec["experiment_kind"]}
                 source = directory / "code" / f"worker_{arm}.py"
                 (worker / "generated_experiment.py").write_bytes(source.read_bytes())
                 write_json_atomic(worker / "experiment_spec.json", cell_spec)
                 write_json_atomic(worker / "training_data.json", data)
                 write_json_atomic(cell / "split.json", split)
                 write_json_atomic(cell / "evaluator" / "reference.json", {
-                    "labels": labels[evaluated].tolist(),
+                    "labels" if is_classification else "targets": targets[evaluated].tolist(),
                 })
                 write_json_atomic(cell / "env.lock", {"python": sys.version, "dataset_ref": spec["dataset_ref"]})
 
@@ -300,11 +338,12 @@ class SupervisorAdapter:
         prediction = read_json(cell / "worker" / "predictions.json")
         split = read_json(cell / "split.json")
         reference = read_json(cell / "evaluator" / "reference.json")
-        if prediction["sample_ids"] != split["evaluation_ids"] or len(prediction["predictions"]) != len(reference["labels"]):
+        key = "labels" if "labels" in reference else "targets"
+        if prediction["sample_ids"] != split["evaluation_ids"] or len(prediction["predictions"]) != len(reference[key]):
             raise ExecutionError("FAILED_ENGINEERING", "Worker 预测的样本 ID 或条数不匹配")
         write_json_atomic(cell / "evaluator_input.json", {
             "candidate_id": read_json(cell / "worker" / "experiment_spec.json")["method_ref"],
-            "labels": reference["labels"], "predictions": prediction["predictions"],
+            key: reference[key], "predictions": prediction["predictions"],
         })
 
     def _invoke(self, module: str, args: list, directory: Path, deadline: float, failure: str) -> None:

@@ -30,7 +30,7 @@ def verify_cell(cell: Path, external_root: Path, research_id: str, experiment_id
     registry = yaml.safe_load(registry_path.read_text(encoding="utf-8"))["evaluators"]
     entry = next((e for e in registry if e["evaluator_ref"] == spec["evaluator_ref"]), None)
     if not entry or entry["status"] != "APPROVED":
-        raise ValueError("分类评价器未获注册批准")
+        raise ValueError("实验评价器未获注册批准")
     plugin = (external_root / entry["implementation"]).resolve()
     if not plugin.is_relative_to((external_root / "src/evaluators").resolve()):
         raise ValueError("评价器实现路径越界")
@@ -59,7 +59,7 @@ def verify_cell(cell: Path, external_root: Path, research_id: str, experiment_id
     try:
         results = [request("evaluate_model", metric=m) for m in gateway.protocol.required]
         scores = {record["metric"]: record["value"] for record in results}
-        staged = request("stage_artifact", report={"metrics": scores, "summary": "固定分类实验"})
+        staged = request("stage_artifact", report={"metrics": scores, "summary": "登记的配对实验"})
         submission_id = staged["submission_id"]
         request("submit_artifact", submission_id=submission_id)
         receipt = dict(gateway.gate.registry[submission_id])

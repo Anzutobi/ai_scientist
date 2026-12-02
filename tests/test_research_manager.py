@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from scientist_core.contracts.loader import now_iso, validate_artifact
 from scientist_core.research.manager import ExperimentManager
+from scientist_core.research.planner import PlannerError
 from tests.test_research_planner import hypothesis
 
 
@@ -69,7 +70,7 @@ class FakePlanner:
         self.analysis = 0
         self.fail_first = fail_first_assessment
 
-    def design_pilot(self, brief, selected, research_id, catalog, identifier, kind, previous):
+    def design_pilot(self, brief, selected, research_id, catalog, identifier, kind, previous, **context):
         self.designs += 1
         value = experiment(kind, [42] if kind == "PILOT" else [42, 43, 44], selected["hypothesis_id"])
         value["experiment_id"] = identifier
@@ -80,11 +81,36 @@ class FakePlanner:
         if self.fail_first and self.analysis == 1:
             raise RuntimeError("simulated interruption between assessment and next checkpoint")
         return {
+            "schema_version": 1,
+            "assessment_id": result["run_id"] + "-assessment",
+            "run_id": result["run_id"],
+            "experiment_id": spec["experiment_id"],
+            "verification_status": "VERIFIED",
+            "metrics": result["metrics"],
+            "supporting_evidence_ids": result["evaluation_ids"],
+            "contradicting_evidence_ids": [],
             "recommended_action": "PROMOTE_TO_FEASIBILITY",
             "scientific_status": "PRELIMINARY_SUPPORT",
             "reasoning_summary": "The paired full confirmation clears the preregistered minimum effect.",
             "limitations": ["The conclusion is limited to the registered Iris data and split."],
         }
+
+
+class ClosingPlanner(FakePlanner):
+    """第一条证据不足时发出指定的切换或终止建议。"""
+
+    def __init__(self, first_action: str):
+        """记录第一条假设的建议动作。"""
+        super().__init__()
+        self.first_action = first_action
+
+    def analyze_experiment(self, spec, result, context):
+        """为第一条假设返回不确定判断，其余沿用默认评估。"""
+        assessment = super().analyze_experiment(spec, result, context)
+        if spec["hypothesis_id"] == "H1":
+            assessment.update(recommended_action=self.first_action, scientific_status="INCONCLUSIVE",
+                              supporting_evidence_ids=[])
+        return assessment
 
 
 class FakeSupervisor:
@@ -94,7 +120,7 @@ class FakeSupervisor:
         self.runs = []
         self.results = {}
 
-    def execute(self, research_id, spec, directory):
+    def execute(self, research_id, spec, directory, pilot_directory=None):
         self.runs.append(spec["experiment_id"])
         seeds = spec["seeds"]
         metric_base = {"PILOT": 0.8, "CONFIRMATION": 0.81}[spec["experiment_kind"]]
@@ -126,9 +152,7 @@ class ManagerTests(unittest.TestCase):
             "recommended_hypothesis_id": "H1", "reason": "Evidence-supported and feasible.",
             "risks": [], "evidence_refs": ["PAPER_A", "PAPER_B"],
         })
-        (self.root / "state.json").write_text(
-            '{"created_at":"2026-11-30T00:00:00Z"}', encoding="utf-8",
-        )
+        write_json_atomic(self.root / "state.json", manager_state())
         self.task = {"budget": {"max_wall_minutes": 10000, "max_cost_usd": 1,
             "max_tool_calls": 100, "max_experiment_cells": 12, "max_retries_per_stage": 1}}
 
@@ -160,6 +184,49 @@ class ManagerTests(unittest.TestCase):
         tree = manager.run()
         self.assertEqual(tree["status"], "BUDGET_EXHAUSTED")
         self.assertEqual(len([node for node in tree["nodes"] if node.get("spec")]), 1)
+
+    def test_applies_planner_recommendation_without_reinterpreting_metric(self):
+        """经理按 Planner 的可行性判断推进，不用单一主指标阈值复判。"""
+        class TradeoffPlanner(FakePlanner):
+            def design_pilot(self, *args, **kwargs):
+                spec = super().design_pilot(*args, **kwargs)
+                spec["min_effect"] = 0.2
+                return spec
+
+            def analyze_experiment(self, spec, result, context):
+                assessment = super().analyze_experiment(spec, result, context)
+                assessment["reasoning_summary"] = "The exploratory benefit warrants confirmation despite the small delta."
+                return assessment
+
+        tree = self.manager(TradeoffPlanner(), FakeSupervisor()).run()
+        self.assertEqual(tree["status"], "FEASIBILITY_COMPLETE")
+
+    def test_switch_activates_next_candidate(self):
+        """Planner 结束当前分支时，Manager 激活下一个候选。"""
+        tree = self.manager(ClosingPlanner("SWITCH_HYPOTHESIS"), FakeSupervisor()).run()
+        self.assertEqual(tree["status"], "FEASIBILITY_COMPLETE")
+        self.assertEqual([node["hypothesis_id"] for node in tree["nodes"] if "spec" in node],
+                         ["H1", "H2", "H2"])
+
+    def test_terminate_ends_the_study(self):
+        """Planner 终止研究时，后续候选保留在队列里。"""
+        tree = self.manager(ClosingPlanner("TERMINATE_INCONCLUSIVE"), FakeSupervisor()).run()
+        self.assertEqual(tree["status"], "INCONCLUSIVE")
+        self.assertEqual(tree["hypotheses"][1]["status"], "QUEUED")
+        self.assertEqual([node["hypothesis_id"] for node in tree["nodes"] if "spec" in node], ["H1"])
+
+    def test_promotion_requires_verified_evidence_reference(self):
+        """无支持证据引用时，不接受 Planner 的晋升建议。"""
+        class UnsupportedPlanner(FakePlanner):
+            def analyze_experiment(self, spec, result, context):
+                assessment = super().analyze_experiment(spec, result, context)
+                assessment["supporting_evidence_ids"] = []
+                return assessment
+
+        supervisor = FakeSupervisor()
+        with self.assertRaises(PlannerError):
+            self.manager(UnsupportedPlanner(), supervisor).run()
+        self.assertEqual(len(supervisor.runs), 1)
 
     def test_tree_restores_a_verified_run_without_duplicate_execution(self):
         """Manager 在结果核验后中断时，从研究树恢复 Planner 分析，不重复启动训练。"""

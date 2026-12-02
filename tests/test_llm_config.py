@@ -36,7 +36,7 @@ class LLMConfigTest(unittest.TestCase):
             "SCIENTIST_LLM_MODEL": "shared-model",
             "SCIENTIST_LLM_API_KEY": "shared-key",
         }
-        with patch.dict(os.environ, values, clear=True):
+        with patch.dict(os.environ, values, clear=True), patch("scientist_core.capabilities.llm._load_project_env"):
             config = config_from_env()
         self.assertEqual(config, LLMConfig(
             base_url="https://api.example/v1", model="shared-model", api_key="shared-key",
