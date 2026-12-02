@@ -59,6 +59,9 @@ def _interview() -> Path | None:
         if len(question) >= 8:
             break
         print("请再具体一点，例如您想比较哪些方法，或者想改善什么结果。")
+    default_domain = str(task.get("domain") or "machine-learning")
+    domain = input(f"这属于什么研究领域？（例如机器学习、回归分析；回车使用 {default_domain}）\n> ").strip()
+    task["domain"] = domain or default_domain
     background = input("您有想补充的背景吗？例如已有数据、参考论文或研究范围（直接回车可跳过）。\n> ").strip()
     if background.rstrip("。！.!").casefold() not in {"", "无", "没有", "没什么补充", "没什么补充的", "暂无", "none"}:
         task["background"] = background
@@ -75,6 +78,7 @@ def _interview() -> Path | None:
     print(f"\n研究问题  {question}")
     print(f"时间上限  {budget['max_wall_minutes']:g} 分钟")
     print(f"费用上限  {budget['max_cost_usd']:g} 美元")
+    print(f"API 配置    {PROJECT / '.env'}")
     print(f"保存位置  {runs_root}")
     if input("按回车开始研究，输入 q 取消。\n> ").strip().casefold() not in {"", "y", "yes", "是"}:
         print("已取消。")

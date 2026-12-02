@@ -18,7 +18,7 @@ class StudyIntakeTests(unittest.TestCase):
         with TemporaryDirectory() as temporary, redirect_stdout(StringIO()):
             destination = Path(temporary) / "研究"
             with patch("builtins.input", side_effect=[
-                "怎样改善表格分类的泛化表现？", "", "", "", str(destination), "q",
+                "怎样改善表格分类的泛化表现？", "", "", "", "", str(destination), "q",
             ]):
                 self.assertEqual(main(["study"]), 0)
             self.assertFalse(destination.exists())
@@ -32,7 +32,7 @@ class StudyIntakeTests(unittest.TestCase):
             with patch("scientist_core.stages.research_literature.ResearchChat",
                        side_effect=BudgetError("测试模型配置缺失")) as chat:
                 with patch("builtins.input", side_effect=[
-                    "太短", "怎样改善表格分类的泛化表现？", "只用公开数据",
+                    "太短", "怎样改善表格分类的泛化表现？", "", "只用公开数据",
                     "nan", "20", "0", f'"{destination}"', "",
                 ]):
                     self.assertEqual(main(["study"]), 2)

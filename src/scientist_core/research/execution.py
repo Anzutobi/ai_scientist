@@ -51,6 +51,12 @@ class SupervisorAdapter:
         """运行配对训练，通过可信 Evaluator 和 ArtifactGate 交付结果。"""
         validate_artifact("experiment", spec)
         entry = experiment_entry(spec["executor_id"])
+        if entry and not spec.get("metric_directions"):
+            metrics = {spec["primary_metric"], *spec["secondary_metrics"]}
+            spec = {**spec, "metric_directions": {
+                metric: entry["metric_directions"][metric] for metric in metrics
+                if metric in entry["metric_directions"]
+            }}
         evaluator = self.evaluators.get(spec["evaluator_ref"])
         metrics = {spec["primary_metric"], *spec["secondary_metrics"]}
         refs = ("dataset_ref", "split_ref", "baseline_ref", "evaluator_ref")
@@ -58,16 +64,13 @@ class SupervisorAdapter:
                 or any(spec[key] != entry[key] for key in refs)
                 or spec["method_ref"] not in entry["method_refs"]
                 or spec.get("task_type", entry["task_type"]) != entry["task_type"]
-                or not metrics <= set(entry["metrics"]) & set(evaluator["supported_metrics"])
+                or not metrics <= set(entry["metrics"])
+                or not metrics <= set(evaluator["supported_metrics"])
+                or set(spec["metric_directions"]) != metrics
                 or any(direction != entry["metric_directions"].get(metric)
-                       for metric, direction in spec.get("metric_directions", {}).items())
-                or ("metric_directions" in spec and not metrics <= spec["metric_directions"].keys())):
+                       for metric, direction in spec["metric_directions"].items())):
             raise ExecutionError("FAILED_POLICY", "实验资源或指标与登记项不一致")
-        implementation = (self.root / evaluator["implementation"]).resolve()
-        if (not implementation.is_relative_to((self.root / "src/evaluators").resolve())
-                or not implementation.is_file()
-                or sha256_file(implementation) != evaluator.get("implementation_sha256")):
-            raise ExecutionError("FAILED_POLICY", "Evaluator 源码校验失败")
+        self._validate_evaluator(evaluator)
         deadline = time.monotonic() + spec["resource_budget"]["max_wall_seconds"]
         directory = directory.resolve()
         directory.mkdir(parents=True, exist_ok=False)
@@ -107,8 +110,26 @@ class SupervisorAdapter:
         })
         return result
 
+    def _validate_evaluator(self, evaluator: dict) -> Path:
+        """校验选定 Evaluator 的注册批准状态、路径和源码哈希。"""
+        if evaluator.get("status") != "APPROVED":
+            raise ExecutionError("FAILED_POLICY", "Supervisor Evaluator 未批准")
+        implementation = (self.root / evaluator["implementation"]).resolve()
+        if (not implementation.is_relative_to((self.root / "src/evaluators").resolve())
+                or not implementation.is_file()
+                or sha256_file(implementation) != evaluator.get("implementation_sha256")):
+            raise ExecutionError("FAILED_POLICY", "Evaluator 源码校验失败")
+        return implementation
+
     def collect(self, directory: Path, spec: dict) -> dict:
         """核对恢复后的记录、源文件哈希、配对数据和 Gate 批准状态。"""
+        entry = experiment_entry(spec["executor_id"])
+        if entry and not spec.get("metric_directions"):
+            metrics = {spec["primary_metric"], *spec["secondary_metrics"]}
+            spec = {**spec, "metric_directions": {
+                metric: entry["metric_directions"][metric] for metric in metrics
+                if metric in entry["metric_directions"]
+            }}
         try:
             return self._collect(directory, spec)
         except (KeyError, TypeError, ValueError) as exc:
@@ -256,11 +277,22 @@ class SupervisorAdapter:
         write_json_atomic(snapshot_dir / "hashes.json", source_hashes)
         metrics = [spec["primary_metric"], *spec["secondary_metrics"]]
         task_type = experiment_entry(spec["executor_id"])["task_type"]
-        ranges = {"accuracy": [0, 1], "macro_f1": [0, 1], "mae": [0, None], "rmse": [0, None]}
         evaluator = self.evaluators[spec["evaluator_ref"]]
+        ranges = {
+            "accuracy": [0, 1], "macro_f1": [0, 1],
+            "mae": [0, None], "rmse": [0, None],
+        }
+        if set(metrics) - set(ranges):
+            raise ExecutionError("FAILED_POLICY", "缺少已注册指标的分数范围")
+        if not spec.get("metric_directions") or any(m not in spec["metric_directions"] for m in metrics):
+            raise ExecutionError("FAILED_POLICY", "实验方案缺少目标指标的优化方向")
+        if set(spec["metric_directions"]) != set(metrics):
+            raise ExecutionError("FAILED_POLICY", "metric_directions 必须恰好覆盖请求指标")
         write_json_atomic(directory / "task_spec.json", {
             "task_id": spec["experiment_id"], "dataset_ref": spec["dataset_ref"],
             "evaluator_ref": spec["evaluator_ref"], "task_type": task_type,
+            "path_base": "task_root", "worker_input": "worker_task.md",
+            "evaluator": {"ref": spec["evaluator_ref"], "input": "evaluator_input.json"},
             "experiment_sha256": sha256_file(spec_path),
             "prediction_contract": evaluator.get("input_contract", f"{task_type}_input_v1"),
         })
@@ -291,6 +323,12 @@ class SupervisorAdapter:
         targets = np.asarray(targets)
         task_type = experiment_entry(spec["executor_id"])["task_type"]
         is_classification = task_type == "classification"
+        if is_classification and len(set(targets.tolist())) < 2:
+            raise ExecutionError("FAILED_ENGINEERING", "分类数据必须至少包含两个类别")
+        if targets.ndim != 1:
+            raise ExecutionError("FAILED_ENGINEERING", "仅支持一维分类标签或回归目标")
+        if not np.isfinite(features.astype(float)).all():
+            raise ExecutionError("FAILED_ENGINEERING", "登记数据包含非有限特征值")
         dataset_digest = hashlib.sha256(features.tobytes() + targets.tobytes()).hexdigest()
         development, confirmation = train_test_split(
             list(range(len(targets))), test_size=0.2,
@@ -310,6 +348,8 @@ class SupervisorAdapter:
                 evaluator = cell / "evaluator"
                 worker.mkdir(parents=True)
                 evaluator.mkdir()
+                if len(train) < 2 or not evaluated:
+                    raise ExecutionError("FAILED_ENGINEERING", "清理缺失样本后，实验分割为空或样本不足")
                 data = {
                     "training_features": features[train].tolist(),
                     "training_targets": targets[train].tolist(),

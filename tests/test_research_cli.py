@@ -102,7 +102,7 @@ class ResearchCliTests(unittest.TestCase):
             }), patch("scientist_core.stages.literature.search_all", side_effect=search), \
                  patch("scientist_core.capabilities.deep_read._fetch_text", return_value=HTML), \
                  patch("scientist_core.capabilities.llm.chat_json_with_usage", side_effect=model_response), \
-                 patch("builtins.input", side_effect=[question, "没什么补充的", "", "", str(runs), ""]):
+                 patch("builtins.input", side_effect=[question, "", "没什么补充的", "", "", str(runs), ""]):
                 exit_code = main(["study"])
             run = next(runs.iterdir()).resolve()
             task = read_yaml(run / "task.yaml")
