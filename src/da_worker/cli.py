@@ -4,13 +4,24 @@ from __future__ import annotations
 
 import argparse
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Optional, Sequence
 
-from .contracts import ContractError, RunRequest
+from .configuration import ConfigurationError, DeepSeekConfig
+from .contracts import ContractError, RunRequest, RunStatus
+from .executor import ExecutionError, PythonExecutor, SkillExecutor
+from .generator import DeepSeekGenerator, GeneratorError
+from .llm import DeepSeekFlashClient, LLMError
+from .loop import DispatchingExecutor, LoopError
+from .prompting import PromptError
+from .reviewer import ReviewerError
+from .skill_registry import SkillError, discover_skills
+from .worker import DataAnalysisWorker, FinalizationError
+from .workspace import WorkspaceError, prepare_workspace
 
+EXIT_RUN_FAILED = 1
 EXIT_CONTRACT_ERROR = 2
-EXIT_NOT_IMPLEMENTED = 3
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -30,14 +41,14 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--workspace",
         type=Path,
-        required=True,
-        help="new directory in which to prepare the run",
+        default=None,
+        help="run workspace (default: da_worker/runs/run-<timestamp>)",
     )
     run_parser.add_argument(
         "--skills-dir",
         type=Path,
-        default=Path("skills"),
-        help="directory containing skill folders (default: skills)",
+        default=Path(__file__).resolve().parent / "skills",
+        help="directory containing skill folders (default: bundled skills)",
     )
     run_parser.add_argument(
         "--max-actions",
@@ -60,22 +71,68 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.handler(args))
-    except ContractError as exc:
+    except (
+        ConfigurationError,
+        ContractError,
+        ExecutionError,
+        FinalizationError,
+        GeneratorError,
+        LLMError,
+        LoopError,
+        OSError,
+        PromptError,
+        ReviewerError,
+        SkillError,
+        WorkspaceError,
+    ) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_CONTRACT_ERROR
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    RunRequest(
+    config = DeepSeekConfig.from_env()
+    skills = discover_skills(args.skills_dir)
+
+    workspace = args.workspace
+    if workspace is None:
+        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        workspace = (
+            Path(__file__).resolve().parent / "runs" / f"run-{timestamp}"
+        )
+
+    request = RunRequest(
         question=args.question,
         dataset=args.dataset,
-        workspace=args.workspace,
+        workspace=workspace,
         skills_dir=args.skills_dir,
         max_actions=args.max_actions,
         timeout_seconds=args.execution_timeout,
     )
-    print(
-        "error: da-worker run is not available until the runtime milestones",
-        file=sys.stderr,
+    prepared = prepare_workspace(request)
+    executor = DispatchingExecutor(
+        PythonExecutor(timeout_seconds=request.timeout_seconds),
+        SkillExecutor(
+            skills,
+            timeout_seconds=request.timeout_seconds,
+        ),
     )
-    return EXIT_NOT_IMPLEMENTED
+    worker = DataAnalysisWorker(
+        generator=DeepSeekGenerator(DeepSeekFlashClient(config)),
+        executor=executor,
+    )
+    result = worker.run(request, prepared, skills)
+
+    print(f"workspace: {result.workspace}")
+    if result.status is RunStatus.COMPLETED:
+        if result.answer_path is None:
+            raise FinalizationError("completed run has no answer path")
+        print("status: completed")
+        print(f"answer: {result.answer_path}")
+        print()
+        print(result.answer_path.read_text(encoding="utf-8"))
+        return 0
+
+    print("status: failed", file=sys.stderr)
+    if result.error:
+        print(f"error: {result.error}", file=sys.stderr)
+    return EXIT_RUN_FAILED

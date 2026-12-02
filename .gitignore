@@ -10,3 +10,4 @@ dist/
 # 运行产物（保留目录占位）
 *runs/*
 !runs/.gitkeep
+src/da_worker/runs/
