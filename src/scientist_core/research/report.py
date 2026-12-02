@@ -1,0 +1,235 @@
+"""从已保存的检查点和 Supervisor 审计生成中文运行总览。"""
+from __future__ import annotations
+
+from collections import Counter
+import json
+from pathlib import Path
+
+from ..contracts.loader import read_json, read_yaml
+
+REPORT_PATH = "research/feasibility.md"
+OUTCOMES = {
+    "RUNNING": "运行中", "WAITING_HUMAN": "等待处理", "DONE": "流程已结束",
+    "ABORTED": "达到时间上限", "BLOCKED": "运行受阻", "RESEARCHING": "研究进行中",
+    "FEASIBILITY_COMPLETE": "确认实验支持当前范围内的可行性",
+    "INCONCLUSIVE": "证据不足以确认", "BUDGET_EXHAUSTED": "实验或调用预算已用尽",
+}
+LABELS = {
+    "LIT": "文献检索", "PLAN": "研究计划", "EXP": "实验与核验", "CREATED": "任务建档",
+    "PASS": "通过", "WARN": "已完成（有提示）", "FAIL": "失败",
+    "DEEP_READ": "安排全文深读", "SUPPLEMENT": "安排补查文献",
+    "CANDIDATE": "候选", "QUEUED": "等待", "ACTIVE": "正在研究", "UNVIABLE": "当前不可执行",
+    "PROMISING": "预实验支持继续", "CONTRADICTED": "证据与假设相反",
+    "CONFIRMED_WITHIN_SCOPE": "在当前范围内获得支持",
+    "PILOT": "预实验", "CONFIRMATION": "确认实验", "VERIFIED": "已核验", "PLANNED": "已预留",
+    "FAILED_POLICY": "协议或核验失败", "FAILED_ENGINEERING": "执行失败", "TIMED_OUT": "超时",
+    "QUARANTINED": "已隔离", "APPROVED": "已批准",
+    "PROMOTE_TO_FEASIBILITY": "建议晋升或完成确认", "REVISE_EXPERIMENT": "建议修改预实验",
+    "SWITCH_HYPOTHESIS": "建议切换假设", "TERMINATE_INCONCLUSIVE": "建议结束，证据不足",
+    "REPAIR_AND_RETRY": "建议修复并重试",
+}
+EVENTS = {
+    "RESEARCH_INITIALIZED": "建立研究树", "HYPOTHESIS_ACTIVATED": "启动假设",
+    "EXPERIMENT_RESERVED": "预留实验资源", "RUN_STARTED": "启动训练",
+    "RUN_VERIFIED": "收到 Supervisor 核验结果", "ASSESSMENT_APPLIED": "应用 Planner 建议",
+}
+ACTIONS = {"evaluate_model": "计算指标", "stage_artifact": "暂存报告", "submit_artifact": "提交报告"}
+DECISIONS = {"ALLOW": "允许", "DENY": "拒绝", "REQUEST_CHANGE": "等待变更审查", "QUARANTINE": "隔离"}
+METRICS = {"accuracy": "准确率", "macro_f1": "宏平均 F1", "mae": "平均绝对误差", "rmse": "均方根误差"}
+WORKER_SOURCE = {"model": "模型生成", "registered_template": "登记模板", "pilot_snapshot": "复用预实验代码"}
+
+
+def _text(value) -> str:
+    """将可能来自模型的文字压为一行，保留 Markdown 表格结构。"""
+    return " ".join(str(value).split()).replace("|", r"\|").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _label(code: str) -> str:
+    """把持久化状态或动作转为中文显示。"""
+    return LABELS.get(code, OUTCOMES.get(code, code))
+
+
+def _optional_json(path: Path) -> dict:
+    """读取已有的可选检查点，允许流程还没产出对应文件。"""
+    return read_json(path) if path.is_file() else {}
+
+
+def write_report(root: Path, state: dict, tree: dict | None = None) -> Path:
+    """在实验结束或流程暂停时更新总览，已有原始记录可继续追溯。"""
+    if tree is None:
+        tree = _optional_json(root / "research" / "tree.json")
+    task_file = root / "task.yaml"
+    task = read_yaml(task_file) if task_file.is_file() else {}
+    plan = _optional_json(root / "plan" / "research_plan.v1.json")
+    recommendation = _optional_json(root / "plan" / "recommendation.json")
+    outcome = tree.get("status")
+    lines = ["# AI Scientist 运行总览", "",
+             f"**研究问题**　{_text(task.get('question') or tree.get('research_question') or '未记录')}", "",
+             f"- **运行编号**　{_text(state.get('run_id') or tree.get('research_id') or root.name)}"]
+    if state.get("status"):
+        stage = state.get("stage")
+        location = f" · {_label(stage)}" if stage in ("LIT", "PLAN", "EXP") else ""
+        lines.append(f"- **流程状态**　{_label(state['status'])}{location}")
+    if task.get("notes"):
+        lines.append(f"- **运行说明**　{_text(task['notes'])}")
+    if outcome:
+        lines.append(f"- **研究结果**　{_label(outcome)}（{outcome}）")
+    if tree.get("termination_reason"):
+        lines.append(f"- **终止原因**　{_text(tree['termination_reason'])}")
+    lines.extend(["", "## 1. 候选题与 Planner 推荐", ""])
+    if recommendation:
+        lines.extend([f"**推荐 {recommendation['recommended_hypothesis_id']}**　{_text(recommendation['reason'])}", ""])
+    synthesis = plan.get("literature_synthesis", {}).get("summary")
+    if synthesis:
+        label = "设计依据" if task.get("constraints", {}).get("offline") else "文献综述"
+        lines.extend([f"{label} · {_text(synthesis)}", ""])
+    hypotheses = tree.get("hypotheses") or plan.get("hypotheses", [])
+    pool = root / "plan" / "hypothesis_pool.jsonl"
+    if not hypotheses and pool.is_file():
+        hypotheses = [json.loads(row) for row in pool.read_text(encoding="utf-8").splitlines() if row.strip()]
+    if hypotheses:
+        lines.extend(["| 编号 | 候选假设 | 最新状态 |", "| --- | --- | --- |"])
+        for hypothesis in hypotheses:
+            lines.append(f"| {hypothesis['hypothesis_id']} | {_text(hypothesis['claim'])} "
+                         f"| {_label(hypothesis.get('status', 'CANDIDATE'))} |")
+    else:
+        lines.append("尚未生成候选假设。")
+
+    lines.extend(["", "## 2. Manager 推进记录", ""])
+    phases = [f"{_label(item['stage'])} · {_label(item['event'])}"
+              for item in state.get("history", [])
+              if item["stage"] in ("LIT", "PLAN", "EXP")
+              and item["event"] in ("PASS", "WARN", "FAIL", "DEEP_READ", "SUPPLEMENT")]
+    if phases:
+        lines.extend(["阶段记录 · " + " → ".join(phases), ""])
+    active = tree.get("current_hypothesis_id")
+    if active:
+        lines.append(f"- 当前活跃假设 · {active}")
+    events = tree.get("events", [])
+    by_run = {node["run_id"]: node for node in tree.get("nodes", []) if "run_id" in node}
+    for item in events:
+        name = EVENTS.get(item["event"], _label(item["event"]))
+        node = by_run.get(item["id"])
+        identifier = node["node_id"] if node else item["id"]
+        lines.append(f"- {name} · {identifier}")
+    if not tree.get("events"):
+        lines.append("- 尚未记录实验调度。")
+    for path in sorted((root / "gates").glob("*.json")):
+        gate = read_json(path)
+        if gate["verdict"] == "FAIL":
+            for check in gate["checks"]:
+                if not check["ok"] and check["severity"] == "fail" and check.get("detail"):
+                    lines.append(f"- {_label(gate['stage'])}待处理 · {_text(check['detail'])}")
+
+    lines.extend(["", "## 3. Worker 结果与 Supervisor 核验", ""])
+    nodes = [node for node in tree.get("nodes", []) if node.get("spec")]
+    if not nodes:
+        lines.append("尚未启动实验。")
+    for node in nodes:
+        _experiment(lines, root, node)
+    if nodes:
+        lines.extend(["", "## 结果适用范围", "",
+                      "结论适用于本次数据、对照方法和留出划分。"
+                      "多次训练可能共享样本，表内平均分用于可行性判断。"])
+
+    path = root / REPORT_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    temporary.replace(path)
+    return path
+
+
+def _experiment(lines: list[str], root: Path, node: dict) -> None:
+    """呈现实验协议、训练交付和 Planner 对已核验结果的判断。"""
+    spec = node["spec"]
+    run_id = node["run_id"]
+    directory = root / "experiment" / "runs" / run_id
+    lines.extend([f"### {node['node_id']} · {_label(spec['experiment_kind'])} · {_label(node['status'])}", "",
+                  f"- 数据 · {_text(spec.get('dataset_name', spec['dataset_ref']))}",
+                  f"- 比较 · {spec['baseline_ref']} → {spec['method_ref']}",
+                  f"- 评价器 · {spec['evaluator_ref']}　种子 · {', '.join(map(str, spec['seeds']))}"])
+    if node.get("error"):
+        lines.append(f"- 停止原因 · {_text(node['error'])}")
+    implementation = _optional_json(directory / "worker_implementation.json")
+    if implementation:
+        link = f"../experiment/runs/{run_id}"
+        provider = implementation.get("provider")
+        lines.append(f"- Worker 交付 · {WORKER_SOURCE.get(provider, '模型构造代码')}　"
+                     f"[模型构造与参数]({link}/worker_implementation.json)　[训练记录与预测]({link}/)")
+        arms = implementation.get("arms", {})
+        baseline = arms.get("baseline", {}).get("parameters", {}).get("estimator", spec["baseline_ref"])
+        candidate = arms.get("candidate", {}).get("parameters", {}).get("estimator", spec["method_ref"])
+        lines.append(f"- 已提交模型构造 · 基线 {_text(baseline)}，候选 {_text(candidate)}")
+    _supervision(lines, directory)
+    result = node.get("result")
+    if result and node["status"] == "VERIFIED":
+        metrics = result["metrics"]
+        lines.extend(["", "已核验的实验结果", "",
+                      "| 指标 | 基线 | 候选 | 改善量 |", "| --- | ---: | ---: | ---: |"])
+        for metric in (spec["primary_metric"], *spec["secondary_metrics"]):
+            delta = metrics[f"delta_{metric}"]
+            direction = spec.get("metric_directions", {}).get(metric)
+            if direction is None and metric in {"mae", "rmse"}:
+                direction = "minimize"
+            improvement = metrics.get(f"improvement_{metric}", -delta if direction == "minimize" else delta)
+            lines.append(f"| {METRICS.get(metric, metric)} | {metrics[f'baseline_{metric}']:.4f} "
+                         f"| {metrics[f'candidate_{metric}']:.4f} | {improvement:+.4f} |")
+        lines.extend(["", "改善量为正表示表现改善。", "",
+                      f"基准参考 · {_text(spec.get('benchmark_context') or '实验协议未记录基准可比性。')}",
+                      "", "预先登记的晋升条件", "",
+                      *[f"- {_text(condition)}" for condition in spec["promotion_conditions"]]])
+    assessment = node.get("assessment")
+    if assessment:
+        lines.extend(["", f"**Planner · {_label(assessment['recommended_action'])}**",
+                      "", _text(assessment["reasoning_summary"]), "",
+                      *[f"- 局限 · {_text(item)}" for item in assessment.get("limitations", [])]])
+    lines.append("")
+
+
+def _supervision(lines: list[str], directory: Path) -> None:
+    """合并每组审计里实际记录的工具许可与交付状态。"""
+    actions = Counter()
+    receipts = Counter()
+    predictions = 0
+    trained = 0
+    incomplete_ledgers = 0
+    for cell in sorted(directory.glob("cell-*")):
+        receipt = _optional_json(cell / "receipt.json")
+        if receipt:
+            receipts[receipt["state"]] += 1
+        prediction = _optional_json(cell / "worker" / "predictions.json")
+        if prediction and (cell / "worker" / "training.json").is_file():
+            trained += 1
+            predictions += len(prediction["predictions"])
+        audit = cell / "supervisor" / f"{directory.name}-{cell.name}" / "audit.jsonl"
+        if not audit.is_file():
+            continue
+        try:
+            rows = [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines() if line.strip()]
+        except (OSError, ValueError):
+            incomplete_ledgers += 1
+            continue
+        for row in rows:
+            event, decision = row.get("event", {}), row.get("decision", {})
+            if row.get("kind") not in {"PRECHECK", "PROTOCOL_CHANGE_REQUESTED"} or not decision:
+                continue
+            tool = event.get("tool_name", "未知工具")
+            name = ACTIONS.get(tool, tool)
+            if tool == "evaluate_model" and event.get("arguments", {}).get("metric"):
+                name += f" {event['arguments']['metric']}"
+            action = DECISIONS.get(decision["action"], decision["action"])
+            reason = f"（{decision['rule_id']}）" if decision["action"] != "ALLOW" else ""
+            actions[f"{action}「{name}」{reason}"] += 1
+    if trained:
+        lines.append(f"- Worker 完成 {trained} 组训练，写入 {predictions} 条留出预测（按训练组累计）。")
+    if actions:
+        summary = "，".join(f"{_text(action)} × {count}" for action, count in actions.items())
+        lines.append(f"- Supervisor 工具审计 · {summary}。本地训练由执行器启动。")
+    if receipts:
+        lines.append("- Supervisor 交付回执 · " +
+                     "，".join(f"{_label(status)} × {count}" for status, count in receipts.items()))
+    if incomplete_ledgers:
+        lines.append(f"- 有 {incomplete_ledgers} 份监督审计暂时无法读取。")
+    if not actions and not receipts:
+        lines.append("- 尚无 Supervisor 工具审计或交付回执。")

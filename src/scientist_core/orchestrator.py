@@ -220,6 +220,10 @@ def run(
                 status=state["status"],
             )
 
+    if research:
+        from .research.report import write_report
+
+        write_report(run_dir, state)
     return state
 
 

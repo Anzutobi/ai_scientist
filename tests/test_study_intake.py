@@ -43,6 +43,9 @@ class StudyIntakeTests(unittest.TestCase):
                 self.assertEqual(task["budget"]["max_cost_usd"], 0)
                 self.assertTrue(task["constraints"]["no_paid_apis"])
                 self.assertIn(f'study --resume "{run}"', output.getvalue())
+                report = (run / "research" / "feasibility.md").read_text(encoding="utf-8")
+                self.assertIn("文献检索待处理 · 测试模型配置缺失", report)
+                self.assertIn("尚未启动实验", report)
                 calls_before = chat.call_count
                 with patch("builtins.input", side_effect=AssertionError("恢复不应重复访谈")):
                     self.assertEqual(main(["study", "--resume", str(run)]), 2)

@@ -12,6 +12,7 @@ from .literature_refs import benchmark_rows
 from .models import ResearchBrief
 from .policy import DecisionPolicy, PlannerRecommendationPolicy, TransitionError
 from .planner import PlannerError, ResearchPlanner
+from .report import write_report
 
 TERMINAL = {"FEASIBILITY_COMPLETE", "BUDGET_EXHAUSTED", "INCONCLUSIVE"}
 
@@ -293,39 +294,10 @@ class ExperimentManager:
         write_json_atomic(self.path, tree)
 
     def _write_report(self, tree: dict) -> None:
-        """汇集已核验结果、初步判断及适用范围，生成可行性研究交付物。"""
-        lines = ["# 可行性研究", "", tree["research_question"], "",
-                 f"研究状态：{tree['status']}", f"终止原因：{tree['termination_reason']}", "",
-                 "文献与候选假设见 [研究计划](../plan/research_plan.v1.json)。",
-                 "实验明细及证据引用见 [研究树](tree.json)。", ""]
-        for hypothesis in tree["hypotheses"]:
-            lines.extend([f"## {hypothesis['hypothesis_id']} · {hypothesis['status']}", "", hypothesis["claim"], ""])
+        """复核已登记为 VERIFIED 的结果，再生成面向研究者的总览。"""
         for node in tree["nodes"]:
-            if node.get("status") != "VERIFIED":
-                if node.get("error"):
-                    lines.extend([f"- {node['node_id']} · {node['status']} · {node['error']}", ""])
-                continue
-            result = self.supervisor.collect(self.root / "experiment" / "runs" / node["run_id"], node["spec"])
-            if result != node["result"]:
-                raise ExecutionError("FAILED_POLICY", "研究树中的结果与监督产物不一致")
-            assessment = node.get("assessment", {})
-            spec = node["spec"]
-            kind = "预实验" if spec["experiment_kind"] == "PILOT" else "确认实验"
-            lines.extend([f"### {node['node_id']} · {kind}", "",
-                          f"运行编号 · {node['run_id']}", "",
-                          f"数据 · {spec.get('dataset_name', spec['dataset_ref'])}",
-                          f"基线 · {spec['baseline_ref']}",
-                          f"候选方法 · {spec['method_ref']}", "",
-                          "预先登记的晋升条件",
-                          *[f"- {condition}" for condition in spec["promotion_conditions"]], "",
-                          f"文献基准 · {spec.get('benchmark_context') or '实验协议未记录基准可比性。'}", "",
-                          *[f"- {key} · {value:.6f}" for key, value in result["metrics"].items()],
-                          *[f"- 评价记录：{ref}" for ref in result["evaluation_ids"]],
-                          assessment.get("reasoning_summary", "已核验，科学评估尚未完成。"),
-                          *assessment.get("limitations", []), ""])
-        lines.extend(["## 适用范围", "", "结果限于登记数据集、预设对照和有限的重复划分。"
-                      "重复划分之间可能共享样本，所报告的均值用于可行性判断。"])
-        path = self.root / "research" / "feasibility.md"
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        tmp.replace(path)
+            if node.get("status") == "VERIFIED":
+                result = self.supervisor.collect(self.root / "experiment" / "runs" / node["run_id"], node["spec"])
+                if result != node["result"]:
+                    raise ExecutionError("FAILED_POLICY", "研究树中的结果与监督产物不一致")
+        write_report(self.root, self.state, tree)

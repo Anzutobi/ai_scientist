@@ -15,6 +15,12 @@ from .plan import PlanStage
 from .stubs import STAGE_IO, StubStage
 
 
+def supervisor_root() -> Path:
+    """读取 SupervisorSystem 位置，默认查找本机相邻项目。"""
+    sibling = Path(__file__).resolve().parents[5] / "SupervisorSystem"
+    return Path(os.environ.get("SCIENTIST_SUPERVISOR_ROOT") or sibling)
+
+
 def build_registry(live: bool = False, research: bool = False) -> Dict[str, object]:
     """按命令选择旧版阶段或首轮科研闭环。"""
     registry: Dict[str, object] = {name: StubStage(name) for name in STAGE_IO}
@@ -28,8 +34,5 @@ def build_registry(live: bool = False, research: bool = False) -> Dict[str, obje
 
         registry["LIT"] = ResearchLiteratureStage()
         registry["PLAN"] = ResearchPlanStage()
-        sibling = Path(__file__).resolve().parents[5] / "SupervisorSystem"
-        registry["EXP"] = ResearchExperimentStage(
-            supervisor_root=Path(os.environ.get("SCIENTIST_SUPERVISOR_ROOT") or sibling),
-        )
+        registry["EXP"] = ResearchExperimentStage(supervisor_root=supervisor_root())
     return registry

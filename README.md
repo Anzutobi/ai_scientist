@@ -19,11 +19,31 @@ python -m scientist_core study
 | `task.yaml` | 初始研究问题、背景及预算 |
 | `literature/paper_evidence.jsonl` | 从全文提取的证据及其原文位置 |
 | `plan/research_plan.v1.json` | 文献综合、候选假设及研究计划 |
-| `research/feasibility.md` | 可行性结论、终止原因及局限 |
+| `research/feasibility.md` | 运行总览，包含候选及推荐、Manager 进度、Supervisor 工具许可与回执、训练结果和结论 |
 | `research/tree.json` | 各假设的实验进展、核验结果及 Planner 判断 |
 | `experiment/runs/` | 模型构造代码、实验协议、预测、真实评价记录与核验回执 |
 
 如果研究暂停，终端会显示原因和完整的继续命令。解决问题后复制该命令即可从原文件夹继续。已结束的运行也可以用同一命令查看摘要。
+
+### 直接试跑本地训练
+
+在项目根目录激活 `AIScientist` 环境后，从下面选一条命令。两种示例都在 CPU 上运行，由本地 SupervisorSystem 计算指标并核验提交。
+
+~~~powershell
+python -m scientist_core demo iris
+python -m scientist_core demo diabetes
+~~~
+
+Iris 示例对比 KNN 与随机森林、标准化逻辑回归。Diabetes 示例对比岭回归与随机森林、决策树。示例使用预置假设和规则，省略在线检索和模型调用，可以直接检查训练及核验链路。结果默认保存在 `runs/demo` 下，终端会打印 `research/feasibility.md` 的完整路径。
+
+当前预登记数据如下。项目通过安装在 Conda 环境中的 scikit-learn 加载数据，不会把这些数据复制到项目目录。
+
+| 数据集 | 任务 | 基线 | 评价器 | 指标 |
+| --- | --- | --- | --- | --- |
+| Iris、Wine、Breast Cancer、Digits | 分类 | Iris 用 KNN，其余用逻辑回归 | `builtin.classification.v1` | Accuracy、Macro F1 |
+| Diabetes | 回归 | 岭回归 | `builtin.regression.v1` | MAE、RMSE |
+
+数据集、基线、候选方法和指标的登记表位于 [catalog.py](src/scientist_core/research/catalog.py)。监督平台的批准评价器清单位于 `SupervisorSystem/registry/evaluators.yaml`，评价实现位于 `SupervisorSystem/src/evaluators/builtin/`。Iris 等内置小数据文件位于当前 Conda 环境的 `Lib/site-packages/sklearn/datasets/data/`。
 
 ### 首次配置
 

@@ -27,6 +27,11 @@ def build_parser() -> argparse.ArgumentParser:
     study.add_argument("--resume", type=Path, help="继续或查看已有研究文件夹")
     study.set_defaults(func=cmd_study)
 
+    demo = sub.add_parser("demo", help="运行无需 API key 的本地训练示例")
+    demo.add_argument("dataset", nargs="?", choices=("iris", "diabetes"), default="iris", help="示例数据集")
+    demo.add_argument("--output", type=Path, help="示例结果保存目录，默认在项目的 runs/demo 下")
+    demo.set_defaults(func=cmd_demo)
+
     p_init = sub.add_parser("init", help="校验 task 并创建 run 目录")
     p_init.add_argument("--task", type=Path, required=True, help="task.yaml 路径")
     p_init.add_argument("--runs-root", type=Path, default=Path("runs"), help="run 根目录")
@@ -107,6 +112,13 @@ def cmd_study(args: argparse.Namespace) -> int:
     return start(args.resume)
 
 
+def cmd_demo(args: argparse.Namespace) -> int:
+    """运行内置离线示例并打印总览位置。"""
+    from .research.demo import run_demo
+
+    return run_demo(args.dataset, args.output)
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     on_event = _print_progress if args.verbose else None
     if args.research and args.offline:
@@ -121,6 +133,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.research and (args.run / "research" / "tree.json").is_file():
         research_status = read_json(args.run / "research" / "tree.json").get("status")
         print(f"research={research_status}")
+    if args.research:
+        from .research.report import REPORT_PATH
+
+        report = (args.run / REPORT_PATH).resolve()
+        if report.is_file():
+            print(f"运行总览      {report}")
     if state["status"] == "WAITING_HUMAN":
         print(f"waiting for human; run: scientist_core resume --run {args.run}")
     return 2 if args.research and (

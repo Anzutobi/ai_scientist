@@ -11,6 +11,7 @@ import yaml
 
 from . import orchestrator
 from .contracts.loader import ContractError, read_json, read_yaml
+from .research.report import REPORT_PATH, write_report
 
 PROJECT = Path(__file__).resolve().parents[2]
 STAGES = {"LIT": "查找并阅读文献", "PLAN": "整理证据与设计实验", "EXP": "运行并核验实验"}
@@ -37,6 +38,7 @@ def start(existing: Path | None = None) -> int:
             if state["status"] == "WAITING_HUMAN":
                 orchestrator.resume(run_dir)
             elif state["status"] in {"DONE", "ABORTED"}:
+                write_report(run_dir, state)
                 return _summarize(run_dir, state)
         state = orchestrator.run(run_dir, research=True, on_event=_progress)
         return _summarize(run_dir, state)
@@ -148,15 +150,8 @@ def _summarize(run_dir: Path, state: dict) -> int:
         print("\n" + OUTCOMES.get(outcome, "本次运行已结束。"))
         if tree.get("termination_reason"):
             print(tree["termination_reason"])
-    for label, relative in (
-        ("可行性报告", "research/feasibility.md"),
-        ("研究进度", "research/tree.json"),
-        ("研究计划", "plan/research_plan.v1.json"),
-        ("文献证据", "literature/paper_evidence.jsonl"),
-        ("实验产物", "experiment/runs"),
-    ):
-        if (run_dir / relative).exists():
-            print(f"{label}    {run_dir / relative}")
+    if (run_dir / REPORT_PATH).is_file():
+        print(f"运行总览      {run_dir / REPORT_PATH}")
     print(f"完整文件夹    {run_dir}")
     counts = orchestrator.validate_artifacts(run_dir)
     print(f"已核对 {sum(counts.values())} 条已生成记录的文件格式。")
