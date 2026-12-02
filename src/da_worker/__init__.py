@@ -36,6 +36,7 @@ from .prompting import (
     PromptLimits,
     build_generator_messages,
 )
+from .reviewer import NoopReviewer, ReviewerError
 from .skill_registry import (
     SKILL_FILENAME,
     Skill,
@@ -50,6 +51,7 @@ from .workspace import (
     initialize_run,
     prepare_workspace,
 )
+from .worker import DataAnalysisWorker, FinalizationError
 
 __all__ = [
     "Action",
@@ -63,10 +65,12 @@ __all__ = [
     "DeepSeekConfig",
     "DeepSeekFlashClient",
     "DeepSeekGenerator",
+    "DataAnalysisWorker",
     "DispatchingExecutor",
     "ExecutionResult",
     "ExecutionError",
     "Executor",
+    "FinalizationError",
     "Generator",
     "GeneratorError",
     "GeneratorLoop",
@@ -76,12 +80,14 @@ __all__ = [
     "LoopError",
     "LoopResult",
     "LoopStatus",
+    "NoopReviewer",
     "PreparedWorkspace",
     "PromptError",
     "PromptLimits",
     "PythonExecutor",
     "ReviewResult",
     "Reviewer",
+    "ReviewerError",
     "RunPythonAction",
     "RunRequest",
     "RunResult",
