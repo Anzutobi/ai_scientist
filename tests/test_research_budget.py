@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from scientist_core.capabilities import llm
-from scientist_core.research.budget import BudgetError, ResearchChat
+from scientist_core.research.budget import BudgetError, BudgetExhausted, ResearchChat
 
 
 def make_run(root: Path, *, no_paid: bool = False, calls: int = 1, max_cost: float = .25):
@@ -63,8 +63,8 @@ class ResearchBudgetTests(unittest.TestCase):
             with self.assertRaises(BudgetError):
                 ResearchChat(run)
 
-    def test_shared_call_uses_one_persisted_limit(self):
-        """Planner 和 Worker 的模型回调累积计数，不会各自重置额度。"""
+    def test_shared_call_counts_calls_without_enforcing_legacy_limit(self):
+        """旧调用上限仍可读，模型账本跨回调累积调用次数。"""
         with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {}, clear=True):
             run = make_run(Path(temporary), calls=1)
             os.environ.update({
@@ -76,11 +76,24 @@ class ResearchBudgetTests(unittest.TestCase):
                               return_value=({"hypothesis_id": "H1"}, {"prompt_tokens": 20, "completion_tokens": 5})):
                 self.assertEqual(client([{"role": "system", "content": "planner"}])["hypothesis_id"], "H1")
                 self.assertEqual(ResearchChat(run).path, client.path)
-                with self.assertRaises(BudgetError):
-                    ResearchChat(run)([{"role": "system", "content": "worker"}])
+                self.assertEqual(ResearchChat(run)([{"role": "system", "content": "worker"}])["hypothesis_id"], "H1")
             book = __import__("json").loads(client.path.read_text(encoding="utf-8"))
-            self.assertEqual(book["calls"], 1)
+            self.assertEqual(book["calls"], 2)
             self.assertEqual(book["cost_usd"], 0.0)
+
+    def test_remote_request_cannot_exceed_cost_budget(self):
+        """模型请求的预留费用超过余额时不会调用远程端点。"""
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {
+            "SCIENTIST_LLM_BASE_URL": "https://api.example/v1",
+            "SCIENTIST_LLM_MODEL": "test-model", "SCIENTIST_LLM_API_KEY": "test-key",
+            "SCIENTIST_LLM_INPUT_USD_PER_MILLION": "1",
+            "SCIENTIST_LLM_OUTPUT_USD_PER_MILLION": "1",
+        }, clear=True):
+            client = ResearchChat(make_run(Path(temporary), max_cost=.0001))
+            with patch.object(llm, "chat_json_with_usage") as chat:
+                with self.assertRaisesRegex(BudgetExhausted, "费用预算不足"):
+                    client([{"role": "system", "content": "planner"}])
+                chat.assert_not_called()
 
 
 if __name__ == "__main__":

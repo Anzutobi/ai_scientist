@@ -102,13 +102,13 @@ class ExperimentManager:
             "schema_version": 1, "research_id": plan["research_id"], "research_question": plan["research_question"],
             "status": "RESEARCHING", "current_hypothesis_id": None, "hypotheses": hypotheses,
             "nodes": [{"node_type": "RESEARCH_ROOT", "node_id": plan["research_id"]}],
-            "budget": {"cells_used": 0, "tool_calls_reserved": 0, "limits": budget}, "events": [],
+            "budget": {"cells_used": 0, "limits": budget}, "events": [],
         }
         self._save(tree, "RESEARCH_INITIALIZED", plan["research_id"])
         return tree
 
     def _reserve(self, tree: dict, hypothesis: dict, kind: str, previous: dict | None) -> dict | None:
-        """验证 Pilot 或确认实验，原子预留配对训练与评价额度。"""
+        """验证 Pilot 或确认实验，原子预留配对训练单元。"""
         limits = tree["budget"]
         remaining_cells = self.budget.get("max_experiment_cells", 24) - limits["cells_used"]
         if remaining_cells < (6 if kind == "CONFIRMATION" else 2) or remaining_seconds(self.state, self.task) < 5:
@@ -116,9 +116,7 @@ class ExperimentManager:
             return None
         experiment_id = f"EXP{len(tree['nodes']):03d}-{hypothesis['hypothesis_id']}"
         available = {**self.budget, "remaining_experiment_cells": remaining_cells,
-                     "remaining_wall_seconds": int(remaining_seconds(self.state, self.task)),
-                     "remaining_experiment_tool_calls":
-                         self.budget.get("max_tool_calls", 250) - limits["tool_calls_reserved"]}
+                     "remaining_wall_seconds": int(remaining_seconds(self.state, self.task))}
         brief = ResearchBrief(self.brief.research_question, self.brief.domain,
                               available, self.brief.hard_constraints, self.brief.background)
         entry = self._entry(hypothesis)
@@ -128,13 +126,12 @@ class ExperimentManager:
                                          kind, previous and previous.get("spec"),
                                          previous_assessment=previous and previous.get("assessment"),
                                          benchmark_evidence=self._benchmark_evidence(hypothesis))
-        cells, tools = self._validate_spec(spec, hypothesis, previous)
-        if (cells > remaining_cells or tools > available["remaining_experiment_tool_calls"]
+        cells = self._validate_spec(spec, hypothesis, previous)
+        if (cells > remaining_cells
                 or spec["resource_budget"]["max_wall_seconds"] > remaining_seconds(self.state, self.task)):
             self._finish(tree, "BUDGET_EXHAUSTED", "申请的实验资源超过剩余预算")
             return None
         limits["cells_used"] += cells
-        limits["tool_calls_reserved"] += tools
         node = {
             "node_type": "EXPERIMENT", "node_id": experiment_id,
             "parent_id": previous["node_id"] if previous else hypothesis["hypothesis_id"],
@@ -166,7 +163,7 @@ class ExperimentManager:
         return benchmark_rows(path, self.root / "literature" / "evidence.jsonl",
                               hypothesis["related_evidence_ids"])
 
-    def _validate_spec(self, spec: dict, hypothesis: dict, previous: dict | None) -> tuple[int, int]:
+    def _validate_spec(self, spec: dict, hypothesis: dict, previous: dict | None) -> int:
         """核对本次假设冻结的数据、方法、划分和评价口径。"""
         entry = self._entry(hypothesis)
         keys = ("dataset_ref", "split_ref", "baseline_ref", "evaluator_ref")
@@ -202,7 +199,7 @@ class ExperimentManager:
                           "promotion_conditions", "benchmark_context", "generated_plan")
             if any(spec.get(key) != pilot.get(key) for key in comparable) or seeds[0] != pilot["seeds"][0]:
                 raise PlannerError("确认必须沿用 Pilot 的方法与指标，首个种子使用预留确认集")
-        return len(seeds) * 2, len(seeds) * 2 * (policy["max_evaluator_calls"] + 2)
+        return len(seeds) * 2
 
     def _execute(self, tree: dict, hypothesis: dict, node: dict) -> None:
         """仅将 Supervisor 批准并复核过的结果交给 Planner。"""

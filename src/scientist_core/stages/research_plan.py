@@ -64,7 +64,7 @@ class ResearchPlanStage:
                     Check("RESEARCH-ENRICHMENT-COVERAGE", False, "warn", ", ".join(sorted(missing))),
                 ], artifacts=["plan/reading_request.json"])
             background = ctx.task.get("background", "")
-            explicit_source = re.search(r"(?:https://|local:)[^\s]+", background)
+            explicit_source = ctx.task.get("dataset_input") or re.search(r"(?:https://|local:)[^\s]+", background)
             if not evidence or not explicit_source:
                 _clear_request(plan_dir)
                 return _blocked(plan_dir, summary, missing)

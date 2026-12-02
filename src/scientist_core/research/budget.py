@@ -60,7 +60,7 @@ class ResearchChat:
         )
 
     def __call__(self, messages: list[dict]) -> dict:
-        """先扣调用额度并预留费用，成功后按服务端用量结算。"""
+        """记录调用并预留费用，成功后按服务端用量结算。"""
         return self.request(messages, max_tokens=4096)
 
     def request(self, messages: list[dict], timeout: float | None = None, *, max_tokens: int | None = None) -> dict:
@@ -77,8 +77,8 @@ class ResearchChat:
         input_bound = len(json.dumps(messages, ensure_ascii=False).encode("utf-8")) * 2 + 1024
         output_limit = min(self.config.max_tokens, max_tokens) if max_tokens is not None else self.config.max_tokens
         reserve = self._cost(input_bound, output_limit)
-        if book["calls"] >= budget["max_llm_calls"] or book["cost_usd"] + reserve > budget["max_cost_usd"]:
-            raise BudgetExhausted("模型调用次数或费用预算不足")
+        if book["cost_usd"] + reserve > budget["max_cost_usd"]:
+            raise BudgetExhausted("剩余 API 费用预算不足以预留下一次模型请求")
         book["calls"] += 1
         book["cost_usd"] += reserve
         write_json_atomic(self.path, book)

@@ -36,6 +36,7 @@ class ResearchExperimentStage:
                     max_resource_bytes=int(constraints.get("max_dataset_gb", 1) * 10**9),
                     offline=constraints.get("offline", False),
                     max_repairs=ctx.task["budget"].get("max_worker_repairs", DEFAULT_WORKER_REPAIRS),
+                    input_run=ctx.run_dir,
                 ),
                 on_event=ctx.on_event,
             )

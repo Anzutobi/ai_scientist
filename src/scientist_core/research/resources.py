@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import shutil
 import socket
 import time
@@ -15,7 +16,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from ..contracts.loader import read_json, sha256_file, validate_artifact, write_json_atomic
+from ..contracts.loader import load_task, read_json, sha256_file, validate_artifact, write_json_atomic
+from .catalog import DATASET_LOADERS, load_dataset
 
 GENERATED = "python.generated.v1"
 GENERATED_CAPABILITY = {
@@ -23,12 +25,42 @@ GENERATED_CAPABILITY = {
     "scope": "按研究问题生成完整的 Python 训练代码，并准备外部数据和可选预训练权重",
     "resource_contract": """generated_plan 必填 task_type(classification/regression/structured)、dataset、metrics，可选 assets、packages。
 dataset 包含 ref、source、format(csv/json/jsonl)、target。CSV 可选 delimiter。可用 features 显式指定输入列，max_rows 固定抽样上限。
-source 为公开直达 HTTPS URL 或 local:相对路径。可提供 fallback_sources 作为同版本的镜像。不将目标别名或泄漏标签的列列为 features。
+dataset.source 可用公开直达 HTTPS URL、builtin:<登记数据集 ID> 或 input:dataset。
+内置数据由加载器生成 CSV，使用 format=csv、target=target，输入列由系统命名，可省略 features。
+input:dataset 仅在 task_dataset_input 存在时使用，沿用其 format，目标列由用户背景或已知数据结构确定。
+本地 legacy 引用 local:相对路径须来自用户背景的明确声明。公开镜像须对应同一版本。不将目标别名或泄漏标签的列列为 features。
 assets 每项含 name、source，可选 revision、sha256、license；使用明确文件链接提供权重、tokenizer 等。packages 为依赖导入名列表。
 metrics 为指标名到定义的映射，定义含 recipe、direction。recipe 允许 accuracy、macro_f1、balanced_accuracy、mae、rmse、exact_match、mean_formula。
 mean_formula 对每对数值用 pred、target、算术和 abs/min/max，随后取均值，须提交至少两组 targets/predictions/expected 校验。
 dataset_candidates 包含 dataset.ref，metric_candidates 包含指标名。baseline_candidates 和 method_candidates 提供明确且不同的方法方案。""",
 }
+
+
+def validate_dataset_source(dataset: dict, input_format: str | None) -> None:
+    """在计划与执行入口检查内置 ID 及任务数据的格式和来源。"""
+    source = dataset["source"]
+    if input_format:
+        if source != "input:dataset" or dataset["format"] != input_format:
+            raise ValueError(f"本次指定了本地数据，使用 input:dataset 和 format={input_format}")
+        if dataset.get("fallback_sources"):
+            raise ValueError("任务本地数据使用本次文件快照")
+    elif source == "input:dataset":
+        raise ValueError("input:dataset 需要用户通过 --data 提供本地数据")
+    elif source.startswith("builtin:"):
+        ref = source.removeprefix("builtin:")
+        if (ref != dataset["ref"] or ref not in DATASET_LOADERS or dataset["format"] != "csv"
+                or dataset["target"] != "target" or dataset.get("delimiter", ",") != ","):
+            raise ValueError("内置数据需要使用登记 ID 对应的 builtin: 来源、CSV 格式和 target 列")
+
+
+def validate_local_sources(config: dict, background: str) -> None:
+    """候选假设中的旧式本地引用只能来自用户明确提供的文件。"""
+    for resource in (config["dataset"], *config.get("assets", [])):
+        for source in (resource["source"], *resource.get("fallback_sources", [])):
+            if source.startswith("local:") and not re.search(
+                r"""(?<![\w:])""" + re.escape(source) + r"""(?=$|[\s，。；、）`"'])""", background
+            ):
+                raise ValueError(f"本地资源 {source} 未由用户提供，请使用登记的 builtin: ID 或公开直链")
 
 
 def generated_entry(hypothesis: dict) -> dict:
@@ -99,10 +131,12 @@ def _fetch(source: str, target: Path, root: Path | None, limit: int, deadline: f
 
 
 def prepare_resources(directory: Path, spec: dict, *, deadline: float, byte_limit: int,
-                      offline: bool, pilot: Path | None) -> dict:
+                      offline: bool, pilot: Path | None, input_run: Path | None = None) -> dict:
     """冻结原始输入并记录来源，确认轮复制经过验证的预实验资源。"""
     config = spec["generated_plan"]
     validate_artifact("generated_plan", config)
+    declared = load_task(input_run / "task.yaml").get("dataset_input") if input_run else None
+    validate_dataset_source(config["dataset"], declared and declared["format"])
     folder = directory / "resources"
     (folder / "assets").mkdir(parents=True)
     if pilot is not None:
@@ -124,7 +158,8 @@ def prepare_resources(directory: Path, spec: dict, *, deadline: float, byte_limi
         root = Path(raw).expanduser().resolve() if raw else None
         files = []
         for resource, relative in requested:
-            record = _prepare_file(resource, folder / relative, root, byte_limit, deadline, offline)
+            record = _prepare_file(resource, folder / relative, root, byte_limit, deadline, offline,
+                                   input_run=input_run, declared=declared)
             byte_limit -= record["bytes"]
             files.append({"path": relative, **record})
         manifest = {"files": files}
@@ -133,17 +168,26 @@ def prepare_resources(directory: Path, spec: dict, *, deadline: float, byte_limi
 
 
 def _prepare_file(resource: dict, destination: Path, root: Path | None, limit: int,
-                  deadline: float, offline: bool) -> dict:
+                  deadline: float, offline: bool, *, input_run: Path | None, declared: dict | None) -> dict:
     """依次尝试资源与镜像，只记录实际取得且校验通过的来源。"""
     errors = []
     for source in [resource["source"], *resource.get("fallback_sources", [])]:
-        if offline and not source.startswith("local:"):
+        if offline and source.startswith("https://"):
             errors.append("离线约束禁止下载")
             continue
         try:
-            count = _fetch(source, destination, root, limit, deadline)
+            expected = resource.get("sha256")
+            if source == "input:dataset":
+                if declared is None or input_run is None:
+                    raise ValueError("任务未绑定本地数据")
+                count = _fetch("local:dataset", destination, (input_run / "inputs").resolve(), limit, deadline)
+                expected = declared["sha256"]
+            elif source.startswith("builtin:"):
+                count = _write_builtin(source.removeprefix("builtin:"), destination, limit, deadline)
+            else:
+                count = _fetch(source, destination, root, limit, deadline)
             digest = sha256_file(destination)
-            if resource.get("sha256") and resource["sha256"].lower() != digest:
+            if expected and expected.lower() != digest:
                 raise ValueError("资源校验和不匹配")
         except (OSError, ValueError) as exc:
             destination.unlink(missing_ok=True)
@@ -156,6 +200,22 @@ def _prepare_file(resource: dict, destination: Path, root: Path | None, limit: i
         return {"source": source, "revision": resource.get("revision"), "license": resource.get("license"),
                 "sha256": digest, "bytes": count}
     raise ValueError(f"无法准备资源 {destination.name} · " + "；".join(errors))
+
+
+def _write_builtin(ref: str, destination: Path, limit: int, deadline: float) -> int:
+    """用登记加载器生成标准 CSV，使各成员无需预置数据文件。"""
+    features, targets = load_dataset(ref)
+    with destination.open("x", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, lineterminator="\n")
+        writer.writerow([*(f"feature_{index}" for index in range(features.shape[1])), "target"])
+        for row, target in zip(features.tolist(), targets.tolist()):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("内置数据准备超时")
+            writer.writerow([*row, target])
+    size = destination.stat().st_size
+    if size > limit:
+        raise ValueError("内置数据超过文件容量额度")
+    return size
 
 
 def verify_resources(directory: Path, manifest: dict) -> None:

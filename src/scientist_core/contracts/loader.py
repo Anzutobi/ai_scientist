@@ -154,6 +154,8 @@ def load_task(path: Path) -> Dict[str, Any]:
     """读取 task.yaml，并按 ``task.schema.json`` 校验。"""
     task = read_yaml(path)
     validate_artifact("task", task, source=str(path))
+    for field in ("max_llm_calls", "max_tool_calls"):
+        task["budget"].pop(field, None)
     return task
 
 

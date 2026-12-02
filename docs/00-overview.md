@@ -171,9 +171,7 @@ CREATED
 
 ```yaml
 budget:
-  max_llm_calls: 120
   max_wall_minutes: 240
-  max_tool_calls: 400
   max_cost_usd: 5
   max_retries_per_stage: 2
   max_reading_rounds: 1

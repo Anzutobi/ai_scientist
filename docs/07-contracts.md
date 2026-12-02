@@ -184,10 +184,9 @@ py -m scientist_core validate --run runs/<run_id>
 
 ## 8. 预算执行
 
-编排层在**每次** LLM/工具调用前检查：
+编排层跟踪时间，模型客户端在请求前校验剩余时间并预留费用：
 
 ```text
-if budget_used.llm_calls + 1 > budget.max_llm_calls: ABORT("budget:llm_calls")
 if budget_used.wall_minutes > budget.max_wall_minutes: ABORT("budget:time")
 if budget_used.cost_usd + est > budget.max_cost_usd: ABORT("budget:cost")
 ```

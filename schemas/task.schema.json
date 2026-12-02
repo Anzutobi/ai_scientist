@@ -11,6 +11,15 @@
     "question": {"type": "string", "minLength": 8},
     "domain": {"type": "string", "examples": ["machine-learning", "bioinformatics"]},
     "background": {"type": "string"},
+    "dataset_input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["format", "sha256"],
+      "properties": {
+        "format": {"enum": ["csv", "json", "jsonl"]},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
     "constraints": {
       "type": "object",
       "additionalProperties": true,
@@ -28,11 +37,11 @@
     },
     "budget": {
       "type": "object",
-      "required": ["max_llm_calls", "max_wall_minutes", "max_cost_usd"],
+      "required": ["max_wall_minutes", "max_cost_usd"],
       "additionalProperties": false,
       "properties": {
-        "max_llm_calls": {"type": "integer", "minimum": 1},
-        "max_tool_calls": {"type": "integer", "minimum": 1},
+        "max_llm_calls": {"type": "integer", "minimum": 1, "description": "旧任务兼容字段，已停用"},
+        "max_tool_calls": {"type": "integer", "minimum": 1, "description": "旧任务兼容字段，已停用"},
         "max_wall_minutes": {"type": "number", "minimum": 1},
         "max_cost_usd": {"type": "number", "minimum": 0},
         "max_retries_per_stage": {"type": "integer", "minimum": 0, "default": 2},

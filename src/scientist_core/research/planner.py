@@ -9,7 +9,8 @@ from ..capabilities import llm
 from ..contracts.loader import ContractError, load_schema, validate_artifact
 from .budget import BudgetError
 from .models import ResearchBrief
-from .resources import GENERATED, GENERATED_CAPABILITY, generated_entry
+from .resources import (GENERATED, GENERATED_CAPABILITY, generated_entry, validate_dataset_source,
+                        validate_local_sources)
 
 ChatJson = Callable[[List[Dict[str, str]]], Dict[str, Any]]
 
@@ -29,7 +30,9 @@ feasibility、performance_value、discovery_value 各含 0–1 的 score 和理�
 使用通用执行器时，dataset_candidates 必须恰当引用 dataset.ref，metric_candidates 只能使用 metrics 的键。
 不得添加 schema 未知字段，不要给未发现的模型或数据编造链接。
 candidate_experiment_id 可以使用登记目录、python.generated.v1 或 unsupported。related_evidence_ids 只能引用输入证据 ID。
-目录不适用时，优先使用 python.generated.v1，给出能回答问题的可执行实验与 generated_plan。数据需要公开直达链接或用户授权文件，避免虚构资源。
+目录不适用时，使用 python.generated.v1，给出能回答问题的可执行实验与 generated_plan。
+若提供了 task_dataset_input，可执行实验必须使用它。否则使用公开文件直链或可用的内置数据。
+例如 sklearn.digits 的 dataset 可写 {"ref":"sklearn.digits","source":"builtin:sklearn.digits","format":"csv","target":"target"}。
 如果已有证据不足，明确把缺项写入 novelty_gap 和 confounders，不要把未知内容写成事实。
 只返回 JSON 对象，格式为 {"hypotheses": [...]}。
 """
@@ -118,6 +121,8 @@ class ResearchPlanner:
             "generated_experiment_capability": GENERATED_CAPABILITY,
             "generated_plan_schema": load_schema("generated_plan"),
             "candidate_schema": load_schema("hypothesis"),
+            "task_dataset_input": ({"source": "input:dataset", "format": brief.dataset_format}
+                                   if brief.dataset_format else None),
             "research_question": brief.research_question,
             "background": brief.background,
             "budget": dict(brief.budget),
@@ -125,12 +130,12 @@ class ResearchPlanner:
             "literature_synthesis": dict(synthesis),
             "abstract_evidence": _compact([row for row in evidence_rows if row.get("evidence_id")][:12], 470),
             "paper_enrichment": _compact([row for row in evidence_rows if row.get("paper_id")][:6], 560),
-            "experiment_catalog": list(experiment_catalog),
+            "experiment_catalog": [] if brief.dataset_format else list(experiment_catalog),
         }
         for attempt in range(2):
             payload = self._ask(HYPOTHESIS_SYSTEM, context)
             try:
-                return self._validate_hypotheses(payload.get("hypotheses"), valid_ids)
+                return self._validate_hypotheses(payload.get("hypotheses"), valid_ids, brief)
             except (ContractError, KeyError, TypeError, ValueError) as exc:
                 if attempt:
                     raise PlannerError(f"候选假设未通过结构校验 · {exc}") from exc
@@ -138,7 +143,7 @@ class ResearchPlanner:
         raise PlannerError("未生成候选假设")
 
     @staticmethod
-    def _validate_hypotheses(hypotheses, valid_ids: set) -> List[Dict[str, Any]]:
+    def _validate_hypotheses(hypotheses, valid_ids: set, brief: ResearchBrief) -> List[Dict[str, Any]]:
         """验证候选的结构、资源声明与引文归属。"""
         if not isinstance(hypotheses, list) or not 3 <= len(hypotheses) <= 5:
             raise ContractError("新研究需要 3–5 个候选假设")
@@ -149,9 +154,15 @@ class ResearchPlanner:
                 cost = hypothesis["expected_cost"]
                 hypothesis["expected_cost"] = {key: cost[key] for key in ("wall_minutes", "api_cost_usd") if key in cost}
             validate_artifact("hypothesis", hypothesis, source="Planner hypothesis")
-            if hypothesis["candidate_experiment_id"] == GENERATED:
-                validate_artifact("generated_plan", hypothesis.get("generated_plan"), source="Planner resources")
+            executor = hypothesis["candidate_experiment_id"]
+            if executor == GENERATED:
+                config = hypothesis.get("generated_plan")
+                validate_artifact("generated_plan", config, source="Planner resources")
+                validate_dataset_source(config["dataset"], brief.dataset_format)
+                validate_local_sources(config, brief.background)
                 generated_entry(hypothesis)
+            elif brief.dataset_format and executor != "unsupported":
+                raise ValueError("已提供本地数据，使用 python.generated.v1 读取 input:dataset")
             if not set(hypothesis["related_evidence_ids"]) <= valid_ids:
                 raise PlannerError("hypothesis cited an unknown evidence ID")
             normalized.append(hypothesis)

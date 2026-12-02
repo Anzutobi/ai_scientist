@@ -7,7 +7,10 @@
    "type": "object", "additionalProperties": false, "required": ["ref", "source", "format", "target"],
    "properties": {
     "ref": {"type": "string", "minLength": 1, "maxLength": 150},
-    "source": {"$ref": "#/definitions/source"}, "fallback_sources": {"$ref": "#/definitions/alternatives"},
+    "source": {"anyOf": [
+     {"$ref": "#/definitions/source"}, {"const": "input:dataset"},
+     {"type": "string", "pattern": "^builtin:sklearn\\.[a-z_]+$"}
+    ]}, "fallback_sources": {"$ref": "#/definitions/alternatives"},
     "format": {"enum": ["csv", "json", "jsonl"]},
     "target": {"type": "string", "minLength": 1},
     "features": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}},

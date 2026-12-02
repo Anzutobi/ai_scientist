@@ -39,12 +39,13 @@ class SupervisorAdapter:
 
     def __init__(self, root: Path, worker_chat: Callable | None = None, *,
                  max_resource_bytes: int = 10**9, offline: bool = False, max_repairs: int = DEFAULT_WORKER_REPAIRS,
-                 generated_chat: Callable | None = None) -> None:
+                 generated_chat: Callable | None = None, input_run: Path | None = None) -> None:
         """读取监督项目中已批准的评价器登记，供执行前校验。"""
         self.root = root.resolve()
         self.worker_chat = worker_chat
         self.generated_chat = generated_chat or worker_chat
         self.max_resource_bytes, self.offline, self.max_repairs = max_resource_bytes, offline, max_repairs
+        self.input_run = input_run
         for relative in (
             "src/supervisor/gateway/tool_gateway.py",
             "src/executor/agent/tool_interface.py",
@@ -137,7 +138,7 @@ class SupervisorAdapter:
         self._invoke("supervisor_bridge", ["--check", directory], directory, deadline, "FAILED_POLICY")
         try:
             manifest = prepare_resources(directory, spec, deadline=deadline, byte_limit=self.max_resource_bytes,
-                                         offline=self.offline, pilot=pilot)
+                                         offline=self.offline, pilot=pilot, input_run=self.input_run)
             profile, references = prepare_cells(directory, spec, manifest)
             train(directory, spec, manifest, profile, self.generated_chat, deadline, pilot, self.max_repairs)
             verify_resources(directory, manifest)

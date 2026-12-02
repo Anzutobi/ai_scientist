@@ -12,6 +12,8 @@ python -m scientist_core study
 
 终端会先请你描述研究问题，再询问可选背景、时间预算、API 费用上限和结果保存位置。可选项按回车使用默认值。确认后，程序会自动创建本次研究文件夹，保存初始任务协议，依次运行文献、计划和实验阶段并检查生成的文件。
 
+研究预算按最长运行时间和 API 费用执行，模型调用次数保留在预算账本中供复核。训练单元数仍可在 `configs/feasibility_task.yaml` 中调整。
+
 终端会打印研究目录和根目录的 `总览.md`。默认在项目的 `runs` 下按「日期编号_任务短标题」归档。短标题由已配置的模型生成，计入本次模型预算，无法生成时取研究问题的前段。编号用于区分同名任务，恢复时传完整研究目录。
 
 ~~~text
@@ -72,7 +74,15 @@ $env:SCIENTIST_WORKER_PYTHON = "你的训练环境中 python.exe 的绝对路径
 python -m scientist_core demo pretrained
 ~~~
 
-如要使用自己的 CSV、JSON 或 JSONL 文件，将 `SCIENTIST_RESOURCE_ROOT` 设置为授权目录，并在研究背景提供 `local:文件名`、特征和目标字段。公开文件可以提供 HTTPS 链接。新指标可以用实验级的评价配方或经过示例验证的数值公式。Worker 的 Python 子进程按本机账户权限运行，并保留源码、训练日志、预测及时间限制。需要更强的文件、进程或网络隔离时，应将训练解释器部署在独立受限环境。
+内置数据由加载器按登记 ID 准备，如 `builtin:sklearn.digits`。公开数据可以在访谈背景中提供下载直链和目标列。每位成员也可以通过同一个命令选取各自的本地 CSV、JSON 或 JSONL 文件。
+
+```powershell
+python -m scientist_core study --data "D:\我的数据\samples.csv"
+```
+
+在研究背景补充目标列和特征含义。平台把数据副本存到这次运行的 `inputs/dataset`，任务协议用校验和标识输入，Planner 用 `input:dataset` 引用。移动完整运行目录时保留该副本，继续运行无需原文件路径。旧的 `local:相对路径` 用法仍支持，路径需由用户在背景中声明，授权目录由各自的 `SCIENTIST_RESOURCE_ROOT` 提供。
+
+新指标可以用实验级的评价配方或经过示例验证的数值公式。Worker 的 Python 子进程按本机账户权限运行，并保留源码、训练日志、预测及时间限制。需要更强的文件、进程或网络隔离时，应将训练解释器部署在独立受限环境。
 
 ### 首次配置
 

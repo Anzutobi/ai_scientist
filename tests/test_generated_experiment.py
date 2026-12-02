@@ -3,6 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
 import os
+import time
 import unittest
 from unittest.mock import patch
 
@@ -12,7 +13,7 @@ from scientist_core.research.generated_evaluator import validate_metrics
 from scientist_core.research.manager import ExperimentManager
 from scientist_core.research.models import ResearchBrief
 from scientist_core.research.planner import ResearchPlanner
-from scientist_core.research.resources import GENERATED, generated_entry
+from scientist_core.research.resources import GENERATED, generated_entry, load_rows, prepare_resources
 from scientist_core.stages.registry import supervisor_root
 
 from tests.test_research_manager import plan_fixture
@@ -29,6 +30,26 @@ def predict(train_rows, test_rows, seed, resources):
     bias = sum(row["target"] - weight * row["features"]["x"] for row in train_rows) / len(train_rows)
     return [row["x"] * weight + bias for row in test_rows]
 """
+
+
+class BuiltinDatasetTests(unittest.TestCase):
+    """通用执行器也可根据内置 ID 准备可追溯的数据。"""
+
+    def test_builtin_dataset_does_not_depend_on_file_location(self):
+        """在离线且未配置用户数据目录时生成并解析内置数据快照。"""
+        config = {
+            "task_type": "classification",
+            "dataset": {"ref": "sklearn.iris", "source": "builtin:sklearn.iris", "format": "csv", "target": "target"},
+            "metrics": {"macro_f1": {"recipe": "macro_f1", "direction": "maximize"}},
+        }
+        with TemporaryDirectory() as temporary, patch.dict(os.environ, {"SCIENTIST_RESOURCE_ROOT": ""}):
+            directory = Path(temporary)
+            manifest = prepare_resources(directory, {"generated_plan": config}, deadline=time.monotonic() + 30,
+                                         byte_limit=1024**2, offline=True, pilot=None)
+            features, targets, _ = load_rows(directory, config)
+            self.assertEqual(len(features), 150)
+            self.assertEqual(set(targets), {0, 1, 2})
+            self.assertEqual(manifest["files"][0]["source"], "builtin:sklearn.iris")
 
 
 @unittest.skipUnless((supervisor_root() / "registry/evaluators.yaml").is_file(), "需要本机 SupervisorSystem")
@@ -69,7 +90,7 @@ class GeneratedExperimentTests(unittest.TestCase):
                 self.assertEqual(prompt["generated_experiment_capability"]["executor_id"], GENERATED)
                 return {"hypotheses": plan["hypotheses"]}
 
-            brief = ResearchBrief(plan["research_question"], "demo", {}, {})
+            brief = ResearchBrief(plan["research_question"], "demo", {}, {}, "使用 local:public.csv 和 local:weight.json")
             evidence = [{"evidence_id": name} for name in ("PAPER_A", "PAPER_B")]
             plan["hypotheses"] = ResearchPlanner(hypothesis_chat).generate_hypotheses(
                 brief, plan["literature_synthesis"], evidence, [],

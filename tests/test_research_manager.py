@@ -154,7 +154,7 @@ class ManagerTests(unittest.TestCase):
         })
         write_json_atomic(self.root / "state.json", manager_state())
         self.task = {"budget": {"max_wall_minutes": 10000, "max_cost_usd": 1,
-            "max_tool_calls": 100, "max_experiment_cells": 12, "max_retries_per_stage": 1}}
+            "max_tool_calls": 1, "max_experiment_cells": 12, "max_retries_per_stage": 1}}
 
     def tearDown(self) -> None:
         self.temp.cleanup()

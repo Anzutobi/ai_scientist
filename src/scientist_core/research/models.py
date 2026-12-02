@@ -15,6 +15,7 @@ class ResearchBrief:
     budget: Mapping[str, Any]
     hard_constraints: Mapping[str, Any]
     background: str = ""
+    dataset_format: str | None = None
 
     @classmethod
     def from_task(cls, task: Mapping[str, Any]) -> "ResearchBrief":
@@ -25,4 +26,5 @@ class ResearchBrief:
             budget=dict(task.get("budget", {}) or {}),
             hard_constraints=dict(task.get("constraints", {}) or {}),
             background=str(task.get("background", "")).strip(),
+            dataset_format=(task.get("dataset_input") or {}).get("format"),
         )

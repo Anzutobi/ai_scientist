@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+import shutil
 import sys
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -10,7 +11,7 @@ from uuid import uuid4
 import yaml
 
 from . import orchestrator
-from .contracts.loader import ContractError, read_json, read_yaml
+from .contracts.loader import ContractError, read_json, read_yaml, sha256_file
 from .research.layout import overview_path
 from .research.naming import study_title
 from .research.report import write_report
@@ -24,11 +25,11 @@ OUTCOMES = {
 }
 
 
-def start(existing: Path | None = None) -> int:
+def start(existing: Path | None = None, *, data: Path | None = None) -> int:
     """新建任务，或使用同一入口恢复和查看已有研究。"""
     run_dir = None
     try:
-        run_dir = existing.expanduser().resolve() if existing else _interview()
+        run_dir = existing.expanduser().resolve() if existing else _interview(data)
         if run_dir is None:
             return 0
         print(f"\n本次研究文件夹  {run_dir}")
@@ -54,9 +55,15 @@ def start(existing: Path | None = None) -> int:
         return 2
 
 
-def _interview() -> Path | None:
+def _interview(data: Path | None = None) -> Path | None:
     """问清问题和可选背景后，将默认预算与输出位置交给研究者确认。"""
     task = read_yaml(PROJECT / "configs" / "feasibility_task.yaml")
+    if data is not None:
+        data = data.expanduser().resolve()
+        if not data.is_file() or data.suffix.lower() not in {".csv", ".json", ".jsonl"}:
+            raise ContractError("请通过 --data 选择一个存在的 CSV、JSON 或 JSONL 文件")
+        if data.stat().st_size > task["constraints"].get("max_dataset_gb", 1) * 10**9:
+            raise ContractError("选择的数据文件超过本次任务的数据容量限制")
     print("您好，欢迎使用 AI Scientist。")
     while True:
         question = input("您想探索什么问题？\n> ").strip()
@@ -83,14 +90,21 @@ def _interview() -> Path | None:
     print(f"时间上限  {budget['max_wall_minutes']:g} 分钟")
     print(f"费用上限  {budget['max_cost_usd']:g} 美元")
     print(f"API 配置    {PROJECT / '.env'}")
+    if data is not None:
+        print(f"数据文件  {data}")
     print(f"保存位置  {runs_root}")
     if input("按回车开始研究，输入 q 取消。\n> ").strip().casefold() not in {"", "y", "yes", "是"}:
         print("已取消。")
         return None
     with TemporaryDirectory(prefix="scientist-task-") as temporary:
         source = Path(temporary) / "task.yaml"
+        snapshot = None
+        if data is not None:
+            snapshot = Path(temporary) / "dataset"
+            shutil.copyfile(data, snapshot)
+            task["dataset_input"] = {"format": data.suffix.lower()[1:], "sha256": sha256_file(snapshot)}
         source.write_text(yaml.safe_dump(task, allow_unicode=True, sort_keys=False), encoding="utf-8")
-        run_dir = orchestrator.create_run(source, runs_root)
+        run_dir = orchestrator.create_run(source, runs_root, dataset_snapshot=snapshot)
     state = orchestrator.load_state(run_dir)
     state["workflow"] = "research"
     orchestrator.save_state(run_dir, state)

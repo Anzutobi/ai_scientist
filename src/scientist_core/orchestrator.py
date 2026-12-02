@@ -46,7 +46,7 @@ class OrchestratorError(RuntimeError):
     """状态机无法继续，例如状态与命令不匹配。"""
 
 
-def create_run(task_path: Path, runs_root: Path = Path("runs")) -> Path:
+def create_run(task_path: Path, runs_root: Path = Path("runs"), *, dataset_snapshot: Path | None = None) -> Path:
     """校验 task、创建 run 目录、复制快照并写入初始 state。"""
     task_path = Path(task_path)
     task = load_task(task_path)  # 先校验，再产生任何目录
@@ -60,6 +60,10 @@ def create_run(task_path: Path, runs_root: Path = Path("runs")) -> Path:
 
     snapshot = run_dir / "task.yaml"
     shutil.copyfile(task_path, snapshot)
+    if dataset_snapshot is not None:
+        inputs = run_dir / "inputs"
+        inputs.mkdir()
+        shutil.copyfile(dataset_snapshot, inputs / "dataset")
 
     state = {
         "run_id": run_id,
