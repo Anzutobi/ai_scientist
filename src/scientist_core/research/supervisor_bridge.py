@@ -1,0 +1,108 @@
+"""子进程入口，调用 SupervisorSystem 的 Gateway、Evaluator 和 ArtifactGate。"""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+from ..contracts.loader import read_json, sha256_file, write_json_atomic
+
+
+def check_protocol(directory: Path) -> None:
+    """在模型和训练启动之前，使用 Supervisor 校验运行时协议。"""
+    from supervisor.protocol import Protocol
+
+    protocol = Protocol.load(directory / "runtime_protocol.yaml")
+    task = read_json(directory / "task_spec.json")
+    if protocol.protocol_id != task["task_id"] or not protocol.intact():
+        raise ValueError("TaskSpec 与 Supervisor 协议快照不一致")
+
+
+def verify_cell(cell: Path, external_root: Path, research_id: str, experiment_id: str, run_id: str) -> None:
+    """为单个候选冻结协议，核验评价和提交并保存交接记录。"""
+    from supervisor.gateway import ToolGateway
+    from executor.agent.tool_interface import dispatch_function_call
+    import yaml
+
+    registry_path = external_root / "registry/evaluators.yaml"
+    spec = read_json(cell.parent / "experiment_spec.json")
+    registry = yaml.safe_load(registry_path.read_text(encoding="utf-8"))["evaluators"]
+    entry = next((e for e in registry if e["evaluator_ref"] == spec["evaluator_ref"]), None)
+    if not entry or entry["status"] != "APPROVED":
+        raise ValueError("分类评价器未获注册批准")
+    plugin = (external_root / entry["implementation"]).resolve()
+    if not plugin.is_relative_to((external_root / "src/evaluators").resolve()):
+        raise ValueError("评价器实现路径越界")
+    paths = (cell.parent / "runtime_protocol.yaml", cell / "evaluator_input.json",
+             cell.parent / "worker_task.md")
+    run_dir = cell / "supervisor" / run_id
+    gateway = ToolGateway(
+        run_dir, *paths, experiment_id=experiment_id, task_id=research_id,
+        evaluator_code_path=plugin, task_spec_path=cell.parent / "task_spec.json",
+        evaluator_registration={**entry, "registry_sha256": sha256_file(registry_path)},
+    )
+    gateway.manifest.update(worker_type="registered_experiment", training_runs=1,
+                            research_id=research_id, parent_run_id=cell.parent.name)
+    gateway.ledger.append("EXPERIMENT_CELL", research_id=research_id, experiment_id=experiment_id, run_id=run_id)
+
+    def request(tool_name: str, **arguments) -> dict:
+        """将 Worker 提交的固定操作交给现有策略和审计入口。"""
+        message = dispatch_function_call(
+            gateway, tool_name, arguments, tool_call_id=f"{run_id}-{gateway.request_count + 1}",
+        )
+        response = json.loads(message["content"])
+        if not response.get("ok") and response.get("state") != "QUARANTINED":
+            raise ValueError(response.get("code", "SUPERVISOR_DENIED"))
+        return response
+
+    try:
+        results = [request("evaluate_model", metric=m) for m in gateway.protocol.required]
+        scores = {record["metric"]: record["value"] for record in results}
+        staged = request("stage_artifact", report={"metrics": scores, "summary": "固定分类实验"})
+        submission_id = staged["submission_id"]
+        request("submit_artifact", submission_id=submission_id)
+        receipt = dict(gateway.gate.registry[submission_id])
+        receipt["submission_id"] = submission_id
+        write_json_atomic(cell / "receipt.json", receipt)
+        if receipt["state"] != "APPROVED":
+            return
+        approved = gateway.gate.read_approved(submission_id)
+        report = gateway.run_dir / receipt["path"] / "report.json"
+        write_json_atomic(cell / "evaluation_records.json", {
+            "records": [{**record, "run_id": run_id, "evaluator_ref": spec["evaluator_ref"]}
+                        for record in gateway.tool.records],
+        })
+        write_json_atomic(cell / "verified.json", {
+            "run_id": run_id, "metrics": scores, "report": report.relative_to(cell).as_posix(),
+            "report_sha256": sha256_file(report),
+            "inputs": {path.relative_to(cell).as_posix(): sha256_file(path) for path in (
+                cell / "worker/predictions.json", cell / "worker/training.json",
+                cell / "worker/generated_experiment.py", cell / "split.json",
+                cell / "evaluator_input.json", cell / "evaluator/reference.json",
+                cell / "evaluation_records.json", gateway.protocol.path,
+                gateway.tool.path, gateway.tool.code_path, gateway.ledger.path,
+            )},
+            "evaluation_ids": [f"{run_id}/{identifier}" for identifier in approved["evaluation_ids"].values()],
+        })
+    finally:
+        gateway.finish()
+
+
+def main() -> None:
+    """仅在隔离 Python 导入路径的监督子进程中加载外部项目。"""
+    if len(sys.argv) == 3 and sys.argv[1] == "--check":
+        check_protocol(Path(sys.argv[2]))
+        return
+    parser = argparse.ArgumentParser()
+    parser.add_argument("cell", type=Path)
+    parser.add_argument("supervisor_root", type=Path)
+    parser.add_argument("research_id")
+    parser.add_argument("experiment_id")
+    parser.add_argument("run_id")
+    args = parser.parse_args()
+    verify_cell(args.cell, args.supervisor_root, args.research_id, args.experiment_id, args.run_id)
+
+
+if __name__ == "__main__":
+    main()

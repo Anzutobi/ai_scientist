@@ -1,0 +1,42 @@
+"""EXP 入口，在原编排器中推进研究循环。"""
+from pathlib import Path
+from importlib.util import find_spec
+
+from ..contracts.loader import ContractError
+from ..research.budget import BudgetError, ResearchChat
+from ..research.execution import ExecutionError, SupervisorAdapter
+from ..research.manager import ExperimentManager
+from ..research.planner import PlannerError, ResearchPlanner
+from .base import Check, GateResult, StageContext
+
+
+class ResearchExperimentStage:
+    """启动 Manager，将研究终态和可行性报告交给现有运行门禁。"""
+
+    name = "EXP"
+    reads = ("plan/",)
+    writes = ("experiment/", "research/")
+
+    def __init__(self, supervisor_root: Path) -> None:
+        """记录操作者指定的监督项目位置。"""
+        self.supervisor_root = supervisor_root
+
+    def run(self, ctx: StageContext) -> GateResult:
+        """执行已规划的候选，遇到缺配置或契约异常时保留检查点。"""
+        if find_spec("sklearn") is None:
+            return GateResult(checks=[Check("RESEARCH-EXP-DEPENDENCY", False,
+                                            detail="请安装项目的 research 可选依赖组")])
+        try:
+            chat = ResearchChat(ctx.run_dir)
+            manager = ExperimentManager(
+                ctx.run_dir, dict(ctx.state), dict(ctx.task),
+                ResearchPlanner(chat), SupervisorAdapter(self.supervisor_root, worker_chat=chat.request),
+            )
+            tree = manager.run()
+        except (ContractError, BudgetError, PlannerError, ExecutionError, OSError) as exc:
+            return GateResult(checks=[Check("RESEARCH-EXP", False, detail=str(exc))])
+        complete = tree["status"] == "FEASIBILITY_COMPLETE"
+        return GateResult(
+            checks=[Check("RESEARCH-EXP", complete, "warn", tree["status"] + " " + tree["termination_reason"])],
+            artifacts=["research/tree.json", "research/feasibility.md"],
+        )

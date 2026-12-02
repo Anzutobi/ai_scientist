@@ -133,6 +133,7 @@ def run(
     registry: Optional[Mapping[str, Stage]] = None,
     max_steps: int = 100,
     on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
+    research: bool = False,
 ) -> Dict[str, Any]:
     """推进状态机，直到 DONE、WAITING_HUMAN 或预算/步数耗尽。
 
@@ -143,12 +144,17 @@ def run(
     run_dir = Path(run_dir)
     state = load_state(run_dir)
     task = load_task(run_dir / "task.yaml")
-    registry = registry or build_registry()
+    registry = registry or build_registry(live=research, research=research)
 
     if state["status"] == "DONE":
         return state
     if state["status"] != "RUNNING":
         raise OrchestratorError(f"cannot run in status {state['status']}; use resume first")
+    if research or state.get("workflow") == "research":
+        if not research or ("workflow" not in state and state["stage"] != "LIT"):
+            raise OrchestratorError("研究模式须从新 run 开始，并在恢复时继续使用 --research")
+        state["workflow"] = "research"
+        save_state(run_dir, state)
 
     steps = 0
     while state["status"] == "RUNNING" and state["stage"] in STAGES:
@@ -170,7 +176,7 @@ def run(
         ctx = StageContext(run_dir=run_dir, task=task, state=dict(state))
         result = registry[stage].run(ctx)
 
-        gate = build_gate(stage, result, _exp_frozen(run_dir) if stage == "EXP" else None)
+        gate = build_gate(stage, result, _exp_frozen(run_dir) if stage == "EXP" and not research else None)
         write_json_atomic(run_dir / "gates" / GATE_FILES[stage], gate)
 
         if stage == "PLAN" and _try_supplement(run_dir, state, task, on_event):
@@ -181,7 +187,8 @@ def run(
             attempts = state["attempts"].get(stage, 0) + 1
             state["attempts"][stage] = attempts
             append_history(state, stage, "FAIL", issue_ids=result.issue_ids)
-            if attempts >= MAX_ATTEMPTS:
+            max_attempts = task["budget"].get("max_retries_per_stage", MAX_ATTEMPTS - 1) + 1 if research else MAX_ATTEMPTS
+            if attempts >= max_attempts:
                 state["status"] = "WAITING_HUMAN"
             save_state(run_dir, state)
             _emit(
@@ -190,12 +197,12 @@ def run(
                 stage=stage,
                 verdict=gate["verdict"],
                 attempt=attempts,
-                max_attempts=MAX_ATTEMPTS,
+                max_attempts=max_attempts,
                 status=state["status"],
             )
         else:
             append_history(state, stage, gate["verdict"])
-            nxt = NEXT_STAGE[stage]
+            nxt = None if research and stage == "EXP" else NEXT_STAGE[stage]
             if nxt is None:
                 state["stage"] = "DONE"
                 state["status"] = "DONE"
@@ -287,6 +294,9 @@ ARTIFACT_SPECS = (
     ("task", "task.yaml", "yaml"),
     ("evidence", "literature/evidence.jsonl", "jsonl"),
     ("paper_evidence", "literature/paper_evidence.jsonl", "jsonl"),
+    ("research_plan", "plan/research_plan.v1.json", "json"),
+    ("hypothesis", "plan/hypothesis_pool.jsonl", "jsonl"),
+    ("research_tree", "research/tree.json", "json"),
     ("plan", "plan/protocol.json", "json"),
     ("run", "experiment/manifest.json", "json"),
     ("issue", "analysis/issues.jsonl", "jsonl"),

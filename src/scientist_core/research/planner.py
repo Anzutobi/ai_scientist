@@ -106,7 +106,8 @@ class ResearchPlanner:
             "budget": dict(brief.budget),
             "hard_constraints": dict(brief.hard_constraints),
             "literature_synthesis": dict(synthesis),
-            "evidence": _compact(evidence_rows[:30], 700),
+            "abstract_evidence": _compact([row for row in evidence_rows if row.get("evidence_id")][:30], 700),
+            "paper_enrichment": _compact([row for row in evidence_rows if row.get("paper_id")][:12], 700),
             "experiment_catalog": list(experiment_catalog),
         })
         hypotheses = payload.get("hypotheses")

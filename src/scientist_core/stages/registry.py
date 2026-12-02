@@ -7,15 +7,29 @@
 from __future__ import annotations
 
 from typing import Dict
+import os
+from pathlib import Path
 
 from .literature import LiteratureStage
 from .plan import PlanStage
 from .stubs import STAGE_IO, StubStage
 
 
-def build_registry(live: bool = False) -> Dict[str, object]:
+def build_registry(live: bool = False, research: bool = False) -> Dict[str, object]:
+    """按命令选择旧版阶段或首轮科研闭环。"""
     registry: Dict[str, object] = {name: StubStage(name) for name in STAGE_IO}
     if live:
         registry["LIT"] = LiteratureStage()
         registry["PLAN"] = PlanStage()
+    if live and research:
+        from .research_literature import ResearchLiteratureStage
+        from .research_plan import ResearchPlanStage
+        from .research_experiment import ResearchExperimentStage
+
+        registry["LIT"] = ResearchLiteratureStage()
+        registry["PLAN"] = ResearchPlanStage()
+        sibling = Path(__file__).resolve().parents[5] / "SupervisorSystem"
+        registry["EXP"] = ResearchExperimentStage(
+            supervisor_root=Path(os.environ.get("SCIENTIST_SUPERVISOR_ROOT") or sibling),
+        )
     return registry

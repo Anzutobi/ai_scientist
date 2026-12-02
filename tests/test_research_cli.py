@@ -1,0 +1,124 @@
+"""用固定文献和模型响应验证实际 CLI 到真实 Supervisor 的链路。"""
+from contextlib import redirect_stdout
+from importlib.util import find_spec
+from io import StringIO
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import yaml
+
+from scientist_core.capabilities.search import Paper, SearchReport
+from scientist_core.cli import main
+from scientist_core.contracts.loader import now_iso, read_json
+from scientist_core.research.worker_agent import source_for
+from tests.test_research_manager import experiment, plan_fixture
+
+ROOT = Path(__file__).resolve().parents[1]
+SUPERVISOR = Path(os.environ.get("SCIENTIST_SUPERVISOR_ROOT", ROOT.parents[1] / "SupervisorSystem"))
+QUOTE = "We evaluated the nearest-neighbor classifier on Iris against raw KNN using accuracy."
+HTML = f"<html><h2>4 Experimental Setup</h2><p>{QUOTE}</p></html>"
+
+
+def search(query, limit_per_source, sources, **kwargs):
+    """返回可供真实 LIT 去重、排名和全文读取的固定文献。"""
+    papers = [Paper(
+        title=f"KNN accuracy on Iris, study {index}", authors=("Fixture author",),
+        year=2024, doi=f"10.1000/study-{index}", url=f"https://example.org/{index}",
+        abstract=QUOTE, venue="Test Journal", source="openalex",
+        peer_reviewed=True, html_url=f"https://example.org/{index}/fulltext",
+    ) for index in range(1, 6)]
+    return SearchReport(query, limit_per_source, tuple(sources), papers,
+                        {"openalex": len(papers)}, {}, now_iso())
+
+
+def model_response(messages, config):
+    """模拟模型端点的结构化结果，保留生产 Planner 和 Worker 的验证。"""
+    system = messages[0]["content"]
+    value = json.loads(messages[-1]["content"]) if messages[-1]["content"].startswith(("{", "[")) else {}
+    plan = plan_fixture()
+    if "baseline_method" in value:
+        response = {arm: source_for(value[f"{arm}_method"]) for arm in ("baseline", "candidate")}
+    elif "verified_result" in value:
+        result = value["verified_result"]
+        positive = result["metrics"]["delta_accuracy"] >= value["experiment_spec"]["min_effect"]
+        response = {
+            "scientific_status": "PRELIMINARY_SUPPORT" if positive else "INCONCLUSIVE",
+            "recommended_action": "PROMOTE_TO_FEASIBILITY" if positive else "TERMINATE_INCONCLUSIVE",
+            "supporting_evidence_ids": result["evaluation_ids"][:1] if positive else [],
+            "contradicting_evidence_ids": [], "limitations": ["Limited to the registered holdout."],
+            "reasoning_summary": "The verified paired contrast was compared with the frozen threshold.",
+        }
+    elif "previous_experiment" in value:
+        kind = value["experiment_kind"]
+        response = experiment(kind, [42] if kind == "PILOT" else [42, 43, 44],
+                              value["hypothesis"]["hypothesis_id"])
+    elif "experiment_catalog" in value:
+        hypotheses = plan["hypotheses"]
+        for hypothesis in hypotheses:
+            hypothesis["related_evidence_ids"] = ["ev-001", "doi:10.1000/study-1"]
+        response = {"hypotheses": hypotheses}
+    elif "文献综合模式" in system:
+        response = {**plan["literature_synthesis"], "evidence_refs": ["ev-001", "doi:10.1000/study-1"]}
+    elif "假设评议模式" in system:
+        response = {"recommended_hypothesis_id": "H1", "reason": "The first hypothesis has a paired control.",
+                    "risks": [], "evidence_refs": ["ev-001"]}
+    elif "field_evidence" in system:
+        items = {"methods": "nearest-neighbor classifier", "baselines": "raw KNN",
+                 "datasets": "Iris", "metrics": "accuracy"}
+        response = {"methods": [items["methods"]], "field_evidence": [
+            {"field": field, "value": field_value, "quote": QUOTE} for field, field_value in items.items()
+        ]}
+    elif isinstance(value, list):
+        response = {"claims": [{"id": row["id"], "claim": QUOTE} for row in value]}
+    else:
+        response = {"query_en": "KNN accuracy on Iris", "keywords": ["KNN", "Iris"],
+                    "openalex_queries": ["Iris KNN accuracy"], "arxiv_queries": ["all:iris AND all:knn"]}
+    return response, {"prompt_tokens": 100, "completion_tokens": 30}
+
+
+@unittest.skipUnless(find_spec("sklearn") and
+                     (SUPERVISOR / "src/supervisor/gateway/tool_gateway.py").is_file(),
+                     "需要 research 依赖和本地 SupervisorSystem")
+class ResearchCliTests(unittest.TestCase):
+    """通过正式命令行路径覆盖阶段推进、真实训练和诚实的终止状态。"""
+
+    def test_verified_pilot_and_confirmation(self):
+        """固定检索和模型响应，真实执行 Pilot、确认和后续候选。"""
+        with TemporaryDirectory(prefix="scientist-full-") as temporary, redirect_stdout(StringIO()):
+            root = Path(temporary)
+            task = yaml.safe_load((ROOT / "configs/feasibility_task.yaml").read_text(encoding="utf-8"))
+            task["question"] = "Does standardization improve KNN accuracy on the Iris dataset?"
+            task["budget"]["max_deep_reads"] = 1
+            task_path = root / "task.yaml"
+            task_path.write_text(yaml.safe_dump(task), encoding="utf-8")
+            runs = root / "runs"
+            self.assertEqual(main(["init", "--task", str(task_path), "--runs-root", str(runs)]), 0)
+            run = next(runs.iterdir())
+            with patch.dict(os.environ, {
+                "SCIENTIST_LLM_BASE_URL": "http://127.0.0.1:9999/v1",
+                "SCIENTIST_LLM_MODEL": "test-model",
+                "SCIENTIST_SUPERVISOR_ROOT": str(SUPERVISOR),
+            }), patch("scientist_core.stages.literature.search_all", side_effect=search), \
+                 patch("scientist_core.capabilities.deep_read._fetch_text", return_value=HTML), \
+                 patch("scientist_core.capabilities.llm.chat_json_with_usage", side_effect=model_response):
+                exit_code = main(["run", "--research", "--run", str(run)])
+            state = read_json(run / "state.json")
+            self.assertEqual(state["status"], "DONE", [
+                path.read_text(encoding="utf-8") for path in (run / "gates").glob("*.json")
+            ])
+            self.assertEqual(exit_code, 2)
+            tree = read_json(run / "research/tree.json")
+            self.assertEqual(tree["status"], "INCONCLUSIVE")
+            nodes = [node for node in tree["nodes"] if node["node_type"] == "EXPERIMENT"]
+            first_hypothesis = [node for node in nodes if node["hypothesis_id"] == "H1"]
+            self.assertEqual([node["spec"]["experiment_kind"] for node in first_hypothesis],
+                             ["PILOT", "CONFIRMATION"])
+            self.assertTrue(all(node["status"] == "VERIFIED" for node in nodes))
+            self.assertLessEqual(tree["budget"]["cells_used"], 12)
+            self.assertTrue((run / "research/feasibility.md").is_file())
+            self.assertFalse((run / "gates/05_write.json").exists())
+            self.assertEqual(main(["validate", "--run", str(run)]), 0)

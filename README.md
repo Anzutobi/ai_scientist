@@ -1,11 +1,11 @@
 # AI Scientist（简化骨架）
 
 > 参考 [OpenScience](https://github.com/synthetic-sciences/openscience) 的「薄运行时（thin runtime）」思路，
-> 为本科毕设设计的半自动、六阶段科研流水线。
->
-> **当前状态：第 1–4 步 + 基础技能加载器（状态机、schema/ID、LIT 检索、PLAN 充分性/补充/深读）。方案生成仍是 noop 占位；交叉核对与 gap 综合待补。**
-> 记忆只作为「有出处的参考」服务于检索与自迭代，不参与评分，也不进论文结论。
-> 本系统不追求完全自主发现；关键方案变更、红线变更和最终交付由人工确认。
+> 默认保留既有文件契约科研流水线，研究模式聚焦一次可行性实验闭环。
+> 项目在现有 LIT/PLAN 框架内增加 Planner、确定性 Manager、受限 Worker 和 Supervisor 监督的首轮可行性实验流程。
+> 首轮只交付到可行性研究结论，Paper Writer、自我进化和跨任务记忆留给后续开发。
+
+> 研究模式只在预算、全文证据、模型配置、资源路径或执行核验未通过时暂停；人类提供问题、预算和硬约束。
 
 ---
 
@@ -128,19 +128,13 @@ ai_scientist/
 4. 想搞清「薄运行时」是什么、OpenScience 怎么体现：[docs/09-thin-runtime.md](docs/09-thin-runtime.md)
 5. 想改记忆：先读 [docs/08-memory.md](docs/08-memory.md) 的三条硬规则
 6. 想改方法或加技能：[skills/README.md](skills/README.md)
+7. 想运行可行性研究：[docs/10-first-workflow.md](docs/10-first-workflow.md)
 
-## 7. 下一步（按依赖顺序）
+## 7. 后续阶段
 
-1. ✅ `task.yaml` → `state.json` 的骨架跑通（无模型调用，纯状态机）
-2. ✅ 完整 schema 校验（jsonschema）+ 各 id 生成
-3. ✅ `LIT` 接 OpenAlex + arXiv（检索阶段；交叉核对与 gap 综合待补）
-4. ✅ `PLAN` 证据充分性 + 定向阅读 + 深度阅读（方案生成/预注册待做）
-5. `EXP` 的 manifest/env.lock 与失败分类
-6. `DIAG` 的统计与 issues 生成
-7. `WRITE` 的 claim 绑定与自检
-8. `EVOLVE` 的复盘与回归验证——最后做，因为它依赖前五个阶段的产物质量
+首轮完整可行性工作流包含 LIT、PLAN 和 EXP。DIAG、Paper Writer、跨任务记忆和自进化属于后续扩展。
 
-### 快速验证（第 1–4 步）
+### 兼容模式及基础检索
 
 ```bash
 cd src
@@ -197,9 +191,8 @@ LIT 的 query planner / claim extraction 会注入 `literature-review`，深度�
 
 强制只用规则：`--planner rules`（或 `SCIENTIST_PLANNER=rules`）。
 
-预期：`run --verbose` 里 `LIT` 为 `WARN`（交叉核对/gap 待办），`PLAN` 为 `WARN`（方案生成仍是占位，
-或证据不足触发 `[plan] insufficient evidence -> targeted reading round 1`），其余阶段 `PASS`；
-`validate` 输出 `task 1 item(s)`、`evidence N item(s)` 与 `schema validation: OK`；测试全部通过。
+普通 run 与 run --offline 保留兼容行为。一次完整可行性研究需使用 --research，并通过 HypothesisPool 和研究树门禁核验。
+
 
 想从任意目录运行，先在 `ai_scientist/` 下执行一次：
 

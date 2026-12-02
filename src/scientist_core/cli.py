@@ -15,7 +15,7 @@ from .capabilities.ranking import rank_papers
 from .capabilities.search import save_search, search_all
 from .capabilities.skills import list_skills, load_skill
 from .capabilities.translate import translate_to_english
-from .contracts.loader import ContractError
+from .contracts.loader import ContractError, read_json
 from .stages.registry import build_registry
 
 
@@ -28,11 +28,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--runs-root", type=Path, default=Path("runs"), help="run 根目录")
     p_init.set_defaults(func=cmd_init)
 
-    p_run = sub.add_parser("run", help="推进状态机（不调用模型）")
+    p_run = sub.add_parser("run", help="推进文献检索或可行性研究")
     p_run.add_argument("--run", type=Path, required=True, help="run 目录")
     p_run.add_argument("--max-steps", type=int, default=100, help="防止死循环")
     p_run.add_argument("--verbose", action="store_true", help="打印每个阶段的结果")
     p_run.add_argument("--offline", action="store_true", help="使用空阶段，不联网检索")
+    p_run.add_argument("--research", action="store_true", help="运行完整可行性研究，终止于 EXP")
     p_run.set_defaults(func=cmd_run)
 
     p_resume = sub.add_parser("resume", help="人工确认后继续")
@@ -97,14 +98,23 @@ def cmd_init(args: argparse.Namespace) -> int:
 
 def cmd_run(args: argparse.Namespace) -> int:
     on_event = _print_progress if args.verbose else None
-    registry = build_registry(live=not args.offline)
+    if args.research and args.offline:
+        raise orchestrator.OrchestratorError("--research 与 --offline 不能同时使用")
+    registry = build_registry(live=not args.offline, research=args.research)
     state = orchestrator.run(
-        args.run, registry=registry, max_steps=args.max_steps, on_event=on_event
+        args.run, registry=registry, max_steps=args.max_steps, on_event=on_event,
+        research=args.research,
     )
     _print_state(state)
+    research_status = None
+    if args.research and (args.run / "research" / "tree.json").is_file():
+        research_status = read_json(args.run / "research" / "tree.json").get("status")
+        print(f"research={research_status}")
     if state["status"] == "WAITING_HUMAN":
         print(f"waiting for human; run: scientist_core resume --run {args.run}")
-    return 0
+    return 2 if args.research and (
+        state["status"] != "DONE" or research_status != "FEASIBILITY_COMPLETE"
+    ) else 0
 
 
 def cmd_resume(args: argparse.Namespace) -> int:

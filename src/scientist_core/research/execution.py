@@ -1,0 +1,349 @@
+"""编译运行协议，在独立子进程中执行训练和 Supervisor 核验。"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from typing import Callable
+
+import yaml
+
+from ..contracts.loader import read_json, sha256_file, validate_artifact, write_json_atomic
+from .catalog import EVALUATOR
+from .worker_agent import prepare_implementation
+
+SOURCE_FILES = ("worker.py", "worker_agent.py", "supervisor_bridge.py", "execution.py", "manager.py", "catalog.py")
+
+
+class ExecutionError(RuntimeError):
+    """将超时、工程失败、协议拒绝分开交给 Manager。"""
+
+    def __init__(self, status: str, detail: str) -> None:
+        """保留研究树可直接呈现的错误状态。"""
+        super().__init__(detail)
+        self.status = status
+
+
+class SupervisorAdapter:
+    """把登记好的固定训练任务接入外部 SupervisorSystem。"""
+
+    def __init__(self, root: Path, worker_chat: Callable | None = None) -> None:
+        """检查监督项目和可信分类评价器是否存在且哈希匹配。"""
+        self.root = root.resolve()
+        self.worker_chat = worker_chat
+        for relative in (
+            "src/supervisor/gateway/tool_gateway.py",
+            "src/executor/agent/tool_interface.py",
+            "registry/evaluators.yaml",
+        ):
+            if not (self.root / relative).is_file():
+                raise ExecutionError("FAILED_ENGINEERING", f"SupervisorSystem 缺少 {relative}")
+        registry = yaml.safe_load((self.root / "registry/evaluators.yaml").read_text(encoding="utf-8"))
+        entry = next((row for row in registry["evaluators"]
+                      if row.get("evaluator_ref") == EVALUATOR), None)
+        if not entry or entry.get("status") != "APPROVED":
+            raise ExecutionError("FAILED_POLICY", "可信分类 Evaluator 未登记批准")
+        implementation = (self.root / entry["implementation"]).resolve()
+        if not implementation.is_relative_to((self.root / "src/evaluators").resolve()):
+            raise ExecutionError("FAILED_POLICY", "分类 Evaluator 实现路径越界")
+        if sha256_file(implementation) != entry.get("implementation_sha256"):
+            raise ExecutionError("FAILED_POLICY", "分类 Evaluator 源码哈希不匹配")
+
+    def execute(self, research_id: str, spec: dict, directory: Path) -> dict:
+        """运行配对训练，通过可信 Evaluator 和 ArtifactGate 交付结果。"""
+        validate_artifact("experiment", spec)
+        deadline = time.monotonic() + spec["resource_budget"]["max_wall_seconds"]
+        directory = directory.resolve()
+        directory.mkdir(parents=True, exist_ok=False)
+        self._compile(spec, directory)
+        self._invoke("supervisor_bridge", ["--check", directory], directory, deadline, "FAILED_POLICY")
+        try:
+            def implement(messages):
+                """将 Worker 的模型请求限制在本次实验的剩余时间内。"""
+                return self.worker_chat(messages, timeout=deadline - time.monotonic())
+
+            prepare_implementation(directory, spec, implement if self.worker_chat is not None else None)
+        except ValueError as exc:
+            raise ExecutionError("FAILED_ENGINEERING", str(exc)) from exc
+        self._prepare_cells(spec, directory)
+        for cell in sorted(directory.glob("cell-*")):
+            self._invoke("worker", [cell / "worker"], cell / "worker", deadline, "FAILED_ENGINEERING")
+            self._prepare_evaluator_input(cell)
+            run_id = f"{directory.name}-{cell.name}"
+            self._invoke(
+                "supervisor_bridge", [cell, self.root, research_id, spec["experiment_id"], run_id],
+                cell, deadline, "FAILED_POLICY",
+            )
+        result = self.collect(directory, spec)
+        write_json_atomic(directory / "manifest.json", {
+            "research_id": research_id, "experiment_id": spec["experiment_id"],
+            "run_id": directory.name, "status": result["verification_status"],
+            "experiment_sha256": sha256_file(directory / "experiment_spec.json"),
+            "protocol_sha256": sha256_file(directory / "runtime_protocol.yaml"),
+            "worker_implementation_sha256": sha256_file(directory / "worker_implementation.json"),
+            "evaluation_ids": result["evaluation_ids"],
+            "supervisor_run_ids": [cell["run_id"] for cell in result["cells"]],
+        })
+        return result
+
+    def collect(self, directory: Path, spec: dict) -> dict:
+        """核对恢复后的记录、源文件哈希、配对数据和 Gate 批准状态。"""
+        try:
+            return self._collect(directory, spec)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ExecutionError("FAILED_POLICY", "核验产物格式不合法") from exc
+
+    def _collect(self, directory: Path, spec: dict) -> dict:
+        """读取审计封存并计算配对统计。"""
+        if not (directory / "experiment_spec.json").is_file():
+            raise ExecutionError("FAILED_ENGINEERING", "实验方案快照尚未落盘")
+        if read_json(directory / "experiment_spec.json") != spec:
+            raise ExecutionError("FAILED_POLICY", "实验方案快照与研究树不一致")
+        source_hashes = read_json(directory / "code" / "hashes.json")
+        for name in SOURCE_FILES:
+            snapshot = directory / "code" / name
+            if not snapshot.is_file() or sha256_file(snapshot) != source_hashes.get(name):
+                raise ExecutionError("FAILED_POLICY", f"实验执行代码与快照不同：{name}")
+        implementation = read_json(directory / "worker_implementation.json")
+        for arm in ("baseline", "candidate"):
+            source = directory / "code" / f"worker_{arm}.py"
+            if sha256_file(source) != implementation["source_hashes"][arm]:
+                raise ExecutionError("FAILED_POLICY", "Worker 提案源码已改变")
+        cells = []
+        reference = None
+        for index, seed in enumerate(spec["seeds"], 1):
+            for arm in ("baseline", "candidate"):
+                cell = directory / f"cell-{index:02d}-{arm}"
+                receipt = cell / "receipt.json"
+                if not (cell / "verified.json").is_file():
+                    if receipt.is_file() and read_json(receipt)["state"] == "QUARANTINED":
+                        raise ExecutionError("QUARANTINED", f"{cell.name} 的提交被隔离")
+                    raise ExecutionError("FAILED_ENGINEERING", f"{cell.name} 未完成监督核验")
+                result = read_json(cell / "verified.json")
+                bindings = {**result["inputs"], result["report"]: result["report_sha256"]}
+                for relative, digest in bindings.items():
+                    path = (cell / relative).resolve()
+                    if not path.is_relative_to(cell.resolve()) or not path.is_file() or sha256_file(path) != digest:
+                        raise ExecutionError("FAILED_POLICY", "已核验产物的哈希不匹配")
+
+                run_id = f"{directory.name}-{cell.name}"
+                supervisor_run = cell / "supervisor" / run_id
+                manifest = read_json(supervisor_run / "run_manifest.json")
+                if (
+                    result["run_id"] != run_id
+                    or manifest.get("run_id") != run_id
+                    or manifest.get("parent_run_id") != directory.name
+                    or manifest.get("experiment_id") != spec["experiment_id"]
+                    or manifest.get("status") != "COMPLETED"
+                    or not manifest.get("audit_integrity")
+                    or manifest.get("audit_sha256") != sha256_file(supervisor_run / "audit.jsonl")
+                    or manifest.get("protocol_hash") != sha256_file(directory / "runtime_protocol.yaml")
+                ):
+                    raise ExecutionError("FAILED_POLICY", "Supervisor 审计摘要未通过复核")
+
+                report = read_json(cell / result["report"])
+                audit = (supervisor_run / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+                approval = next((entry for line in audit if (entry := json.loads(line)).get("kind") == "ARTIFACT_GATE"), {})
+                receipt_data = read_json(receipt)
+                expected_report = supervisor_run / "artifacts/approved" / receipt_data["submission_id"] / "report.json"
+                if (receipt_data["state"] != "APPROVED"
+                        or (cell / result["report"]).resolve() != expected_report.resolve()
+                        or report["run_id"] != run_id or report["metrics"] != result["metrics"]
+                        or approval.get("artifact_state") != "APPROVED"
+                        or approval.get("file_hashes", {}).get("report.json") != result["report_sha256"]
+                        or set(report["metrics"]) != {spec["primary_metric"], *spec["secondary_metrics"]}):
+                    raise ExecutionError("FAILED_POLICY", "批准回执与评价报告不一致")
+                records = read_json(cell / "evaluation_records.json")["records"]
+                by_metric = {row["metric"]: row for row in records if row["status"] == "COMPLETED"}
+                for metric, value in report["metrics"].items():
+                    record = by_metric[metric]
+                    if (record["value"] != value or record["run_id"] != run_id
+                            or record["evaluator_ref"] != spec["evaluator_ref"]
+                            or record["input_hash"] != report["input_hash"]
+                            or record["evaluation_id"] != report["evaluation_ids"][metric]):
+                        raise ExecutionError("FAILED_POLICY", "指标与可信评价记录不一致")
+                result["evaluation_ids"] = [f"{run_id}/{ref}" for ref in report["evaluation_ids"].values()]
+                training = read_json(cell / "worker" / "training.json")
+                prediction = read_json(cell / "worker" / "predictions.json")
+                split = read_json(cell / "split.json")
+                evaluator_input = read_json(cell / "evaluator_input.json")
+                method = spec["baseline_ref"] if arm == "baseline" else spec["method_ref"]
+                if (
+                    training["seed"] != seed
+                    or training["method"] != method
+                    or report["candidate_id"] != method
+                    or training["prediction_sha256"] != sha256_file(cell / "worker" / "predictions.json")
+                    or training["worker_sha256"] != sha256_file(directory / "code" / "worker.py")
+                    or training["worker_code_sha256"] != implementation["source_hashes"][arm]
+                    or evaluator_input["predictions"] != prediction["predictions"]
+                    or evaluator_input["labels"] != read_json(cell / "evaluator/reference.json")["labels"]
+                    or prediction["sample_ids"] != split["evaluation_ids"]
+                    or set(split["train_ids"]) & set(split["evaluation_ids"])
+                ):
+                    raise ExecutionError("FAILED_POLICY", "训练、预测和 EvaluationRecord 绑定不一致")
+                pairing = (training["dataset_sha256"], split, evaluator_input["labels"])
+                if arm == "baseline":
+                    reference = pairing
+                elif pairing != reference:
+                    raise ExecutionError("FAILED_POLICY", "配对实验的样本、数据或切分不一致")
+                cells.append({"arm": arm, "seed": seed, **result})
+
+        metrics = {"n_seeds": float(len(spec["seeds"]))}
+        for metric in (spec["primary_metric"], *spec["secondary_metrics"]):
+            deltas = []
+            for seed in spec["seeds"]:
+                pair = {cell["arm"]: cell["metrics"][metric]
+                        for cell in cells if cell["seed"] == seed}
+                deltas.append(pair["candidate"] - pair["baseline"])
+            metrics[f"baseline_{metric}"] = _mean(
+                cell["metrics"][metric] for cell in cells if cell["arm"] == "baseline"
+            )
+            metrics[f"candidate_{metric}"] = _mean(
+                cell["metrics"][metric] for cell in cells if cell["arm"] == "candidate"
+            )
+            metrics[f"delta_{metric}"] = _mean(deltas)
+            metrics[f"delta_{metric}_sd"] = _sample_sd(deltas)
+        return {
+            "run_id": directory.name, "verification_status": "VERIFIED", "metrics": metrics,
+            "evaluation_ids": [item for cell in cells for item in cell["evaluation_ids"]],
+            "cells": cells,
+        }
+
+    def _compile(self, spec: dict, directory: Path) -> None:
+        """保存科学方案快照、任务清单和独立的 Supervisor Runtime Protocol。"""
+        spec_path = directory / "experiment_spec.json"
+        write_json_atomic(spec_path, spec)
+        snapshot_dir = directory / "code"
+        snapshot_dir.mkdir()
+        source_hashes = {}
+        for name in SOURCE_FILES:
+            source = Path(__file__).with_name(name)
+            snapshot = snapshot_dir / name
+            snapshot.write_bytes(source.read_bytes())
+            if sha256_file(snapshot) != sha256_file(source):
+                raise ExecutionError("FAILED_POLICY", f"无法冻结实验代码：{name}")
+            source_hashes[name] = sha256_file(snapshot)
+        write_json_atomic(snapshot_dir / "hashes.json", source_hashes)
+        metrics = [spec["primary_metric"], *spec["secondary_metrics"]]
+        write_json_atomic(directory / "task_spec.json", {
+            "task_id": spec["experiment_id"], "dataset_ref": spec["dataset_ref"],
+            "evaluator_ref": spec["evaluator_ref"],
+            "experiment_sha256": sha256_file(spec_path),
+            "prediction_contract": "classification_input_v1",
+        })
+        (directory / "worker_task.md").write_text(
+            "按冻结的实验方案运行登记的分类基线和干预方法。\n", encoding="utf-8",
+        )
+        protocol = {
+            "protocol_id": spec["experiment_id"], "version": 1,
+            "task": {"name": spec["experiment_id"], "mode": "registered_experiment"},
+            "metrics": {"allowed": metrics, "required": metrics, "ranges": {m: [0, 1] for m in metrics}},
+            "execution": {"max_runs": spec["resource_budget"]["max_evaluator_calls"],
+                          "budget_unit": "started_evaluate_model_calls", "require_run_logging": True},
+            "artifacts": {"required": ["report.json"]},
+            "permissions": {"agent_can_modify_protocol": False, "agent_can_write_approved": False},
+            "validation": {"absolute_tolerance": 1e-10},
+        }
+        (directory / "runtime_protocol.yaml").write_text(yaml.safe_dump(protocol), encoding="utf-8")
+
+    def _prepare_cells(self, spec: dict, directory: Path) -> None:
+        """创建公开训练输入和独立保存的受保护评价标签。"""
+        from sklearn.datasets import load_iris
+        from sklearn.model_selection import train_test_split
+
+        features, labels = load_iris(return_X_y=True)
+        dataset_digest = hashlib.sha256(features.tobytes() + labels.tobytes()).hexdigest()
+        development, confirmation = train_test_split(
+            list(range(len(labels))), test_size=0.2, stratify=labels, random_state=2026,
+        )
+        for index, seed in enumerate(spec["seeds"], 1):
+            train, pilot = train_test_split(
+                development, test_size=0.25, stratify=labels[development], random_state=seed,
+            )
+            evaluated = pilot if spec["experiment_kind"] == "PILOT" else confirmation
+            split = {"train_ids": train, "evaluation_ids": evaluated, "seed": seed,
+                     "kind": spec["experiment_kind"]}
+            for arm, method in (("baseline", spec["baseline_ref"]), ("candidate", spec["method_ref"])):
+                cell = directory / f"cell-{index:02d}-{arm}"
+                worker = cell / "worker"
+                evaluator = cell / "evaluator"
+                worker.mkdir(parents=True)
+                evaluator.mkdir()
+                data = {
+                    "training_features": features[train].tolist(),
+                    "training_labels": labels[train].tolist(),
+                    "evaluation_features": features[evaluated].tolist(),
+                    "evaluation_ids": evaluated,
+                    "dataset_sha256": dataset_digest,
+                    "split_sha256": hashlib.sha256(json.dumps(
+                        split, sort_keys=True, separators=(",", ":")
+                    ).encode("utf-8")).hexdigest(),
+                }
+                cell_spec = {"method_ref": method, "seed": seed, "experiment_kind": spec["experiment_kind"]}
+                source = directory / "code" / f"worker_{arm}.py"
+                (worker / "generated_experiment.py").write_bytes(source.read_bytes())
+                write_json_atomic(worker / "experiment_spec.json", cell_spec)
+                write_json_atomic(worker / "training_data.json", data)
+                write_json_atomic(cell / "split.json", split)
+                write_json_atomic(cell / "evaluator" / "reference.json", {
+                    "labels": labels[evaluated].tolist(),
+                })
+                write_json_atomic(cell / "env.lock", {"python": sys.version, "dataset_ref": spec["dataset_ref"]})
+
+    @staticmethod
+    def _prepare_evaluator_input(cell: Path) -> None:
+        """在 Worker 进程退出后，由受信任 Executor 绑定预测和真实标签。"""
+        prediction = read_json(cell / "worker" / "predictions.json")
+        split = read_json(cell / "split.json")
+        reference = read_json(cell / "evaluator" / "reference.json")
+        if prediction["sample_ids"] != split["evaluation_ids"] or len(prediction["predictions"]) != len(reference["labels"]):
+            raise ExecutionError("FAILED_ENGINEERING", "Worker 预测的样本 ID 或条数不匹配")
+        write_json_atomic(cell / "evaluator_input.json", {
+            "candidate_id": read_json(cell / "worker" / "experiment_spec.json")["method_ref"],
+            "labels": reference["labels"], "predictions": prediction["predictions"],
+        })
+
+    def _invoke(self, module: str, args: list, directory: Path, deadline: float, failure: str) -> None:
+        """在限时、隔离包导入路径的子进程中运行固定入口。"""
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise ExecutionError("TIMED_OUT", "实验时间预算耗尽")
+        env = {key: value for key, value in os.environ.items()
+               if not key.upper().startswith("SCIENTIST_LLM_")}
+        sources = [Path(__file__).resolve().parents[2]]
+        if module == "supervisor_bridge":
+            sources.append(self.root / "src")
+        env["PYTHONPATH"] = os.pathsep.join(map(str, sources))
+        env.update(OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+        env["PYTHONUTF8"] = "1"
+        try:
+            with (directory / f"{module}.log").open("wb") as log:
+                process = subprocess.run(
+                    [sys.executable, "-m", f"scientist_core.research.{module}", *map(str, args)],
+                    env=env, cwd=directory, stdout=log, stderr=subprocess.STDOUT, timeout=seconds,
+                )
+        except subprocess.TimeoutExpired as exc:
+            raise ExecutionError("TIMED_OUT", f"{module} 超过实验时限") from exc
+        if process.returncode:
+            raise ExecutionError(failure, f"{module} 返回 {process.returncode}，详见 {module}.log")
+
+
+def _mean(values) -> float:
+    """计算一组有限重复结果的均值。"""
+    data = [float(value) for value in values]
+    if not data:
+        raise ExecutionError("FAILED_POLICY", "缺少已核验的配对结果")
+    return sum(data) / len(data)
+
+
+def _sample_sd(values) -> float:
+    """返回配对差值的样本标准差。"""
+    data = [float(value) for value in values]
+    if len(data) < 2:
+        return 0.0
+    mean = _mean(data)
+    return (sum((value - mean) ** 2 for value in data) / (len(data) - 1)) ** 0.5

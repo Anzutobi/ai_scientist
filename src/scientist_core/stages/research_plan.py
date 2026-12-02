@@ -41,12 +41,14 @@ class ResearchPlanStage:
             write_json_atomic(plan_dir / "reading_request.json", request)
             return GateResult(checks=[Check("RESEARCH-LIT-SUPPLEMENT", False, "warn")],
                               artifacts=["plan/reading_request.json"])
+        try:
+            for row in enrichments:
+                validate_artifact("paper_evidence", row)
+        except ContractError as exc:
+            return GateResult(checks=[Check("RESEARCH-ENRICHMENT-COVERAGE", False, detail=str(exc))])
         summary = enrichment_summary(enrichments)
         write_json_atomic(plan_dir / "literature_enrichment.json", summary)
-        missing = {
-            name for name in ("methods", "baselines", "datasets", "metrics")
-            if not any(row.get("fields", {}).get(name) for row in enrichments)
-        }
+        missing = {"methods", "baselines", "datasets", "metrics"} & set(summary["missing_fields"])
         if missing:
             request = _build_deep_read_request(
                 ctx, int(ctx.task["budget"].get("max_deep_reads", 2)),
@@ -88,7 +90,7 @@ class ResearchPlanStage:
                 Check("RESEARCH-PLAN", True, detail=f"{len(hypotheses)} hypotheses"),
                 Check("RESEARCH-PLAN-REFERENCES", True),
             ], artifacts=[
-                "plan/literature_synthesis.json", "plan/research_plan.v1.json",
+                "plan/literature_enrichment.json", "plan/literature_synthesis.json", "plan/research_plan.v1.json",
                 "plan/recommendation.json", "plan/hypothesis_pool.jsonl", "plan/hypotheses.md",
             ])
         except (BudgetError, PlannerError, ContractError, ValueError) as exc:
@@ -171,6 +173,7 @@ def _write_hypotheses_markdown(path: Path, hypotheses: List[dict], recommendatio
             f"{item['performance_value']['score']:.2f} | {item['discovery_value']['score']:.2f} | "
             f"{item['expected_cost']['wall_minutes']:.1f} |"
         )
+    for item in hypotheses:
         lines.extend([
             "", f"## {item['hypothesis_id']}", "", item["claim"], "",
             f"- 机制：{item['mechanism']}",

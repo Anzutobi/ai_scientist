@@ -15,4 +15,5 @@ CATALOG = ({
     "metrics": list(METRICS),
     "scope": "Iris 表格三分类，评估特征标准化及 KNN 距离加权",
     "minimum_wall_seconds": 5,
+    "dataset_bytes": 6000,
 },)

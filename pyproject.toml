@@ -16,6 +16,9 @@ dependencies = [
 [project.scripts]
 scientist-core = "scientist_core.cli:main"
 
+[project.optional-dependencies]
+research = ["scikit-learn>=1.4", "pypdf"]
+
 [tool.setuptools]
 package-dir = { "" = "src" }
 
