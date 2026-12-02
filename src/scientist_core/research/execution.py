@@ -17,6 +17,7 @@ from .catalog import experiment_entry, load_dataset
 from .generated_evaluator import validate_metrics
 from .generated_worker import DEFAULT_WORKER_REPAIRS, GeneratedWorkerError, prepare_cells, train
 from .layout import filesystem_path
+from .protocol_management import verify_binding
 from .resources import GENERATED, prepare_resources, verify_resources
 from .worker_agent import prepare_implementation
 
@@ -61,6 +62,7 @@ class SupervisorAdapter:
                 pilot_directory: Path | None = None) -> dict:
         """运行配对训练，通过可信 Evaluator 和 ArtifactGate 交付结果。"""
         validate_artifact("experiment", spec)
+        verify_binding(spec)
         if spec["executor_id"] == GENERATED:
             return self._execute_generated(research_id, spec, directory.resolve(), pilot_directory)
         entry = experiment_entry(spec["executor_id"])
@@ -165,6 +167,7 @@ class SupervisorAdapter:
             "run_id": directory.name, "status": result["verification_status"],
             "experiment_sha256": sha256_file(directory / "experiment_spec.json"),
             "protocol_sha256": sha256_file(directory / "runtime_protocol.yaml"),
+            **({"protocol_binding": spec["protocol_binding"]} if "protocol_binding" in spec else {}),
             "worker_implementation_sha256": sha256_file(directory / "worker_implementation.json"),
             "evaluation_ids": result["evaluation_ids"],
             "supervisor_run_ids": [cell["run_id"] for cell in result["cells"]],
@@ -200,6 +203,11 @@ class SupervisorAdapter:
         """读取审计封存并计算配对统计。"""
         if not (directory / "experiment_spec.json").is_file():
             raise ExecutionError("FAILED_ENGINEERING", "实验方案快照尚未落盘")
+        verify_binding(spec)
+        if spec.get("protocol_binding"):
+            runtime = yaml.safe_load((directory / "runtime_protocol.yaml").read_text(encoding="utf-8"))
+            if runtime.get("approval") != spec["protocol_binding"]:
+                raise ExecutionError("FAILED_POLICY", "运行时协议未绑定 Manager 批准的版本")
         if read_json(directory / "experiment_spec.json") != spec:
             raise ExecutionError("FAILED_POLICY", "实验方案快照与研究树不一致")
         source_hashes = read_json(directory / "code" / "hashes.json")
@@ -251,6 +259,7 @@ class SupervisorAdapter:
                     or not manifest.get("audit_integrity")
                     or manifest.get("audit_sha256") != sha256_file(supervisor_run / "audit.jsonl")
                     or manifest.get("protocol_hash") != sha256_file(directory / "runtime_protocol.yaml")
+                    or manifest.get("protocol_binding") != spec.get("protocol_binding")
                     or (generated and manifest.get("evaluator_registration", {}).get("registry_sha256")
                         != sha256_file(registration))
                 ):
@@ -381,13 +390,15 @@ class SupervisorAdapter:
             "path_base": "task_root", "worker_input": "worker_task.md",
             "evaluator": {"ref": spec["evaluator_ref"], "input": "evaluator_input.json"},
             "experiment_sha256": sha256_file(spec_path),
+            **({"protocol_binding": spec["protocol_binding"]} if "protocol_binding" in spec else {}),
             "prediction_contract": evaluator.get("input_contract", f"{task_type}_input_v1"),
         })
         (directory / "worker_task.md").write_text(
             "按冻结的实验方案运行登记的基线和候选方法。\n", encoding="utf-8",
         )
         protocol = {
-            "protocol_id": spec["experiment_id"], "version": 1,
+            "protocol_id": spec["experiment_id"], "version": spec.get("protocol_binding", {}).get("version", 1),
+            **({"approval": spec["protocol_binding"]} if "protocol_binding" in spec else {}),
             "task": {"name": spec["experiment_id"],
                      "mode": "generated_python" if generated else "registered_experiment"},
             "metrics": {"allowed": metrics, "required": metrics,

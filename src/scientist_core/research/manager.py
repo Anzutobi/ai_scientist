@@ -13,10 +13,11 @@ from .literature_refs import benchmark_rows
 from .models import ResearchBrief
 from .policy import DecisionPolicy, PlannerRecommendationPolicy, TransitionError
 from .planner import PlannerError, ResearchPlanner
+from .protocol_management import ProtocolChangeRequested, ProtocolManagement, digest, issue
 from .report import write_report
 from .resources import GENERATED, generated_entry
 
-TERMINAL = {"FEASIBILITY_COMPLETE", "BUDGET_EXHAUSTED", "INCONCLUSIVE"}
+TERMINAL = {"FEASIBILITY_COMPLETE", "BUDGET_EXHAUSTED", "INCONCLUSIVE", "PROTOCOL_BLOCKED"}
 
 
 class ExperimentManager:
@@ -24,7 +25,8 @@ class ExperimentManager:
 
     def __init__(self, root: Path, state: dict, task: dict, planner: ResearchPlanner,
                  supervisor: SupervisorAdapter, decision_policy: DecisionPolicy | None = None,
-                 on_event: Callable[[dict], None] | None = None) -> None:
+                 on_event: Callable[[dict], None] | None = None,
+                 protocol: ProtocolManagement | None = None) -> None:
         """绑定实验服务、进度回调以及默认采用 Planner 建议的决策策略。"""
         self.root = root.resolve()
         self.state, self.task = state, task
@@ -32,6 +34,7 @@ class ExperimentManager:
         self.planner, self.supervisor = planner, supervisor
         self.decision_policy = decision_policy or PlannerRecommendationPolicy()
         self.on_event = on_event
+        self.protocol = protocol
         self.path = self.root / "research" / "tree.json"
         self.budget = task["budget"]
 
@@ -42,6 +45,8 @@ class ExperimentManager:
         tree = read_json(self.path) if self.path.exists() else self._initialize(plan)
         validate_artifact("research_tree", tree)
         try:
+            if self.protocol and tree["status"] not in TERMINAL:
+                self.protocol.charter()
             self._advance(tree)
         except BudgetExhausted as error:
             self._finish(tree, "BUDGET_EXHAUSTED", str(error))
@@ -54,8 +59,15 @@ class ExperimentManager:
             if not tree["current_hypothesis_id"]:
                 hypothesis = next((h for h in tree["hypotheses"] if h["status"] == "QUEUED"), None)
                 if hypothesis is None:
-                    self._finish(tree, "INCONCLUSIVE", "候选已用尽，未达到确认标准")
+                    blocked = any(item["status"] == "BLOCKED_PROTOCOL" for item in tree["hypotheses"])
+                    verified = any(item.get("status") == "VERIFIED" for item in tree["nodes"])
+                    if blocked and not verified:
+                        self._finish(tree, "PROTOCOL_BLOCKED", "未形成可执行的协议，假设未完成检验")
+                    else:
+                        self._finish(tree, "INCONCLUSIVE", "候选已用尽，未达到确认标准")
                     break
+                if self.protocol and not self._review_evaluation(tree, hypothesis):
+                    continue
                 hypothesis["status"] = "ACTIVE"
                 tree["current_hypothesis_id"] = hypothesis["hypothesis_id"]
                 self._save(tree, "HYPOTHESIS_ACTIVATED", hypothesis["hypothesis_id"])
@@ -68,7 +80,9 @@ class ExperimentManager:
                 kind = "CONFIRMATION" if hypothesis["status"] == "PROMISING" else "PILOT"
                 node = self._reserve(tree, hypothesis, kind, previous)
                 if node is None:
-                    break
+                    if tree["status"] in TERMINAL:
+                        break
+                    continue
             self._execute(tree, hypothesis, node)
 
     def _initialize(self, plan: dict) -> dict:
@@ -109,6 +123,8 @@ class ExperimentManager:
 
     def _reserve(self, tree: dict, hypothesis: dict, kind: str, previous: dict | None) -> dict | None:
         """验证 Pilot 或确认实验，原子预留配对训练单元。"""
+        if self.protocol and not hypothesis.get("evaluation_review") and not self._review_evaluation(tree, hypothesis):
+            return None
         limits = tree["budget"]
         remaining_cells = self.budget.get("max_experiment_cells", 24) - limits["cells_used"]
         if remaining_cells < (6 if kind == "CONFIRMATION" else 2) or remaining_seconds(self.state, self.task) < 5:
@@ -119,14 +135,61 @@ class ExperimentManager:
                      "remaining_wall_seconds": int(remaining_seconds(self.state, self.task))}
         brief = ResearchBrief(self.brief.research_question, self.brief.domain,
                               available, self.brief.hard_constraints, self.brief.background)
+        observed = [node for node in tree["nodes"] if node.get("hypothesis_id") == hypothesis["hypothesis_id"]
+                    and (node.get("result_visibility") or node.get("assessment"))]
+        request = previous and previous.get("amendment_request")
+        if self.protocol and request and request["field"].startswith(("generated_plan", "dataset", "metric", "evaluation")):
+            if observed:
+                self._mark_protocol_blocked(tree, hypothesis, {
+                    "reason": "结果可见后申请更改数据或评价规范，待人工审核",
+                    "verdict": "HUMAN_REVIEW_REQUIRED",
+                })
+                return None
+            if not self._review_evaluation(tree, hypothesis, {"worker_request": request}):
+                return None
         entry = self._entry(hypothesis)
         if entry is None:
             raise PlannerError("当前假设的实验任务已不在登记表中")
-        spec = self.planner.design_pilot(brief, hypothesis, tree["research_id"], [entry], experiment_id,
-                                         kind, previous and previous.get("spec"),
-                                         previous_assessment=previous and previous.get("assessment"),
-                                         benchmark_evidence=self._benchmark_evidence(hypothesis))
-        cells = self._validate_spec(spec, hypothesis, previous)
+        evidence = self._benchmark_evidence(hypothesis)
+        feedback = None
+        for _ in range(2 if self.protocol else 1):
+            options = {"previous_assessment": previous and previous.get("assessment"),
+                       "benchmark_evidence": evidence}
+            if self.protocol and (feedback or (previous and previous.get("amendment_request"))):
+                options["protocol_feedback"] = feedback or {"worker_request": previous["amendment_request"]}
+            try:
+                spec = self.planner.design_pilot(brief, hypothesis, tree["research_id"], [entry], experiment_id,
+                                                 kind, previous and previous.get("spec"), **options)
+            except (PlannerError, ContractError) as exc:
+                if not self.protocol:
+                    raise
+                feedback = {"verdict": "NEEDS_REVISION", "reason": str(exc)}
+                continue
+            if not self.protocol:
+                cells = self._validate_spec(spec, hypothesis, previous)
+                break
+            problems = []
+            cells = 0
+            try:
+                cells = self._validate_spec(spec, hypothesis, previous)
+                if cells > remaining_cells or spec["resource_budget"]["max_wall_seconds"] > remaining_seconds(self.state, self.task):
+                    problems.append(issue("resource_budget", "申请的实验资源超过剩余预算", "缩减实验时间或规模"))
+            except (ValueError, KeyError, PlannerError) as exc:
+                problems.append(issue("experiment", str(exc), "按当前假设、配对约束和已审评价规范修订"))
+            binding = hypothesis["evaluation_review"]
+            evaluation = read_json(self.root / binding["path"])
+            if digest(evaluation) != binding["sha256"]:
+                raise ContractError("已审核的评价规范已更改")
+            feedback = self.protocol.experiment(spec, hypothesis, evaluation, evidence, problems, previous, observed)
+            if feedback["verdict"] == "APPROVED":
+                spec["protocol_binding"] = self.protocol.bind(self.protocol.charter(), evaluation, feedback)
+                break
+            if feedback["verdict"] == "HUMAN_REVIEW_REQUIRED":
+                self._mark_protocol_blocked(tree, hypothesis, feedback)
+                return None
+        else:
+            self._mark_protocol_blocked(tree, hypothesis, feedback)
+            return None
         if (cells > remaining_cells
                 or spec["resource_budget"]["max_wall_seconds"] > remaining_seconds(self.state, self.task)):
             self._finish(tree, "BUDGET_EXHAUSTED", "申请的实验资源超过剩余预算")
@@ -143,6 +206,47 @@ class ExperimentManager:
         tree["nodes"].append(node)
         self._save(tree, "EXPERIMENT_RESERVED", experiment_id)
         return node
+
+    def _review_evaluation(self, tree: dict, hypothesis: dict, request: dict | None = None) -> bool:
+        """对每个候选先审评价，失败后仅退回该分支一次。"""
+        evidence = self._benchmark_evidence(hypothesis)
+        fields = ("node_type", "parent_id", "status", "evaluation_review", "protocol_review")
+        if request:
+            original = {key: value for key, value in hypothesis.items() if key not in fields}
+            try:
+                revised = self.planner.revise_evaluation(original, request, self.brief)
+            except (PlannerError, ContractError, ValueError) as exc:
+                self._mark_protocol_blocked(tree, hypothesis, {"verdict": "NEEDS_REVISION", "reason": str(exc)})
+                return False
+            hypothesis.update(revised)
+            self._save(tree, "EVALUATION_REVISED", hypothesis["hypothesis_id"])
+        for attempt in range(2):
+            review = self.protocol.evaluation(hypothesis, self._entry(hypothesis), evidence,
+                                              self.supervisor.evaluators)
+            if review["verdict"] == "APPROVED":
+                hypothesis["evaluation_review"] = {"path": review["path"], "sha256": digest(review)}
+                self._save(tree, "EVALUATION_APPROVED", hypothesis["hypothesis_id"])
+                return True
+            if attempt == 0 and review["verdict"] == "NEEDS_REVISION" and hypothesis["candidate_experiment_id"] == GENERATED:
+                original = {key: value for key, value in hypothesis.items() if key not in fields}
+                try:
+                    revised = self.planner.revise_evaluation(original, review, self.brief)
+                except (PlannerError, ContractError, ValueError):
+                    break
+                hypothesis.update(revised)
+                self._save(tree, "EVALUATION_REVISED", hypothesis["hypothesis_id"])
+            else:
+                break
+        self._mark_protocol_blocked(tree, hypothesis, review)
+        return False
+
+    def _mark_protocol_blocked(self, tree: dict, hypothesis: dict, review: dict) -> None:
+        """暂缓当前假设并保留退修理由，让其他可执行候选继续。"""
+        hypothesis.update(status="BLOCKED_PROTOCOL", protocol_review={
+            "reason": review["reason"], "verdict": review["verdict"], "path": review.get("path"),
+        })
+        tree["current_hypothesis_id"] = None
+        self._save(tree, "PROTOCOL_BLOCKED", hypothesis["hypothesis_id"])
 
     @staticmethod
     def _entry(hypothesis: dict) -> dict | None:
@@ -207,6 +311,15 @@ class ExperimentManager:
         directory = experiment_directory(self.root, self.state, node)
         try:
             if node["status"] == "PLANNED" and not directory.exists():
+                if self.protocol:
+                    if not spec.get("protocol_binding"):
+                        node.update(status="DRAFT_SUPERSEDED", error="旧草案尚未审核，等待重新起草")
+                        tree["budget"]["cells_used"] -= len(spec["seeds"]) * 2
+                        hypothesis["status"] = "QUEUED"
+                        tree["current_hypothesis_id"] = None
+                        self._save(tree, "DRAFT_SUPERSEDED", node["run_id"])
+                        return
+                    self.protocol.assert_active(spec)
                 node["status"] = "RUNNING"
                 self._save(tree, "RUN_STARTED", node["run_id"])
                 if self.on_event:
@@ -222,6 +335,19 @@ class ExperimentManager:
                     result = self.supervisor.execute(tree["research_id"], spec, directory)
             else:
                 result = self.supervisor.collect(directory, spec)
+        except ProtocolChangeRequested as error:
+            request = {**error.request, "base_version": spec["protocol_binding"]["version"],
+                       "run_id": node["run_id"]}
+            node.update(status="AMENDMENT_REQUESTED", amendment_request=request)
+            write_json_atomic(directory / "protocol_change_request.json", request)
+            self._save(tree, "AMENDMENT_REQUESTED", node["run_id"])
+            if any(item is not node and item.get("hypothesis_id") == node["hypothesis_id"]
+                   and item.get("amendment_request") for item in tree["nodes"]):
+                self._mark_protocol_blocked(tree, hypothesis, {
+                    "reason": "此分支的 Worker 已请求过协议变更，后续变更需要人工处理",
+                    "verdict": "HUMAN_REVIEW_REQUIRED",
+                })
+            return
         except BudgetError as error:
             node.update(status="FAILED_ENGINEERING", error=str(error))
             self._save(tree, node["status"], node["run_id"])
@@ -246,6 +372,9 @@ class ExperimentManager:
             raise ExecutionError("FAILED_POLICY", "核验后的结果已改变")
         if self.on_event:
             self.on_event({"type": "experiment_verified", "experiment_id": spec["experiment_id"]})
+        if self.protocol and not node.get("result_visibility"):
+            node["result_visibility"] = "OBSERVED"
+            self._save(tree, "RESULT_EXPOSED", node["run_id"])
         assessment_path = directory / "assessment.json"
         if assessment_path.is_file():
             assessment = read_json(assessment_path)

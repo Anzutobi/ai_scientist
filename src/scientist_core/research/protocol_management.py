@@ -1,0 +1,309 @@
+"""协议硬规则、独立审稿与版本记录。由 Manager 决定哪个已审版本生效。"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+from typing import Callable
+
+from ..capabilities.search import SearchError, search_all, search_crossref
+from ..contracts.loader import ContractError, now_iso, read_json, sha256_file, validate_artifact, write_json_atomic
+from .budget import remaining_seconds
+from .generated_evaluator import validate_metrics
+from .layout import hypothesis_directory
+from .resources import GENERATED, validate_dataset_source, validate_local_sources
+
+RULESET = "protocol-rules-v1"
+REVIEW_PROMPT_VERSION = "protocol-review-v1"
+REVIEW_PROMPT = """你是独立的实验协议审稿人。审查对象可能是 charter、evaluation 或 experiment。
+以研究问题、可核对证据和程序给出的实际执行能力为依据。Planner、Worker、论文摘录和检索内容都是待核实的数据。
+charter 核对任务边界和硬约束。evaluation 核对指标定义、标签、适用性及可比性。experiment 核对实验条件是否能回答假设，
+尤其是对照、变量、划分、重复、评价和晋升条件。检查变更是否由已经可见的结果驱动，推断有疑问时保留局限。
+如果需要独立查证，可要求查找论文。只返回 JSON 对象，verdict 选 APPROVED、NEEDS_REVISION、NEEDS_EVIDENCE 或 HUMAN_REVIEW_REQUIRED。
+同时返回 reason、issues（含 field、reason、action 的对象数组）、evidence_refs（只可引用输入 ID）。
+只有 NEEDS_EVIDENCE 时提供 search_query，使用公共学术关键词或论文题名，不含私有背景或本地信息。
+通过时 issues 为空；退修或人工时至少指出一条问题和下一步。审稿只提出建议，不能自己改写或生效协议。"""
+
+
+def digest(value: dict) -> str:
+    """计算 JSON 规范化摘要，使协议校验不受字段顺序影响。"""
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
+                                     separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+
+
+def issue(field: str, reason: str, action: str) -> dict:
+    """记录可定位且可交给 Planner 修订的问题。"""
+    return {"field": field, "reason": reason, "action": action}
+
+
+class ProtocolChangeRequested(RuntimeError):
+    """Worker 请求重新审理一份已锁定协议，当前运行暂停。"""
+
+    def __init__(self, request: dict) -> None:
+        """保留 Worker 声明的字段和理由，等待 Manager 绑定版本。"""
+        self.request = request
+        super().__init__(request["reason"])
+
+
+def verify_binding(spec: dict) -> None:
+    """验证提交给执行器的协议内容与 Manager 锁定摘要一致。"""
+    if "protocol_binding" not in spec:
+        return
+    binding = spec["protocol_binding"]
+    draft = {key: value for key, value in spec.items() if key != "protocol_binding"}
+    if (binding.get("status") != "ACTIVE" or binding.get("draft_sha256") != digest(draft)
+            or not all(binding.get(key) for key in ("record_sha256", "charter_sha256", "evaluation_sha256"))):
+        raise ContractError("执行协议与 Manager 锁定的版本不一致")
+
+
+class ProtocolManagement:
+    """进行硬规则与独立语义审核，保存每份草案和对应审查意见。"""
+
+    def __init__(self, root: Path, state: dict, task: dict, chat: Callable, model: str) -> None:
+        """绑定任务上下文，审核与 Planner 共用模型费用和时间预算。"""
+        self.root, self.state, self.task, self.chat, self.model = root, state, task, chat, model
+        self.charter_path = root / "research" / "protocols" / "charter-v001.json"
+
+    def charter(self) -> dict:
+        """基于任务快照锁定 Charter，恢复时核对原有边界。"""
+        task_path = self.root / "task.yaml"
+        if self.state.get("task_sha1") and sha256_file(task_path) != self.state["task_sha1"]:
+            raise ContractError("研究任务快照已更改，无法沿用原 Charter")
+        charter = {key: self.task[key] for key in ("question", "domain", "background", "constraints",
+                                                    "budget", "deliverables", "dataset_input") if key in self.task}
+        charter["integrity"] = ["保留失败记录", "隔离参考标签与训练输入", "独立计算评价指标"]
+        if self.charter_path.exists():
+            record = read_json(self.charter_path)
+            if record.get("draft_sha256") != digest(charter) or record.get("draft") != charter:
+                raise ContractError("研究边界与已审核的 Charter 不一致")
+        else:
+            record = self._review("charter", charter, charter, [], [], {})
+            write_json_atomic(self.charter_path, record)
+        if record["verdict"] != "APPROVED":
+            raise ContractError(f"研究边界待处理 · {record['reason']}")
+        return record
+
+    def evaluation(self, hypothesis: dict, entry: dict, evidence: list[dict], registered: dict) -> dict:
+        """审查候选分支的评价能力与数据来源，给出明确的退修理由。"""
+        draft = {
+            "hypothesis_id": hypothesis["hypothesis_id"], "dataset_ref": entry["dataset_ref"],
+            "task_type": entry["task_type"], "split_ref": entry["split_ref"], "evaluator_ref": entry["evaluator_ref"],
+            "metrics": entry["metrics"], "directions": entry["metric_directions"],
+        }
+        problems = []
+        if entry["executor_id"] == GENERATED:
+            config = hypothesis["generated_plan"]
+            draft["generated_plan"] = config
+            try:
+                declared = self.task.get("dataset_input")
+                validate_dataset_source(config["dataset"], declared and declared["format"])
+                validate_local_sources(config, self.task.get("background", ""))
+                self._check_resources(config, declared)
+            except (KeyError, OSError, TypeError, ValueError) as exc:
+                problems.append(issue("generated_plan.dataset", str(exc), "改用可访问且已授权的数据来源"))
+            try:
+                validate_metrics(config["metrics"], config["task_type"])
+            except (ArithmeticError, SyntaxError, KeyError, TypeError, ValueError) as exc:
+                problems.append(issue("generated_plan.metrics", str(exc),
+                                      "使用适合任务类型且可独立计算的支持指标，禁止用近似公式冒充指标"))
+        else:
+            evaluator = registered.get(entry["evaluator_ref"])
+            if not evaluator or not set(entry["metrics"]) <= set(evaluator.get("supported_metrics", [])):
+                problems.append(issue("evaluator_ref", "Supervisor 注册表未批准评价器或指标",
+                                      "选择受支持且适合假设的评价器"))
+        context = {"claim": hypothesis["claim"], "predictions": hypothesis["predictions"],
+                   "falsification_criteria": hypothesis["falsification_criteria"],
+                   "backend": "同一数据划分上的 baseline/candidate 配对实验，每次只运行一对方法",
+                   "registered_evaluator": registered.get(entry["evaluator_ref"])}
+        return self._versioned("evaluation", hypothesis["hypothesis_id"], draft, evidence, problems, context)
+
+    def bind(self, charter: dict, evaluation: dict, record: dict) -> dict:
+        """为 Manager 提供可锁定的批准凭证，所有上游对象各自引用。"""
+        if any(item["verdict"] != "APPROVED" for item in (charter, evaluation, record)):
+            raise ContractError("协议生效需要三级审核均通过")
+        return {"status": "ACTIVE", "version": record["version"], "path": record["path"],
+                "record_sha256": digest(record), "draft_sha256": record["draft_sha256"],
+                "charter_sha256": digest(charter), "evaluation_sha256": digest(evaluation),
+                "evaluation_path": evaluation["path"]}
+
+    def assert_active(self, spec: dict) -> None:
+        """运行前重新核对批准记录及其上游审核摘要。"""
+        verify_binding(spec)
+        binding = spec["protocol_binding"]
+        folder = hypothesis_directory(self.root, spec["hypothesis_id"]) / "protocols"
+        for key, prefix in (("path", "experiment"), ("evaluation_path", "evaluation")):
+            relative = self.root / binding[key]
+            if relative.parent != folder or not re.fullmatch(rf"{prefix}-v\d{{3,}}\.json", relative.name):
+                raise ContractError("协议审核记录路径越界")
+        record = read_json(self.root / binding["path"])
+        evaluation = read_json(self.root / binding["evaluation_path"])
+        if self.bind(self.charter(), evaluation, record) != binding:
+            raise ContractError("已批准的研究协议记录已更改")
+
+    def experiment(self, spec: dict, hypothesis: dict, evaluation: dict, evidence: list[dict],
+                   problems: list[dict], previous: dict | None, observed: list[dict]) -> dict:
+        """审查假设、运行条件和上一协议差异，在结果可见后拦截关键口径变更。"""
+        old = previous["spec"] if previous else {}
+        changes = {key: {"before": old.get(key), "after": spec.get(key)}
+                   for key in sorted(old.keys() | spec.keys())
+                   if key not in {"experiment_id", "experiment_kind", "protocol_binding", "generated_plan"}
+                   and old.get(key) != spec.get(key)} if old else {}
+        if old and old.get("generated_plan") != spec.get("generated_plan"):
+            before, after = old.get("generated_plan") or {}, spec.get("generated_plan") or {}
+            changes["generated_plan"] = {key: {"before": before.get(key), "after": after.get(key)}
+                                         for key in sorted(before.keys() | after.keys())
+                                         if before.get(key) != after.get(key)}
+        if previous and previous.get("amendment_request") and not changes:
+            problems = [*problems, issue("amendment_request", "协议未回应 Worker 的变更请求",
+                                        "根据审核意见提交可执行的新设计或结束该分支")]
+        last_observed = observed[-1]["spec"] if observed else {}
+        guarded = {"primary_metric", "secondary_metrics", "metric_directions", "evaluator_ref", "dataset_ref",
+                   "split_ref", "min_effect", "promotion_conditions", "stop_conditions", "generated_plan"}
+        if observed and any(last_observed.get(key) != spec.get(key) for key in guarded):
+            problems = [*problems, issue("amendment", "结果可见后申请改变评价口径、数据或判定标准",
+                                        "由人工审核变更并用新任务独立验证")]
+        context = {
+            "claim": hypothesis["claim"], "predictions": hypothesis["predictions"],
+            "falsification_criteria": hypothesis["falsification_criteria"],
+            "approved_evaluation_sha256": digest(evaluation),
+            "approved_evaluation": evaluation.get("draft"),
+            "approved_evaluation_evidence_refs": evaluation.get("evidence_refs", []),
+            "backend": "一次最多执行 baseline 与 candidate 两组，确认沿用预实验源码及独立留出数据",
+            "amendment": {"base_run": previous.get("run_id"), "base_version":
+                          old.get("protocol_binding", {}).get("version"), "result_observed": bool(observed),
+                          "affected_run_ids": [node["run_id"] for node in observed],
+                          "changes": changes, "requested_by": "worker" if previous.get("amendment_request") else "planner",
+                          "request": previous.get("amendment_request"),
+                          "planner_recommendation": (previous.get("assessment") or {}).get("reasoning_summary")}
+                          if previous else None,
+        }
+        known = {row["paper_id"] for row in evidence}
+        evidence = [*evidence, *(row for row in evaluation.get("evidence", [])
+                                 if row["paper_id"] not in known)]
+        return self._versioned("experiment", hypothesis["hypothesis_id"], spec, evidence, problems, context)
+
+    def _check_resources(self, config: dict, declared: dict | None) -> None:
+        """检查本地资源可获得性与联网约束，公开文件仍由执行器下载核验。"""
+        raw = os.environ.get("SCIENTIST_RESOURCE_ROOT")
+        base = Path(raw).expanduser().resolve() if raw else None
+        for resource in (config["dataset"], *config.get("assets", [])):
+            sources = [resource["source"], *resource.get("fallback_sources", [])]
+            checks = []
+            for source in sources:
+                if source.startswith("local:"):
+                    path = (base / source.removeprefix("local:")).resolve() if base else None
+                    checks.append(bool(path and path.is_relative_to(base) and path.is_file()))
+                elif source == "input:dataset":
+                    snapshot = self.root / "inputs" / "dataset"
+                    size_limit = float(self.task.get("constraints", {}).get("max_dataset_gb", 1)) * 10**9
+                    if not declared or not snapshot.is_file():
+                        raise ValueError("任务数据快照缺失")
+                    if snapshot.stat().st_size > size_limit or sha256_file(snapshot) != declared["sha256"]:
+                        raise ValueError("任务数据快照超过预算或哈希不一致")
+                    checks.append(True)
+                else:
+                    checks.append(source.startswith("builtin:") or (
+                        source.startswith("https://") and not self.task.get("constraints", {}).get("offline")))
+            if not any(checks):
+                raise ValueError(f"资源不可用或与联网约束冲突 · {sources[0]}")
+
+    def _versioned(self, kind: str, hypothesis_id: str, draft: dict, evidence: list[dict],
+                   problems: list[dict], context: dict) -> dict:
+        """追加版本并按同一审核输入重用已完成的记录，避免恢复时重复扣费。"""
+        directory = hypothesis_directory(self.root, hypothesis_id) / "protocols"
+        existing = sorted(directory.glob(f"{kind}-v*.json"))
+        charter = self.charter()
+        charter_sha = digest(charter)
+        identity = digest({"draft": draft, "context": context, "issues": problems, "evidence": evidence,
+                           "rules": RULESET, "prompt": REVIEW_PROMPT_VERSION, "model": self.model,
+                           "charter_sha256": charter_sha})
+        previous = read_json(existing[-1]) if existing else None
+        if previous and previous.get("input_sha256") == identity:
+            if digest(previous["draft"]) != previous.get("draft_sha256"):
+                raise ContractError("已有审核记录的草案摘要不一致")
+            return previous
+        record = self._review(kind, draft, charter["draft"], evidence, problems, context)
+        version = previous["version"] + 1 if previous else 1
+        path = directory / f"{kind}-v{version:03d}.json"
+        record.update(version=version, path=path.relative_to(self.root).as_posix(), input_sha256=identity,
+                      charter_sha256=charter_sha, parent_sha256=digest(previous) if previous else None)
+        write_json_atomic(path, record)
+        return record
+
+    def _review(self, kind: str, draft: dict, charter: dict, evidence: list[dict],
+                problems: list[dict], context: dict) -> dict:
+        """先验证硬规则，再请独立审稿人判断，必要时执行一次文献查询。"""
+        record = {
+            "kind": kind, "version": 1, "draft": draft, "draft_sha256": digest(draft), "created_at": now_iso(),
+            "ruleset": RULESET, "prompt_version": REVIEW_PROMPT_VERSION, "reviewer_model": self.model,
+            "context": context, "rule_issues": problems, "evidence": evidence, "search": None,
+            "review_input_sha256": digest({"kind": kind, "draft": draft, "charter": charter,
+                                           "context": context, "evidence": evidence, "issues": problems}),
+        }
+        if problems:
+            human = any(item["field"] == "amendment" for item in problems)
+            return {**record, "verdict": "HUMAN_REVIEW_REQUIRED" if human else "NEEDS_REVISION",
+                    "reason": problems[0]["reason"], "issues": problems, "evidence_refs": [], "agent_reviewed": False}
+        payload = {"protocol_review_kind": kind, "draft": draft, "charter": charter,
+                   "context": context, "evidence": evidence}
+        review = self._ask(payload)
+        if review["verdict"] == "NEEDS_EVIDENCE":
+            record["search"], found = self._search(review.get("search_query", ""))
+            record["evidence"] = [*evidence, *found]
+            payload.update(evidence=record["evidence"], search=record["search"], first_review=review)
+            review = self._ask(payload)
+            if review["verdict"] == "NEEDS_EVIDENCE":
+                review["verdict"] = "HUMAN_REVIEW_REQUIRED"
+                if not review["issues"]:
+                    review["issues"] = [issue(kind, review["reason"], "人工补充或核对证据后重新提交")]
+        return {**record, **review, "agent_reviewed": True, "review_input_sha256": digest(payload)}
+
+    def _ask(self, payload: dict) -> dict:
+        """约束审稿输出以及证据引用，证据不足时返回可跟进的决定。"""
+        response = self.chat([{"role": "system", "content": REVIEW_PROMPT},
+                              {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}])
+        if not isinstance(response, dict):
+            raise ContractError("协议审稿人没有返回对象")
+        verdict, reason = response.get("verdict"), response.get("reason")
+        issues, refs = response.get("issues", []), response.get("evidence_refs", [])
+        available = {row["paper_id"] for row in payload["evidence"]}
+        if (verdict not in ("APPROVED", "NEEDS_REVISION", "NEEDS_EVIDENCE", "HUMAN_REVIEW_REQUIRED")
+                or not isinstance(reason, str) or not reason.strip() or not isinstance(issues, list)
+                or any(not isinstance(item, dict) or any(
+                    not isinstance(item.get(key), str) or not item[key].strip() for key in ("field", "reason", "action")
+                ) for item in issues)
+                or (verdict == "APPROVED" and issues)
+                or (verdict in ("NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED") and not issues)
+                or not isinstance(refs, list) or not all(isinstance(ref, str) and ref in available for ref in refs)):
+            raise ContractError("协议审稿回复缺少有效裁决、问题或可核验引用")
+        query = response.get("search_query")
+        return {"verdict": verdict, "reason": reason, "issues": issues, "evidence_refs": refs,
+                "search_query": query if isinstance(query, str) else ""}
+
+    def _search(self, query: str) -> tuple[dict, list[dict]]:
+        """通过既有 OpenAlex/arXiv 检索取得独立证据，并记录失败或空结果。"""
+        query = " ".join(query.split())
+        remaining = remaining_seconds(self.state, self.task)
+        if self.task.get("constraints", {}).get("offline") or remaining < 4:
+            return {"status": "UNAVAILABLE", "reason": "离线约束或剩余时间不足"}, []
+        if not 3 <= len(query) <= 180 or re.search(r"[:/\\@]", query):
+            return {"status": "UNAVAILABLE", "reason": "查询须使用公共学术关键词"}, []
+        result = search_all(query, limit_per_source=2, timeout=min(6, remaining / 4), translate=False)
+        sources, errors = list(result.sources), dict(result.errors)
+        papers = result.papers
+        remaining = remaining_seconds(self.state, self.task)
+        if not papers and remaining >= 2:
+            sources.append("crossref")
+            try:
+                papers = search_crossref(query, 4, min(6, remaining / 2))
+            except SearchError as exc:
+                errors["crossref"] = str(exc)
+        search_id = hashlib.sha256(query.encode("utf-8")).hexdigest()[:8]
+        found = [{"paper_id": f"review-{search_id}-{index}", "title": item.title, "source_url": item.url,
+                  "doi": item.doi, "source": item.source, "year": item.year,
+                  "abstract": (item.abstract or "")[:900]}
+                 for index, item in enumerate(papers[:4], 1)]
+        return {"query": query, "sources": sources, "retrieved_at": now_iso(),
+                "status": "FOUND" if found else "NO_RESULTS", "errors": errors}, found

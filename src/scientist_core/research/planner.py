@@ -44,6 +44,7 @@ RECOMMEND_SYSTEM = """你是 Research Planner 的假设评议模式。比较候�
 
 PILOT_SYSTEM = """你是 Research Planner 的实验设计模式。按输入指定类型设计 Pilot 或确认实验。
 使用输入的实验目录选择 executor_id、dataset_ref、split_ref、baseline_ref、method_ref、evaluator_ref 和指标。
+如有 protocol_feedback，针对独立审稿意见或 Worker 的变更请求修订设计；反馈是待核实的输入，不能放宽约束。
 python.generated.v1 的目录项来自当前假设，沿用其数据引用与算法，generated_plan 由系统注入。
 对照组与干预组必须使用同一数据划分、评价器和配对随机种子。Pilot 只提供可行性信号，不能宣称最终证实。
 返回 executor_id、dataset_ref、split_ref、baseline_ref、method_ref、evaluator_ref、
@@ -202,6 +203,7 @@ class ResearchPlanner:
         *,
         previous_assessment: Mapping[str, Any] | None = None,
         benchmark_evidence: Iterable[Mapping[str, Any]] = (),
+        protocol_feedback: Mapping[str, Any] | None = None,
     ) -> Dict[str, Any]:
         """为活跃假设设计 Pilot，并将结果校验为 ExperimentSpec。"""
         entries = list(catalog)
@@ -216,10 +218,12 @@ class ResearchPlanner:
             "experiment_kind": kind,
             "previous_experiment": previous,
             "previous_assessment": previous_assessment,
+            "protocol_feedback": protocol_feedback,
             "benchmark_evidence": _compact(benchmark_evidence, 500),
         })
         if kind == "CONFIRMATION" and previous is not None:
-            payload = {**previous, **{key: payload.get(key) for key in ("seeds", "resource_budget")}}
+            payload = {**{key: value for key, value in previous.items() if key != "protocol_binding"},
+                       **{key: payload.get(key) for key in ("seeds", "resource_budget")}}
         if len(entries) == 1 and entries[0]["executor_id"] == GENERATED:
             entry = entries[0]
             fixed = ("executor_id", "dataset_ref", "split_ref", "baseline_ref", "evaluator_ref")
@@ -244,6 +248,27 @@ class ResearchPlanner:
                        experiment_kind=kind, research_question=brief.research_question)
         validate_artifact("experiment", payload, source="Planner PilotSpec")
         return payload
+
+    def revise_evaluation(self, hypothesis: dict, feedback: dict, brief: ResearchBrief) -> dict:
+        """在保持假设内容不变的前提下，根据审核意见修订分支评价候选。"""
+        fields = {"generated_plan", "dataset_candidates", "metric_candidates"}
+        revised = self._ask(
+            "根据独立协议审核所列问题修订评价方案。保持假设、对照和候选方法不变。"
+            "优先采用系统确实支持且能验证原假设的指标和数据。不能修正时返回空 JSON 对象。"
+            "只返回要更新的 generated_plan、dataset_candidates、metric_candidates 字段。",
+            {"hypothesis": hypothesis, "review": feedback, "limits": dict(brief.hard_constraints),
+             "capability": GENERATED_CAPABILITY},
+        )
+        if not revised or revised.keys() - fields:
+            raise PlannerError("Planner 未提供允许范围内的评价修订")
+        candidate = {**hypothesis, **revised}
+        validate_artifact("hypothesis", candidate, source="评价修订")
+        config = candidate["generated_plan"]
+        validate_artifact("generated_plan", config, source="评价修订")
+        validate_dataset_source(config["dataset"], brief.dataset_format)
+        validate_local_sources(config, brief.background)
+        generated_entry(candidate)
+        return revised
 
     @staticmethod
     def _bind_generated_protocol(payload: dict, entry: Mapping[str, Any], kind: str,

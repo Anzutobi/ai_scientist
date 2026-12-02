@@ -6,8 +6,11 @@ import json
 from pathlib import Path
 import sys
 
+import yaml
+
 from ..contracts.loader import read_json, sha256_file, write_json_atomic
 from .layout import filesystem_path
+from .protocol_management import verify_binding
 from .resources import GENERATED
 
 
@@ -15,9 +18,21 @@ def check_protocol(directory: Path) -> None:
     """在模型和训练启动之前，使用 Supervisor 校验运行时协议。"""
     from supervisor.protocol import Protocol
 
+    directory = filesystem_path(directory)
     protocol = Protocol.load(directory / "runtime_protocol.yaml")
     task = read_json(directory / "task_spec.json")
-    if protocol.protocol_id != task["task_id"] or not protocol.intact():
+    spec_path = directory / "experiment_spec.json"
+    spec = read_json(spec_path)
+    verify_binding(spec)
+    runtime = yaml.safe_load(protocol.path.read_text(encoding="utf-8"))
+    binding = spec.get("protocol_binding")
+    if (protocol.protocol_id != task["task_id"] or not protocol.intact()
+            or task["experiment_sha256"] != sha256_file(spec_path)
+            or runtime.get("approval") != binding or task.get("protocol_binding") != binding
+            or (binding and (protocol.version != binding["version"]
+                             or protocol.required != (spec["primary_metric"], *spec["secondary_metrics"])
+                             or protocol.allowed != protocol.required
+                             or protocol.max_runs != spec["resource_budget"]["max_evaluator_calls"]))):
         raise ValueError("TaskSpec 与 Supervisor 协议快照不一致")
 
 
@@ -25,9 +40,8 @@ def verify_cell(cell: Path, external_root: Path, research_id: str, experiment_id
     """为单个候选冻结协议，核验评价和提交并保存交接记录。"""
     from supervisor.gateway import ToolGateway
     from executor.agent.tool_interface import dispatch_function_call
-    import yaml
-
     cell = filesystem_path(cell)
+    check_protocol(cell.parent)
     spec = read_json(cell.parent / "experiment_spec.json")
     generated = spec["executor_id"] == GENERATED
     if generated:
@@ -55,6 +69,8 @@ def verify_cell(cell: Path, external_root: Path, research_id: str, experiment_id
     )
     gateway.manifest.update(worker_type="generated_python" if generated else "registered_experiment", training_runs=1,
                             research_id=research_id, parent_run_id=cell.parent.name)
+    if spec.get("protocol_binding"):
+        gateway.manifest["protocol_binding"] = spec["protocol_binding"]
     if generated:
         gateway.manifest["sandbox"] = "worker_subprocess_under_host_account"
     gateway.ledger.append("EXPERIMENT_CELL", research_id=research_id, experiment_id=experiment_id, run_id=run_id)

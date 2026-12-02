@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+from html import unescape
 import json
 import os
 import re
@@ -114,6 +115,28 @@ def search_openalex(query: str, limit: int, timeout: float = 30.0) -> List[Paper
         params["mailto"] = mailto
     url = "https://api.openalex.org/works?" + urlencode(params)
     return parse_openalex(_get_json(url, timeout))
+
+
+def search_crossref(query: str, limit: int, timeout: float) -> List[Paper]:
+    """为独立协议审核检索 DOI 元数据和发布方提供的摘要。"""
+    params = {"query.bibliographic": query, "rows": max(1, min(limit, 10))}
+    data = _get_json("https://api.crossref.org/works?" + urlencode(params), timeout)
+    papers = []
+    for item in data.get("message", {}).get("items", []):
+        doi = normalize_doi(item.get("DOI"))
+        titles = item.get("title") or []
+        if not doi or not titles:
+            continue
+        parts = (item.get("issued", {}).get("date-parts") or [[]])[0]
+        authors = tuple(" ".join(filter(None, (author.get("given"), author.get("family"))))
+                        for author in item.get("author", []))
+        abstract = unescape(re.sub(r"<[^>]*>", " ", item.get("abstract") or ""))
+        papers.append(Paper(title=titles[0], authors=tuple(filter(None, authors)),
+                            year=_as_year(parts[0]) if parts else None, doi=doi,
+                            url=f"https://doi.org/{doi}", abstract=" ".join(abstract.split()),
+                            venue=(item.get("container-title") or [None])[0],
+                            source="crossref", publication_type=item.get("type")))
+    return papers
 
 
 _LAST_ARXIV_CALL = 0.0

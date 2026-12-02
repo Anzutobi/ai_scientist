@@ -12,6 +12,7 @@ OUTCOMES = {
     "RUNNING": "运行中", "WAITING_HUMAN": "等待处理", "DONE": "流程已结束",
     "ABORTED": "达到时间上限", "BLOCKED": "运行受阻", "RESEARCHING": "研究进行中",
     "FEASIBILITY_COMPLETE": "确认实验支持当前范围内的可行性",
+    "PROTOCOL_BLOCKED": "协议待处理，未获得核验结果",
     "INCONCLUSIVE": "证据不足以确认", "BUDGET_EXHAUSTED": "实验或调用预算已用尽",
 }
 LABELS = {
@@ -24,14 +25,18 @@ LABELS = {
     "PILOT": "预实验", "CONFIRMATION": "确认实验", "VERIFIED": "已核验", "PLANNED": "已预留",
     "FAILED_POLICY": "协议或核验失败", "FAILED_ENGINEERING": "执行失败", "TIMED_OUT": "超时",
     "QUARANTINED": "已隔离", "APPROVED": "已批准",
+    "BLOCKED_PROTOCOL": "协议待处理", "AMENDMENT_REQUESTED": "已提交变更请求",
+    "DRAFT_SUPERSEDED": "旧草案待替换",
     "PROMOTE_TO_FEASIBILITY": "建议晋升或完成确认", "REVISE_EXPERIMENT": "建议修改预实验",
     "SWITCH_HYPOTHESIS": "建议切换假设", "TERMINATE_INCONCLUSIVE": "建议结束，证据不足",
     "REPAIR_AND_RETRY": "建议修复并重试",
 }
 EVENTS = {
     "RESEARCH_INITIALIZED": "建立研究树", "HYPOTHESIS_ACTIVATED": "启动假设",
-    "EXPERIMENT_RESERVED": "预留实验资源", "RUN_STARTED": "启动训练",
+    "EXPERIMENT_RESERVED": "预留实验资源", "RUN_STARTED": "进入执行与核验",
     "RUN_VERIFIED": "收到 Supervisor 核验结果", "ASSESSMENT_APPLIED": "应用 Planner 建议",
+    "EVALUATION_APPROVED": "分支评价审核通过", "EVALUATION_REVISED": "Planner 修订评价",
+    "PROTOCOL_BLOCKED": "协议待处理，分支暂缓", "RESULT_EXPOSED": "开放结果供 Planner 分析",
 }
 ACTIONS = {"evaluate_model": "计算指标", "stage_artifact": "暂存报告", "submit_artifact": "提交报告"}
 DECISIONS = {"ALLOW": "允许", "DENY": "拒绝", "REQUEST_CHANGE": "等待变更审查", "QUARANTINE": "隔离"}
@@ -80,6 +85,9 @@ def write_report(root: Path, state: dict, tree: dict | None = None) -> Path:
     if tree.get("termination_reason"):
         lines.append(f"- **终止原因**　{_text(tree['termination_reason'])}")
     lines.extend(["", "## 1. 候选题与 Planner 推荐", ""])
+    if (root / "research/protocols/charter-v001.json").is_file():
+        charter_link = "research/protocols/charter-v001.json" if grouped else "protocols/charter-v001.json"
+        lines.extend([f"[研究边界审核]({charter_link})", ""])
     if recommendation:
         lines.extend([f"**推荐 {recommendation['recommended_hypothesis_id']}**　{_text(recommendation['reason'])}", ""])
     synthesis = plan.get("literature_synthesis", {}).get("summary")
@@ -146,6 +154,10 @@ def write_report(root: Path, state: dict, tree: dict | None = None) -> Path:
     else:
         for node in nodes:
             _experiment(lines, experiment_directory(root, state, node), file, node)
+    for hypothesis in hypotheses:
+        review = hypothesis.get("protocol_review")
+        if review:
+            lines.append(f"- {hypothesis['hypothesis_id']} 协议待处理 · {_text(review['reason'])}")
     if nodes:
         lines.extend(["", "## 结果适用范围", "",
                       "结论适用于本次数据、对照方法和留出划分。"
@@ -170,6 +182,12 @@ def _write_hypothesis(root: Path, state: dict, hypothesis: dict, nodes: list[dic
     lines = [f"# {identifier} · {_text(hypothesis['claim'])}", "",
              f"- 当前状态 · {_label(hypothesis.get('status', 'CANDIDATE'))}",
              "- [返回任务总览](../总览.md)", "", "## 实验运行", ""]
+    for key in ("evaluation_review", "protocol_review"):
+        review = hypothesis.get(key, {})
+        if review.get("path"):
+            label = "评价审核" if key == "evaluation_review" else "暂缓原因与审核意见"
+            link = Path(os.path.relpath(root / review["path"], path.parent)).as_posix()
+            lines.append(f"- [{label}]({link})")
     for node in nodes:
         directory = experiment_directory(root, state, node)
         name = f"{node['node_id']} · {_label(node['spec']['experiment_kind'])}"
@@ -188,6 +206,12 @@ def _experiment(lines: list[str], directory: Path, report: Path, node: dict, hea
                   f"- 数据 · {_text(spec.get('dataset_name', spec['dataset_ref']))}",
                   f"- 比较 · {spec['baseline_ref']} → {spec['method_ref']}",
                   f"- 评价器 · {spec['evaluator_ref']}　种子 · {', '.join(map(str, spec['seeds']))}"])
+    if spec.get("protocol_binding"):
+        binding = spec["protocol_binding"]
+        link = binding["path"] if report.parent.name != "research" else "../" + binding["path"]
+        lines.append(f"- [已生效协议 v{binding['version']}]({link})")
+    if node.get("amendment_request"):
+        lines.append(f"- Worker 请求重新审核 · {_text(node['amendment_request']['reason'])}")
     if node.get("error"):
         lines.append(f"- 停止原因 · {_text(node['error'])}")
     implementation = _optional_json(directory / "worker_implementation.json")

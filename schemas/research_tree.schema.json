@@ -9,7 +9,7 @@
     "schema_version": {"const": 1},
     "research_id": {"type": "string", "minLength": 8},
     "research_question": {"type": "string", "minLength": 8},
-    "status": {"enum": ["PLANNING", "RESEARCHING", "FEASIBILITY_COMPLETE", "INCONCLUSIVE", "WAITING_HUMAN", "BUDGET_EXHAUSTED", "FAILED"]},
+    "status": {"enum": ["PLANNING", "RESEARCHING", "FEASIBILITY_COMPLETE", "INCONCLUSIVE", "WAITING_HUMAN", "BUDGET_EXHAUSTED", "FAILED", "PROTOCOL_BLOCKED"]},
     "current_hypothesis_id": {"type": ["string", "null"]},
     "hypotheses": {"type": "array", "items": {"type": "object"}},
     "nodes": {"type": "array", "items": {"type": "object"}},

@@ -31,7 +31,7 @@ input:dataset 仅在 task_dataset_input 存在时使用，沿用其 format，目
 本地 legacy 引用 local:相对路径须来自用户背景的明确声明。公开镜像须对应同一版本。不将目标别名或泄漏标签的列列为 features。
 assets 每项含 name、source，可选 revision、sha256、license；使用明确文件链接提供权重、tokenizer 等。packages 为依赖导入名列表。
 metrics 为指标名到定义的映射，定义含 recipe、direction。recipe 允许 accuracy、macro_f1、balanced_accuracy、mae、rmse、exact_match、mean_formula。
-mean_formula 对每对数值用 pred、target、算术和 abs/min/max，随后取均值，须提交至少两组 targets/predictions/expected 校验。
+mean_formula 仅用于回归，对每对数值用 pred、target、算术和 abs/min/max，随后取均值，须提交至少两组 targets/predictions/expected 校验。structured 仅支持 exact_match。聚类 ARI 与轮廓系数尚无支持，不能用平均公式、准确率或 exact_match 替代。
 dataset_candidates 包含 dataset.ref，metric_candidates 包含指标名。baseline_candidates 和 method_candidates 提供明确且不同的方法方案。""",
 }
 

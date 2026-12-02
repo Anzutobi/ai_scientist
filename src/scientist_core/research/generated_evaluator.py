@@ -65,6 +65,10 @@ def validate_metrics(definitions, task_type):
     ranges = {}
     for name, definition in definitions.items():
         recipe = definition["recipe"]
+        if name in {"ari", "adjusted_rand_score", "adjusted_rand_index", "silhouette", "silhouette_score"}:
+            raise ValueError(f"指标 {name} 需要独立聚类评价器，当前执行器不支持")
+        if name in DIRECTIONS and name != recipe:
+            raise ValueError(f"已知指标 {name} 必须使用同名计算配方")
         built_in = DIRECTIONS.get(recipe)
         if recipe not in compatible[task_type] or (built_in and definition["direction"] != built_in):
             raise ValueError(f"指标 {name} 与实验类型或方向不匹配")

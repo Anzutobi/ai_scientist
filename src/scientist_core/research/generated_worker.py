@@ -10,11 +10,13 @@ import sys
 import time
 
 from ..contracts.loader import ContractError, read_json, sha256_file, write_json_atomic
+from .protocol_management import ProtocolChangeRequested
 from .resources import load_rows, split_rows
 
 DEFAULT_WORKER_REPAIRS = 5
 
-WORKER_PROMPT = """你是科研实验 Worker。针对 arm 写完整 Python 源码，只返回 JSON 对象 {"source":"..."}。
+WORKER_PROMPT = """你是科研实验 Worker。针对 arm 写完整 Python 源码，只返回 JSON 对象 {"source":"..."}。如果具备 protocol_version 且锁定协议确实无法执行，可改为返回
+{"protocol_change":{"reason":"具体原因","field":"申请修订的字段","proposal":"建议"} }，等待审理。
 实现 predict(train_rows, test_rows, seed, resources)。train_rows 的行格式 {"features":{...},"target":...}；
 test_rows 每行只有特征字典。返回与 test_rows 顺序一致的 Python 标量或 JSON 结构列表。分类返回整数标签，回归返回有限数值。
 训练代码可自行定义训练算法、函数和类，使用标准库及声明过的已安装依赖。使用明确指定的输入特征。禁止下载、安装依赖、执行 shell 或读取参考标签。
@@ -145,12 +147,22 @@ print(json.dumps({"python": sys.version.split()[0], "versions": versions, "missi
                     {"role": "system", "content": WORKER_PROMPT},
                     {"role": "user", "content": json.dumps({
                         "arm": arm, "method": method, "task_type": spec["task_type"],
+                        "protocol_version": spec.get("protocol_binding", {}).get("version"),
                         "data": profile, "packages": packages,
                         "research_question": spec["research_question"][:400],
                         "baseline_code": baseline_source if arm == "candidate" else "",
                         "prior_source": source, "previous_error": failures[-1] if failures else "",
                     }, ensure_ascii=False)},
                 ], timeout=deadline - time.monotonic())
+                change = reply.get("protocol_change") if isinstance(reply, dict) else None
+                if spec.get("protocol_binding") and isinstance(change, dict) and all(
+                    isinstance(change.get(key), str) and change[key].strip()
+                    for key in ("reason", "field", "proposal")
+                ):
+                    raise ProtocolChangeRequested({
+                        **{key: change[key][:600] for key in ("reason", "field", "proposal")},
+                        "arm": arm, "requested_by": "worker",
+                    })
                 source = reply.get("source", "") if isinstance(reply, dict) else ""
             if not isinstance(source, str) or not source.strip() or len(source) > 35000:
                 failures.append("source 必须是非空、至多 35000 字符的 Python 源码")

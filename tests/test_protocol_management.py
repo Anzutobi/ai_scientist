@@ -1,0 +1,230 @@
+"""验证独立审稿、联网取证和局部分支阻断。"""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import json
+import unittest
+from unittest.mock import patch
+
+from scientist_core.capabilities.search import Paper, SearchReport
+from scientist_core.contracts.loader import ContractError, now_iso, read_json, write_json_atomic
+from scientist_core.research.generated_worker import train
+from scientist_core.research.manager import ExperimentManager
+from scientist_core.research.protocol_management import ProtocolChangeRequested, ProtocolManagement, digest
+from scientist_core.research.resources import GENERATED, generated_entry
+from tests.test_research_manager import FakePlanner, FakeSupervisor, plan_fixture
+
+APPROVE = {"verdict": "APPROVED", "reason": "设计和已核对的证据支持有限范围的试验。",
+           "issues": [], "evidence_refs": []}
+
+
+class ProtocolTests(unittest.TestCase):
+    """以独立模型替身验证实际的协议决策和版本文件。"""
+
+    def setUp(self):
+        """建立仓库外的研究记录，并提供本轮时间及实验预算。"""
+        temporary = TemporaryDirectory(prefix="protocol-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.plan = plan_fixture()
+        self.state = {"created_at": now_iso(), "output_layout": "by_hypothesis"}
+        self.task = {"question": self.plan["research_question"], "domain": "ML", "constraints": {},
+                     "budget": {"max_wall_minutes": 10, "max_cost_usd": 1, "max_experiment_cells": 12}}
+        write_json_atomic(self.root / "plan/research_plan.v1.json", self.plan)
+        write_json_atomic(self.root / "plan/recommendation.json", {
+            "recommended_hypothesis_id": "H1", "reason": "试验优先覆盖 H1",
+        })
+        self.supervisor = FakeSupervisor()
+        self.supervisor.evaluators = {
+            "builtin.classification.v1": {"status": "APPROVED", "supported_metrics": ["accuracy", "macro_f1"]}
+        }
+
+    def manager(self, planner, reviewer):
+        """用不同接口注入 Planner 和独立审稿人。"""
+        protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
+        return ExperimentManager(self.root, self.state, self.task, planner, self.supervisor, protocol=protocol)
+
+    def test_scientific_revision_and_blocked_branch_do_not_consume_training_budget(self):
+        """H1 待人工时继续 H2，H2 独立查证并重审后才执行。"""
+        paper = Paper(title="A paper on evaluation protocols", authors=("Example Author",),
+                      year=2024, doi="10.0000/protocol", url="https://example.org/paper",
+                      abstract="Fixed holdout and class-aware metrics enable paired comparison.", venue="Example journal",
+                      source="openalex")
+        search = SearchReport("paired holdout validation", 2, ("openalex",), [paper], {"openalex": 1}, {}, now_iso())
+        calls = []
+
+        def reviewer(messages):
+            """为不同假设给出独立决定，并在退修时核对收到的新草案。"""
+            args = json.loads(messages[-1]["content"])
+            kind, draft = args["protocol_review_kind"], args["draft"]
+            calls.append(kind)
+            if draft.get("hypothesis_id") == "H1":
+                return {"verdict": "HUMAN_REVIEW_REQUIRED", "reason": "标签构念未获证据支持。",
+                        "issues": [{"field": "metrics", "reason": "目标口径含混", "action": "请领域专家确认"}]}
+            if kind == "evaluation" and "search" not in args:
+                return {"verdict": "NEEDS_EVIDENCE", "reason": "需要核对配对划分。",
+                        "search_query": "paired holdout validation"}
+            if kind == "evaluation":
+                source_id = args["evidence"][0]["paper_id"]
+                self.assertTrue(source_id.startswith("review-"))
+                return {**APPROVE, "evidence_refs": [source_id]}
+            if kind == "experiment" and draft["experiment_kind"] == "PILOT" and "控制说明" not in draft["controls"]:
+                return {"verdict": "NEEDS_REVISION", "reason": "需要补充配对控制说明。",
+                        "issues": [{"field": "controls", "reason": "划分描述不足", "action": "明确相同的预处理"}]}
+            return APPROVE
+
+        class RevisingPlanner(FakePlanner):
+            """在第二版草案回应 Reviewer 的具体问题。"""
+
+            def design_pilot(self, *args, **kwargs):
+                """从审稿反馈修订控制字段。"""
+                draft = super().design_pilot(*args, **kwargs)
+                if kwargs.get("protocol_feedback"):
+                    draft["controls"]["控制说明"] = "两组沿用同一预处理与数据划分。"
+                return draft
+
+        with patch("scientist_core.research.protocol_management.search_all", return_value=search) as lookup:
+            manager = self.manager(RevisingPlanner(), reviewer)
+            tree = manager.run()
+            self.assertEqual(manager.run(), tree)
+            lookup.assert_called_once()
+        self.assertEqual(calls.count("charter"), 1)
+        self.assertEqual(tree["hypotheses"][0]["status"], "BLOCKED_PROTOCOL")
+        self.assertEqual(tree["status"], "FEASIBILITY_COMPLETE")
+        self.assertEqual(tree["budget"]["cells_used"], 8)
+        self.assertEqual(self.supervisor.runs, ["EXP001-H2", "EXP002-H2"])
+        folder = self.root / "H2/protocols"
+        rejected = read_json(folder / "experiment-v001.json")
+        approved = read_json(folder / "experiment-v002.json")
+        self.assertEqual(rejected["verdict"], "NEEDS_REVISION")
+        self.assertEqual(approved["parent_sha256"], digest(rejected))
+        profile = read_json(folder / "evaluation-v001.json")
+        self.assertEqual(profile["search"]["status"], "FOUND")
+        self.assertEqual(profile["evidence_refs"], [profile["evidence"][0]["paper_id"]])
+        node = next(node for node in tree["nodes"] if node.get("spec"))
+        manager.protocol.assert_active(node["spec"])
+        approved["reason"] = "unauthorized edit"
+        write_json_atomic(folder / "experiment-v002.json", approved)
+        with self.assertRaisesRegex(ContractError, "已更改"):
+            manager.protocol.assert_active(node["spec"])
+
+    def test_crossref_fallback_respects_offline_constraint(self):
+        """主要来源无结果时查询备用来源，离线任务不发起查询。"""
+        paper = Paper(title="Adjusted Rand Index", authors=(), year=2020, doi="10.0000/ari",
+                      url="https://doi.org/10.0000/ari", abstract="", venue=None, source="crossref")
+        empty = SearchReport("Rand index", 2, ("openalex", "arxiv"), [], {}, {"openalex": "HTTP 429"}, now_iso())
+        protocol = ProtocolManagement(self.root, self.state, self.task, lambda _: APPROVE, "review-fixture")
+        with patch("scientist_core.research.protocol_management.search_all", return_value=empty) as primary, \
+             patch("scientist_core.research.protocol_management.search_crossref", return_value=[paper]) as fallback:
+            summary, evidence = protocol._search("Rand index")
+            self.assertEqual(summary["sources"], ["openalex", "arxiv", "crossref"])
+            self.assertEqual(evidence[0]["doi"], paper.doi)
+            self.task["constraints"]["offline"] = True
+            self.assertEqual(protocol._search("Rand index")[0]["status"], "UNAVAILABLE")
+            primary.assert_called_once()
+            fallback.assert_called_once()
+
+    def test_unimplemented_ari_is_blocked_by_rules_and_cannot_consume_training_budget(self):
+        """复现聚类问题，错误指标在激活前进入分支退修。"""
+        config = {
+            "task_type": "structured",
+            "dataset": {"ref": "sklearn.wine", "format": "csv", "target": "target",
+                        "source": "builtin:sklearn.wine"},
+            "metrics": {"adjusted_rand_index": {
+                "recipe": "mean_formula", "direction": "maximize", "formula": "abs(pred - target)",
+                "checks": [{"targets": [0], "predictions": [0], "expected": 0}] * 2,
+            }},
+        }
+        candidate = self.plan["hypotheses"][0]
+        candidate.update(candidate_experiment_id=GENERATED, generated_plan=config,
+                         dataset_candidates=["sklearn.wine"], baseline_candidates=["K-means"],
+                         method_candidates=["DBSCAN"], metric_candidates=["adjusted_rand_index"])
+        protocol = ProtocolManagement(self.root, self.state, self.task, lambda _: APPROVE, "review-fixture")
+        report = protocol.evaluation(candidate, generated_entry(candidate), [], {})
+        self.assertFalse(report["agent_reviewed"])
+        self.assertEqual(report["verdict"], "NEEDS_REVISION")
+        self.assertIn("独立聚类评价器", report["reason"])
+        self.assertEqual(report["issues"][0]["field"], "generated_plan.metrics")
+
+    def test_no_approved_branch_is_distinct_from_scientific_negative(self):
+        """全部评价待处理时，没有运行预留也没有科学结论。"""
+        def reviewer(messages):
+            """各分支等待人工厘清不同评价口径。"""
+            if json.loads(messages[-1]["content"])["protocol_review_kind"] == "charter":
+                return APPROVE
+            return {"verdict": "HUMAN_REVIEW_REQUIRED", "reason": "缺乏标签定义。",
+                    "issues": [{"field": "metrics", "reason": "标签未定义", "action": "人工确认标签"}]}
+
+        tree = self.manager(FakePlanner(), reviewer).run()
+        self.assertEqual(tree["status"], "PROTOCOL_BLOCKED")
+        self.assertEqual(tree["budget"]["cells_used"], 0)
+        self.assertFalse(self.supervisor.runs)
+
+    def test_worker_can_request_revision_without_submitting_code(self):
+        """Worker 按运行绑定提出请求，当前执行不提交预测或模型。"""
+        import time
+
+        (self.root / "code").mkdir()
+        spec = {"generated_plan": {}, "baseline_ref": "baseline", "method_ref": "candidate",
+                "task_type": "regression", "research_question": "Compare two regression methods.",
+                "protocol_binding": {"version": 1}}
+
+        def worker(messages, *, timeout):
+            """确认 Worker 收到目前版本并给出变更请求。"""
+            self.assertEqual(json.loads(messages[-1]["content"])["protocol_version"], 1)
+            return {"protocol_change": {"reason": "Data fields absent", "field": "dataset",
+                                        "proposal": "Change input columns"}}
+
+        with self.assertRaises(ProtocolChangeRequested) as caught:
+            train(self.root, spec, {}, {}, worker, time.monotonic() + 10, None, 1)
+        self.assertEqual(caught.exception.request["arm"], "baseline")
+        self.assertFalse((self.root / "worker_implementation.json").exists())
+
+    def test_worker_request_creates_new_version_and_never_mutates_old_run(self):
+        """记录 Worker 请求，Planner 修订后重新审稿并绑定新版本。"""
+        supervisor = self.supervisor
+        original = supervisor.execute
+        invocations = []
+
+        def execute(research_id, spec, directory, **kwargs):
+            """首次运行请求改变可执行条件，后续模拟正常评估。"""
+            invocations.append(spec)
+            if len(invocations) == 1:
+                raise ProtocolChangeRequested({"reason": "Paired code needs more time.",
+                                               "field": "resource_budget", "proposal": "Increase wall limit."})
+            return original(research_id, spec, directory, **kwargs)
+
+        supervisor.execute = execute
+
+        class AmendmentPlanner(FakePlanner):
+            """根据 Worker 报告修订预算内的运行时限。"""
+
+            def design_pilot(self, *args, **kwargs):
+                """为后续预实验生成调整后的独立草案。"""
+                draft = super().design_pilot(*args, **kwargs)
+                feedback = kwargs.get("protocol_feedback", {})
+                if feedback.get("worker_request"):
+                    draft["resource_budget"]["max_wall_seconds"] = 150
+                return draft
+
+        manager = self.manager(AmendmentPlanner(), lambda _: APPROVE)
+        tree = manager.run()
+        nodes = [node for node in tree["nodes"] if node.get("spec")]
+        self.assertEqual([node["status"] for node in nodes], ["AMENDMENT_REQUESTED", "VERIFIED", "VERIFIED"])
+        self.assertEqual(tree["status"], "FEASIBILITY_COMPLETE")
+        registered = read_json(self.root / invocations[0]["protocol_binding"]["path"])
+        amended = read_json(self.root / invocations[1]["protocol_binding"]["path"])
+        self.assertEqual(registered["draft"]["resource_budget"]["max_wall_seconds"], 120)
+        self.assertEqual(amended["draft"]["resource_budget"]["max_wall_seconds"], 150)
+        self.assertEqual(amended["context"]["amendment"]["base_version"], 1)
+        self.assertEqual(amended["context"]["amendment"]["requested_by"], "worker")
+
+    def test_after_result_metrics_require_human_review_even_if_latest_run_failed(self):
+        """任何已开放的结果都会约束后续改指标，包括已有失败试验时。"""
+        candidate = self.plan["hypotheses"][0]
+        protocol = ProtocolManagement(self.root, self.state, self.task, lambda _: APPROVE, "review-fixture")
+        old = {"primary_metric": "accuracy"}
+        record = protocol.experiment({"primary_metric": "macro_f1"}, candidate, {}, [], [],
+                                     {"run_id": "failed", "spec": {"primary_metric": "accuracy"}},
+                                     [{"run_id": "observed", "spec": old}])
+        self.assertEqual(record["verdict"], "HUMAN_REVIEW_REQUIRED")
+        self.assertEqual(record["context"]["amendment"]["affected_run_ids"], ["observed"])

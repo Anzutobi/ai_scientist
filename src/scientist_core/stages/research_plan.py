@@ -13,6 +13,7 @@ from ..research.budget import BudgetError, ResearchChat, remaining_seconds
 from ..research.catalog import CATALOG
 from ..research.models import ResearchBrief
 from ..research.planner import PlannerError, ResearchPlanner
+from ..research.protocol_management import ProtocolManagement
 from .base import Check, GateResult, StageContext
 from .plan import (_build_deep_read_request, _build_request, _read_deep_reads,
                    _read_json_if_exists, _read_jsonl, _remaining_slots)
@@ -75,6 +76,8 @@ class ResearchPlanStage:
         _clear_request(plan_dir)
         try:
             chat = ResearchChat(ctx.run_dir)
+            if ctx.state.get("workflow") == "research":
+                ProtocolManagement(ctx.run_dir, dict(ctx.state), dict(ctx.task), chat, chat.config.model).charter()
             planner = ResearchPlanner(chat)
             brief = ResearchBrief.from_task(ctx.task)
             synthesis = _load_synthesis(planner, brief, evidence, enrichments, plan_dir)

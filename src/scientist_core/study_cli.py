@@ -19,6 +19,7 @@ from .research.report import write_report
 PROJECT = Path(__file__).resolve().parents[2]
 STAGES = {"LIT": "查找并阅读文献", "PLAN": "整理证据与设计实验", "EXP": "运行并核验实验"}
 OUTCOMES = {
+    "PROTOCOL_BLOCKED": "当前协议待处理，尚未获得可核验的实验结果。",
     "FEASIBILITY_COMPLETE": "完成可行性研究，确认实验结果支持在当前范围内继续。",
     "INCONCLUSIVE": "研究已结束，现有实验不足以得出明确结论。",
     "BUDGET_EXHAUSTED": "预算已用尽，已保存目前的结果。",

@@ -9,6 +9,7 @@ from ..research.generated_worker import DEFAULT_WORKER_REPAIRS
 from ..research.layout import overview_path
 from ..research.manager import ExperimentManager
 from ..research.planner import PlannerError, ResearchPlanner
+from ..research.protocol_management import ProtocolManagement
 from .base import Check, GateResult, StageContext
 
 
@@ -39,6 +40,7 @@ class ResearchExperimentStage:
                     input_run=ctx.run_dir,
                 ),
                 on_event=ctx.on_event,
+                protocol=ProtocolManagement(ctx.run_dir, dict(ctx.state), dict(ctx.task), chat, chat.config.model),
             )
             tree = manager.run()
         except (ContractError, BudgetError, PlannerError, ExecutionError, OSError) as exc:

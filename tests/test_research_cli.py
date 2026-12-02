@@ -40,6 +40,9 @@ def model_response(messages, config):
     plan = plan_fixture()
     if "目录标题" in system:
         response = {"title": "Iris：KNN 标准化"}
+    elif "protocol_review_kind" in value:
+        response = {"verdict": "APPROVED", "reason": "The fixture protocol has a matched holdout and metric.",
+                    "issues": [], "evidence_refs": []}
     elif "baseline_method" in value:
         response = {arm: source_for(value[f"{arm}_method"]) for arm in ("baseline", "candidate")}
     elif "verified_result" in value:
@@ -160,6 +163,15 @@ class ResearchCliTests(unittest.TestCase):
             for directory in (pilot, confirmation):
                 self.assertIn(f"runs/{directory.name}/experiment_spec.json", hypothesis)
                 self.assertIn(f"H1/runs/{directory.name}/worker_implementation.json", report)
+            self.assertEqual(read_json(run / "research/protocols/charter-v001.json")["verdict"], "APPROVED")
+            self.assertEqual(read_json(run / "H1/protocols/evaluation-v001.json")["verdict"], "APPROVED")
+            for version, directory in enumerate((pilot, confirmation), 1):
+                manifest = read_json(directory / "manifest.json")
+                binding = manifest["protocol_binding"]
+                self.assertEqual(binding["version"], version)
+                self.assertEqual(read_yaml(directory / "runtime_protocol.yaml")["approval"], binding)
+                approved = read_json(run / binding["path"])
+                self.assertEqual(approved["verdict"], "APPROVED")
             pilot_code = read_json(pilot / "worker_implementation.json")
             confirmation_code = read_json(confirmation / "worker_implementation.json")
             self.assertEqual(confirmation_code["provider"], "pilot_snapshot")

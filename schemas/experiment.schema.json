@@ -11,6 +11,22 @@
     "promotion_conditions", "stop_conditions", "source_plan_version"
   ],
   "properties": {
+    "protocol_binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "version", "path", "record_sha256", "draft_sha256", "charter_sha256",
+                   "evaluation_sha256", "evaluation_path"],
+      "properties": {
+        "status": {"const": "ACTIVE"},
+        "version": {"type": "integer", "minimum": 1},
+        "path": {"type": "string", "minLength": 1},
+        "evaluation_path": {"type": "string", "minLength": 1},
+        "record_sha256": {"$ref": "#/definitions/sha256"},
+        "draft_sha256": {"$ref": "#/definitions/sha256"},
+        "charter_sha256": {"$ref": "#/definitions/sha256"},
+        "evaluation_sha256": {"$ref": "#/definitions/sha256"}
+      }
+    },
     "generated_plan": {"type": "object"},
     "schema_version": {"const": 1},
     "experiment_id": {"type": "string", "minLength": 8},
@@ -44,5 +60,6 @@
     "promotion_conditions": {"type": "array", "minItems": 1, "items": {"type": "string"}},
     "stop_conditions": {"type": "array", "minItems": 1, "items": {"type": "string"}},
     "source_plan_version": {"type": "string", "minLength": 1}
-  }
+  },
+  "definitions": {"sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}
 }
