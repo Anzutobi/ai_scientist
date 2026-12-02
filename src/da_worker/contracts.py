@@ -278,6 +278,7 @@ class ExecutionResult:
     stdout: str = ""
     stderr: str = ""
     timed_out: bool = False
+    artifact_dir: Optional[Path | str] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.ok, bool):
@@ -290,6 +291,11 @@ class ExecutionResult:
             raise ContractError("stdout and stderr must be strings")
         if not isinstance(self.timed_out, bool):
             raise ContractError("timed_out must be a boolean")
+        object.__setattr__(
+            self,
+            "artifact_dir",
+            _optional_path(self.artifact_dir, "artifact_dir"),
+        )
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -298,12 +304,20 @@ class ExecutionResult:
             "stdout": self.stdout,
             "stderr": self.stderr,
             "timed_out": self.timed_out,
+            "artifact_dir": str(self.artifact_dir) if self.artifact_dir else None,
         }
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> "ExecutionResult":
         data = _mapping(payload, "execution result")
-        allowed = {"ok", "exit_code", "stdout", "stderr", "timed_out"}
+        allowed = {
+            "ok",
+            "exit_code",
+            "stdout",
+            "stderr",
+            "timed_out",
+            "artifact_dir",
+        }
         _reject_unknown_fields(data, allowed, "execution result")
         missing = sorted({"ok", "exit_code"} - set(data))
         if missing:
@@ -316,6 +330,7 @@ class ExecutionResult:
             stdout=data.get("stdout", ""),
             stderr=data.get("stderr", ""),
             timed_out=data.get("timed_out", False),
+            artifact_dir=data.get("artifact_dir"),
         )
 
 

@@ -47,6 +47,7 @@ class PublicApiTests(unittest.TestCase):
             "DeepSeekConfig",
             "DeepSeekFlashClient",
             "ExecutionResult",
+            "ExecutionError",
             "Executor",
             "Generator",
             "LLMClient",
@@ -55,6 +56,7 @@ class PublicApiTests(unittest.TestCase):
             "PreparedWorkspace",
             "PromptError",
             "PromptLimits",
+            "PythonExecutor",
             "ReviewResult",
             "Reviewer",
             "RunPythonAction",
@@ -203,7 +205,12 @@ class ActionTests(unittest.TestCase):
 class ResultTests(unittest.TestCase):
     def test_execution_result_round_trip(self) -> None:
         result = ExecutionResult(
-            ok=False, exit_code=1, stdout="out", stderr="err", timed_out=False
+            ok=False,
+            exit_code=1,
+            stdout="out",
+            stderr="err",
+            timed_out=False,
+            artifact_dir=Path("runs/example/executions/run-1"),
         )
         restored = ExecutionResult.from_dict(
             json.loads(json.dumps(result.to_dict()))

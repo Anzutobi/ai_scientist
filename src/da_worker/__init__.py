@@ -19,6 +19,7 @@ from .contracts import (
     RunStatus,
     parse_action,
 )
+from .executor import ExecutionError, PythonExecutor
 from .llm import DeepSeekFlashClient, LLMError, LLMResponse
 from .protocols import Executor, Generator, LLMClient, Reviewer
 from .prompting import (
@@ -53,6 +54,7 @@ __all__ = [
     "DeepSeekConfig",
     "DeepSeekFlashClient",
     "ExecutionResult",
+    "ExecutionError",
     "Executor",
     "Generator",
     "LLMClient",
@@ -61,6 +63,7 @@ __all__ = [
     "PreparedWorkspace",
     "PromptError",
     "PromptLimits",
+    "PythonExecutor",
     "ReviewResult",
     "Reviewer",
     "RunPythonAction",
