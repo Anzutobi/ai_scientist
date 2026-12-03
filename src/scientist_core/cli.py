@@ -23,10 +23,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="scientist_core", description="AI Scientist 状态机骨架")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    study = sub.add_parser("study", help="交互填写研究问题并启动可行性研究")
+    study = sub.add_parser("study", help="交互填写研究问题并启动研究")
     study_input = study.add_mutually_exclusive_group()
     study_input.add_argument("--resume", type=Path, help="继续或查看已有研究文件夹")
-    study_input.add_argument("--data", type=Path, help="为新任务选取本机 CSV、JSON 或 JSONL 数据文件")
+    study_input.add_argument("--from-knowledge", type=Path, help="沿用已完成知识报告的文献建立实证研究")
+    study.add_argument("--data", type=Path, help="为新任务选取本机 CSV、JSON 或 JSONL 数据文件")
     study.set_defaults(func=cmd_study)
 
     demo = sub.add_parser("demo", help="运行内置或模型生成的本地训练示例")
@@ -111,7 +112,7 @@ def cmd_study(args: argparse.Namespace) -> int:
     """通过中文访谈启动或恢复研究。"""
     from .study_cli import start
 
-    return start(args.resume, data=args.data)
+    return start(args.resume, data=args.data, from_knowledge=args.from_knowledge)
 
 
 def cmd_demo(args: argparse.Namespace) -> int:

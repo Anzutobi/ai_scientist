@@ -11,13 +11,16 @@ from uuid import uuid4
 import yaml
 
 from . import orchestrator
-from .contracts.loader import ContractError, read_json, read_yaml, sha256_file
+from .contracts.loader import ContractError, read_json, read_yaml, sha256_file, validate_jsonl, write_json_atomic
+from .research.intent import EXPERIMENTAL, KNOWLEDGE, MODE_PATH, load_research_mode
+from .research.knowledge import MARKDOWN_PATH, REPORT_PATH, load_knowledge_report
 from .research.layout import overview_path
 from .research.naming import study_title
 from .research.report import write_report
 
 PROJECT = Path(__file__).resolve().parents[2]
-STAGES = {"LIT": "查找并阅读文献", "PLAN": "整理证据与设计实验", "EXP": "运行并核验实验"}
+STAGES = {"LIT": "查找并阅读文献", "PLAN": "整理证据与研究意图",
+          "EXP": "运行并核验实验", "WRITE": "生成知识报告"}
 OUTCOMES = {
     "PROTOCOL_BLOCKED": "当前协议待处理，尚未获得可核验的实验结果。",
     "FEASIBILITY_COMPLETE": "完成可行性研究，确认实验结果支持在当前范围内继续。",
@@ -27,11 +30,16 @@ OUTCOMES = {
 }
 
 
-def start(existing: Path | None = None, *, data: Path | None = None) -> int:
+def start(existing: Path | None = None, *, data: Path | None = None,
+          from_knowledge: Path | None = None) -> int:
     """新建任务，或使用同一入口恢复和查看已有研究。"""
     run_dir = None
     try:
-        run_dir = existing.expanduser().resolve() if existing else _interview(data)
+        if existing and (data or from_knowledge):
+            raise ContractError("恢复研究时沿用输入快照。若需选择数据，请新建研究。")
+        if from_knowledge:
+            from_knowledge = from_knowledge.expanduser().resolve()
+        run_dir = existing.expanduser().resolve() if existing else _interview(data, from_knowledge=from_knowledge)
         if run_dir is None:
             return 0
         print(f"\n本次研究文件夹  {run_dir}")
@@ -57,9 +65,10 @@ def start(existing: Path | None = None, *, data: Path | None = None) -> int:
         return 2
 
 
-def _interview(data: Path | None = None) -> Path | None:
+def _interview(data: Path | None = None, *, from_knowledge: Path | None = None) -> Path | None:
     """问清问题和可选背景后，将默认预算与输出位置交给研究者确认。"""
     task = read_yaml(PROJECT / "configs" / "feasibility_task.yaml")
+    origin = _knowledge_origin(from_knowledge) if from_knowledge else None
     if data is not None:
         data = data.expanduser().resolve()
         if not data.is_file() or data.suffix.lower() not in {".csv", ".json", ".jsonl"}:
@@ -67,6 +76,9 @@ def _interview(data: Path | None = None) -> Path | None:
         if data.stat().st_size > task["constraints"].get("max_dataset_gb", 1) * 10**9:
             raise ContractError("选择的数据文件超过本次任务的数据容量限制")
     print("您好，欢迎使用 AI Scientist。")
+    if origin:
+        print(f"对应知识报告  {origin['question']}")
+        print("请描述要实测的对照、数据和评价目标。原文献证据可供新研究引用。")
     while True:
         question = input("您想探索什么问题？\n> ").strip()
         if len(question) >= 8:
@@ -109,6 +121,18 @@ def _interview(data: Path | None = None) -> Path | None:
         run_dir = orchestrator.create_run(source, runs_root, dataset_snapshot=snapshot)
     state = orchestrator.load_state(run_dir)
     state["workflow"] = "research"
+    if origin:
+        literature = run_dir / "literature"
+        literature.mkdir()
+        for name in ("evidence.jsonl", "paper_evidence.jsonl", "candidates.jsonl", "queries.json",
+                     "query_plan.json", "deep_read_index.json"):
+            source = from_knowledge / "literature" / name
+            if source.is_file():
+                shutil.copyfile(source, literature / name)
+        shutil.copyfile(from_knowledge / REPORT_PATH, literature / "prior_knowledge_report.json")
+        write_json_atomic(run_dir / MODE_PATH, {"mode": EXPERIMENTAL, "reason": "用户明确要求验证已有知识报告"})
+        state.update(stage="PLAN", knowledge_origin=origin)
+        orchestrator.append_history(state, "LIT", "LITERATURE_REUSED", detail=origin["run_id"])
     orchestrator.save_state(run_dir, state)
     print("正在整理任务标题……", flush=True)
     try:
@@ -117,6 +141,20 @@ def _interview(data: Path | None = None) -> Path | None:
         print(f'继续研究  python -m scientist_core study --resume "{run_dir}"')
         raise
     return orchestrator.name_research_run(run_dir, state, title)
+
+
+def _knowledge_origin(root: Path) -> dict:
+    state = orchestrator.load_state(root)
+    mode = load_research_mode(root)
+    if state["status"] != "DONE" or not mode or mode["mode"] != KNOWLEDGE:
+        raise ContractError("请指定已完成知识综合的研究目录")
+    report = load_knowledge_report(root)
+    for name in ("evidence", "paper_evidence"):
+        source = root / "literature" / f"{name}.jsonl"
+        if source.is_file():
+            validate_jsonl(source, name)
+    return {"run_id": state["run_id"], "question": report["question"],
+            "report_sha256": sha256_file(root / REPORT_PATH)}
 
 
 def _number(label: str, default: float, minimum: float) -> float:
@@ -170,6 +208,14 @@ def _summarize(run_dir: Path, state: dict) -> int:
         print(f'解决上述问题后运行  python -m scientist_core study --resume "{run_dir}"')
     elif state["status"] == "ABORTED":
         print("\n研究达到时间上限，已保存目前的文件。")
+    elif (mode := load_research_mode(run_dir)) and mode["mode"] == KNOWLEDGE:
+        report = load_knowledge_report(run_dir)
+        print("\n知识综合已结束。未执行实验。")
+        print(f"知识报告      {run_dir / MARKDOWN_PATH}")
+        if report["summary"] is not None:
+            outcome = "KNOWLEDGE_READY"
+        else:
+            print("已记录无法由现有证据回答的问题。")
     else:
         print("\n" + OUTCOMES.get(outcome, "本次运行已结束。"))
         if tree.get("termination_reason"):
@@ -180,4 +226,4 @@ def _summarize(run_dir: Path, state: dict) -> int:
     print(f"完整文件夹    {run_dir}")
     counts = orchestrator.validate_artifacts(run_dir)
     print(f"已核对 {sum(counts.values())} 条已生成记录的文件格式。")
-    return 0 if state["status"] == "DONE" and outcome == "FEASIBILITY_COMPLETE" else 2
+    return 0 if state["status"] == "DONE" and outcome in {"FEASIBILITY_COMPLETE", "KNOWLEDGE_READY"} else 2

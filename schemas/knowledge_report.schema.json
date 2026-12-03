@@ -1,0 +1,61 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Knowledge report",
+  "type": "object",
+  "required": ["mode", "question", "verification_status", "summary", "comparison_dimensions",
+               "recommendations", "limitations", "unanswered_questions", "sources"],
+  "additionalProperties": false,
+  "properties": {
+    "mode": {"const": "KNOWLEDGE_SYNTHESIS"},
+    "question": {"$ref": "#/definitions/text"},
+    "verification_status": {"const": "LITERATURE_ONLY"},
+    "summary": {"anyOf": [{"$ref": "#/definitions/claim"}, {"type": "null"}]},
+    "comparison_dimensions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["dimension", "items"],
+        "additionalProperties": false,
+        "properties": {
+          "dimension": {"$ref": "#/definitions/text"},
+          "items": {"type": "array", "minItems": 1, "items": {"$ref": "#/definitions/claim"}}
+        }
+      }
+    },
+    "recommendations": {"type": "array", "items": {"$ref": "#/definitions/claim"}},
+    "limitations": {"type": "array", "minItems": 1, "items": {"$ref": "#/definitions/text"}},
+    "unanswered_questions": {"type": "array", "items": {"$ref": "#/definitions/text"}},
+    "sources": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["title", "url", "year", "evidence_level", "locators"],
+        "additionalProperties": false,
+        "properties": {
+          "title": {"$ref": "#/definitions/text"},
+          "url": {"type": "string", "pattern": "^https?://[^\\s<>]+$"},
+          "year": {"type": ["string", "integer", "null"]},
+          "evidence_level": {"enum": ["ABSTRACT", "SOURCE_EXCERPT", "FULLTEXT_QUOTED"]},
+          "locators": {"type": "array", "minItems": 1, "items": {"$ref": "#/definitions/text"}}
+        }
+      }
+    }
+  },
+  "definitions": {
+    "text": {"type": "string", "pattern": "\\S"},
+    "claim": {
+      "type": "object",
+      "required": ["text", "support", "scope", "evidence_refs"],
+      "additionalProperties": false,
+      "properties": {
+        "text": {"$ref": "#/definitions/text"},
+        "support": {"enum": ["DIRECT", "SYNTHESIS", "INFERENCE"]},
+        "scope": {"$ref": "#/definitions/text"},
+        "evidence_refs": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": {"$ref": "#/definitions/text"}
+        }
+      }
+    }
+  }
+}

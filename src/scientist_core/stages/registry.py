@@ -31,8 +31,10 @@ def build_registry(live: bool = False, research: bool = False) -> Dict[str, obje
         from .research_literature import ResearchLiteratureStage
         from .research_plan import ResearchPlanStage
         from .research_experiment import ResearchExperimentStage
+        from .research_write import ResearchWriteStage
 
         registry["LIT"] = ResearchLiteratureStage()
         registry["PLAN"] = ResearchPlanStage()
         registry["EXP"] = ResearchExperimentStage(supervisor_root=supervisor_root())
+        registry["WRITE"] = ResearchWriteStage()
     return registry

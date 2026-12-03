@@ -85,6 +85,30 @@ class ResearchPlanner:
         self._chat_json = chat_json or (lambda messages: llm.chat_json(messages, enable_thinking=False))
         self.calls = 0
 
+    def classify_intent(self, brief: ResearchBrief) -> dict:
+        """对规则无法判定的请求选择最贴近用户目标的研究模式。"""
+        return self._ask(
+            "分类用户当前意图。知识解释、方法综述用 KNOWLEDGE_SYNTHESIS，检查用户数据用 "
+            "EXPLORATORY_ANALYSIS，明确要求测量效果或验证假设用 EXPERIMENTAL_VALIDATION。"
+            "提供数据或者问及指标本身不构成执行实验的要求。不能判断时优先知识综合。"
+            "只返回 mode 和 reason。",
+            {"question": brief.research_question, "background": brief.background,
+             "dataset_format": brief.dataset_format},
+        )
+
+    def synthesize_knowledge(self, brief: ResearchBrief, sources: list[dict]) -> dict:
+        """用有原文定位的证据回答知识问题。"""
+        return self._ask(
+            "基于输入证据回答研究问题。每条结论对象需有 text、support、scope、evidence_refs。"
+            "support 为 DIRECT、SYNTHESIS 或 INFERENCE，区分直接支持、归纳和推断。"
+            "scope 给出适用任务、数据与条件。只引用输入的 id，保留矛盾和证据局限。"
+            "结论不得声称本系统执行了实验。证据无法回答时 summary 为 null。"
+            "输出 summary、comparison_dimensions（每项有 dimension 和结论对象数组 items）、"
+            "recommendations（结论对象数组）、limitations（非空文字数组）、unanswered_questions（文字数组）。",
+            {"question": brief.research_question, "domain": brief.domain,
+             "background": brief.background, "sources": _compact(sources[:24], 900)},
+        )
+
     def synthesize_literature(
         self, brief: ResearchBrief, evidence: Iterable[Mapping[str, Any]], paper_evidence: Iterable[Mapping[str, Any]]
     ) -> Dict[str, Any]:

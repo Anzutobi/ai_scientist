@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 
 from ..contracts.loader import read_json, read_yaml
+from .intent import KNOWLEDGE, load_research_mode
+from .knowledge import MARKDOWN_PATH, REPORT_PATH, load_knowledge_report
 from .layout import GROUPED_LAYOUT, experiment_directory, filesystem_path, hypothesis_directory, overview_path
 OUTCOMES = {
     "RUNNING": "运行中", "WAITING_HUMAN": "等待处理", "DONE": "流程已结束",
@@ -19,7 +21,8 @@ OUTCOMES = {
 LABELS = {
     "LIT": "文献检索", "PLAN": "研究计划", "EXP": "实验与核验", "CREATED": "任务建档",
     "PASS": "通过", "WARN": "已完成（有提示）", "FAIL": "失败",
-    "DEEP_READ": "安排全文深读", "SUPPLEMENT": "安排补查文献",
+    "SKIPPED_NOT_REQUIRED": "无需执行", "DIAG": "实验诊断", "WRITE": "知识报告",
+    "DEEP_READ": "安排全文深读", "SUPPLEMENT": "安排补查文献", "LITERATURE_REUSED": "沿用前次文献",
     "CANDIDATE": "候选", "QUEUED": "等待", "ACTIVE": "正在研究", "UNVIABLE": "当前不可执行",
     "INFEASIBLE_RESOURCE": "资源条件不可行", "FAILED_CONDITIONS": "调用条件失败",
     "PROMISING": "预实验支持继续", "CONTRADICTED": "证据与假设相反",
@@ -64,6 +67,37 @@ def _optional_json(path: Path) -> dict:
     return read_json(path) if path.is_file() else {}
 
 
+def write_knowledge_markdown(root: Path, report: dict) -> Path:
+    labels = {"DIRECT": "来源直接支持", "SYNTHESIS": "归纳", "INFERENCE": "推断"}
+
+    def claim(item: dict) -> str:
+        refs = ", ".join(item["evidence_refs"])
+        return f"{_text(item['text'])}（{labels[item['support']]} · {_text(item['scope'])} · {_text(refs)}）"
+
+    lines = ["# 知识综合", "", _text(report["question"]), "", "**LITERATURE_ONLY**　仅基于引述的文献，未执行实验。", ""]
+    if report["summary"]:
+        lines.extend(["## 回答", "", claim(report["summary"]), ""])
+    for dimension in report["comparison_dimensions"]:
+        lines.extend([f"## {_text(dimension['dimension'])}", "",
+                      *[f"- {claim(item)}" for item in dimension["items"]], ""])
+    for title, items, render in (
+        ("建议", report["recommendations"], claim),
+        ("证据局限", report["limitations"], _text),
+        ("仍待回答的问题", report["unanswered_questions"], _text),
+    ):
+        if items:
+            lines.extend([f"## {title}", "", *[f"- {render(item)}" for item in items], ""])
+    if report["sources"]:
+        lines.extend(["## 来源", ""])
+        for identifier, source in report["sources"].items():
+            detail = " · ".join([str(source["year"] or "年份未记录"), source["evidence_level"], *source["locators"]])
+            lines.append(f"- {_text(identifier)} · {_text(source['title'])} · {_text(detail)} · <{source['url']}>")
+    path = root / MARKDOWN_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
 def write_report(root: Path, state: dict, tree: dict | None = None) -> Path:
     """在实验结束或流程暂停时更新总览，已有原始记录可继续追溯。"""
     if tree is None:
@@ -83,6 +117,27 @@ def write_report(root: Path, state: dict, tree: dict | None = None) -> Path:
         stage = state.get("stage")
         location = f" · {_label(stage)}" if stage in ("LIT", "PLAN", "EXP") else ""
         lines.append(f"- **流程状态**　{_label(state['status'])}{location}")
+    mode = load_research_mode(root)
+    if mode:
+        lines.append(f"- **研究模式**　{mode['mode']} · {_text(mode['reason'])}")
+    if origin := state.get("knowledge_origin"):
+        link = Path(os.path.relpath(root / "literature/prior_knowledge_report.json", file.parent)).as_posix()
+        lines.append(f"- **文献来源**　[知识综合 {_text(origin['run_id'])}]({link})")
+    if (root / REPORT_PATH).is_file():
+        report = load_knowledge_report(root)
+        target = root / MARKDOWN_PATH
+        target = target if target.is_file() else root / REPORT_PATH
+        link = Path(os.path.relpath(target, file.parent)).as_posix()
+        lines.extend(["", f"[知识综合报告]({link}) · LITERATURE_ONLY"])
+        if report["summary"]:
+            lines.extend(["", _text(report["summary"]["text"])])
+    if mode and mode["mode"] == KNOWLEDGE:
+        lines.extend(["", "本次运行未执行实验。", "", "## 阶段记录", ""])
+        lines.extend(f"- {_label(item['stage'])} · {_label(item['event'])}"
+                     for item in state.get("history", []) if item["stage"] in LABELS)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return file
     if task.get("notes"):
         lines.append(f"- **运行说明**　{_text(task['notes'])}")
     if outcome:
@@ -121,7 +176,7 @@ def write_report(root: Path, state: dict, tree: dict | None = None) -> Path:
     phases = [f"{_label(item['stage'])} · {_label(item['event'])}"
               for item in state.get("history", [])
               if item["stage"] in ("LIT", "PLAN", "EXP")
-              and item["event"] in ("PASS", "WARN", "FAIL", "DEEP_READ", "SUPPLEMENT")]
+              and item["event"] in ("PASS", "WARN", "FAIL", "DEEP_READ", "SUPPLEMENT", "LITERATURE_REUSED")]
     if phases:
         lines.extend(["阶段记录 · " + " → ".join(phases), ""])
     active = tree.get("current_hypothesis_id")

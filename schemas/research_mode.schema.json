@@ -1,0 +1,11 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Research mode",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["mode", "reason"],
+  "properties": {
+    "mode": {"enum": ["KNOWLEDGE_SYNTHESIS", "EXPLORATORY_ANALYSIS", "EXPERIMENTAL_VALIDATION"]},
+    "reason": {"type": "string", "pattern": "\\S"}
+  }
+}

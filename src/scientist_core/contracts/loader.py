@@ -32,6 +32,8 @@ SCHEMA_FILES = {
     "proposal": "proposal.schema.json",
     "memory": "memory.schema.json",
     "research_plan": "research_plan.schema.json",
+    "research_mode": "research_mode.schema.json",
+    "knowledge_report": "knowledge_report.schema.json",
     "hypothesis": "hypothesis.schema.json",
     "experiment": "experiment.schema.json",
     "generated_plan": "generated_plan.schema.json",

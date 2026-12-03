@@ -36,6 +36,8 @@ class GateResult:
     checks: List[Check] = field(default_factory=list)
     artifacts: List[str] = field(default_factory=list)
     issue_ids: List[str] = field(default_factory=list)
+    skipped_reason: str = ""
+    wait_for_human: bool = False
 
 
 def derive_verdict(checks: List[Check]) -> str:

@@ -23,6 +23,8 @@ from .contracts.loader import (
     validate_jsonl,
     write_json_atomic,
 )
+from .research.intent import KNOWLEDGE, MODE_PATH, load_research_mode
+from .research.knowledge import REPORT_PATH, validate_knowledge_report
 from .stages.base import GateResult, Stage, StageContext, derive_verdict
 from .stages.registry import build_registry
 
@@ -142,6 +144,8 @@ def build_gate(stage: str, result: GateResult, frozen: Optional[Mapping[str, Any
         "artifacts": list(result.artifacts),
         "at": now_iso(),
     }
+    if result.skipped_reason and gate["verdict"] == "PASS":
+        gate.update(verdict="SKIPPED_NOT_REQUIRED", reason=result.skipped_reason)
     if frozen is not None:
         gate["frozen"] = dict(frozen)
     return gate
@@ -193,9 +197,14 @@ def run(
             raise OrchestratorError(f"no stage implementation for {stage}")
 
         ctx = StageContext(run_dir=run_dir, task=task, state=dict(state), on_event=on_event)
-        if research:
-            _emit(on_event, type="stage_started", stage=stage)
-        result = registry[stage].run(ctx)
+        decision = load_research_mode(run_dir) if research and stage in {"EXP", "DIAG", "WRITE"} else None
+        knowledge = decision is not None and decision["mode"] == KNOWLEDGE
+        if knowledge and stage in {"EXP", "DIAG"}:
+            result = GateResult(skipped_reason="本次任务使用知识综合，无需实验或实验诊断")
+        else:
+            if research:
+                _emit(on_event, type="stage_started", stage=stage)
+            result = registry[stage].run(ctx)
 
         gate = build_gate(stage, result, _exp_frozen(run_dir) if stage == "EXP" and not research else None)
         write_json_atomic(run_dir / "gates" / GATE_FILES[stage], gate)
@@ -209,7 +218,7 @@ def run(
             state["attempts"][stage] = attempts
             append_history(state, stage, "FAIL", issue_ids=result.issue_ids)
             max_attempts = task["budget"].get("max_retries_per_stage", MAX_ATTEMPTS - 1) + 1 if research else MAX_ATTEMPTS
-            if attempts >= max_attempts:
+            if result.wait_for_human or attempts >= max_attempts:
                 state["status"] = "WAITING_HUMAN"
             save_state(run_dir, state)
             _emit(
@@ -223,7 +232,8 @@ def run(
             )
         else:
             append_history(state, stage, gate["verdict"])
-            nxt = None if research and stage == "EXP" else NEXT_STAGE[stage]
+            research_finished = research and (stage == "WRITE" if knowledge else stage == "EXP")
+            nxt = None if research_finished else NEXT_STAGE[stage]
             if nxt is None:
                 state["stage"] = "DONE"
                 state["status"] = "DONE"
@@ -320,6 +330,8 @@ ARTIFACT_SPECS = (
     ("evidence", "literature/evidence.jsonl", "jsonl"),
     ("paper_evidence", "literature/paper_evidence.jsonl", "jsonl"),
     ("research_plan", "plan/research_plan.v1.json", "json"),
+    ("research_mode", MODE_PATH, "json"),
+    ("knowledge_report", REPORT_PATH, "json"),
     ("hypothesis", "plan/hypothesis_pool.jsonl", "jsonl"),
     ("research_tree", "research/tree.json", "json"),
     ("plan", "plan/protocol.json", "json"),
@@ -344,7 +356,10 @@ def validate_artifacts(run_dir: Path) -> Dict[str, int]:
             validate_artifact(name, read_yaml(path), source=relpath)
             counts[name] = 1
         elif kind == "json":
-            validate_artifact(name, read_json(path), source=relpath)
+            if name == "knowledge_report":
+                validate_knowledge_report(read_json(path))
+            else:
+                validate_artifact(name, read_json(path), source=relpath)
             counts[name] = 1
         else:
             counts[name] = validate_jsonl(path, name)

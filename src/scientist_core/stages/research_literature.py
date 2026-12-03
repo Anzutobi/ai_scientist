@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from ..capabilities.claim_extraction import extract_claims
 from ..capabilities.deep_read import deep_read
 from ..capabilities.query_planner import plan_query
@@ -36,6 +38,10 @@ class ResearchLiteratureStage:
                 """使用共享预算调用全文方法和实验细节抽取。"""
                 return deep_read(paper, use_llm=True, chat=chat)
 
-            return LiteratureStage(planner=query_plan, claim_extractor=claims, deep_reader=reader).run(ctx)
+            result = LiteratureStage(planner=query_plan, claim_extractor=claims, deep_reader=reader).run(ctx)
+            # PLAN 可补查，或将零证据明确写入报告。来源追溯和预算错误仍会阻断。
+            result.checks = [replace(check, severity="warn") if check.id == "LIT-SOURCES" else check
+                             for check in result.checks]
+            return result
         except BudgetError as exc:
             return GateResult(checks=[Check("RESEARCH-MODEL-BUDGET", False, detail=str(exc))])

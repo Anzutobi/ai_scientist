@@ -11,6 +11,8 @@ from ..contracts.loader import (ContractError, now_iso, read_json, validate_arti
                                 write_json_atomic, write_jsonl_atomic)
 from ..research.budget import BudgetError, ResearchChat, remaining_seconds
 from ..research.catalog import CATALOG
+from ..research.intent import EXPLORATORY, KNOWLEDGE, MODE_PATH, select_research_mode
+from ..research.knowledge import REPORT_PATH, save_knowledge_report
 from ..research.models import ResearchBrief
 from ..research.planner import PlannerError, ResearchPlanner
 from ..research.protocol_management import ProtocolManagement
@@ -31,6 +33,23 @@ class ResearchPlanStage:
         plan_dir.mkdir(parents=True, exist_ok=True)
         evidence = _read_jsonl(literature / "evidence.jsonl")
         enrichments = _read_jsonl(literature / "paper_evidence.jsonl")
+        brief = ResearchBrief.from_task(ctx.task)
+        try:
+            for row in enrichments:
+                validate_artifact("paper_evidence", row)
+            decision = select_research_mode(
+                ctx.run_dir, brief,
+                lambda item: ResearchPlanner(ResearchChat(ctx.run_dir)).classify_intent(item),
+            )
+        except (BudgetError, PlannerError, ContractError) as exc:
+            return GateResult(checks=[Check("RESEARCH-MODE", False, detail=str(exc))])
+        if decision["mode"] == EXPLORATORY:
+            _clear_request(plan_dir)
+            return GateResult(
+                checks=[Check("NEEDS_USER_INPUT", False,
+                              detail="此任务需要数据探索。当前入口支持知识综合和受控实验，请单独提交这两类问题。")],
+                artifacts=[MODE_PATH], wait_for_human=True,
+            )
         budget = ctx.task["budget"]
         deep_reads = _read_deep_reads(literature / "deep_read_index.json")
         query = _read_json_if_exists(literature / "query_plan.json")
@@ -42,12 +61,19 @@ class ResearchPlanStage:
             request = _build_request(ctx, evaluation, query, supplement_round + 1, slots)
             write_json_atomic(plan_dir / "reading_request.json", request)
             return GateResult(checks=[Check("RESEARCH-LIT-SUPPLEMENT", False, "warn")],
-                              artifacts=["plan/reading_request.json"])
-        try:
-            for row in enrichments:
-                validate_artifact("paper_evidence", row)
-        except ContractError as exc:
-            return GateResult(checks=[Check("RESEARCH-ENRICHMENT-COVERAGE", False, detail=str(exc))])
+                              artifacts=[MODE_PATH, "plan/reading_request.json"])
+        if decision["mode"] == KNOWLEDGE:
+            _clear_request(plan_dir)
+            try:
+                report = _knowledge_report(ctx, brief, evidence, enrichments)
+            except (BudgetError, PlannerError, ContractError) as exc:
+                return GateResult(checks=[Check("RESEARCH-KNOWLEDGE", False, detail=str(exc))],
+                                  artifacts=[MODE_PATH])
+            return GateResult(
+                checks=[Check("KNOWLEDGE_READY", report["summary"] is not None, "warn",
+                              "仅基于已有文献，未执行实验")],
+                artifacts=[MODE_PATH, REPORT_PATH],
+            )
         summary = enrichment_summary(enrichments)
         write_json_atomic(plan_dir / "literature_enrichment.json", summary)
         missing = {"methods", "baselines", "datasets", "metrics"} & set(summary["missing_fields"])
@@ -68,7 +94,15 @@ class ResearchPlanStage:
             explicit_source = ctx.task.get("dataset_input") or re.search(r"(?:https://|local:)[^\s]+", background)
             if not evidence or not explicit_source:
                 _clear_request(plan_dir)
-                return _blocked(plan_dir, summary, missing)
+                result = _blocked(plan_dir, summary, missing)
+                result.artifacts.append(MODE_PATH)
+                if evidence or enrichments:
+                    try:
+                        _knowledge_report(ctx, brief, evidence, enrichments)
+                        result.artifacts.append(REPORT_PATH)
+                    except (BudgetError, PlannerError, ContractError) as exc:
+                        result.checks.append(Check("RESEARCH-KNOWLEDGE", False, "warn", str(exc)))
+                return result
             write_json_atomic(plan_dir / "literature_enrichment.json", {
                 **summary, "status": "EXPLORATORY_WITH_EXPLICIT_SOURCE",
                 "missing_experiment_fields": sorted(missing),
@@ -79,7 +113,6 @@ class ResearchPlanStage:
             if ctx.state.get("workflow") == "research":
                 ProtocolManagement(ctx.run_dir, dict(ctx.state), dict(ctx.task), chat, chat.config.model).charter()
             planner = ResearchPlanner(chat)
-            brief = ResearchBrief.from_task(ctx.task)
             synthesis = _load_synthesis(planner, brief, evidence, enrichments, plan_dir)
             if missing:
                 caveat = "全文暂缺以下字段，实验采用明确提供的资源与本地配对基线 · " + ", ".join(sorted(missing))
@@ -108,11 +141,18 @@ class ResearchPlanStage:
                 Check("RESEARCH-ENRICHMENT-COVERAGE", not missing, "warn",
                       "仍缺全文字段 · " + ", ".join(sorted(missing)) if missing else ""),
             ], artifacts=[
-                "plan/literature_enrichment.json", "plan/literature_synthesis.json", "plan/research_plan.v1.json",
+                MODE_PATH, "plan/literature_enrichment.json", "plan/literature_synthesis.json", "plan/research_plan.v1.json",
                 "plan/recommendation.json", "plan/hypothesis_pool.jsonl", "plan/hypotheses.md",
             ])
         except (BudgetError, PlannerError, ContractError, ValueError) as exc:
             return GateResult(checks=[Check("RESEARCH-PLAN", False, detail=str(exc))])
+
+
+def _knowledge_report(ctx, brief, evidence, enrichments):
+    return save_knowledge_report(
+        ctx.run_dir, brief, evidence, enrichments,
+        lambda item, sources: ResearchPlanner(ResearchChat(ctx.run_dir)).synthesize_knowledge(item, sources),
+    )
 
 
 def _load_synthesis(planner, brief, evidence, enrichments, plan_dir):
@@ -174,8 +214,11 @@ def _blocked(plan_dir: Path, summary: dict, missing: set[str]) -> GateResult:
         "# 实验信息缺失\n\n尚未在可核对的全文证据中找到：" + ", ".join(sorted(missing))
         + "。系统暂停在证据门禁，未生成实验假设。\n", encoding="utf-8",
     )
-    return GateResult(checks=[Check("RESEARCH-ENRICHMENT-COVERAGE", False, detail=", ".join(sorted(missing)))],
-                      artifacts=["plan/literature_enrichment.json", "plan/evidence_blocker.md"])
+    return GateResult(
+        checks=[Check("NEEDS_MORE_EVIDENCE", False,
+                      detail="实验仍缺可核对的依据 · " + ", ".join(sorted(missing)))],
+        artifacts=["plan/literature_enrichment.json", "plan/evidence_blocker.md"], wait_for_human=True,
+    )
 
 
 def _write_hypotheses_markdown(path: Path, hypotheses: List[dict], recommendation: dict) -> None:
