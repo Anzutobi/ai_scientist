@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, Tuple
 
+from .backends import ExecutionBackend
+
 
 MODEL_CONFIGS: Dict[str, Dict[str, Any]] = {
     "classification.knn": {"task_type": "classification", "estimator": "KNeighborsClassifier",
@@ -117,6 +119,7 @@ def _dataset(executor_id: str, dataset_ref: str, name: str, task_type: str,
         "evaluator_ref": EVALUATOR if is_classification else "builtin.regression.v1",
         "metrics": list(metrics),
         "metric_directions": {metric: direction for metric in metrics},
+        "backend_id": ExecutionBackend.REGISTERED_SKLEARN.value,
         "scope": f"sklearn 内置表格 {task_type} 任务",
         "minimum_wall_seconds": 5, "dataset_bytes": size_bytes,
     }

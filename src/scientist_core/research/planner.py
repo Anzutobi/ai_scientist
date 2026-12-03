@@ -30,7 +30,8 @@ feasibility、performance_value、discovery_value 各含 0–1 的 score 和理�
 使用通用执行器时，dataset_candidates 必须恰当引用 dataset.ref，metric_candidates 只能使用 metrics 的键。
 不得添加 schema 未知字段，不要给未发现的模型或数据编造链接。
 candidate_experiment_id 可以使用登记目录、python.generated.v1 或 unsupported。related_evidence_ids 只能引用输入证据 ID。
-目录不适用时，使用 python.generated.v1，给出能回答问题的可执行实验与 generated_plan。
+登记 sklearn 后端用于受控表格分类或回归。需要自定义实现或聚类时使用 python.generated.v1，
+提供 generated_plan；baseline_candidates 和 method_candidates 使用独立于执行后端的科学方法标识。
 若提供了 task_dataset_input，可执行实验必须使用它。否则使用公开文件直链或可用的内置数据。
 例如 sklearn.digits 的 dataset 可写 {"ref":"sklearn.digits","source":"builtin:sklearn.digits","format":"csv","target":"target"}。
 如果已有证据不足，明确把缺项写入 novelty_gap 和 confounders，不要把未知内容写成事实。

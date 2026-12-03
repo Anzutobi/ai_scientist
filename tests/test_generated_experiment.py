@@ -143,7 +143,8 @@ class GeneratedExperimentTests(unittest.TestCase):
 
             with patch.dict(os.environ, {"SCIENTIST_RESOURCE_ROOT": str(inputs)}):
                 manager = ExperimentManager(root, state, task, ResearchPlanner(planner_chat),
-                                            SupervisorAdapter(supervisor_root(), worker_chat=worker_chat, offline=True))
+                                            SupervisorAdapter(supervisor_root(), worker_chat=worker_chat, offline=True,
+                                                              trusted_generated=True))
                 tree = manager.run()
                 self.assertEqual(manager.run(), tree)
             self.assertEqual(tree["status"], "FEASIBILITY_COMPLETE", tree)

@@ -34,7 +34,7 @@
     "experiment_kind": {"enum": ["PILOT", "CONFIRMATION"]},
     "research_question": {"type": "string", "minLength": 8},
     "executor_id": {"type": "string", "minLength": 1},
-    "task_type": {"enum": ["classification", "regression", "structured"]},
+    "task_type": {"enum": ["classification", "regression", "structured", "clustering"]},
     "dataset_ref": {"type": "string", "minLength": 1},
     "dataset_name": {"type": "string", "minLength": 1},
     "split_ref": {"type": "string", "minLength": 1},

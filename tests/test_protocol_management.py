@@ -124,7 +124,7 @@ class ProtocolTests(unittest.TestCase):
             primary.assert_called_once()
             fallback.assert_called_once()
 
-    def test_unimplemented_ari_is_blocked_by_rules_and_cannot_consume_training_budget(self):
+    def test_fake_ari_formula_is_blocked_by_rules_and_cannot_consume_training_budget(self):
         """复现聚类问题，错误指标在激活前进入分支退修。"""
         config = {
             "task_type": "structured",
@@ -143,7 +143,7 @@ class ProtocolTests(unittest.TestCase):
         report = protocol.evaluation(candidate, generated_entry(candidate), [], {})
         self.assertFalse(report["agent_reviewed"])
         self.assertEqual(report["verdict"], "NEEDS_REVISION")
-        self.assertIn("独立聚类评价器", report["reason"])
+        self.assertIn("同名计算配方", report["reason"])
         self.assertEqual(report["issues"][0]["field"], "generated_plan.metrics")
 
     def test_no_approved_branch_is_distinct_from_scientific_negative(self):
@@ -190,7 +190,7 @@ class ProtocolTests(unittest.TestCase):
                                         "proposed_value": "builtin:sklearn.iris"}}
 
         with self.assertRaises(ProtocolChangeRequested) as caught:
-            train(self.root, spec, {}, {}, worker, time.monotonic() + 10, None, 1)
+            train(self.root, spec, {}, {}, worker, time.monotonic() + 10, None, 1, None)
         self.assertEqual(caught.exception.request["arm"], "baseline")
         self.assertFalse((self.root / "worker_implementation.json").exists())
 

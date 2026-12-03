@@ -1,15 +1,22 @@
 """使用模型生成、执行并修复通用 Python 训练实现。"""
 from __future__ import annotations
 
+import ast
 import json
 import math
 import os
 from pathlib import Path
+import shutil
+from statistics import fmean, pstdev
+from tempfile import TemporaryDirectory
 import subprocess
 import sys
 import time
 
 from ..contracts.loader import ContractError, read_json, sha256_file, write_json_atomic
+from .backends import ExecutionBackend
+from .generated_evaluator import MAX_SILHOUETTE_ROWS
+from .worker_container import WorkerContainer
 from .protocol_management import ProtocolChangeRequested
 from .resources import load_rows, split_rows
 
@@ -19,6 +26,8 @@ WORKER_PROMPT = """你是科研实验 Worker。针对 arm 写完整 Python 源�
 {"protocol_change":{"reason":"具体原因","field_path":"resource_budget.max_wall_seconds","proposed_value":240} }。字段路径和建议值必须精确，等待审理。
 实现 predict(train_rows, test_rows, seed, resources)。train_rows 的行格式 {"features":{...},"target":...}；
 test_rows 每行只有特征字典。返回与 test_rows 顺序一致的 Python 标量或 JSON 结构列表。分类返回整数标签，回归返回有限数值。
+聚类 train_rows 只有 features，返回每个 test_rows 样本的非负整数簇 ID。仅用训练划分拟合，采用冻结的距离。
+控制器已按 feature_scaling 准备输入，两个方法使用相同特征空间。训练声明的簇数选择规则必须在训练划分上执行。
 训练代码可自行定义训练算法、函数和类，使用标准库及声明过的已安装依赖。使用明确指定的输入特征。禁止下载、安装依赖、执行 shell 或读取参考标签。
 resources 是文件名到本地路径的映射。需要预训练权重或 tokenizer 时，从这些冻结文件加载，使用本地模式。
 实现本臂方法，遵守数据划分与实验条件。若设置对照和候选只改变一个因素，候选应沿用对照的其他设置。
@@ -76,6 +85,8 @@ def _prediction_valid(payload: dict, data: dict, kind: str) -> bool:
         return False
     if kind == "classification":
         return all(type(value) is int and value in data["classes"] for value in values)
+    if kind == "clustering":
+        return all(type(value) is int and 0 <= value < 2**31 for value in values)
     if kind == "regression":
         return all(type(value) in (int, float) and math.isfinite(value) for value in values)
     return True
@@ -86,11 +97,29 @@ def prepare_cells(directory: Path, spec: dict, manifest: dict) -> tuple[dict, di
     config = spec["generated_plan"]
     features, targets, labels = load_rows(directory, config)
     kind = config["task_type"]
+    clustering = kind == "clustering"
+    settings = config.get("clustering", {})
+    needs_features = clustering and any(config["metrics"][key]["recipe"] == "silhouette"
+                                        for key in (spec["primary_metric"], *spec["secondary_metrics"]))
     assets = {Path(item["path"]).name: item["path"]
               for item in manifest["files"] if item["path"].startswith("assets/")}
     references = {}
     for index, seed in enumerate(spec["seeds"], 1):
-        train, evaluated = split_rows(targets, spec["experiment_kind"], seed, kind == "classification")
+        train, evaluated = split_rows(
+            targets if kind == "classification" else range(len(features)), spec["experiment_kind"],
+            seed, kind == "classification", min_evaluation_rows=3 if clustering else 1,
+        )
+        if needs_features and len(evaluated) > MAX_SILHOUETTE_ROWS:
+            raise GeneratedWorkerError(f"silhouette 留出样本数超过 {MAX_SILHOUETTE_ROWS}，需要修订数据行数预算")
+        split_features = (_standardize(features, train)
+                          if clustering and settings.get("feature_scaling") == "standardize_train" else features)
+        training_rows = [{"features": split_features[i]} if clustering else
+                         {"features": split_features[i], "target": targets[i]} for i in train]
+        evaluation_features = [split_features[i] for i in evaluated]
+        reference = {"targets": [targets[i] for i in evaluated] if targets is not None else None}
+        if needs_features:
+            reference.update(features=[list(row.values()) for row in evaluation_features],
+                             distance=settings.get("distance", "euclidean"))
         split = {"train_ids": train, "evaluation_ids": evaluated, "seed": seed, "kind": spec["experiment_kind"]}
         for arm, method in (("baseline", spec["baseline_ref"]), ("candidate", spec["method_ref"])):
             cell = directory / f"cell-{index:02d}-{arm}"
@@ -98,21 +127,44 @@ def prepare_cells(directory: Path, spec: dict, manifest: dict) -> tuple[dict, di
             folder.mkdir(parents=True)
             write_json_atomic(folder / "experiment_spec.json", {"seed": seed, "method_ref": method})
             write_json_atomic(folder / "training_data.json", {
-                "training_rows": [{"features": features[i], "target": targets[i]} for i in train],
-                "evaluation_features": [features[i] for i in evaluated], "evaluation_ids": evaluated,
-                "classes": list(labels.values()), "assets": assets,
+                "training_rows": training_rows,
+                "evaluation_features": evaluation_features, "evaluation_ids": evaluated,
+                "classes": [] if clustering else list(labels.values()), "assets": assets,
             })
             write_json_atomic(cell / "split.json", split)
-            references[cell] = {"targets": [targets[i] for i in evaluated]}
+            references[cell] = reference
     profile = {"columns": {key: type(value).__name__ for key, value in features[0].items()},
-               "class_ids": list(labels.values()), "dataset_rows": len(features), "assets": list(assets)}
+               "class_ids": [] if clustering else list(labels.values()), "dataset_rows": len(features), "assets": list(assets)}
+    if clustering:
+        profile["clustering"] = {"feature_scaling": "none", "distance": "euclidean", **settings}
     return profile, references
 
 
+def _standardize(features: list[dict], train_indexes: list[int]) -> list[dict]:
+    columns = {name: [features[index][name] for index in train_indexes] for name in features[0]}
+    stats = {name: (fmean(values), pstdev(values) or 1.0) for name, values in columns.items()}
+    return [{name: (row[name] - mean) / deviation for name, (mean, deviation) in stats.items()} for row in features]
+
+
+def _validate_source(source: str, packages: list[str]) -> None:
+    """检查直接 import；运行容器实施文件系统和网络边界。"""
+    denied = {"ctypes", "multiprocessing", "os", "pty", "socket", "subprocess"}
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            modules = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            modules = [node.module or ""]
+        else:
+            continue
+        for module in modules:
+            root = module.split(".")[0]
+            if root in denied or (root not in sys.stdlib_module_names and root not in packages):
+                raise GeneratedWorkerError(f"Worker 导入 {module} 不符合依赖契约")
+
+
 def train(directory: Path, spec: dict, manifest: dict, profile: dict, chat, deadline: float,
-          pilot: Path | None, max_repairs: int) -> None:
+          pilot: Path | None, max_repairs: int, container: WorkerContainer | None) -> None:
     """执行每个臂的源码，失败时保留原始代码和日志供模型修复。"""
-    max_repairs = max(0, min(max_repairs, DEFAULT_WORKER_REPAIRS))
     if not chat and pilot is None:
         raise GeneratedWorkerError("通用 Worker 需要共享 LLM 接口")
     max_repairs = max(0, min(int(max_repairs), DEFAULT_WORKER_REPAIRS))
@@ -133,15 +185,20 @@ versions = {name: {dist: metadata.version(dist) for dist in distributions.get(na
 print(json.dumps({"python": sys.version.split()[0], "versions": versions, "missing": missing}))
 """
     log = code_dir / "dependencies.log"
-    if _start(["-c", check, *packages], directory, log, deadline):
+    status = (container.run(["-c", check, *packages], log, deadline) if container
+              else _start(["-c", check, *packages], directory, log, deadline))
+    if status:
         raise GeneratedWorkerError("无法读取训练环境 · " + _tail(log).strip())
     environment = json.loads(log.read_text(encoding="utf-8"))
     if environment["missing"]:
         raise GeneratedWorkerError("训练环境缺少依赖 · " + ", ".join(environment["missing"]))
+    if container:
+        environment["container_image_id"] = container.image_id
     if pilot and environment != read_json(pilot / "code/worker_environment.json"):
         raise GeneratedWorkerError("确认实验的解释器或已声明包版本与预实验不一致")
     write_json_atomic(code_dir / "worker_environment.json", environment)
-    hashes, arms = {}, {}
+    hashes, arms, progress = {}, {}, {}
+    progress_path = directory / "worker_progress.json"
     baseline_source = ""
     for arm, method in (("baseline", spec["baseline_ref"]), ("candidate", spec["method_ref"])):
         source = (pilot / "code" / f"worker_{arm}.py").read_text(encoding="utf-8") if pilot else ""
@@ -178,20 +235,35 @@ print(json.dumps({"python": sys.version.split()[0], "versions": versions, "missi
                 continue
             version = attempts / f"{arm}-{attempt}.py"
             version.write_text(source.rstrip() + "\n", encoding="utf-8")
+            status = {"attempt": attempt, "source_sha256": sha256_file(version),
+                      "source": "RETURNED", "execution": "PENDING"}
+            progress[arm] = status
             try:
+                if container:
+                    _validate_source(source, packages)
                 compile(source, str(version), "exec")
+                status["source"] = "CHECKED"
+                write_json_atomic(progress_path, progress)
                 for cell in cells:
-                    _train_cell(cell, version, spec, manifest, attempt, deadline)
+                    _train_cell(cell, version, spec, manifest, attempt, deadline, container)
             except (GeneratedWorkerError, SyntaxError) as exc:
+                if status["source"] == "CHECKED":
+                    status["execution"] = "FAILED"
+                else:
+                    status["source"] = "REJECTED"
+                write_json_atomic(progress_path, progress)
                 failures.append(str(exc))
                 (attempts / f"{arm}-{attempt}.txt").write_text(str(exc), encoding="utf-8")
                 continue
-            approved = code_dir / f"worker_{arm}.py"
-            approved.write_bytes(version.read_bytes())
-            hashes[arm] = sha256_file(approved)
+            status["execution"] = "SUCCEEDED"
+            write_json_atomic(progress_path, progress)
+            implementation = code_dir / f"worker_{arm}.py"
+            implementation.write_bytes(version.read_bytes())
+            hashes[arm] = sha256_file(implementation)
             if arm == "baseline":
                 baseline_source = source
-            arms[arm] = {"method_ref": method, "source": f"code/{approved.name}", "attempts": attempt}
+            arms[arm] = {"method_ref": method, "method_id": method, "implementation_ref": hashes[arm],
+                         "source": f"code/{implementation.name}", "attempts": attempt}
             break
         else:
             raise WorkerRepairExhausted(
@@ -199,11 +271,13 @@ print(json.dumps({"python": sys.version.split()[0], "versions": versions, "missi
                 f"当前方向受执行条件限制 · 最后失败条件：{failures[-1]}"
             )
     write_json_atomic(directory / "worker_implementation.json", {
-        "provider": "pilot_snapshot" if pilot else "generated_python", "arms": arms, "source_hashes": hashes,
+        "provider": "pilot_snapshot" if pilot else "generated_python",
+        "backend_id": ExecutionBackend.GENERATED_PYTHON.value, "arms": arms, "source_hashes": hashes,
     })
 
 
-def _train_cell(cell: Path, source: Path, spec: dict, manifest: dict, attempt: int, deadline: float) -> None:
+def _train_cell(cell: Path, source: Path, spec: dict, manifest: dict, attempt: int, deadline: float,
+                container: WorkerContainer | None) -> None:
     """启动实际训练并由控制器生成源码、输入和预测的绑定记录。"""
     folder = cell / "worker"
     generated = folder / "generated_experiment.py"
@@ -215,7 +289,11 @@ def _train_cell(cell: Path, source: Path, spec: dict, manifest: dict, attempt: i
     generated.write_bytes(source.read_bytes())
     start = time.monotonic()
     log = folder / f"attempt-{attempt}.log"
-    status = _start([str(Path(__file__).with_name("generated_runner.py")), str(folder)], folder, log, deadline)
+    runner = Path(__file__).with_name("generated_runner.py")
+    if container:
+        status = _train_in_container(container, folder, runner, log, deadline)
+    else:
+        status = _start([str(runner), str(folder)], folder, log, deadline)
     if status or not output.is_file():
         raise GeneratedWorkerError(_tail(log) or f"训练进程退出码 {status}")
     try:
@@ -232,7 +310,38 @@ def _train_cell(cell: Path, source: Path, spec: dict, manifest: dict, attempt: i
         "dataset_sha256": manifest["files"][0]["sha256"],
         "resources_sha256": sha256_file(cell.parent / "resources/manifest.json"),
         "environment_sha256": sha256_file(cell.parent / "code/worker_environment.json"),
-        "worker_sha256": sha256_file(Path(__file__).with_name("generated_runner.py")),
+        "worker_sha256": sha256_file(runner),
         "worker_code_sha256": sha256_file(generated), "training_sha256": input_hash,
-        "prediction_sha256": sha256_file(output), "seconds": time.monotonic() - start, "attempt": attempt,
+        "prediction_sha256": sha256_file(output), "seconds": time.monotonic() - start,
+        "attempt": attempt, "log_sha256": sha256_file(log),
     })
+
+
+def _train_in_container(container: WorkerContainer, folder: Path, runner: Path, log: Path, deadline: float) -> int:
+    """只挂载本组的输入快照及授权资产，预测经标准输出返回。"""
+    data = read_json(folder / "training_data.json")
+    with TemporaryDirectory(prefix="scientist-worker-") as temporary:
+        staging = Path(temporary)
+        staging.chmod(0o755)
+        for source in (runner, *(folder / name for name in (
+            "experiment_spec.json", "training_data.json", "generated_experiment.py",
+        ))):
+            target = staging / source.name
+            shutil.copyfile(source, target)
+            if sys.platform != "win32":
+                target.chmod(0o444)
+        mounts = [(staging, "/input")]
+        if data["assets"]:
+            mounts.append((folder.parent.parent / "resources/assets", "/resources/assets"))
+        status = container.run(["/input/generated_runner.py", "/input", "/resources"], log, deadline, mounts)
+    if not status:
+        _, found, encoded = log.read_bytes().rpartition(b"\nSCIENTIST_PREDICTIONS ")
+        if found:
+            try:
+                result = json.loads(encoded.strip())
+            except (UnicodeError, ValueError) as exc:
+                raise GeneratedWorkerError("容器预测输出不是有效 JSON") from exc
+            if not isinstance(result, dict):
+                raise GeneratedWorkerError("容器预测必须返回 JSON 对象")
+            write_json_atomic(folder / "predictions.json", result)
+    return status

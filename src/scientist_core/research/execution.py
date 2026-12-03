@@ -13,18 +13,21 @@ from typing import Callable
 import yaml
 
 from ..contracts.loader import read_json, sha256_file, validate_artifact, write_json_atomic
+from .backends import GENERATED, ExecutionBackend
 from .catalog import experiment_entry, load_dataset
 from .generated_evaluator import validate_metrics
 from .generated_worker import (DEFAULT_WORKER_REPAIRS, GeneratedWorkerError, WorkerRepairExhausted,
                                prepare_cells, train)
 from .layout import filesystem_path
 from .protocol_management import verify_binding
-from .resources import GENERATED, prepare_resources, verify_resources
+from .resources import prepare_resources, verify_resources
+from .worker_container import IsolationError, WorkerContainer
 from .worker_agent import prepare_implementation
 
 SOURCE_FILES = ("worker.py", "worker_agent.py", "supervisor_bridge.py", "execution.py", "manager.py", "catalog.py")
 
-GENERATED_FILES = ("generated_worker.py", "generated_runner.py", "generated_evaluator.py", "resources.py")
+GENERATED_FILES = ("generated_worker.py", "generated_runner.py", "generated_evaluator.py", "resources.py",
+                   "worker_container.py", "backends.py")
 
 
 class ExecutionError(RuntimeError):
@@ -41,13 +44,15 @@ class SupervisorAdapter:
 
     def __init__(self, root: Path, worker_chat: Callable | None = None, *,
                  max_resource_bytes: int = 10**9, offline: bool = False, max_repairs: int = DEFAULT_WORKER_REPAIRS,
-                 generated_chat: Callable | None = None, input_run: Path | None = None) -> None:
+                 generated_chat: Callable | None = None, input_run: Path | None = None,
+                 trusted_generated: bool = False) -> None:
         """读取监督项目中已批准的评价器登记，供执行前校验。"""
         self.root = root.resolve()
         self.worker_chat = worker_chat
         self.generated_chat = generated_chat or worker_chat
         self.max_resource_bytes, self.offline, self.max_repairs = max_resource_bytes, offline, max_repairs
         self.input_run = input_run
+        self.trusted_generated = trusted_generated
         for relative in (
             "src/supervisor/gateway/tool_gateway.py",
             "src/executor/agent/tool_interface.py",
@@ -64,7 +69,8 @@ class SupervisorAdapter:
         """运行配对训练，通过可信 Evaluator 和 ArtifactGate 交付结果。"""
         validate_artifact("experiment", spec)
         verify_binding(spec)
-        if spec["executor_id"] == GENERATED:
+        backend = ExecutionBackend.for_executor(spec["executor_id"])
+        if backend is ExecutionBackend.GENERATED_PYTHON:
             return self._execute_generated(research_id, spec, directory.resolve(), pilot_directory)
         entry = experiment_entry(spec["executor_id"])
         if entry and not spec.get("metric_directions"):
@@ -131,7 +137,8 @@ class SupervisorAdapter:
                 raise ExecutionError("FAILED_POLICY", "确认实验更改了预实验的资源或方法")
             self.collect(pilot, pilot_spec)
         try:
-            ranges = validate_metrics(definitions, spec["task_type"])
+            ranges = validate_metrics(definitions, spec["task_type"], has_targets="target" in config["dataset"],
+                                      distance=config.get("clustering", {}).get("distance", "euclidean"))
         except (ArithmeticError, SyntaxError, TypeError, ValueError) as exc:
             raise ExecutionError("FAILED_POLICY", f"评价定义自检失败 · {exc}") from exc
         directory.mkdir(parents=True, exist_ok=False)
@@ -140,16 +147,17 @@ class SupervisorAdapter:
             raise ExecutionError("FAILED_POLICY", "确认与预实验的评价器版本不同")
         self._invoke("supervisor_bridge", ["--check", directory], directory, deadline, "FAILED_POLICY")
         try:
+            container = None if self.trusted_generated else WorkerContainer(deadline)
             manifest = prepare_resources(directory, spec, deadline=deadline, byte_limit=self.max_resource_bytes,
                                          offline=self.offline, pilot=pilot, input_run=self.input_run)
             profile, references = prepare_cells(directory, spec, manifest)
-            train(directory, spec, manifest, profile, self.generated_chat, deadline, pilot, self.max_repairs)
+            train(directory, spec, manifest, profile, self.generated_chat, deadline, pilot, self.max_repairs, container)
             verify_resources(directory, manifest)
             for cell, reference in references.items():
                 write_json_atomic(cell / "evaluator/reference.json", reference)
         except (subprocess.TimeoutExpired, TimeoutError) as exc:
             raise ExecutionError("TIMED_OUT", "通用训练或资源准备超时") from exc
-        except WorkerRepairExhausted as exc:
+        except (WorkerRepairExhausted, IsolationError) as exc:
             raise ExecutionError("FAILED_CONDITIONS", str(exc)) from exc
         except (GeneratedWorkerError, ArithmeticError, OSError, TypeError, ValueError) as exc:
             raise ExecutionError("FAILED_ENGINEERING", str(exc)) from exc
@@ -221,7 +229,11 @@ class SupervisorAdapter:
         implementation = read_json(directory / "worker_implementation.json")
         for arm in ("baseline", "candidate"):
             source = directory / "code" / f"worker_{arm}.py"
-            if sha256_file(source) != implementation["source_hashes"][arm]:
+            recorded = implementation.get("arms", {}).get(arm, {})
+            method = spec["baseline_ref"] if arm == "baseline" else spec["method_ref"]
+            source_hash = implementation["source_hashes"][arm]
+            if (sha256_file(source) != source_hash or recorded.get("implementation_ref", source_hash) != source_hash
+                    or recorded.get("method_id", method) != method):
                 raise ExecutionError("FAILED_POLICY", "Worker 提案源码已改变")
         generated = spec["executor_id"] == GENERATED
         entry = spec if generated else experiment_entry(spec["executor_id"])
@@ -294,7 +306,13 @@ class SupervisorAdapter:
                 prediction = read_json(cell / "worker" / "predictions.json")
                 split = read_json(cell / "split.json")
                 evaluator_input = read_json(cell / "evaluator_input.json")
+                evaluator_reference = read_json(cell / "evaluator/reference.json")
                 method = spec["baseline_ref"] if arm == "baseline" else spec["method_ref"]
+                worker_log_hash = training.get("log_sha256")
+                if worker_log_hash and worker_log_hash != sha256_file(
+                    cell / "worker" / f"attempt-{int(training['attempt'])}.log"
+                ):
+                    raise ExecutionError("FAILED_POLICY", "Worker 日志与执行记录不一致")
                 if (
                     training["seed"] != seed
                     or training["method"] != method
@@ -310,13 +328,14 @@ class SupervisorAdapter:
                                        }))
                     or training["worker_code_sha256"] != implementation["source_hashes"][arm]
                     or evaluator_input["predictions"] != prediction["predictions"]
-                    or evaluator_input[target_key] != read_json(cell / "evaluator/reference.json")[target_key]
+                    or evaluator_input[target_key] != evaluator_reference[target_key]
+                    or any(evaluator_input.get(key) != evaluator_reference.get(key) for key in ("features", "distance"))
                     or prediction["sample_ids"] != split["evaluation_ids"]
                     or set(split["train_ids"]) & set(split["evaluation_ids"])
                 ):
                     raise ExecutionError("FAILED_POLICY", "训练、预测和 EvaluationRecord 绑定不一致")
                 targets = evaluator_input[target_key]
-                pairing = (training["dataset_sha256"], split, targets)
+                pairing = (training["dataset_sha256"], split, targets, evaluator_reference.get("features"))
                 if arm == "baseline":
                     reference = pairing
                 elif pairing != reference:
@@ -481,7 +500,9 @@ class SupervisorAdapter:
         split = read_json(cell / "split.json")
         reference = read_json(cell / "evaluator" / "reference.json")
         key = "labels" if "labels" in reference else "targets"
-        if prediction["sample_ids"] != split["evaluation_ids"] or len(prediction["predictions"]) != len(reference[key]):
+        count = len(split["evaluation_ids"])
+        if (prediction["sample_ids"] != split["evaluation_ids"] or len(prediction["predictions"]) != count
+                or (reference[key] is not None and len(reference[key]) != count)):
             raise ExecutionError("FAILED_ENGINEERING", "Worker 预测的样本 ID 或条数不匹配")
         payload = {
             "candidate_id": read_json(cell / "worker" / "experiment_spec.json")["method_ref"],
@@ -491,6 +512,7 @@ class SupervisorAdapter:
         if spec["executor_id"] == GENERATED:
             metrics = [spec["primary_metric"], *spec["secondary_metrics"]]
             payload["metric_definitions"] = {metric: spec["generated_plan"]["metrics"][metric] for metric in metrics}
+            payload.update({key: reference[key] for key in ("features", "distance") if key in reference})
         write_json_atomic(cell / "evaluator_input.json", payload)
 
     def _invoke(self, module: str, args: list, directory: Path, deadline: float, failure: str) -> None:

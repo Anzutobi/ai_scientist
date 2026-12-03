@@ -69,7 +69,24 @@ python -m pip install -r requirements.txt
 python -m pip install -e .
 ```
 
-`requirements.txt` 包含本项目与 SupervisorSystem 运行时共用的 Python 依赖范围。独立开发或修改 SupervisorSystem 时，它自己的 `requirements-lock.txt` 和 `environment.yml` 才是精确锁定环境的来源。安装依赖不会安装 PyTorch、Transformers 等大型训练框架。只有任务确实声明这些包时，才在训练解释器中另行安装。可通过 `SCIENTIST_WORKER_PYTHON` 指向单独的训练 Python，主运行环境仍负责调度和调用 Supervisor。
+`requirements.txt` 包含本项目与 SupervisorSystem 运行时共用的 Python 依赖范围。独立开发或修改 SupervisorSystem 时，它自己的 `requirements-lock.txt` 和 `environment.yml` 才是精确锁定环境的来源。安装依赖不会安装 PyTorch、Transformers 等大型训练框架。执行自定义 Python 方法时，将协议允许使用的依赖装进训练镜像。主运行环境负责调度、准备资源和调用 Supervisor。
+
+### 通用 Worker 运行环境
+
+使用本机 Docker 的 Linux 容器模式。下面的 PowerShell 示例为 NumPy 和 SciPy 实验准备镜像，训练时使用已经准备好的本地镜像。
+
+```powershell
+@'
+FROM python:3.12-slim
+RUN pip install --no-cache-dir numpy scipy
+'@ | docker build --tag scientist-worker:numerical -
+$env:SCIENTIST_WORKER_IMAGE = "scientist-worker:numerical"
+python -m scientist_core demo generated
+```
+
+镜像需提供 `python` 以及协议声明的依赖。运行时记录本地镜像 ID，确认实验要求同一环境。每组训练只挂载冻结的输入和授权资产，禁用网络并限制 CPU、内存、进程数和临时目录空间。镜像缺失时，通用实验记录执行条件不足。登记的 sklearn 后端使用原有 Python 环境。
+
+聚类的 `target` 是可选的外部参考标签列，Worker 只收特征和种子。无标签实验可用 silhouette。有参考标签时也可使用 ARI 或 NMI。协议可冻结距离和是否按训练集统计量标准化。要比较的方法需预先定义簇数选择规则，以及如何为留出样本分配簇。
 
 集成实验还要求本机可以访问 SupervisorSystem 源码目录，其中应有 `src/supervisor/gateway/tool_gateway.py`、`src/executor/agent/tool_interface.py` 和 `registry/evaluators.yaml`。默认路径是与 `ai_scientist` 并列的 `SupervisorSystem` 目录。如路径不同，在 PowerShell 设置：
 

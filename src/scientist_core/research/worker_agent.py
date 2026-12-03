@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Callable
 
 from ..contracts.loader import sha256_file, write_json_atomic
+from .backends import ExecutionBackend
 from .catalog import build_method_source, model_config
 from .protocol_management import ProtocolChangeRequested
 
@@ -103,14 +104,17 @@ def prepare_implementation(directory: Path, spec: dict, chat: Callable | None = 
     for arm, method_ref in refs.items():
         path = implementation_dir / f"worker_{arm}.py"
         path.write_text(sources[arm].rstrip() + "\n", encoding="utf-8")
+        source_hash = sha256_file(path)
         arms[arm] = {
             "method_ref": method_ref,
+            "method_id": method_ref,
+            "implementation_ref": source_hash,
             "source": path.relative_to(directory).as_posix(),
-            "sha256": sha256_file(path),
+            "sha256": source_hash,
             "parameters": compiled[arm],
         }
     write_json_atomic(directory / "worker_implementation.json", {
-        "provider": provider, "arms": arms,
+        "provider": provider, "backend_id": ExecutionBackend.REGISTERED_SKLEARN.value, "arms": arms,
         "source_hashes": {arm: value["sha256"] for arm, value in arms.items()},
     })
 

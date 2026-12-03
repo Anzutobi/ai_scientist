@@ -1,10 +1,12 @@
 {
  "$schema": "http://json-schema.org/draft-07/schema#",
  "type": "object", "additionalProperties": false, "required": ["task_type", "dataset", "metrics"],
+ "if": {"properties": {"task_type": {"const": "clustering"}}},
+ "else": {"properties": {"dataset": {"required": ["target"]}}, "not": {"required": ["clustering"]}},
  "properties": {
-  "task_type": {"enum": ["classification", "regression", "structured"]},
+  "task_type": {"enum": ["classification", "regression", "structured", "clustering"]},
   "dataset": {
-   "type": "object", "additionalProperties": false, "required": ["ref", "source", "format", "target"],
+   "type": "object", "additionalProperties": false, "required": ["ref", "source", "format"],
    "properties": {
     "ref": {"type": "string", "minLength": 1, "maxLength": 150},
     "source": {"anyOf": [
@@ -17,6 +19,13 @@
     "max_rows": {"type": "integer", "minimum": 12},
     "delimiter": {"enum": [",", ";", "\t"]},
     "revision": {"type": "string"}, "license": {"type": "string"}, "sha256": {"$ref": "#/definitions/hash"}
+   }
+  },
+  "clustering": {
+   "type": "object", "additionalProperties": false,
+   "properties": {
+    "feature_scaling": {"enum": ["none", "standardize_train"]},
+    "distance": {"enum": ["euclidean", "manhattan"]}
    }
   },
   "assets": {"type": "array", "maxItems": 20, "items": {
@@ -33,13 +42,17 @@
    "additionalProperties": {
     "type": "object", "additionalProperties": false, "required": ["recipe", "direction"],
     "properties": {
-     "recipe": {"enum": ["accuracy", "macro_f1", "balanced_accuracy", "mae", "rmse", "exact_match", "mean_formula"]},
+     "recipe": {"enum": ["accuracy", "macro_f1", "balanced_accuracy", "mae", "rmse", "exact_match", "mean_formula", "ari", "nmi", "silhouette"]},
      "direction": {"enum": ["maximize", "minimize"]},
      "formula": {"type": "string", "minLength": 1, "maxLength": 200},
      "checks": {"type": "array", "minItems": 2, "maxItems": 8, "items": {
-      "type": "object", "additionalProperties": false, "required": ["targets", "predictions", "expected"],
+      "type": "object", "additionalProperties": false, "required": ["predictions", "expected"],
+      "anyOf": [{"required": ["targets"]}, {"required": ["features"]}],
       "properties": {
        "targets": {"type": "array", "minItems": 1, "maxItems": 20},
+       "features": {"type": "array", "minItems": 3, "maxItems": 20, "items": {
+        "type": "array", "minItems": 1, "items": {"type": "number"}
+       }},
        "predictions": {"type": "array", "minItems": 1, "maxItems": 20},
        "expected": {"type": "number"}
       }

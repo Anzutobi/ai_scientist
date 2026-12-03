@@ -139,7 +139,8 @@ class ProtocolManagement:
             except (KeyError, OSError, TypeError, ValueError) as exc:
                 problems.append(issue("generated_plan.dataset", str(exc), "改用可访问且已授权的数据来源"))
             try:
-                validate_metrics(config["metrics"], config["task_type"])
+                validate_metrics(config["metrics"], config["task_type"], has_targets="target" in config["dataset"],
+                                 distance=config.get("clustering", {}).get("distance", "euclidean"))
             except (ArithmeticError, SyntaxError, KeyError, TypeError, ValueError) as exc:
                 problems.append(issue("generated_plan.metrics", str(exc),
                                       "使用适合任务类型且可独立计算的支持指标，禁止用近似公式冒充指标"))

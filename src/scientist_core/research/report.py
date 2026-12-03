@@ -279,11 +279,17 @@ def _experiment(lines: list[str], directory: Path, report: Path, node: dict, hea
         lines.append(f"- Worker 请求重新审核 · {_text(node['amendment_request']['reason'])}")
     if node.get("error"):
         lines.append(f"- 停止原因 · {_text(node['error'])}")
+    progress = _optional_json(directory / "worker_progress.json")
+    for arm, status in progress.items():
+        label = "基线" if arm == "baseline" else "候选"
+        lines.append(f"- {label} Worker · 源码 {status['source']} · 执行 {status['execution']}")
     implementation = _optional_json(directory / "worker_implementation.json")
     if implementation:
         link = Path(os.path.relpath(directory, report.parent)).as_posix()
         provider = implementation.get("provider")
-        lines.append(f"- Worker 交付 · {WORKER_SOURCE.get(provider, '模型构造代码')}　"
+        backend = _text(implementation.get("backend_id", "sklearn_registered" if not spec.get("generated_plan")
+                                           else "python_generated"))
+        lines.append(f"- Worker 交付 · {backend} · {WORKER_SOURCE.get(provider, '模型构造代码')}　"
                      f"[模型构造与参数]({link}/worker_implementation.json)　[训练记录与预测]({link}/)")
         arms = implementation.get("arms", {})
         baseline = arms.get("baseline", {}).get("parameters", {}).get("estimator", spec["baseline_ref"])

@@ -1,4 +1,5 @@
 """在 Worker 子进程中载入生成源码，并将预测写回固定交付路径。"""
+from contextlib import redirect_stdout
 import importlib.util
 import json
 from pathlib import Path
@@ -12,16 +13,19 @@ def main():
     spec = json.loads((folder / "experiment_spec.json").read_text(encoding="utf-8"))
     module_spec = importlib.util.spec_from_file_location("worker_experiment", folder / "generated_experiment.py")
     module = importlib.util.module_from_spec(module_spec)
-    module_spec.loader.exec_module(module)
-    assets = {name: str(folder.parent.parent / "resources" / relative)
-              for name, relative in data["assets"].items()}
-    predictions = list(module.predict(data["training_rows"], data["evaluation_features"], spec["seed"], assets))
+    isolated = len(sys.argv) > 2
+    resource_path = Path(sys.argv[2]) if isolated else folder.parent.parent / "resources"
+    assets = {name: str(resource_path / relative) for name, relative in data["assets"].items()}
+    with redirect_stdout(sys.stderr):
+        module_spec.loader.exec_module(module)
+        predictions = list(module.predict(data["training_rows"], data["evaluation_features"], spec["seed"], assets))
     if len(predictions) != len(data["evaluation_ids"]):
         raise ValueError("predict 必须逐行返回预测，数量与留出输入相同")
-    (folder / "predictions.json").write_text(
-        json.dumps({"sample_ids": data["evaluation_ids"], "predictions": predictions}, allow_nan=False),
-        encoding="utf-8",
-    )
+    output = json.dumps({"sample_ids": data["evaluation_ids"], "predictions": predictions}, allow_nan=False)
+    if isolated:
+        print("\nSCIENTIST_PREDICTIONS " + output)
+    else:
+        (folder / "predictions.json").write_text(output, encoding="utf-8")
 
 
 if __name__ == "__main__":

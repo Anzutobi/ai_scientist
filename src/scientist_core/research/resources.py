@@ -17,21 +17,24 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from ..contracts.loader import load_task, read_json, sha256_file, validate_artifact, write_json_atomic
+from .backends import GENERATED, ExecutionBackend
 from .catalog import DATASET_LOADERS, load_dataset
 
-GENERATED = "python.generated.v1"
 GENERATED_CAPABILITY = {
     "executor_id": GENERATED,
+    "backend_id": ExecutionBackend.GENERATED_PYTHON.value,
     "scope": "按研究问题生成完整的 Python 训练代码，并准备外部数据和可选预训练权重",
-    "resource_contract": """generated_plan 必填 task_type(classification/regression/structured)、dataset、metrics，可选 assets、packages。
-dataset 包含 ref、source、format(csv/json/jsonl)、target。CSV 可选 delimiter。可用 features 显式指定输入列，max_rows 固定抽样上限。
+    "resource_contract": """generated_plan 必填 task_type(classification/regression/structured/clustering)、dataset、metrics，可选 assets、packages。
+dataset 包含 ref、source、format(csv/json/jsonl)。监督任务必须指定 target；聚类只有外部参考标签时才指定 target。CSV 可选 delimiter。可用 features 显式指定输入列，max_rows 固定抽样上限。
 dataset.source 可用公开直达 HTTPS URL、builtin:<登记数据集 ID> 或 input:dataset。
 内置数据由加载器生成 CSV，使用 format=csv、target=target，输入列由系统命名，可省略 features。
 input:dataset 仅在 task_dataset_input 存在时使用，沿用其 format，目标列由用户背景或已知数据结构确定。
 本地 legacy 引用 local:相对路径须来自用户背景的明确声明。公开镜像须对应同一版本。不将目标别名或泄漏标签的列列为 features。
 assets 每项含 name、source，可选 revision、sha256、license；使用明确文件链接提供权重、tokenizer 等。packages 为依赖导入名列表。
-metrics 为指标名到定义的映射，定义含 recipe、direction。recipe 允许 accuracy、macro_f1、balanced_accuracy、mae、rmse、exact_match、mean_formula。
-mean_formula 仅用于回归，对每对数值用 pred、target、算术和 abs/min/max，随后取均值，须提交至少两组 targets/predictions/expected 校验。structured 仅支持 exact_match。聚类 ARI 与轮廓系数尚无支持，不能用平均公式、准确率或 exact_match 替代。
+metrics 为指标名到定义的映射，定义含 recipe、direction。recipe 允许 accuracy、macro_f1、balanced_accuracy、mae、rmse、exact_match、mean_formula、ari、nmi、silhouette。
+mean_formula 仅用于回归，对每对数值用 pred、target、算术和 abs/min/max，随后取均值，须提交至少两组 targets/predictions/expected 校验。structured 仅支持 exact_match。聚类需要一致的数值特征。ARI/NMI 使用外部参考标签，silhouette 使用留出特征，方向均为 maximize。
+clustering 可设置 feature_scaling（none 或 standardize_train，默认 none）与 distance（euclidean 或 manhattan，默认 euclidean）。
+实验需说明簇数选择、距离、预处理、预先固定的种子和未见样本如何分簇。
 dataset_candidates 包含 dataset.ref，metric_candidates 包含指标名。baseline_candidates 和 method_candidates 提供明确且不同的方法方案。""",
 }
 
@@ -49,7 +52,7 @@ def validate_dataset_source(dataset: dict, input_format: str | None) -> None:
     elif source.startswith("builtin:"):
         ref = source.removeprefix("builtin:")
         if (ref != dataset["ref"] or ref not in DATASET_LOADERS or dataset["format"] != "csv"
-                or dataset["target"] != "target" or dataset.get("delimiter", ",") != ","):
+                or dataset.get("target") != "target" or dataset.get("delimiter", ",") != ","):
             raise ValueError("内置数据需要使用登记 ID 对应的 builtin: 来源、CSV 格式和 target 列")
 
 
@@ -74,7 +77,8 @@ def generated_entry(hypothesis: dict) -> dict:
     if dataset["ref"] not in hypothesis["dataset_candidates"] or not methods:
         raise ValueError("通用实验需要已引用的数据及不同于基线的候选方法")
     return {
-        "executor_id": GENERATED, "dataset_ref": dataset["ref"], "dataset_name": dataset["ref"],
+        "executor_id": GENERATED, "backend_id": ExecutionBackend.GENERATED_PYTHON.value,
+        "dataset_ref": dataset["ref"], "dataset_name": dataset["ref"],
         "task_type": config["task_type"], "split_ref": "generated-holdout-v1", "baseline_ref": baseline,
         "method_refs": methods, "evaluator_ref": "generated.metrics.v1", "metrics": list(config["metrics"]),
         "metric_directions": {name: value["direction"] for name, value in config["metrics"].items()},
@@ -238,7 +242,7 @@ def _scalar(value: str):
     return value
 
 
-def load_rows(directory: Path, config: dict) -> tuple[list[dict], list, dict]:
+def load_rows(directory: Path, config: dict) -> tuple[list[dict], list | None, dict]:
     """解析结构化样本，移除留出特征中的目标字段。"""
     dataset = config["dataset"]
     with (directory / "resources/dataset").open(encoding="utf-8-sig", newline="") as handle:
@@ -249,9 +253,13 @@ def load_rows(directory: Path, config: dict) -> tuple[list[dict], list, dict]:
             rows = [json.loads(line) for line in handle if line.strip()]
         else:
             rows = json.load(handle)
-    target = dataset["target"]
-    if not isinstance(rows, list) or len(rows) < 12 or any(not isinstance(row, dict) or target not in row for row in rows):
-        raise ValueError("数据应为至少 12 条含指定目标字段的记录")
+    kind, target = config["task_type"], dataset.get("target")
+    if kind != "clustering" and target is None:
+        raise ValueError("监督任务需要目标字段")
+    if not isinstance(rows, list) or len(rows) < 12 or any(
+        not isinstance(row, dict) or (target is not None and target not in row) for row in rows
+    ):
+        raise ValueError("数据应至少有 12 条记录，并含协议指定的字段")
     if dataset.get("max_rows", len(rows)) < len(rows):
         indexes = sorted(random.Random(2026).sample(range(len(rows)), dataset["max_rows"]))
         rows = [rows[index] for index in indexes]
@@ -262,22 +270,32 @@ def load_rows(directory: Path, config: dict) -> tuple[list[dict], list, dict]:
                 for row in rows]
     if any(not row for row in features):
         raise ValueError("数据记录缺少输入特征")
-    targets = [row[target] for row in rows]
+    targets = [row[target] for row in rows] if target else None
     labels = {}
-    if config["task_type"] == "classification":
+    if kind == "clustering":
+        columns = sorted(features[0])
+        if any(set(row) != set(columns) or any(type(value) not in (int, float) or not math.isfinite(value)
+                                             for value in row.values()) for row in features):
+            raise ValueError("聚类要求一致的有限数值特征列")
+        features = [{name: row[name] for name in columns} for row in features]
+    if kind == "clustering" and targets is not None and any(
+        type(label) not in (str, int, float) or (isinstance(label, str) and not label.strip()) for label in targets
+    ):
+        raise ValueError("外部聚类评价要求完整的数值或文本参考标签")
+    if kind == "classification" or (kind == "clustering" and targets is not None):
         names = [json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False) for value in targets]
-        labels = dict(zip(sorted(set(names)), range(len(set(names)))))
-        if len(labels) < 2:
+        labels = {name: index for index, name in enumerate(sorted(set(names)))}
+        if kind == "classification" and len(labels) < 2:
             raise ValueError("分类数据至少需要两个类别")
         targets = [labels[name] for name in names]
-    elif config["task_type"] == "regression":
+    elif kind == "regression":
         targets = [float(target) for target in targets]
     json.dumps(features, allow_nan=False)
     json.dumps(targets, allow_nan=False)
     return features, targets, labels
 
 
-def split_rows(targets: list, kind: str, seed: int, classification: bool) -> tuple[list[int], list[int]]:
+def split_rows(targets, kind: str, seed: int, classification: bool, *, min_evaluation_rows: int = 1) -> tuple[list[int], list[int]]:
     """划分独立确认集，每个种子为两组训练准备相同划分。"""
     groups = {}
     for index, target in enumerate(targets):
@@ -287,7 +305,7 @@ def split_rows(targets: list, kind: str, seed: int, classification: bool) -> tup
         random.Random(2026).shuffle(indexes)
         if len(indexes) < 3 and classification:
             raise ValueError("分层实验每个类别至少需要 3 条样本")
-        width = max(1, len(indexes) // 5)
+        width = max(min_evaluation_rows, len(indexes) // 5)
         confirmation, development = indexes[:width], indexes[width:]
         random.Random(seed).shuffle(development)
         train.extend(development[width:])
