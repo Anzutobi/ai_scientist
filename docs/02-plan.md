@@ -18,6 +18,8 @@
 > `decision_ready` 且没有待处理阅读请求后，让 LLM 生成 `protocol.json`；协议必须过 schema，
 > `baseline.evidence_refs` 不能为空且所有引用必须真实存在。失败只加 `PLAN-LLM` warn，
 > 保留占位产物，不进入 EXP。正式实现到位后删除 `stages/temp_llm_plan.py` 即可。
+> 协议生成需要完整 JSON，输出预算由 `SCIENTIST_LLM_PLAN_MAX_TOKENS`（默认 4096）控制；
+> 太小会被截断成非法 JSON。
 
 ---
 

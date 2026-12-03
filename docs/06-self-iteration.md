@@ -22,6 +22,7 @@
 | `state.json` | 阶段耗时、回退次数、失败位置 |
 | `gates/*.json` | 哪些检查项 FAIL/WARN |
 | `analysis/issues.jsonl` | 问题类型与分布 |
+| `analysis/cases.jsonl`、`analysis/factors.jsonl` | 坏例/好例与因子分布，优先看人工确认过的因子 |
 | `paper/checklist.md` | 交付前遗留问题 |
 | `memory/lessons.jsonl` | 已试过的改动、结论与适用条件（避免重复提案） |
 | `experiment/manifest.json` | 成本、时长、失败率 |
@@ -77,6 +78,7 @@ _EVOLVE 不直接写记忆_：采纳/拒绝的结论以 `evolution/applied.md` �
 |---|---|
 | 失败位置 | 哪个阶段 FAIL/WARN 最多 |
 | 失败类型 | `root_cause / retryable / learnable / scientific_outcome` 的分布 |
+| 因子结构 | `factor.level` 分布、`confirmatory`/`exploratory` 比例、对照覆盖率 |
 | 成本结构 | LLM / 计算 / 人工各占多少 |
 | 返工 | 回退次数、重跑 cell 数 |
 | 交付质量 | claim 支撑率、数字可追溯率、人工复核耗时 |
@@ -84,6 +86,10 @@ _EVOLVE 不直接写记忆_：采纳/拒绝的结论以 `evolution/applied.md` �
 结论必须落到一句可执行的话，例如「LIT 的筛选规则太宽，导致证据利用率 0.15」。
 
 先筛 `learnable=true` 的 issue 作为提案候选；`learnable=false` 的问题只做修复/重跑，不进迭代。
+因子只有在 `analysis/confirmations.md` 中被人工确认后，才能作为跨 run 提案的依据；
+`exploratory` 因子可以写进 `retro.md`，但不得直接变成默认做法。
+
+提案应引用 `factor_id` / `issue_id`，并说明与已有 `memory/lessons.jsonl` 条目的关系（避免重复提案）。
 
 **4.2 选一个问题**
 

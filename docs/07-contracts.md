@@ -42,6 +42,9 @@ runs/<run_id>/
 ├── analysis/
 │   ├── report.md
 │   ├── issues.jsonl
+│   ├── cases.jsonl
+│   ├── factors.jsonl
+│   ├── confirmations.md
 │   ├── stats.json
 │   └── figures/
 ├── paper/
@@ -59,7 +62,7 @@ runs/<run_id>/
 ```
 
 `run_id` 规则：`YYYY-MM-DD-NNN`（当天递增），例如 `2026-11-24-001`。
-所有 id 在 run 内唯一：`ev-###`、`iss-###`、`c-###`、`p-###`、`c##`（cell）；
+所有 id 在 run 内唯一：`ev-###`、`iss-###`、`case-###`、`fac-###`、`c-###`、`p-###`、`c##`（cell）；
 记忆 id `m-####` 在 `memory/` 内全局唯一。
 生成与校验函数见 `src/scientist_core/contracts/ids.py`。
 
@@ -108,7 +111,8 @@ runs/<run_id>/
 ```
 
 允许的 `event`：`START / PASS / WARN / FAIL / ROLLBACK / RESUME / HUMAN / DONE / ABORT`。
-`history` 只追加，不改写。`FAIL` 事件只记 `issue_ids`（指向 `analysis/issues.jsonl`），不复制分类字段。
+`history` 只追加，不改写。`FAIL` 事件只记 `issue_ids`（指向 `analysis/issues.jsonl`）与可选的
+`factor_ids`（指向 `analysis/factors.jsonl`），不复制分类字段。
 
 ---
 
@@ -141,10 +145,12 @@ runs/<run_id>/
 | `schemas/plan.schema.json` | `plan/protocol.json` | hypotheses[].falsification、baseline、statistics、execution |
 | `schemas/run.schema.json` | `experiment/manifest.json` | harness、model、environment、cells、cost、统一失败分类 |
 | `schemas/issue.schema.json` | `analysis/issues.jsonl` 每行 | root_cause、retryable、learnable、scientific_outcome、action |
+| `schemas/case.schema.json` | `analysis/cases.jsonl` 每行 | kind（bad/good）、source、selection_rule、exploratory |
+| `schemas/factor.schema.json` | `analysis/factors.jsonl` 每行 | level、supports/controls、status、falsification、feedback |
 | `schemas/proposal.schema.json` | `evolution/proposals.jsonl` 每行 | class、target、change、expected_effect、eval、rollback |
 | `schemas/memory.schema.json` | `memory/*.jsonl` 每行 | kind、scope、provenance、outcome、status |
 
-其余文件（`synthesis.md`、`plan.md`、`report.md`、`paper.md`、`retro.md`）为面向人的 Markdown，
+其余文件（`synthesis.md`、`plan.md`、`report.md`、`confirmations.md`、`paper.md`、`retro.md`）为面向人的 Markdown，
 只约定章节结构，不做机器校验，但门禁会检查必需小节是否存在。
 
 校验入口：
@@ -221,6 +227,9 @@ if budget_used.cost_usd + est > budget.max_cost_usd: ABORT("budget:cost")
 | 实验 | 成功率 | status=ok 的 run / 期望 run |
 | 实验 | 复现一致率 | 同 cell 跨 seed 结论一致的比例 |
 | 分析 | 归因覆盖率 | 有 `root_cause + retryable + learnable` 的 issue / 总数 |
+| 分析 | 对照覆盖率 | 有 `controls` 的 factor / 总数 |
+| 分析 | HARKing 违规数 | 未预注册却标 `confirmatory` 的 factor 数（应为 0） |
+| 分析 | 反馈确认率 | 有 `confirmations.md` 记录的 feedback / 总数 |
 | 写作 | claim 支撑率 | 有证据的 claim / 总数 |
 | 写作 | 数字可追溯率 | 可对账的正文数字 / 总数 |
 | 迭代 | 提案采纳率 | adopted / proposed |

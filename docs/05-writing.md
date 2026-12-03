@@ -23,6 +23,7 @@
 | `literature/synthesis.md`、`gap.md` | 研究背景与动机 |
 | `plan/plan.md`、`protocol.json` | 方法、假设、预注册内容 |
 | `analysis/stats.json`、`report.md`、`issues.jsonl` | 所有数字与结论 |
+| `analysis/cases.jsonl`、`factors.jsonl` | 误差分析小节的坏例/好例与因子（如实标注 exploratory） |
 | `experiment/manifest.json` | 执行身份、版本、成本 |
 | `experiment/deviations.md` | 必须披露的偏离 |
 
@@ -47,7 +48,7 @@ Abstract
 3. Method             协议的可读版：假设、变量、基线、统计
 4. Experimental Setup 数据、环境、预算、评价指标
 5. Results            主表 + 主图 + 效应量/CI；负结果单独小节
-6. Analysis           误差来源、敏感性、失败 cell、归因
+6. Analysis           误差来源、敏感性、失败 cell、坏例/好例、因子
 7. Limitations        数据/规模/外推/成本
 8. Reproducibility    命令、版本、校验和、运行时长
 Appendix              逐 run 复核表、完整统计、偏离记录
@@ -139,6 +140,7 @@ Appendix              逐 run 复核表、完整统计、偏离记录
 | 隐藏失败 cell | 不可复现 | Appendix 逐 run 复核表 |
 | 「显著」当「重要」 | 误导 | 必须同时报效应量与 CI |
 | 把探索性写成确认性 | HARKing | `type` 字段 + 门禁 |
+| 把 proposed 反馈写成已实施 | 夸大改动 | 只引用 `confirmations.md` 中已确认的因子 |
 
 ---
 
@@ -148,6 +150,7 @@ Appendix              逐 run 复核表、完整统计、偏离记录
 
 - `paper/checklist.md`：哪些门禁曾经 `WARN`/`FAIL`；
 - `analysis/issues.jsonl`：问题类型分布；
+- `analysis/cases.jsonl`、`analysis/factors.jsonl`：坏例/好例与因子分布（优先看人工确认过的因子）；
 - `state.json` 的 `history`：回退发生在哪、为什么；
 - `manifest.json` 的成本与时长。
 

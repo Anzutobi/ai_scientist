@@ -30,6 +30,8 @@ SCHEMA_FILES = {
     "plan": "plan.schema.json",
     "run": "run.schema.json",
     "issue": "issue.schema.json",
+    "case": "case.schema.json",
+    "factor": "factor.schema.json",
     "proposal": "proposal.schema.json",
     "memory": "memory.schema.json",
 }

@@ -290,6 +290,8 @@ ARTIFACT_SPECS = (
     ("plan", "plan/protocol.json", "json"),
     ("run", "experiment/manifest.json", "json"),
     ("issue", "analysis/issues.jsonl", "jsonl"),
+    ("case", "analysis/cases.jsonl", "jsonl"),
+    ("factor", "analysis/factors.jsonl", "jsonl"),
     ("proposal", "evolution/proposals.jsonl", "jsonl"),
 )
 

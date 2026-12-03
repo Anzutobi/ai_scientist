@@ -145,6 +145,11 @@ experiment/
 任一条不满足 → `false`，只做修复或重跑，不进迭代。
 `scientific_outcome` 与记忆条目的 `outcome`（worked/failed）不是同一字段，不要混用。
 
+> 这里定义的是**问题（issue）级**分类。DIAG 的**因子（factor）**使用同一个
+> `level` 枚举（`environment / data / code / configuration / service / analysis / scientific`），
+> 不另造第二套分类。issue 回答「哪里有可判定的问题」，factor 回答「为什么」，
+> 两者不得混写。四层口径（issue / case / factor / feedback）见 `04-error-analysis.md` §1.1。
+
 判定示例：
 
 | 情形 | root_cause | retryable | learnable | scientific_outcome |
@@ -183,6 +188,11 @@ experiment/
 - `manifest.json` 的执行身份与成本；
 - `env.lock` 与 `checksums.sha256`；
 - `deviations.md` 与 `blockers.md`。
+
+`DIAG` 在同一批冻结产物上产出四层记录：问题（`issues.jsonl`）、案例
+（`cases.jsonl`，坏例/好例）、因子（`factors.jsonl`，含反馈提议）与人工确认记录
+（`confirmations.md`，由人填写）。`DIAG` 不得改 `task.yaml`、`plan/`、`data/`、
+`experiment/` 或代码；反馈未经人工确认不得进入新 revision。
 
 若 `DIAG` 发现必要数据缺失 → 回 `EXP` 补跑；若发现协议本身有问题 → 回 `PLAN` 开新 revision。
 

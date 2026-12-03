@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""完整 JSON Schema 校验：task / evidence / plan / run / issue / proposal / memory。"""
+"""完整 JSON Schema 校验：task / evidence / plan / run / issue / case / factor / proposal / memory。"""
 
 from __future__ import annotations
 
@@ -90,6 +90,50 @@ ISSUE = {
     "rerun_cells": ["c01"],
 }
 
+CASE = {
+    "case_id": "case-001",
+    "kind": "bad",
+    "source": {
+        "run_id": "2026-11-24-001",
+        "cell_id": "c01",
+        "seed": 0,
+        "record": 1,
+        "path": "experiment/raw/c01.jsonl",
+    },
+    "observation": "false negatives cluster near threshold 0.42",
+    "expectation": "pre-registered threshold 0.5 is optimal",
+    "gap": "best observed threshold is lower than pre-registered",
+    "selection_rule": "top-1 by |threshold - 0.5|",
+    "evidence": ["experiment/raw/c01.jsonl:1"],
+    "linked_issues": ["iss-001"],
+    "exploratory": True,
+    "created_at": "2026-11-24T00:00:00Z",
+}
+
+FACTOR = {
+    "factor_id": "fac-001",
+    "statement": "a fixed 0.5 threshold underestimates minority recall under imbalance",
+    "level": "analysis",
+    "mechanism": "class imbalance shifts the decision boundary toward the majority class",
+    "supports": ["case-001"],
+    "controls": ["case-002"],
+    "confidence": "medium",
+    "status": "exploratory",
+    "evidence": ["analysis/stats.json#/recall_minority"],
+    "falsification": "threshold sweep on c02 should move the optimum away from 0.5",
+    "feedback": {
+        "action": "pre-register a threshold selection rule in the next revision",
+        "target": "plan/protocol.json#/statistics",
+        "verification": "new revision reproduces the optimum and keeps good-case score",
+        "expected_effect": "minority recall +0.05, macro-F1 not lower",
+        "scope": "plan",
+        "requires_plan_revision": True,
+        "status": "proposed",
+    },
+    "human_confirmed": False,
+    "created_at": "2026-11-24T00:00:00Z",
+}
+
 PROPOSAL = {
     "proposal_id": "p-001",
     "class": "skill",
@@ -130,6 +174,8 @@ class SchemaValidationTest(unittest.TestCase):
             ("plan", PLAN),
             ("run", RUN),
             ("issue", ISSUE),
+            ("case", CASE),
+            ("factor", FACTOR),
             ("proposal", PROPOSAL),
             ("memory", MEMORY),
         ):
@@ -189,6 +235,44 @@ class SchemaValidationTest(unittest.TestCase):
         with self.assertRaises(ContractError):
             validate_artifact("issue", wrong)
 
+    def test_case_requires_reproducible_selection_rule(self) -> None:
+        bad = copy.deepcopy(CASE)
+        del bad["selection_rule"]
+        with self.assertRaises(ContractError):
+            validate_artifact("case", bad)
+
+        no_good = copy.deepcopy(CASE)
+        no_good["kind"] = "good"
+        no_good["gap"] = "why this run is a usable control"
+        validate_artifact("case", no_good)
+
+    def test_factor_requires_controls_and_falsification(self) -> None:
+        no_controls = copy.deepcopy(FACTOR)
+        no_controls["controls"] = []
+        with self.assertRaises(ContractError):
+            validate_artifact("factor", no_controls)
+
+        no_falsification = copy.deepcopy(FACTOR)
+        del no_falsification["falsification"]
+        with self.assertRaises(ContractError):
+            validate_artifact("factor", no_falsification)
+
+    def test_confirmatory_factor_requires_hypothesis_ref(self) -> None:
+        bad = copy.deepcopy(FACTOR)
+        bad["status"] = "confirmatory"
+        with self.assertRaises(ContractError):
+            validate_artifact("factor", bad)
+
+        ok = copy.deepcopy(bad)
+        ok["hypothesis_ref"] = "H1"
+        validate_artifact("factor", ok)
+
+    def test_diag_feedback_cannot_be_adopted(self) -> None:
+        bad = copy.deepcopy(FACTOR)
+        bad["feedback"]["status"] = "adopted"
+        with self.assertRaises(ContractError):
+            validate_artifact("factor", bad)
+
     def test_proposal_requires_rollback(self) -> None:
         bad = copy.deepcopy(PROPOSAL)
         del bad["rollback"]
@@ -217,6 +301,22 @@ class SchemaValidationTest(unittest.TestCase):
             self.assertEqual(counts["task"], 1)
             self.assertEqual(counts["evidence"], 1)
             self.assertNotIn("plan", counts)
+
+            analysis = run_dir / "analysis"
+            analysis.mkdir()
+            (analysis / "issues.jsonl").write_text(
+                json.dumps(ISSUE) + "\n", encoding="utf-8"
+            )
+            (analysis / "cases.jsonl").write_text(
+                json.dumps(CASE) + "\n", encoding="utf-8"
+            )
+            (analysis / "factors.jsonl").write_text(
+                json.dumps(FACTOR) + "\n", encoding="utf-8"
+            )
+            counts = orchestrator.validate_artifacts(run_dir)
+            self.assertEqual(counts["issue"], 1)
+            self.assertEqual(counts["case"], 1)
+            self.assertEqual(counts["factor"], 1)
 
 
 if __name__ == "__main__":

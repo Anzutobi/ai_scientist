@@ -10,6 +10,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -27,7 +28,11 @@ from scientist_core.stages.plan import PlanStage  # noqa: E402
 from scientist_core.stages.registry import build_registry  # noqa: E402
 from scientist_core.stages.stubs import StubStage  # noqa: E402
 from scientist_core.stages.temp_llm_plan import LLMPlanStage  # noqa: E402
-from scientist_core.stages.temp_opencode_exp import OpencodeExpStage  # noqa: E402
+from scientist_core.stages.temp_opencode_exp import (  # noqa: E402
+    MESSAGE,
+    OpencodeExpStage,
+    _run_command,
+)
 
 TASK = {
     "task_id": "temp-adapters",
@@ -262,6 +267,40 @@ class OpencodeExpStageTest(unittest.TestCase):
         self.assertEqual(trace["command"], calls[0])
         self.assertTrue(self._check(result, "EXP-FROZEN").ok)
 
+    def test_model_and_prompt_can_be_injected(self) -> None:
+        digest = self._write_protocol()
+        calls = []
+
+        captured_prompt = {}
+
+        def runner(cmd, cwd, timeout):
+            calls.append(cmd)
+            prompt_path = cmd[cmd.index("--file") + 1]
+            captured_prompt["text"] = Path(prompt_path).read_text(encoding="utf-8")
+            self._write_outputs(cwd, digest)
+            return 0, "", ""
+
+        stage = OpencodeExpStage(
+            runner=runner,
+            binary="opencode",
+            agent="scientist-exp",
+            model="ling/ling-3.0-tiny",
+            timeout=5,
+            auto=True,
+            prompt="CUSTOM EXP PROMPT",
+        )
+        result = stage.run(self._ctx())
+
+        self.assertEqual(derive_verdict(result.checks), "PASS")
+        self.assertIn("--model", calls[0])
+        self.assertIn("--standalone", calls[0])
+        self.assertEqual(calls[0][calls[0].index("--model") + 1], "ling/ling-3.0-tiny")
+        self.assertIn("--file", calls[0])
+        self.assertEqual(captured_prompt["text"], "CUSTOM EXP PROMPT")
+        self.assertEqual(calls[0][-1], MESSAGE)
+        self.assertFalse(Path(calls[0][calls[0].index("--file") + 1]).exists())
+        self.assertIn("--auto", calls[0])
+
     def test_missing_or_mismatched_protocol_does_not_run(self) -> None:
         calls = []
 
@@ -319,6 +358,20 @@ class OpencodeExpStageTest(unittest.TestCase):
         self.assertEqual(derive_verdict(result.checks), "FAIL")
         self.assertFalse(self._check(result, "EXP-FROZEN").ok)
         self.assertIn("task.yaml", self._check(result, "EXP-FROZEN").detail)
+
+
+class ProcessTimeoutTest(unittest.TestCase):
+    def test_timeout_kills_process_tree(self) -> None:
+        started = time.perf_counter()
+        code, _stdout, stderr = _run_command(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            ROOT,
+            1.0,
+        )
+        elapsed = time.perf_counter() - started
+        self.assertEqual(code, 124)
+        self.assertIn("timeout", stderr)
+        self.assertLess(elapsed, 8.0)
 
 
 class RegistrySwitchTest(unittest.TestCase):

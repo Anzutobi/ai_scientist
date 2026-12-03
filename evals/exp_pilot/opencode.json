@@ -1,0 +1,56 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "scientist-exp",
+  "providers": {
+    "scientist-remote": {
+      "name": "Scientist remote",
+      "env": ["SCIENTIST_LLM_API_KEY"],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://api.deepseek.com/v1",
+        "apiKey": "{env:SCIENTIST_LLM_API_KEY}"
+      },
+      "models": {
+        "chat": {
+          "modelID": "deepseek-flash",
+          "name": "Scientist remote chat",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        }
+      }
+    }
+  },
+  "permissions": [
+    { "action": "read", "resource": "*", "effect": "allow" },
+    { "action": "read", "resource": "*experiment/raw/*", "effect": "deny" },
+    { "action": "read", "resource": "*data/*", "effect": "deny" },
+    { "action": "glob", "resource": "*", "effect": "allow" },
+    { "action": "grep", "resource": "*", "effect": "deny" },
+    { "action": "edit", "resource": "*", "effect": "deny" },
+    { "action": "edit", "resource": "experiment/**", "effect": "allow" },
+    { "action": "shell", "resource": "*", "effect": "deny" },
+    { "action": "shell", "resource": "py experiment/run_experiment.py *", "effect": "allow" },
+    { "action": "shell", "resource": "ls *", "effect": "allow" },
+    { "action": "shell", "resource": "pwd", "effect": "allow" },
+    { "action": "shell", "resource": "Get-Location", "effect": "allow" },
+    { "action": "shell", "resource": "Get-ChildItem *", "effect": "allow" },
+    { "action": "external_directory", "resource": "*", "effect": "deny" },
+    { "action": "webfetch", "resource": "*", "effect": "deny" },
+    { "action": "websearch", "resource": "*", "effect": "deny" },
+    { "action": "subagent", "resource": "*", "effect": "deny" },
+    { "action": "skill", "resource": "*", "effect": "deny" },
+    { "action": "question", "resource": "*", "effect": "deny" },
+    { "action": "execute", "resource": "*", "effect": "deny" }
+  ],
+  "agents": {
+    "scientist-exp": {
+      "description": "Run one frozen pilot protocol with a fixed experiment script and record artifacts.",
+      "mode": "primary",
+      "model": "ling/ling-3.0-tiny",
+      "steps": 14,
+      "system": "You are the controlled EXP agent. Follow the user's instructions exactly. Your FIRST action is to run the py command given in the user message; do not read or list anything first. The experiment script is fixed; never edit task.yaml, plan/, data/, or experiment/run_experiment.py. Write only under experiment/. Do not read README.md, opencode.json, run.schema.json, data/, or experiment/raw/. Do not use network, subagents, or shell commands other than the allowed py command. If the command fails, stop and report the failure instead of retrying repeatedly."
+    }
+  }
+}

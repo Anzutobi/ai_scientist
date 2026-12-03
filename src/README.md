@@ -186,12 +186,39 @@ $env:SCIENTIST_EXP_BACKEND  = "stub"       # stub（默认）| opencode
 - opencode 的 stdout/stderr 存到 `experiment/agent_trace.json`。
 
 可调环境变量：`SCIENTIST_OPENCODE_BIN`（默认 `opencode`）、
-`SCIENTIST_OPENCODE_AGENT`（默认 `general`）、`SCIENTIST_OPENCODE_TIMEOUT`（默认 1800 秒）、
-`SCIENTIST_OPENCODE_AUTO`（默认关闭）。
+`SCIENTIST_OPENCODE_AGENT`（默认 `general`）、`SCIENTIST_OPENCODE_MODEL`（默认不传，使用 opencode 当前模型）、
+`SCIENTIST_OPENCODE_TIMEOUT`（默认 1800 秒）、`SCIENTIST_OPENCODE_AUTO`（默认关闭）。
+PLAN 的协议输出预算用 `SCIENTIST_LLM_PLAN_MAX_TOKENS`（默认 4096）；太小会截断 JSON。
+
+**建议始终显式指定受限 agent**：`SCIENTIST_OPENCODE_AGENT=scientist-exp`、
+`SCIENTIST_OPENCODE_MODEL=scientist-remote/chat`。该 agent 只允许写 `experiment/`、
+只允许运行 `py experiment/*`，见本机全局 `~/.config/opencode/opencode.jsonc`
+（或试点的 `evals/exp_pilot/opencode.json`）。默认 `general` 权限更宽，仅用于调试。
+受控试点的完整流程见 `evals/exp_pilot/README.md`。
 
 **DIAG 交接边界**：EXP 结束后 `experiment/` 只读；DIAG 只读 `manifest.json`、
 `raw/*.jsonl`、`logs/`、`env.lock`、`deviations.md` 与 `agent_trace.json`，
 不得要求 agent 改 `gates/`、`task.yaml` 或 `plan/`。
+
+**DIAG 输出四层口径**（详见 `docs/04-error-analysis.md` §1.1）：
+问题 `issues.jsonl`（哪里有问题）→ 案例 `cases.jsonl`（坏例/好例证据）→
+因子 `factors.jsonl`（为什么，含 `falsification`）→ 反馈 `factor.feedback`
+（改什么、怎么验证）。反馈只能 `proposed`/`no_action`，人工确认记录在
+`analysis/confirmations.md`；未经确认不得改协议或代码。
+
+**EXP 受控试点**：`evals/exp_pilot/` 提供一个小协议、固定脚本、专用
+`scientist-exp` agent 和 CPU-only 的 Ling 启动脚本。**2026-12-02 用 DeepSeek
+`deepseek-flash` 跑通，3/3 PASS（约 10s/次）**：agent 执行固定脚本、写出
+raw/manifest/env.lock，未越界写入，wrapper fallback 未触发。本地 Ling 在 CPU
+上处理 OpenCode 上下文过慢，只作为离线备选。试验记录见该目录 README。
+
+远程 OpenAI 兼容 API 已接好：`capabilities/llm.py` 读取
+`SCIENTIST_LLM_BASE_URL / SCIENTIST_LLM_MODEL / SCIENTIST_LLM_API_KEY`；
+也可以用 `SCIENTIST_LLM_API_KEY_FILE` 指向本地 key 文件。
+`evals/exp_pilot/opencode.json` 定义了 `scientist-remote/chat`（DeepSeek，
+baseURL/modelID 写死，key 走环境变量）。EXP 适配器默认传 `--standalone`
+（后台共享服务不继承 shell 环境变量会导致 401），prompt 走 `--file` 附件
+（npm 的 `opencode.CMD` shim 经过 cmd.exe 会破坏多行参数）。
 
 ### 3.3 本地 Web 控制台
 
@@ -202,6 +229,10 @@ py -m scientist_core serve --runs-root ../runs --port 8800 --open
 ```
 
 - 只读：run 列表、详情、gates、history、文件树、文本文件、技能、配置；
+- 「分析」页展示 DIAG 产物：主检验（效应量/CI/p）、坏例/好例、因子与反馈、问题与 `report.md`；
+- 「配置」弹窗可直接切换 PLAN/EXP/DIAG 后端、填写 LLM/OpenCode 参数，保存到
+  `configs/runtime.local.json`（gitignore），下一次运行生效；
+- run 列表悬停可删除记录（运行中的 job 返回 409）；
 - 写操作都走既有模块：创建 run → `orchestrator.create_run`，运行/恢复 → 后台线程调
   `orchestrator.run`，校验 → `orchestrator.validate_artifacts`；
 - 所有文件路径限制在该 run 目录内，任务模板限制在项目目录内；
@@ -217,12 +248,12 @@ py -m scientist_core serve --runs-root ../runs --port 8800 --open
 | 3 | `LIT` + 检索源 | ✅ OpenAlex + arXiv（仅检索；交叉核对待补） |
 | 4 | `PLAN` 充分性 + 定向阅读 + 深度阅读 | ✅（正式方案生成待做；临时 LLM 协议见 §3.2） |
 | 5 | `EXP` + 沙箱 | 未开始（临时 opencode 骨架见 §3.2） |
-| 6 | `DIAG` + 统计 | 未开始 |
+| 6 | `DIAG` + 统计 | ✅ 基础版：确定性统计（配对 t / 符号检验回退 / Holm-BH）、坏例/好例、因子与反馈、可选 LLM 叙述；`SCIENTIST_DIAG_BACKEND=rules`（默认）/`stub` |
 | 7 | `WRITE` + claim 绑定 | 未开始 |
 | 8 | `EVOLVE` + 回归脚本 | 未开始 |
 | 9 | `MEM` + 检索 | 未开始 |
 | 10 | skills 加载器 | ✅ 基础版：LIT/PLAN 的 LLM 调用已注入 |
-| 11 | 本地 Web 控制台 | ✅ 观察/创建/运行/恢复/校验；无远程认证 |
+| 11 | 本地 Web 控制台 | ✅ 观察/创建/运行/恢复/校验 + 「分析」页（cases/factors/feedback）；无远程认证 |
 
 ## 5. 测试策略
 

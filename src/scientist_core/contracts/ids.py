@@ -6,6 +6,8 @@
     run       YYYY-MM-DD-NNN
     evidence  ev-###
     issue     iss-###
+    case      case-###
+    factor    fac-###
     claim     c-###
     proposal  p-###
     memory    m-####
@@ -25,6 +27,8 @@ RUN_ID_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-(\d{3})$")
 ID_SPECS = {
     "evidence": ("ev", 3, "evidence_id", "-"),
     "issue": ("iss", 3, "issue_id", "-"),
+    "case": ("case", 3, "case_id", "-"),
+    "factor": ("fac", 3, "factor_id", "-"),
     "claim": ("c", 3, "claim_id", "-"),
     "proposal": ("p", 3, "proposal_id", "-"),
     "memory": ("m", 4, "memory_id", "-"),
@@ -78,6 +82,14 @@ def next_issue_id(existing: Iterable[Any]) -> str:
     return next_id("issue", existing)
 
 
+def next_case_id(existing: Iterable[Any]) -> str:
+    return next_id("case", existing)
+
+
+def next_factor_id(existing: Iterable[Any]) -> str:
+    return next_id("factor", existing)
+
+
 def next_claim_id(existing: Iterable[Any]) -> str:
     return next_id("claim", existing)
 
@@ -100,6 +112,14 @@ def is_evidence_id(value: str) -> bool:
 
 def is_issue_id(value: str) -> bool:
     return bool(ID_PATTERNS["issue"].match(value))
+
+
+def is_case_id(value: str) -> bool:
+    return bool(ID_PATTERNS["case"].match(value))
+
+
+def is_factor_id(value: str) -> bool:
+    return bool(ID_PATTERNS["factor"].match(value))
 
 
 def is_claim_id(value: str) -> bool:

@@ -1,0 +1,16 @@
+task_id: exp-pilot-threshold
+question: Does a tuned threshold classifier improve held-out macro-F1 over a majority-class baseline on a fixed synthetic imbalanced dataset?
+domain: machine-learning
+deliverables:
+  - plan
+  - raw_runs
+  - analysis_report
+budget:
+  max_llm_calls: 20
+  max_wall_minutes: 30
+  max_cost_usd: 0
+  max_papers: 5
+  max_reading_rounds: 0
+  max_deep_reads: 0
+  max_deep_read_rounds: 0
+  max_experiment_cells: 1

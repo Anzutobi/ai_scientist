@@ -1,0 +1,61 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.local/ai_scientist/case.schema.json",
+  "title": "Case",
+  "description": "analysis/cases.jsonl 的一行：一条可复核的坏例（bad）或好例（good）。样例是证据，不是结论。",
+  "type": "object",
+  "required": [
+    "case_id",
+    "kind",
+    "source",
+    "observation",
+    "expectation",
+    "selection_rule",
+    "evidence",
+    "exploratory",
+    "created_at"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "case_id": {"type": "string", "pattern": "^case-[0-9]{3,}$"},
+    "kind": {
+      "enum": ["bad", "good"],
+      "description": "bad=坏例（错误/离群/反例）；good=好例（对照/成功例），用于检验因子是否只在坏例上成立"
+    },
+    "source": {
+      "type": "object",
+      "required": ["run_id", "cell_id"],
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{3}$"},
+        "cell_id": {"type": "string", "pattern": "^c[0-9]{2,}$"},
+        "seed": {"type": "integer"},
+        "record": {"type": "integer", "minimum": 1, "description": "raw/*.jsonl 中的行号（1 起）"},
+        "path": {"type": "string", "minLength": 3}
+      }
+    },
+    "observation": {"type": "string", "minLength": 4, "description": "实际发生了什么（指标/输出/错误）"},
+    "expectation": {"type": "string", "minLength": 4, "description": "协议或预注册预期是什么"},
+    "gap": {"type": "string", "minLength": 4, "description": "两者的差异；好例写「为何可作为对照」"},
+    "selection_rule": {
+      "type": "string",
+      "minLength": 8,
+      "description": "抽样规则，必须可复现：如「残差最大的 3 条」「唯一一类假阴性」「同 cell 内最好的 seed」"
+    },
+    "evidence": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"type": "string", "minLength": 3}
+    },
+    "linked_issues": {
+      "type": "array",
+      "items": {"type": "string", "pattern": "^iss-[0-9]{3,}$"},
+      "default": []
+    },
+    "exploratory": {
+      "type": "boolean",
+      "description": "看到结果之后才选中的样例必须为 true；预先定义的抽样规则可为 false"
+    },
+    "created_at": {"type": "string", "format": "date-time"}
+  }
+}

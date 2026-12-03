@@ -29,7 +29,7 @@ description: >-
 
 ## 能力检查
 
-- **输入**：`gates/`、`analysis/issues.jsonl`、`state.json`、`manifest.json` 可读；
+- **输入**：`gates/`、`analysis/issues.jsonl`、`analysis/cases.jsonl`、`analysis/factors.jsonl`、`analysis/confirmations.md`、`state.json`、`manifest.json` 可读；
 - **回归集**：`evals/tasks/` 至少 3 个任务；不足时先建，不得用"单次跑通"替代；
 - **记忆**：必须能读 `memory/lessons.jsonl`，避免重复提案。
 
@@ -43,11 +43,14 @@ description: >-
 |---|---|
 | 失败位置 | 哪个阶段 FAIL/WARN 最多 |
 | 失败类型 | `root_cause / retryable / learnable / scientific_outcome` 分布 |
+| 因子结构 | `factor.level` 分布、confirmatory/exploratory 比例、对照覆盖率 |
 | 成本结构 | LLM / 计算 / 人工 |
 | 返工 | 回退次数、重跑 cell 数 |
 | 交付质量 | claim 支撑率、数字可追溯率、人工复核耗时 |
 
 只把 `learnable=true` 的 issue 列为提案候选；其余只做修复/重跑。
+因子只有在 `analysis/confirmations.md` 被人工确认后才可作为提案依据；`exploratory` 因子可写进
+`retro.md`，但不得直接变成默认做法。提案应引用 `factor_id` / `issue_id`。
 
 ### Step 2 查记忆
 

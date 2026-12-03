@@ -1,0 +1,83 @@
+{
+  "protocol_version": "rev-1",
+  "question": "Does a tuned threshold classifier improve held-out macro-F1 over a majority-class baseline on a fixed synthetic imbalanced dataset?",
+  "hypotheses": [
+    {
+      "id": "H1",
+      "statement": "A threshold selected only on the training split will achieve higher held-out macro-F1 than a majority-class baseline on the fixed synthetic dataset.",
+      "prediction": "The mean paired macro-F1 difference across seeds is positive, and the threshold rule recovers some minority-class recall.",
+      "falsification": "Reject H1 if the mean paired macro-F1 difference is zero or negative, or if the threshold rule never improves over the majority baseline in any seed.",
+      "evidence_refs": [
+        "ev-001",
+        "ev-002"
+      ]
+    }
+  ],
+  "variables": {
+    "independent": [
+      "decision rule: tuned threshold on the continuous feature versus majority-class baseline",
+      "bootstrap resample used to select the threshold"
+    ],
+    "dependent": [
+      "held-out macro-F1 (primary)",
+      "minority-class recall (diagnostic)"
+    ],
+    "controlled": [
+      "fixed data file data/synthetic.csv",
+      "fixed first 150 rows for training and last 150 rows for testing",
+      "threshold candidate grid from training feature values",
+      "metric implementation and evaluation rows"
+    ]
+  },
+  "baseline": {
+    "name": "Majority-class classifier",
+    "why": "On imbalanced binary data, accuracy can be dominated by the majority class; the majority rule is the explicit comparator for a threshold rule (ev-001, ev-002).",
+    "evidence_refs": [
+      "ev-001",
+      "ev-002"
+    ]
+  },
+  "data": {
+    "source": "data/synthetic.csv",
+    "checksum": "sha256:78bdfd76840e91cee1a86aa9821f7b673911412c5201fa590b01526cdeff3511",
+    "split_policy": "Fixed split: first 150 rows are training data and last 150 rows are held-out test data. For each seed, the threshold is selected on a bootstrap resample of the training split only; the test rows never change.",
+    "license": "synthetic"
+  },
+  "environment": {
+    "python": "3.13.0",
+    "packages": [
+      "standard library"
+    ],
+    "hardware": "local CPU"
+  },
+  "execution": {
+    "cells": 1,
+    "seeds": [
+      0,
+      1,
+      2
+    ],
+    "stop_rule": "Run all three seeds; no early stopping and no rerun based on metric values.",
+    "concurrency": 1
+  },
+  "statistics": {
+    "test": "Paired t-test on seed-level macro-F1 differences (pilot only; small n)",
+    "correction": "none",
+    "effect_size": "Mean paired macro-F1 difference (threshold minus majority)",
+    "alpha": 0.05
+  },
+  "budget": {
+    "llm_calls": 20,
+    "wall_minutes": 30,
+    "cost_usd": 0
+  },
+  "risks": [
+    "The synthetic dataset is a sanity-check fixture and does not establish real-world generalization.",
+    "Only three seeds are planned, so the paired t-test has very low power; this pilot evaluates execution reliability, not a scientific claim.",
+    "The threshold is selected on bootstrap resamples of the training split; changing the split policy would change the estimand."
+  ],
+  "exploratory": [
+    "Threshold sensitivity across the candidate grid.",
+    "Minority-class recall as a diagnostic of where any macro-F1 change comes from."
+  ]
+}

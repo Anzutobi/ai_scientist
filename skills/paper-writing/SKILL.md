@@ -29,7 +29,7 @@ description: >-
 
 ## 能力检查
 
-- **输入完整性**：`stats.json`、`issues.jsonl`、`manifest.json`、`evidence.jsonl` 必须可读；
+- **输入完整性**：`stats.json`、`issues.jsonl`、`cases.jsonl`、`factors.jsonl`、`manifest.json`、`evidence.jsonl` 必须可读；
 - **引用**：只能引用 `evidence.jsonl` 中的条目，不能联网补引用；
 - **记忆**：可参考 `memory/patterns/` 的结构写法，但记忆不是引用来源。
 
@@ -76,7 +76,9 @@ Results / Analysis / Limitations / Reproducibility / Appendix。
 
 - 不支持的假设单独小节：观察到什么、为什么不足以支持、下一步需要什么；
 - 每条主结论写 `uncertainty`（样本、seed、数据集数量、外推范围）；
-- 失败 cell、偏离、敏感性翻转写进 Analysis 或 Appendix。
+- 失败 cell、偏离、敏感性翻转写进 Analysis 或 Appendix；
+- Analysis 的误差分析按「坏例/好例 → 因子 → 反馈」写，`exploratory` 因子必须标注，
+  `proposed` 反馈只能写成「建议/待确认」，不得写成已实施。
 
 ### Step 5 可复现性
 

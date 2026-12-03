@@ -1,0 +1,93 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.local/ai_scientist/run.schema.json",
+  "title": "ExperimentManifest",
+  "description": "experiment/manifest.json：一次执行的身份与结果索引。",
+  "type": "object",
+  "required": ["run_id", "protocol_sha1", "protocol_match", "harness", "model", "environment", "data", "cells", "started_at"],
+  "additionalProperties": false,
+  "properties": {
+    "run_id": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{3}$"},
+    "protocol_sha1": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "protocol_match": {"type": "boolean"},
+    "harness": {"enum": ["direct", "local-agent", "opencode-subagent"]},
+    "model": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string"},
+        "revision": {"type": "string"},
+        "base_url": {"type": "string"}
+      }
+    },
+    "environment": {
+      "type": "object",
+      "required": ["python"],
+      "additionalProperties": true,
+      "properties": {
+        "python": {"type": "string"},
+        "packages_sha1": {"type": "string"},
+        "hardware": {"type": "string"}
+      }
+    },
+    "data": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["name", "sha256"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {"type": "string"},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "split": {"type": "string"}
+        }
+      }
+    },
+    "cells": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["cell_id", "params", "seed", "status"],
+        "additionalProperties": false,
+        "properties": {
+          "cell_id": {"type": "string", "pattern": "^c[0-9]{2,}$"},
+          "params": {"type": "object"},
+          "seed": {"type": "integer"},
+          "status": {"enum": ["ok", "empty", "timeout", "error", "skipped"]},
+          "n_runs": {"type": "integer", "minimum": 0},
+          "attempts": {"type": "integer", "minimum": 1, "default": 1},
+          "root_cause": {"enum": ["environment", "data", "code", "configuration", "service", "analysis", "scientific"]},
+          "retryable": {"type": "boolean"},
+          "learnable": {"type": "boolean"},
+          "scientific_outcome": {"enum": ["negative", "inconclusive"]}
+        },
+        "allOf": [
+          {
+            "if": {"properties": {"status": {"enum": ["error", "timeout", "empty"]}}, "required": ["status"]},
+            "then": {"required": ["root_cause", "retryable", "learnable"]}
+          },
+          {
+            "if": {"properties": {"root_cause": {"const": "scientific"}}, "required": ["root_cause"]},
+            "then": {"required": ["scientific_outcome"]},
+            "else": {"not": {"required": ["scientific_outcome"]}}
+          }
+        ]
+      }
+    },
+    "resumed": {"type": "boolean", "default": false},
+    "started_at": {"type": "string", "format": "date-time"},
+    "finished_at": {"type": "string", "format": "date-time"},
+    "cost": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tokens_in": {"type": "integer", "minimum": 0},
+        "tokens_out": {"type": "integer", "minimum": 0},
+        "wall_seconds": {"type": "number", "minimum": 0}
+      }
+    }
+  }
+}

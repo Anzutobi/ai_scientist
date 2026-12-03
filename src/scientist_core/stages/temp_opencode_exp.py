@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import signal
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -26,6 +29,8 @@ PromptRunner = Callable[[List[str], Path, float], Tuple[int, str, str]]
 
 FROZEN_FILES = ("task.yaml", "plan/protocol.json", "plan/plan.sha1")
 RAW_REQUIRED_KEYS = ("cell_id", "seed")
+# prompt 通过 --file 附件传入时，命令行上的简短指令
+MESSAGE = "Execute the instructions in the attached file exactly."
 
 SYSTEM_PROMPT = """You are the EXP stage of an AI scientist pipeline.
 Work only inside this run directory.
@@ -61,16 +66,30 @@ class OpencodeExpStage:
         runner: Optional[PromptRunner] = None,
         binary: Optional[str] = None,
         agent: Optional[str] = None,
+        model: Optional[str] = None,
         timeout: Optional[float] = None,
         auto: Optional[bool] = None,
+        prompt: Optional[str] = None,
+        standalone: Optional[bool] = None,
     ) -> None:
         self.runner = runner or _run_command
         self.binary = binary or os.environ.get("SCIENTIST_OPENCODE_BIN", "opencode")
         self.agent = agent or os.environ.get("SCIENTIST_OPENCODE_AGENT", "general")
+        self.model = model or os.environ.get("SCIENTIST_OPENCODE_MODEL") or None
         self.timeout = timeout or float(os.environ.get("SCIENTIST_OPENCODE_TIMEOUT", "1800"))
         if auto is None:
             auto = os.environ.get("SCIENTIST_OPENCODE_AUTO", "").lower() in ("1", "true", "yes")
         self.auto = auto
+        # opencode run 默认连后台共享服务；该进程不继承当前 shell 的环境变量，
+        # {env:...} 凭证插值会失效（401）。--standalone 起私有服务器并继承本进程环境。
+        if standalone is None:
+            standalone = os.environ.get("SCIENTIST_OPENCODE_STANDALONE", "").lower() not in (
+                "0",
+                "false",
+                "no",
+            )
+        self.standalone = standalone
+        self.prompt = prompt or SYSTEM_PROMPT
 
     def run(self, ctx: StageContext) -> GateResult:
         protocol_path = ctx.path("plan", "protocol.json")
@@ -101,11 +120,27 @@ class OpencodeExpStage:
 
         frozen_before = _snapshot(ctx)
 
-        prompt = SYSTEM_PROMPT
-        cmd = [self.binary, "run", "--format", "json", "--agent", self.agent]
+        cmd = [self.binary, "run"]
+        if self.standalone:
+            cmd.append("--standalone")
+        cmd.extend(["--format", "json", "--agent", self.agent])
+        if self.model:
+            cmd.extend(["--model", self.model])
         if self.auto:
             cmd.append("--auto")
-        cmd.append(prompt)
+
+        # Windows 上 `opencode` 是 npm 的 .CMD shim，会经过 cmd.exe；
+        # 命令行里嵌入的换行符会被破坏，模型只能看到 prompt 的第一行。
+        # 因此把 prompt 写进临时文件，用 --file 附件传入。
+        prompt_file = None
+        try:
+            fd, prompt_file = tempfile.mkstemp(prefix="scientist_exp_prompt_", suffix=".txt")
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(self.prompt)
+            cmd.extend(["--file", prompt_file, MESSAGE])
+        except OSError:
+            # 极端情况下无法写临时文件：退回内联 prompt（多行可能被截断）
+            cmd.append(self.prompt)
 
         started = now_iso()
         error = None
@@ -114,6 +149,12 @@ class OpencodeExpStage:
         except Exception as exc:
             returncode, stdout, stderr = 1, "", str(exc)
             error = str(exc)
+        finally:
+            if prompt_file:
+                try:
+                    os.unlink(prompt_file)
+                except OSError:
+                    pass
 
         trace = {
             "started_at": started,
@@ -245,24 +286,51 @@ def _frozen_check(
     )
 
 
-def _run_command(cmd: List[str], cwd: Path, timeout: float) -> Tuple[int, str, str]:
-    started = time.monotonic()
-    try:
-        completed = subprocess.run(
-            cmd,
-            cwd=str(cwd),
+def _kill_process_tree(process: subprocess.Popen) -> None:
+    """Make timeout effective on Windows: opencode may spawn child processes."""
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/PID", str(process.pid), "/T", "/F"],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
         )
-        return completed.returncode, completed.stdout or "", completed.stderr or ""
-    except subprocess.TimeoutExpired as exc:
-        stdout = exc.stdout or ""
-        stderr = exc.stderr or ""
-        if isinstance(stdout, bytes):
-            stdout = stdout.decode("utf-8", errors="replace")
-        if isinstance(stderr, bytes):
-            stderr = stderr.decode("utf-8", errors="replace")
-        return 124, stdout, stderr + f"\n[timeout after {time.monotonic() - started:.0f}s]"
+        return
+    try:
+        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+    except Exception:
+        process.kill()
+
+
+def _run_command(cmd: List[str], cwd: Path, timeout: float) -> Tuple[int, str, str]:
+    started = time.monotonic()
+    # Windows npm installs `opencode.cmd`; passing the bare name to
+    # subprocess without a shell does not always resolve it.
+    resolved = shutil.which(cmd[0]) if cmd else None
+    if resolved:
+        cmd = [resolved, *cmd[1:]]
+    creationflags = (
+        getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
+    )
+    process = subprocess.Popen(
+        cmd,
+        cwd=str(cwd),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=creationflags,
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+        return process.returncode, stdout or "", stderr or ""
+    except subprocess.TimeoutExpired:
+        _kill_process_tree(process)
+        try:
+            stdout, stderr = process.communicate(timeout=10)
+        except Exception:
+            stdout, stderr = "", ""
+        return 124, stdout or "", (stderr or "") + f"\n[timeout after {time.monotonic() - started:.0f}s]"

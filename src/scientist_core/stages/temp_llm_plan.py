@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -73,7 +74,11 @@ class LLMPlanStage:
 
         try:
             chat_fn = self.chat or (
-                lambda messages: llm.chat_json(messages, enable_thinking=False)
+                lambda messages: llm.chat_json(
+                    messages,
+                    enable_thinking=False,
+                    max_tokens=_plan_max_tokens(),
+                )
             )
             payload = chat_fn(self._messages(ctx))
             protocol = payload.get("protocol") if isinstance(payload, dict) else None
@@ -159,6 +164,19 @@ class LLMPlanStage:
                 "content": json.dumps(payload, ensure_ascii=False),
             },
         ]
+
+
+PLAN_MAX_TOKENS_ENV = "SCIENTIST_LLM_PLAN_MAX_TOKENS"
+DEFAULT_PLAN_MAX_TOKENS = 4096
+
+
+def _plan_max_tokens() -> int:
+    raw = os.environ.get(PLAN_MAX_TOKENS_ENV)
+    try:
+        value = int(raw) if raw else DEFAULT_PLAN_MAX_TOKENS
+    except ValueError:
+        return DEFAULT_PLAN_MAX_TOKENS
+    return max(512, value)
 
 
 def _validate_evidence_refs(protocol: Dict[str, Any], evidence_ids: set) -> None:

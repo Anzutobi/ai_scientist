@@ -113,7 +113,7 @@ Workbench / TS client / Python client
 | Prompt 只留共享槽位 | 全部阶段按需加载 skill，只注入契约与输入路径 | 没有多模型族 header |
 | 无强制多角色 | 六阶段是**任务级**流水线，不是每步都开评审会；门禁是文件检查 | 阶段之间确实串行（代价换可复核） |
 | 状态模型外持有 | `state.json` / gate / manifest / raw 是唯一事实来源 | 无数据库，文件即状态 |
-| 反馈可行动 | `issues.jsonl` 的 `root_cause + retryable + learnable + scientific_outcome + action + needs_rerun` | 使用统一、可机器核验的失败分类 |
+| 反馈可行动 | `issues.jsonl` 的 `root_cause + retryable + learnable + scientific_outcome + action + needs_rerun`；`cases.jsonl` 的坏例/好例；`factors.jsonl` 的 factor/feedback | 使用统一、可机器核验的问题—案例—因子—反馈四层口径 |
 | 组件靠测量 | `EVOLVE` 的 A/B + 留出集 + 回滚 | 回归集规模小（3–5 个任务） |
 
 **一句话**：本框架把「薄」用在**编排层与 prompt**（阶段少、规则硬、上下文按需），

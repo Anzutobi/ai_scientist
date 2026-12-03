@@ -52,7 +52,7 @@ task.yaml ──► runs/<run_id>/
                  ├── literature/          query_plan / queries / candidates / evidence / deep_reads / gap
                  ├── plan/                evaluation / request / plan(placeholder) / decision
                  ├── experiment/          env.lock / manifest / raw / logs / artifacts
-                 ├── analysis/            report / issues / stats
+                 ├── analysis/            report / issues / cases / factors / stats
                  ├── paper/               paper / claims / figures
                  ├── memory/              scratch（本次便签，不跨 run）
                  └── evolution/           retro / proposals / applied
@@ -119,7 +119,7 @@ CREATED
 ```
 
 `status` 取值：`RUNNING / WAITING_HUMAN / BLOCKED / DONE / ABORTED`。
-`history` 只记 `issue_ids`，字段详情以 `analysis/issues.jsonl` 为准，避免两处漂移。
+`history` 只记 `issue_ids`（必要时加 `factor_ids`），字段详情以 `analysis/issues.jsonl` / `analysis/factors.jsonl` 为准，避免两处漂移。
 `WAITING_HUMAN` 只在「同一阶段连续 2 次 FAIL」或「需要花钱/下载大文件/访问受限数据」时出现。
 
 ---

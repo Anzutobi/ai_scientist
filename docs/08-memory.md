@@ -95,7 +95,8 @@ memory/
 
 - run 结束时由 `MEM` 生成 1 条 `episode`；
 - `EVOLVE` 采纳/拒绝提案后**提交候选**，由 `MEM` 写入 `lesson` 或 `pitfall`（`EVOLVE` 不直接写 `memory/`）；
-- `DIAG` 发现可复用的失败信号（如某类 NaN 的排查顺序）时，提交 `pitfall` **候选**，由 `MEM` 审核后写入。
+- `DIAG` 发现可复用的失败信号（如某类 NaN 的排查顺序）时，提交 `pitfall` **候选**，由 `MEM` 审核后写入；
+  候选应引用对应的 `factor_id`（`analysis/factors.jsonl`），并注明该因子是否已人工确认。
 
 **5.2 去重与合并**
 

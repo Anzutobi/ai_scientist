@@ -8,6 +8,7 @@
     SCIENTIST_LLM_BASE_URL   例如 http://127.0.0.1:11434/v1
     SCIENTIST_LLM_MODEL      例如 qwen2.5:7b-instruct
     SCIENTIST_LLM_API_KEY    本地通常随便填；不填也可以
+    SCIENTIST_LLM_API_KEY_FILE  可选，从文件读取 key（避免把 key 写进 shell 历史）
     SCIENTIST_LLM_TIMEOUT    秒，默认 60
     SCIENTIST_LLM_TEMPERATURE 默认 0
     SCIENTIST_LLM_MAX_TOKENS 默认 1024
@@ -18,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -43,7 +45,7 @@ def config_from_env() -> LLMConfig:
     return LLMConfig(
         base_url=(os.environ.get("SCIENTIST_LLM_BASE_URL") or "").strip() or None,
         model=(os.environ.get("SCIENTIST_LLM_MODEL") or "").strip() or None,
-        api_key=(os.environ.get("SCIENTIST_LLM_API_KEY") or "").strip(),
+        api_key=_api_key_from_env(),
         timeout=_env_float("SCIENTIST_LLM_TIMEOUT", 60.0),
         temperature=_env_float("SCIENTIST_LLM_TEMPERATURE", 0.0),
         max_tokens=int(_env_float("SCIENTIST_LLM_MAX_TOKENS", 1024)),
@@ -76,8 +78,9 @@ def chat(
     }
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
-    if enable_thinking is not None:
-        # llama.cpp / Ling 支持该字段；OpenAI 等服务不传即可
+    if enable_thinking is not None and _is_local_url(cfg.base_url):
+        # llama.cpp / Ling 支持该字段。远程服务（如 DeepSeek）不认识它，
+        # 传了会导致输出错乱，例如 {"answer":, true}。
         payload["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
 
     try:
@@ -104,8 +107,15 @@ def chat_json(
     messages: List[Dict[str, str]],
     cfg: Optional[LLMConfig] = None,
     enable_thinking: Optional[bool] = None,
+    max_tokens: Optional[int] = None,
 ) -> Dict[str, Any]:
-    text = chat(messages, cfg=cfg, json_mode=True, enable_thinking=enable_thinking)
+    text = chat(
+        messages,
+        cfg=cfg,
+        json_mode=True,
+        enable_thinking=enable_thinking,
+        max_tokens=max_tokens,
+    )
     return parse_json(text)
 
 
@@ -125,6 +135,11 @@ def parse_json(text: str) -> Dict[str, Any]:
     if not isinstance(data, dict):
         raise LLMError("LLM JSON must be an object")
     return data
+
+
+def _is_local_url(base_url: str) -> bool:
+    host = (base_url or "").split("://", 1)[-1].split("/", 1)[0].split(":")[0].lower()
+    return host in {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
 
 
 def _chat_url(base_url: str) -> str:
@@ -166,6 +181,19 @@ def _post_json(url: str, payload: Dict[str, Any], cfg: LLMConfig, timeout: float
     if not isinstance(data, dict):
         raise LLMError(f"unexpected response from {url}")
     return data
+
+
+def _api_key_from_env() -> str:
+    direct = (os.environ.get("SCIENTIST_LLM_API_KEY") or "").strip()
+    if direct:
+        return direct
+    path = (os.environ.get("SCIENTIST_LLM_API_KEY_FILE") or "").strip()
+    if not path:
+        return ""
+    try:
+        return Path(path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
 
 
 def _env_float(name: str, default: float) -> float:

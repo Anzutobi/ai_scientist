@@ -150,7 +150,7 @@ class StateMachineTest(unittest.TestCase):
 
         buf = io.StringIO()
         with redirect_stdout(buf):
-            code = cli.main(["run", "--verbose", "--run", str(self.run_dir)])
+            code = cli.main(["run", "--offline", "--verbose", "--run", str(self.run_dir)])
 
         output = buf.getvalue()
         self.assertEqual(code, 0)

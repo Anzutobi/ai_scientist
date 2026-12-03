@@ -29,7 +29,7 @@ description: >-
 
 ## 能力检查
 
-- **输入**：`state.json`、`gates/`、`issues.jsonl`、`manifest.json`、`evolution/applied.md` 可读；
+- **输入**：`state.json`、`gates/`、`issues.jsonl`、`factors.jsonl`、`manifest.json`、`evolution/applied.md` 可读；
 - **记忆库**：`memory/episodic.jsonl`、`memory/lessons.jsonl` 可写；
 - **检索**：至少能按 scope + 关键词过滤；无向量检索时用关键词即可。
 
@@ -55,7 +55,8 @@ description: >-
 
 ### Step 2 提取经验（0–3 条）
 
-从 `issues.jsonl`（只取 `learnable=true`）、`gates/`、`applied.md` 中挑可跨 run 复用的内容：
+从 `issues.jsonl`（只取 `learnable=true`）、`factors.jsonl`（只取人工确认过的因子）、
+`gates/`、`applied.md` 中挑可跨 run 复用的内容：
 
 | 情形 | kind |
 |---|---|

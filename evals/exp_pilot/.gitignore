@@ -1,0 +1,11 @@
+experiment/raw/
+experiment/logs/
+experiment/manifest.json
+experiment/env.lock
+experiment/agent_trace.json
+experiment/checksums.sha256
+experiment/deviations.md
+experiment/blockers.md
+analysis/
+results/
+logs/
