@@ -13,9 +13,11 @@
 from __future__ import annotations
 
 import json
+import math
 import mimetypes
 import os
 import re
+import shutil
 import tempfile
 import threading
 import webbrowser
@@ -34,6 +36,7 @@ from ..contracts.loader import (
     now_iso,
     read_json,
     validate_artifact,
+    write_json_atomic,
 )
 from ..stages.registry import build_registry
 
@@ -78,6 +81,35 @@ TEXT_SUFFIXES = {
 }
 PROJECT_TASK_ROOTS = (PROJECT_ROOT / "configs", PROJECT_ROOT / "evals" / "tasks")
 
+# 前端可改的环境变量白名单；不开放任意 env。
+SETTING_SPECS: Dict[str, Dict[str, Any]] = {
+    "SCIENTIST_PLAN_BACKEND": {"label": "PLAN 后端", "choices": ["rules", "llm", "stub"]},
+    "SCIENTIST_EXP_BACKEND": {"label": "EXP 后端", "choices": ["stub", "opencode"]},
+    "SCIENTIST_DIAG_BACKEND": {"label": "DIAG 后端", "choices": ["rules", "stub"]},
+    "SCIENTIST_LLM_BASE_URL": {"label": "LLM base URL"},
+    "SCIENTIST_LLM_MODEL": {"label": "LLM model"},
+    "SCIENTIST_LLM_API_KEY": {"label": "LLM API key", "secret": True},
+    "SCIENTIST_LLM_API_KEY_FILE": {"label": "LLM key 文件"},
+    "SCIENTIST_LLM_TIMEOUT": {"label": "LLM 超时（秒）", "type": "float", "min": 1, "max": 3600},
+    "SCIENTIST_LLM_MAX_TOKENS": {"label": "LLM max tokens", "type": "int", "min": 1, "max": 32768},
+    "SCIENTIST_LLM_PLAN_MAX_TOKENS": {
+        "label": "PLAN max tokens",
+        "type": "int",
+        "min": 512,
+        "max": 32768,
+    },
+    "SCIENTIST_OPENCODE_AGENT": {"label": "OpenCode agent"},
+    "SCIENTIST_OPENCODE_MODEL": {"label": "OpenCode model"},
+    "SCIENTIST_OPENCODE_TIMEOUT": {
+        "label": "OpenCode 超时（秒）",
+        "type": "float",
+        "min": 1,
+        "max": 7200,
+    },
+    "SCIENTIST_OPENCODE_AUTO": {"label": "OpenCode 自动批准", "type": "bool"},
+}
+SECRET_SETTINGS = {key for key, spec in SETTING_SPECS.items() if spec.get("secret")}
+
 
 class ApiError(Exception):
     def __init__(self, status: int, message: str, detail: Any = None) -> None:
@@ -88,13 +120,20 @@ class ApiError(Exception):
 
 
 class WebApp:
-    """请求之间共享的状态：runs 根目录与后台任务。"""
+    """请求之间共享的状态：runs 根目录、后台任务与运行设置。"""
 
-    def __init__(self, runs_root: Path) -> None:
+    def __init__(self, runs_root: Path, settings_path: Optional[Path] = None) -> None:
         self.runs_root = Path(runs_root).resolve()
         self.runs_root.mkdir(parents=True, exist_ok=True)
         self.jobs: Dict[str, Dict[str, Any]] = {}
         self._lock = threading.Lock()
+        self.settings_path = Path(
+            settings_path
+            or os.environ.get("SCIENTIST_SETTINGS_FILE")
+            or (PROJECT_ROOT / "configs" / "runtime.local.json")
+        )
+        self.settings = self._load_settings()
+        self._apply_settings()
 
     # ---------- runs ----------
 
@@ -159,11 +198,14 @@ class WebApp:
             "gates": gates,
             "files": files,
             "job": job,
+            "analysis": _read_analysis(run_dir),
             "metrics": {
                 **counts,
                 "evidence": _count_jsonl(run_dir / "literature" / "evidence.jsonl"),
                 "candidates": _count_jsonl(run_dir / "literature" / "candidates.jsonl"),
                 "issues": _count_jsonl(run_dir / "analysis" / "issues.jsonl"),
+                "cases": _count_jsonl(run_dir / "analysis" / "cases.jsonl"),
+                "factors": _count_jsonl(run_dir / "analysis" / "factors.jsonl"),
                 "files": _count_files(files),
             },
         }
@@ -358,13 +400,103 @@ class WebApp:
         return {
             "runs_root": str(self.runs_root),
             "project_root": str(PROJECT_ROOT),
+            "settings_path": str(self.settings_path),
             "plan_backend": os.environ.get("SCIENTIST_PLAN_BACKEND") or "rules",
             "exp_backend": os.environ.get("SCIENTIST_EXP_BACKEND") or "stub",
+            "diag_backend": os.environ.get("SCIENTIST_DIAG_BACKEND") or "rules",
             "llm_configured": llm.is_configured(),
+            "llm_key_configured": bool(
+                (os.environ.get("SCIENTIST_LLM_API_KEY") or "").strip()
+                or (os.environ.get("SCIENTIST_LLM_API_KEY_FILE") or "").strip()
+            ),
             "opencode_bin": os.environ.get("SCIENTIST_OPENCODE_BIN") or "opencode",
             "opencode_auto": (os.environ.get("SCIENTIST_OPENCODE_AUTO") or "").lower()
             in ("1", "true", "yes"),
         }
+
+    # ---------- settings ----------
+
+    def _load_settings(self) -> Dict[str, str]:
+        if not self.settings_path.is_file():
+            return {}
+        try:
+            data = read_json(self.settings_path)
+        except (ContractError, OSError):
+            return {}
+        return {
+            key: str(value)
+            for key, value in data.items()
+            if key in SETTING_SPECS and value is not None
+        }
+
+    def _apply_settings(self) -> None:
+        for key, value in self.settings.items():
+            if value == "":
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    def settings_view(self) -> Dict[str, Any]:
+        values = {}
+        for key in SETTING_SPECS:
+            if key in SECRET_SETTINGS:
+                continue
+            values[key] = self.settings.get(key, os.environ.get(key, ""))
+        return {
+            "settings": values,
+            "secrets": {
+                key: bool(self.settings.get(key) or os.environ.get(key))
+                for key in SECRET_SETTINGS
+            },
+            "specs": {
+                key: {
+                    "label": spec.get("label", key),
+                    "choices": spec.get("choices"),
+                    "type": spec.get("type"),
+                    "secret": bool(spec.get("secret")),
+                    "min": spec.get("min"),
+                    "max": spec.get("max"),
+                }
+                for key, spec in SETTING_SPECS.items()
+            },
+            "path": str(self.settings_path),
+        }
+
+    def update_settings(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        values = body.get("settings")
+        if not isinstance(values, dict):
+            raise ApiError(400, "settings object expected")
+        unknown = sorted(set(values) - set(SETTING_SPECS))
+        if unknown:
+            raise ApiError(400, "unsupported setting(s)", unknown)
+
+        for key, raw in values.items():
+            self.settings[key] = _coerce_setting(key, raw)
+        for key in values:
+            value = self.settings[key]
+            if value == "":
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        try:
+            write_json_atomic(self.settings_path, self.settings)
+        except OSError as exc:
+            raise ApiError(500, "could not write settings", str(exc)) from exc
+        return self.settings_view()
+
+    # ---------- delete ----------
+
+    def delete_run(self, run_id: str) -> Dict[str, Any]:
+        run_dir = self.run_dir(run_id)
+        job = self.job_snapshot(run_id)
+        if job and job.get("status") == "running":
+            raise ApiError(409, "run is still running", run_id)
+        try:
+            shutil.rmtree(run_dir)
+        except OSError as exc:
+            raise ApiError(500, "could not delete run", str(exc)) from exc
+        self.jobs.pop(run_id, None)
+        return {"deleted": run_id}
 
     def skills(self) -> List[Dict[str, Any]]:
         result = []
@@ -448,6 +580,67 @@ def _count_jsonl(path: Path) -> int:
             return sum(1 for line in handle if line.strip())
     except OSError:
         return 0
+
+
+ANALYSIS_LIMIT = 200
+
+
+def _read_analysis(run_dir: Path) -> Dict[str, Any]:
+    """读取 analysis/ 的四层记录；缺失时返回 available=false。"""
+    base = run_dir / "analysis"
+    result: Dict[str, Any] = {
+        "available": False,
+        "stats": None,
+        "issues": [],
+        "cases": [],
+        "factors": [],
+        "report": "",
+    }
+    if not base.is_dir():
+        return result
+    result["available"] = True
+
+    stats_path = base / "stats.json"
+    if stats_path.is_file():
+        try:
+            result["stats"] = read_json(stats_path)
+        except (ContractError, OSError):
+            result["stats"] = None
+
+    for key, name in (
+        ("issues", "issues.jsonl"),
+        ("cases", "cases.jsonl"),
+        ("factors", "factors.jsonl"),
+    ):
+        path = base / name
+        if path.is_file():
+            result[key] = _read_jsonl(path, limit=ANALYSIS_LIMIT)
+
+    report = base / "report.md"
+    if report.is_file():
+        result["report"] = _read_text(report, limit=200 * 1024).get("content", "")
+    return result
+
+
+def _read_jsonl(path: Path, limit: int = ANALYSIS_LIMIT) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if len(rows) >= limit:
+                    break
+                text = line.strip()
+                if not text:
+                    continue
+                try:
+                    row = json.loads(text)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(row, dict):
+                    rows.append(row)
+    except OSError:
+        return rows
+    return rows
 
 
 def _file_tree(root: Path) -> Dict[str, Any]:
@@ -556,6 +749,9 @@ class ApiHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         self._dispatch("POST")
 
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._dispatch("DELETE")
+
     def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
         if os.environ.get("SCIENTIST_WEB_LOG"):
             super().log_message(fmt, *args)
@@ -579,6 +775,13 @@ class ApiHandler(BaseHTTPRequestHandler):
             if method == "GET" and parts == ["api", "config"]:
                 self._json(self.app.config())
                 return
+            if method == "GET" and parts == ["api", "settings"]:
+                self._json(self.app.settings_view())
+                return
+            if method == "POST" and parts == ["api", "settings"]:
+                body = self._read_json_body()
+                self._json(self.app.update_settings(body))
+                return
             if method == "GET" and parts == ["api", "runs"]:
                 self._json({"runs": self.app.list_runs()})
                 return
@@ -597,6 +800,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                 run_id = parts[2]
                 if method == "GET" and len(parts) == 3:
                     self._json(self.app.detail(run_id))
+                    return
+                if method == "DELETE" and len(parts) == 3:
+                    self._json(self.app.delete_run(run_id))
                     return
                 if len(parts) == 4:
                     action = parts[3]
@@ -733,10 +939,55 @@ def _max_steps(body: Dict[str, Any]) -> int:
     return max(1, min(value, 500))
 
 
+def _coerce_setting(key: str, raw: Any) -> str:
+    spec = SETTING_SPECS[key]
+    if isinstance(raw, bool):
+        text = "true" if raw else "false"
+    elif raw is None:
+        text = ""
+    else:
+        text = str(raw).strip()
+    if "\n" in text or "\r" in text:
+        raise ApiError(400, f"invalid value for {key}")
+    if text == "":
+        return ""
+    if spec.get("choices") and text not in spec["choices"]:
+        raise ApiError(400, f"invalid value for {key}", spec["choices"])
+    kind = spec.get("type")
+    if kind == "bool":
+        lowered = text.lower()
+        if lowered in ("1", "true", "yes", "on"):
+            return "true"
+        if lowered in ("0", "false", "no", "off"):
+            return "false"
+        raise ApiError(400, f"invalid boolean for {key}")
+    if kind in ("int", "float"):
+        try:
+            number = float(text)
+        except ValueError as exc:
+            raise ApiError(400, f"invalid number for {key}") from exc
+        if not math.isfinite(number):
+            raise ApiError(400, f"invalid number for {key}")
+        if kind == "int" and not number.is_integer():
+            raise ApiError(400, f"integer expected for {key}")
+        minimum, maximum = spec.get("min"), spec.get("max")
+        if minimum is not None and number < minimum:
+            raise ApiError(400, f"{key} must be >= {minimum}")
+        if maximum is not None and number > maximum:
+            raise ApiError(400, f"{key} must be <= {maximum}")
+        return str(int(number)) if kind == "int" else str(number)
+    if len(text) > 1000:
+        raise ApiError(400, f"{key} is too long")
+    return text
+
+
 def create_server(
-    runs_root: Path, host: str = "127.0.0.1", port: int = 8800
+    runs_root: Path,
+    host: str = "127.0.0.1",
+    port: int = 8800,
+    settings_path: Optional[Path] = None,
 ) -> ThreadingHTTPServer:
-    app = WebApp(Path(runs_root))
+    app = WebApp(Path(runs_root), settings_path=settings_path)
     handler = type("BoundApiHandler", (ApiHandler,), {"app": app})
     server = ThreadingHTTPServer((host, port), handler)
     server.daemon_threads = True

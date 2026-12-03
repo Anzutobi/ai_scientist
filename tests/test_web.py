@@ -41,7 +41,11 @@ class WebConsoleTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        self.server = create_server(self.root / "runs", port=0)
+        self.server = create_server(
+            self.root / "runs",
+            port=0,
+            settings_path=self.root / "runtime.local.json",
+        )
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
@@ -137,6 +141,121 @@ class WebConsoleTest(unittest.TestCase):
 
         missing = urllib.parse.urlencode({"path": "nope.txt"})
         status, payload = self.json_request("GET", f"/api/runs/{run_id}/file?{missing}")
+        self.assertEqual(status, 404)
+
+    def test_analysis_payload_and_counts(self) -> None:
+        run_id = self.create_run()
+        run_dir = self.root / "runs" / run_id
+        analysis = run_dir / "analysis"
+        analysis.mkdir(parents=True, exist_ok=True)
+        (analysis / "stats.json").write_text(
+            json.dumps({"primary_metric": "macro_f1", "hypotheses": [{"id": "H1"}]}),
+            encoding="utf-8",
+        )
+        (analysis / "issues.jsonl").write_text(
+            json.dumps({"issue_id": "iss-001", "root_cause": "analysis"}) + "\n",
+            encoding="utf-8",
+        )
+        (analysis / "cases.jsonl").write_text(
+            json.dumps({"case_id": "case-001", "kind": "bad"}) + "\n",
+            encoding="utf-8",
+        )
+        (analysis / "factors.jsonl").write_text(
+            json.dumps({"factor_id": "fac-001", "status": "exploratory"}) + "\n",
+            encoding="utf-8",
+        )
+        (analysis / "report.md").write_text("# Error Analysis Report\n", encoding="utf-8")
+
+        status, detail = self.json_request("GET", f"/api/runs/{run_id}")
+
+        self.assertEqual(status, 200)
+        payload = detail["analysis"]
+        self.assertTrue(payload["available"])
+        self.assertEqual(payload["stats"]["primary_metric"], "macro_f1")
+        self.assertEqual(len(payload["issues"]), 1)
+        self.assertEqual(len(payload["cases"]), 1)
+        self.assertEqual(len(payload["factors"]), 1)
+        self.assertIn("Error Analysis", payload["report"])
+        self.assertEqual(detail["metrics"]["issues"], 1)
+        self.assertEqual(detail["metrics"]["cases"], 1)
+        self.assertEqual(detail["metrics"]["factors"], 1)
+
+    def test_analysis_missing_is_not_an_error(self) -> None:
+        run_id = self.create_run()
+        status, detail = self.json_request("GET", f"/api/runs/{run_id}")
+        self.assertEqual(status, 200)
+        self.assertFalse(detail["analysis"]["available"])
+        self.assertEqual(detail["analysis"]["cases"], [])
+
+    def test_settings_are_writable_and_redacted(self) -> None:
+        import os
+
+        keys = (
+            "SCIENTIST_PLAN_BACKEND",
+            "SCIENTIST_LLM_API_KEY",
+            "SCIENTIST_LLM_TIMEOUT",
+        )
+        before = {key: os.environ.get(key) for key in keys}
+        try:
+            status, payload = self.json_request("GET", "/api/settings")
+            self.assertEqual(status, 200)
+            self.assertIn("SCIENTIST_PLAN_BACKEND", payload["specs"])
+            self.assertNotIn("SCIENTIST_LLM_API_KEY", payload["settings"])
+
+            status, payload = self.json_request(
+                "POST",
+                "/api/settings",
+                {
+                    "settings": {
+                        "SCIENTIST_PLAN_BACKEND": "llm",
+                        "SCIENTIST_LLM_API_KEY": "secret-key",
+                        "SCIENTIST_LLM_TIMEOUT": "120",
+                    }
+                },
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(payload["settings"]["SCIENTIST_PLAN_BACKEND"], "llm")
+            self.assertNotIn("SCIENTIST_LLM_API_KEY", payload["settings"])
+            self.assertTrue(payload["secrets"]["SCIENTIST_LLM_API_KEY"])
+
+            status, config = self.json_request("GET", "/api/config")
+            self.assertEqual(status, 200)
+            self.assertEqual(config["plan_backend"], "llm")
+            self.assertTrue(config["llm_key_configured"])
+
+            status, payload = self.json_request(
+                "POST", "/api/settings", {"settings": {"SCIENTIST_EXP_BACKEND": "nope"}}
+            )
+            self.assertEqual(status, 400)
+
+            status, payload = self.json_request(
+                "POST", "/api/settings", {"settings": {"NOT_A_SETTING": "x"}}
+            )
+            self.assertEqual(status, 400)
+        finally:
+            for key, value in before.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+    def test_delete_run_and_running_conflict(self) -> None:
+        run_id = self.create_run()
+        self.server.app.jobs[run_id] = {"status": "running", "mode": "run", "events": []}
+
+        status, payload = self.json_request("DELETE", f"/api/runs/{run_id}")
+        self.assertEqual(status, 409)
+
+        self.server.app.jobs[run_id]["status"] = "done"
+        status, payload = self.json_request("DELETE", f"/api/runs/{run_id}")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["deleted"], run_id)
+
+        status, listing = self.json_request("GET", "/api/runs")
+        self.assertEqual(status, 200)
+        self.assertFalse(any(run["run_id"] == run_id for run in listing["runs"]))
+
+        status, payload = self.json_request("DELETE", f"/api/runs/{run_id}")
         self.assertEqual(status, 404)
 
     def test_invalid_task_and_unsafe_path(self) -> None:

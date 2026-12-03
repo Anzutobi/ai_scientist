@@ -70,6 +70,7 @@ const ICONS = {
   spark: '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"/>',
   terminal: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M13 15h4"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
+  trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>',
   layers: '<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 12l9 5 9-5M3 16l9 5 9-5"/>',
 };
 
@@ -230,7 +231,8 @@ function renderSidebar() {
       const question = run.question || run.task_id || '未命名任务';
       const job = run.job;
       return `
-        <button class="run-item ${run.run_id === state.selectedId ? 'active' : ''}"
+        <div class="run-item ${run.run_id === state.selectedId ? 'active' : ''}"
+                role="button" tabindex="0"
                 data-action="select-run" data-id="${esc(run.run_id)}"
                 data-search="${esc(`${run.run_id} ${run.task_id || ''} ${run.question || ''}`.toLowerCase())}">
           <div class="run-item-top">
@@ -244,8 +246,10 @@ function renderSidebar() {
             ${job ? `<span>· ${esc(job.mode === 'resume' ? 'resume' : 'run')}</span>` : ''}
             <span>· ${esc(relativeTime(run.updated_at || run.created_at))}</span>
             ${gateStrip(run.gate_verdicts || {})}
+            <button class="run-delete" data-action="delete-run" data-id="${esc(run.run_id)}"
+                    title="删除运行记录">${icon('x')}</button>
           </div>
-        </button>`;
+        </div>`;
     }).join('');
   }
 
@@ -254,6 +258,7 @@ function renderSidebar() {
     <div class="backend-row">
       <span class="backend-pill">PLAN <b>${esc(config.plan_backend || 'rules')}</b></span>
       <span class="backend-pill">EXP <b>${esc(config.exp_backend || 'stub')}</b></span>
+      <span class="backend-pill">DIAG <b>${esc(config.diag_backend || 'rules')}</b></span>
       <span class="backend-pill">LLM <b>${config.llm_configured ? 'on' : 'off'}</b></span>
     </div>
     <div class="footer-links">
@@ -297,12 +302,17 @@ async function boot() {
   await refreshRuns();
   const saved = localStorage.getItem('scientist.selected');
   const target = state.runs.find((run) => run.run_id === saved) || state.runs[0];
+  const hashTab = (window.location.hash || '').replace('#', '');
   if (target) {
-    await selectRun(target.run_id, { silent: true });
+    await selectRun(target.run_id, {
+      silent: true,
+      tab: hashTab && hashTab !== 'settings' ? hashTab : undefined,
+    });
   } else {
     renderSidebar();
     renderMain();
   }
+  if (hashTab === 'settings') showConfigModal();
   startPolling();
 }
 
@@ -327,7 +337,7 @@ async function refreshRuns() {
 
 async function selectRun(runId, options = {}) {
   state.selectedId = runId;
-  state.tab = 'overview';
+  state.tab = options.tab || 'overview';
   state.filePath = null;
   state.fileData = null;
   state.fileLoading = false;
@@ -419,6 +429,7 @@ function renderMain(options = {}) {
           <input id="offline-toggle" type="checkbox" ${state.offline ? 'checked' : ''}> 离线
         </label>
         <button class="icon-btn" data-action="refresh" title="刷新">${icon('refresh')}</button>
+        <button class="icon-btn" data-action="delete-run" data-id="${esc(detail.run_id)}" title="删除当前运行">${icon('trash')}</button>
         <button class="btn" data-action="validate">${icon('shield')} 校验</button>
         ${resumeVisible ? `<button class="btn primary" data-action="resume">${icon('play')} 人审后继续</button>` : ''}
         <button class="btn ${resumeVisible ? '' : 'primary'}" data-action="run" ${runDisabled ? 'disabled' : ''}>
@@ -428,6 +439,7 @@ function renderMain(options = {}) {
     </div>
     <nav class="tabs">
       ${tabButton('overview', '概览')}
+      ${tabButton('analysis', '分析', analysisCount(detail) || undefined)}
       ${tabButton('files', `文件`, countFiles(detail.files))}
       ${tabButton('task', '任务')}
       ${tabButton('logs', '日志', asArray(job && job.events).length || undefined)}
@@ -457,10 +469,16 @@ function tabButton(id, label, count) {
 }
 
 function tabContent(detail) {
+  if (state.tab === 'analysis') return analysisTab(detail);
   if (state.tab === 'files') return filesTab(detail);
   if (state.tab === 'task') return taskTab(detail);
   if (state.tab === 'logs') return logsTab(detail);
   return overviewTab(detail);
+}
+
+function analysisCount(detail) {
+  const analysis = (detail && detail.analysis) || {};
+  return asArray(analysis.cases).length + asArray(analysis.factors).length + asArray(analysis.issues).length;
 }
 
 function emptyMain() {
@@ -531,6 +549,148 @@ function overviewTab(detail) {
         ${detail.job ? renderJobCard(detail.job) : ''}
       </div>
     </div>`;
+}
+
+function analysisTab(detail) {
+  const analysis = detail.analysis || {};
+  if (!analysis.available) {
+    return `<section class="section">
+      <div class="section-head">
+        <div>
+          <div class="section-title">误差分析</div>
+          <div class="section-sub">DIAG 的 issues / cases / factors</div>
+        </div>
+      </div>
+      ${emptyCard('还没有分析产物。运行到 DIAG 阶段后，这里会显示坏例/好例、因子与反馈。')}
+    </section>`;
+  }
+
+  const stats = analysis.stats || {};
+  const hypotheses = asArray(stats.hypotheses);
+  const cases = asArray(analysis.cases);
+  const factors = asArray(analysis.factors);
+  const issues = asArray(analysis.issues);
+  const bad = cases.filter((item) => item.kind === 'bad').length;
+  const good = cases.filter((item) => item.kind === 'good').length;
+  const exploratory = factors.filter((item) => item.status === 'exploratory').length;
+
+  return `
+    <section class="section">
+      <div class="stat-grid">
+        ${statCard('主指标', stats.primary_metric || '—', `${hypotheses.length} 个假设`, true)}
+        ${statCard('坏例 / 好例', `${bad} / ${good}`, `共 ${cases.length} 条案例`)}
+        ${statCard('因子', factors.length, `exploratory ${exploratory}`)}
+        ${statCard('问题', issues.length, `scientific ${issues.filter((item) => item.root_cause === 'scientific').length}`)}
+      </div>
+    </section>
+    ${hypotheses.length ? `<section class="section">
+      <div class="section-head">
+        <div><div class="section-title">主检验</div><div class="section-sub">stats.json / hypotheses</div></div>
+      </div>
+      <div class="table-wrap"><table class="analysis-table">
+        <thead><tr><th>H</th><th>metric</th><th>mean diff</th><th>95% CI</th><th>p</th><th>adjusted p</th><th>outcome</th></tr></thead>
+        <tbody>${hypotheses.map((h) => {
+          const ci = asArray(h.ci95);
+          return `<tr>
+            <td class="mono">${esc(h.id)}</td>
+            <td>${esc(h.metric)}</td>
+            <td class="mono">${fmtNumber(h.mean_diff)}</td>
+            <td class="mono">${ci.length === 2 ? `[${fmtNumber(ci[0])}, ${fmtNumber(ci[1])}]` : '—'}</td>
+            <td class="mono">${fmtNumber(h.p_value)}</td>
+            <td class="mono">${fmtNumber(h.p_adjusted)}</td>
+            <td><span class="tag ${h.outcome === 'supported' ? 'ok' : h.outcome === 'not_supported' ? 'fail' : 'warn'}">${esc(h.outcome)}</span></td>
+          </tr>`;
+        }).join('')}</tbody>
+      </table></div>
+    </section>` : ''}
+    ${cases.length ? `<section class="section">
+      <div class="section-head">
+        <div><div class="section-title">坏例 / 好例</div><div class="section-sub">cases.jsonl · 证据级，不是结论</div></div>
+        <span class="section-sub">bad ${bad} · good ${good}</span>
+      </div>
+      <div class="table-wrap"><table class="analysis-table">
+        <thead><tr><th>case</th><th>kind</th><th>source</th><th>observation</th><th>gap</th><th>证据</th></tr></thead>
+        <tbody>${cases.map((item) => {
+          const source = item.source || {};
+          return `<tr>
+            <td class="mono">${esc(item.case_id)}</td>
+            <td><span class="tag ${item.kind === 'bad' ? 'fail' : 'ok'}">${esc(item.kind)}</span></td>
+            <td class="mono">${esc(source.cell_id)}${source.seed !== undefined ? ` · seed ${esc(source.seed)}` : ''}</td>
+            <td>${esc(item.observation)}</td>
+            <td class="muted">${esc(item.gap)}</td>
+            <td class="mono small">${asArray(item.evidence).map((path) => esc(path)).join('<br>')}</td>
+          </tr>`;
+        }).join('')}</tbody>
+      </table></div>
+    </section>` : ''}
+    ${factors.length ? `<section class="section">
+      <div class="section-head">
+        <div><div class="section-title">因子与反馈</div><div class="section-sub">factors.jsonl · 因子是解释，反馈只提议</div></div>
+      </div>
+      <div class="factor-grid">${factors.map(renderFactor).join('')}</div>
+    </section>` : ''}
+    ${issues.length ? `<section class="section">
+      <div class="section-head">
+        <div><div class="section-title">问题</div><div class="section-sub">issues.jsonl</div></div>
+      </div>
+      <div class="table-wrap"><table class="analysis-table">
+        <thead><tr><th>issue</th><th>root_cause</th><th>severity</th><th>impact</th><th>action</th></tr></thead>
+        <tbody>${issues.map((item) => `<tr>
+          <td class="mono">${esc(item.issue_id)}</td>
+          <td><span class="tag">${esc(item.root_cause)}</span></td>
+          <td><span class="tag ${item.severity === 'blocker' ? 'fail' : item.severity === 'major' ? 'warn' : ''}">${esc(item.severity)}</span></td>
+          <td>${esc(item.impact)}</td>
+          <td>${esc(item.action)}</td>
+        </tr>`).join('')}</tbody>
+      </table></div>
+    </section>` : ''}
+    ${analysis.report ? `<section class="section">
+      <details class="card report-card">
+        <summary>report.md</summary>
+        <pre class="report-pre">${esc(analysis.report)}</pre>
+      </details>
+    </section>` : ''}`;
+}
+
+function renderFactor(factor) {
+  const feedback = factor.feedback || {};
+  return `<div class="card factor-card">
+    <div class="factor-top">
+      <span class="mono factor-id">${esc(factor.factor_id)}</span>
+      <span class="tag ${factor.status === 'confirmatory' ? 'ok' : 'warn'}">${esc(factor.status)}</span>
+      <span class="tag">${esc(factor.level)}</span>
+      <span class="tag">confidence ${esc(factor.confidence)}</span>
+    </div>
+    <div class="factor-statement">${esc(factor.statement)}</div>
+    <div class="factor-meta"><b>机制</b> ${esc(factor.mechanism)}</div>
+    <div class="factor-meta"><b>supports</b> ${chipList(factor.supports)}</div>
+    <div class="factor-meta"><b>controls</b> ${chipList(factor.controls)}</div>
+    <div class="factor-meta"><b>可证伪</b> ${esc(factor.falsification)}</div>
+    <div class="feedback-box">
+      <div class="feedback-head">
+        反馈
+        <span class="tag ${feedback.status === 'proposed' ? 'warn' : 'ok'}">${esc(feedback.status || '—')}</span>
+        ${feedback.requires_plan_revision ? '<span class="tag fail">需改协议</span>' : ''}
+      </div>
+      <div>${esc(feedback.action || '—')}</div>
+      <div class="muted mono small">target: ${esc(feedback.target || '—')}</div>
+      <div class="muted small">verification: ${esc(feedback.verification || '—')}</div>
+    </div>
+  </div>`;
+}
+
+function chipList(values) {
+  const items = asArray(values);
+  if (!items.length) return '<span class="muted">—</span>';
+  return items.map((value) => `<span class="tag mono">${esc(value)}</span>`).join(' ');
+}
+
+function fmtNumber(value) {
+  if (value === null || value === undefined) return '—';
+  const number = Number(value);
+  if (!Number.isFinite(number)) return esc(value);
+  if (number !== 0 && Math.abs(number) < 0.001) return number.toExponential(2);
+  return number.toFixed(4).replace(/0+$/, '').replace(/\.$/, '');
 }
 
 function statCard(label, value, sub, small = false) {
@@ -981,28 +1141,89 @@ async function createRun() {
 }
 
 async function showConfigModal() {
-  let config = state.config;
+  let data;
   try {
-    config = await api('/api/config');
-    state.config = config;
-    renderSidebar();
+    data = await api('/api/settings');
   } catch (error) {
-    showToast(`读取配置失败：${error.message}`, 'error');
+    showToast(`读取设置失败：${error.message}`, 'error');
     return;
   }
-  const rows = [
-    ['runs_root', config.runs_root],
-    ['project_root', config.project_root],
-    ['SCIENTIST_PLAN_BACKEND', config.plan_backend],
-    ['SCIENTIST_EXP_BACKEND', config.exp_backend],
-    ['LLM configured', config.llm_configured ? 'yes' : 'no'],
-    ['opencode binary', config.opencode_bin],
-    ['opencode auto approve', config.opencode_auto ? 'yes' : 'no'],
-  ];
-  const body = `<div class="kv-list">${rows.map(([key, value]) => `
-    <div class="key">${esc(key)}</div><div class="val">${esc(value)}</div>`).join('')}</div>
-    <div class="hint">默认只监听 127.0.0.1。EXP 的 <b>--auto</b> 默认关闭；需要自动批准时显式设置 <b>SCIENTIST_OPENCODE_AUTO=true</b>。</div>`;
-  openModal(modalShell({ eyebrow: 'runtime', title: '运行配置', subtitle: '来自环境变量与本地服务设置。', body }));
+  const specs = data.specs || {};
+  const values = data.settings || {};
+  const secrets = data.secrets || {};
+  const fields = Object.entries(specs).map(([key, spec]) => renderSettingField(key, spec, values[key], secrets[key])).join('');
+  const body = `<div class="settings-form">${fields}</div>
+    <div class="hint">保存后立即生效，并写入 <b>${esc(data.path || '')}</b>（已 gitignore，仅本机）。
+    API key 只写不读；留空表示保持不变，勾选「清除」才会删除。默认只监听 127.0.0.1。</div>`;
+  openModal(modalShell({
+    eyebrow: 'runtime',
+    title: '运行设置',
+    subtitle: '切换 PLAN/EXP/DIAG 后端与 LLM/OpenCode 参数。',
+    body,
+    footer: `<span class="spacer">改动会应用到下一次运行</span>
+      <button class="btn" data-action="close-modal">取消</button>
+      <button class="btn primary" data-action="save-settings">${icon('check')} 保存设置</button>`,
+  }));
+}
+
+function renderSettingField(key, spec, value, secretSet) {
+  const label = esc(spec.label || key);
+  const current = value === undefined || value === null ? '' : String(value);
+  if (spec.secret) {
+    return `<label class="field">
+      <span>${label} ${secretSet ? '<span class="tag ok">已设置</span>' : '<span class="tag">未设置</span>'}</span>
+      <input type="password" data-setting="${esc(key)}" data-secret="1" autocomplete="new-password"
+             placeholder="${secretSet ? '留空保持不变' : '输入新值'}">
+      <span class="inline-check"><input type="checkbox" id="clear-${esc(key)}"> 清除</span>
+    </label>`;
+  }
+  if (spec.choices) {
+    const options = spec.choices.map((choice) => `<option value="${esc(choice)}" ${choice === current ? 'selected' : ''}>${esc(choice)}</option>`).join('');
+    return `<label class="field"><span>${label}</span><select data-setting="${esc(key)}">${options}</select></label>`;
+  }
+  if (spec.type === 'bool') {
+    const checked = current.toLowerCase() === 'true' || current === '1';
+    return `<label class="field"><span>${label}</span>
+      <span class="inline-check"><input type="checkbox" data-setting="${esc(key)}" ${checked ? 'checked' : ''}> 启用</span>
+    </label>`;
+  }
+  const type = spec.type === 'int' || spec.type === 'float' ? 'number' : 'text';
+  const step = spec.type === 'float' ? 'any' : '1';
+  const min = spec.min !== null && spec.min !== undefined ? `min="${spec.min}"` : '';
+  const max = spec.max !== null && spec.max !== undefined ? `max="${spec.max}"` : '';
+  return `<label class="field"><span>${label}</span>
+    <input type="${type}" data-setting="${esc(key)}" value="${esc(current)}" ${min} ${max} step="${step}">
+  </label>`;
+}
+
+async function saveSettings() {
+  const settings = {};
+  $$('[data-setting]').forEach((el) => {
+    const key = el.dataset.setting;
+    if (el.dataset.secret) {
+      const clear = $(`#clear-${key}`);
+      if (clear && clear.checked) {
+        settings[key] = '';
+      } else if (el.value.trim()) {
+        settings[key] = el.value.trim();
+      }
+      return;
+    }
+    if (el.type === 'checkbox') {
+      settings[key] = el.checked ? 'true' : 'false';
+    } else {
+      settings[key] = el.value;
+    }
+  });
+  try {
+    await api('/api/settings', { method: 'POST', body: JSON.stringify({ settings }) });
+    state.config = await api('/api/config');
+    closeModal();
+    renderSidebar();
+    showToast('设置已保存，下一次运行生效', 'ok');
+  } catch (error) {
+    showToast(`保存失败：${error.message}`, 'error');
+  }
 }
 
 async function showSkillsModal() {
@@ -1052,6 +1273,40 @@ async function startJob(mode) {
   } catch (error) {
     showToast(`启动失败：${error.message}`, 'error');
     if (button) button.disabled = false;
+  }
+}
+
+function confirmDeleteRun(runId) {
+  openModal(modalShell({
+    eyebrow: 'delete run',
+    title: '删除运行记录？',
+    subtitle: '会永久删除该 run 的 state、gates、experiment 与 analysis。',
+    body: `<div class="hint">目标：<b class="mono">${esc(runId)}</b><br>删除后无法从控制台恢复；如果还在运行，会先被拒绝。</div>`,
+    footer: `<button class="btn" data-action="close-modal">取消</button>
+      <button class="btn danger" data-action="confirm-delete-run" data-id="${esc(runId)}">${icon('x')} 删除</button>`,
+  }));
+}
+
+async function deleteRun(runId) {
+  try {
+    await api(`/api/runs/${encodeURIComponent(runId)}`, { method: 'DELETE' });
+    closeModal();
+    showToast(`已删除 ${runId}`, 'ok');
+    if (state.selectedId === runId) {
+      state.selectedId = null;
+      state.detail = null;
+      state.detailSignature = '';
+      localStorage.removeItem('scientist.selected');
+    }
+    await refreshRuns();
+    if (state.selectedId) {
+      await loadDetail(state.selectedId, { quiet: true });
+    } else {
+      renderSidebar();
+      renderMain();
+    }
+  } catch (error) {
+    showToast(`删除失败：${error.message}`, 'error');
   }
 }
 
@@ -1111,6 +1366,12 @@ function bindEvents() {
       await startJob(action);
     } else if (action === 'validate') {
       validateRun();
+    } else if (action === 'delete-run') {
+      confirmDeleteRun(target.dataset.id);
+    } else if (action === 'confirm-delete-run') {
+      deleteRun(target.dataset.id);
+    } else if (action === 'save-settings') {
+      saveSettings();
     } else if (action === 'tab') {
       state.tab = target.dataset.tab;
       renderMain({ resetScroll: true });
@@ -1157,6 +1418,17 @@ function bindEvents() {
       event.preventDefault();
       loadDetail(state.selectedId);
     }
+  });
+
+  window.addEventListener('hashchange', () => {
+    const tab = (window.location.hash || '').replace('#', '');
+    if (!tab) return;
+    if (tab === 'settings') {
+      showConfigModal();
+      return;
+    }
+    state.tab = tab;
+    renderMain({ resetScroll: true });
   });
 }
 

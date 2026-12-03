@@ -38,12 +38,14 @@ py -m scientist_core serve --runs-root ../runs --port 8800
 
 | 区域 | 内容 |
 |---|---|
-| 左侧 | run 列表、搜索、状态点、7 个阶段门禁迷你条、当前 PLAN/EXP/LLM 后端 |
+| 左侧 | run 列表（悬停显示删除）、搜索、状态点、7 个阶段门禁迷你条、当前 PLAN/EXP/DIAG/LLM 后端 |
 | 顶部 | 问题、run_id、task_id、状态、stage；刷新 / 校验 / 运行 / 人审后继续 |
 | 概览 | 阶段 stepper、门禁 verdict、每条 check、历史时间线、当前后台任务 |
+| 分析 | DIAG 产物：主检验（效应量/CI/p）、坏例/好例表、因子与反馈、问题表、report.md |
 | 文件 | run 目录树 + 文本查看器（JSON/JSONL/YAML/Markdown/日志），支持复制和下载 |
 | 任务 | task.yaml 的问题、背景、预算使用量、原始 YAML |
 | 日志 | 本次后台任务的阶段事件、补充检索、深度阅读、中止/错误；以及 state 历史 |
+| 设置 | 左下角「配置」打开：切换 PLAN/EXP/DIAG 后端，编辑 LLM/OpenCode 参数；保存后立即生效 |
 
 “离线”勾选后，运行使用 `build_registry(live=False)`，只跑空阶段，用于验证状态机；
 不勾选时使用正常阶段，LIT 会联网检索，PLAN/EXP 是否调用 LLM/opencode 由环境变量决定。
@@ -59,7 +61,10 @@ py -m scientist_core serve --runs-root ../runs --port 8800
 | GET | `/api/config` | runs 根目录、PLAN/EXP 后端、LLM 是否配置、opencode 设置 |
 | GET | `/api/runs` | run 列表与门禁摘要 |
 | POST | `/api/runs` | `{task_path}` 或 `{task_yaml}` 创建 run |
-| GET | `/api/runs/{id}` | state、task、gates、文件树、后台任务、metrics |
+| GET | `/api/runs/{id}` | state、task、gates、文件树、后台任务、metrics、analysis（issues/cases/factors/stats/report） |
+| DELETE | `/api/runs/{id}` | 删除一个 run 目录；运行中的 job 返回 409 |
+| GET | `/api/settings` | 可编辑环境变量白名单、当前值、secret 是否已设置 |
+| POST | `/api/settings` | `{settings: {...}}`，只接受白名单键；保存到 `configs/runtime.local.json` |
 | GET | `/api/runs/{id}/file?path=...` | 读取 run 内文本文件；`&download=1` 下载 |
 | POST | `/api/runs/{id}/run` | `{offline, max_steps}`，后台推进状态机 |
 | POST | `/api/runs/{id}/resume` | 人审后继续，然后后台推进 |
@@ -82,6 +87,13 @@ py -m scientist_core serve --runs-root ../runs --port 8800
   `orchestrator` 和阶段实现。
 - **不执行任意命令**：没有“在浏览器里输入 shell”的入口。
 - **请求体上限**：JSON 4 MB；文本预览 2 MB；下载 32 MB。
+- **设置白名单**：前端只能改 `SCIENTIST_*` 中预先列出的键，不能写任意环境变量；
+  `SCIENTIST_LLM_API_KEY` 只写不读，界面只显示「已设置/未设置」。
+- **设置落盘**：保存到 `configs/runtime.local.json`（已 gitignore，仅本机）；文件中的
+  值在服务启动时覆盖同名环境变量。API key 会以明文保存在该文件，介意的话改用
+  `SCIENTIST_LLM_API_KEY_FILE` 指向单独的 key 文件。
+- **删除 run**：只允许删除 `runs_root` 下的 run 目录；运行中的 job 会返回 409，
+  路径穿越和任意目录删除都会被拒绝。
 
 ---
 
@@ -116,7 +128,11 @@ py -m unittest tests.test_web -v
 - 粘贴 YAML 创建 run、列表/详情、读取 `state.json`；
 - `..` 路径穿越被拒绝，项目外任务路径被拒绝；
 - 非法 task 不创建目录；
-- 离线运行到 `DONE`、7 个 gate、产物校验、DONE 后再次 run 返回 409。
+- 离线运行到 `DONE`、7 个 gate、产物校验、DONE 后再次 run 返回 409；
+- `/api/runs/{id}` 的 `analysis` 载荷：stats/issues/cases/factors/report 与计数；
+  没有 `analysis/` 时 `available=false`，不报错；
+- `GET/POST /api/settings`：后端切换、数值校验、secret 不回显、非法键 400；
+- `DELETE /api/runs/{id}`：正常删除、运行中 409、删除后 404。
 
 ---
 

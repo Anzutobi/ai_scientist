@@ -4,6 +4,10 @@ __pycache__/
 build/
 dist/
 .venv/
+.env
+.env.*
+!.env.example
+configs/runtime.local.json
 
 # 运行产物（保留目录占位）
 runs/*

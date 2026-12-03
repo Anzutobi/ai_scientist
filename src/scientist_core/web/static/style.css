@@ -768,3 +768,137 @@ a:hover { text-decoration: underline; }
   .kv-grid { grid-template-columns: 1fr; }
   .kv-list { grid-template-columns: 110px minmax(0,1fr); }
 }
+
+/* ---------- DIAG analysis tab ---------- */
+.table-wrap { overflow-x: auto; }
+.analysis-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+.analysis-table th,
+.analysis-table td {
+  text-align: left;
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+.analysis-table th {
+  color: var(--muted);
+  font-weight: 600;
+  white-space: nowrap;
+  background: rgba(122, 145, 203, 0.06);
+}
+.analysis-table tbody tr:hover { background: rgba(122, 145, 203, 0.05); }
+.analysis-table .small { font-size: 11px; }
+
+.tag {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: rgba(122, 145, 203, 0.08);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.tag.ok { border-color: rgba(52, 211, 153, 0.45); color: var(--ok); background: rgba(52, 211, 153, 0.1); }
+.tag.warn { border-color: rgba(251, 191, 36, 0.45); color: var(--warn); background: rgba(251, 191, 36, 0.1); }
+.tag.fail { border-color: rgba(251, 113, 133, 0.45); color: var(--fail); background: rgba(251, 113, 133, 0.1); }
+
+.factor-grid { display: grid; gap: 12px; }
+.factor-card { padding: 16px 18px; }
+.factor-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
+.factor-id { color: var(--accent); font-weight: 650; }
+.factor-statement { font-size: 14.5px; font-weight: 600; color: var(--text); margin-bottom: 8px; }
+.factor-meta { margin: 6px 0; color: var(--muted); font-size: 12.5px; line-height: 1.6; }
+.factor-meta b { color: var(--text); font-weight: 600; margin-right: 6px; }
+.feedback-box {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: rgba(110, 231, 255, 0.04);
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+.feedback-head { display: flex; align-items: center; gap: 8px; font-weight: 600; color: var(--text); margin-bottom: 6px; }
+.muted { color: var(--muted); }
+.mono { font-family: var(--mono); }
+
+.report-card { padding: 0; }
+.report-card summary {
+  cursor: pointer;
+  padding: 14px 16px;
+  font-weight: 600;
+  color: var(--text);
+  border-bottom: 1px solid var(--border);
+}
+.report-card[open] summary { border-bottom-color: var(--border-strong); }
+.report-pre {
+  margin: 0;
+  padding: 14px 16px;
+  max-height: 460px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+/* ---------- run delete + runtime settings ---------- */
+.run-item { cursor: pointer; }
+.run-delete {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted-2);
+  opacity: 0;
+  transition: opacity .15s ease, color .15s ease, background .15s ease;
+}
+.run-delete svg { width: 12px; height: 12px; }
+.run-item:hover .run-delete { opacity: 1; }
+.run-delete:hover { color: var(--fail); background: rgba(251, 113, 133, .12); border-color: rgba(251, 113, 133, .35); }
+
+.btn.danger { border-color: rgba(251, 113, 133, .45); color: var(--fail); background: rgba(251, 113, 133, .08); }
+.btn.danger:hover { background: rgba(251, 113, 133, .16); }
+
+.settings-form { display: grid; gap: 12px; }
+.settings-form .field {
+  display: grid;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.settings-form .field > span:first-child { color: var(--text); font-weight: 600; }
+.settings-form input[type="text"],
+.settings-form input[type="password"],
+.settings-form input[type="number"],
+.settings-form select {
+  width: 100%;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 12.5px;
+}
+.settings-form input:focus,
+.settings-form select:focus { outline: none; border-color: rgba(110, 231, 255, .55); }
+.settings-form .inline-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
