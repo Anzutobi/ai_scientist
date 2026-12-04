@@ -1,0 +1,97 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.local/ai_scientist/innovation_discovery.schema.json",
+  "title": "Innovation Discovery Workflow",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "research_id", "source_sha256", "phase", "ideas"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "research_id": {"type": "string", "minLength": 8},
+    "source_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "phase": {"enum": ["IDEA_GENERATION", "NOVELTY_REVIEW", "FEASIBILITY", "DATA_DISCOVERY",
+      "IDEA_SELECTION", "DATA_AUDIT", "READY", "KNOWLEDGE_FALLBACK", "NEEDS_HUMAN"]},
+    "ideas": {"type": "array", "minItems": 3, "maxItems": 5, "items": {"$ref": "#/definitions/idea"}},
+    "selection": {"$ref": "#/definitions/selection"},
+    "dataset_audit": {"$ref": "#/definitions/dataset_audit"},
+    "fallback_reason": {"type": "string", "minLength": 8}
+  },
+  "definitions": {
+    "idea": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["idea_id", "hypothesis", "statement", "proposed_method", "expected_benefit",
+        "related_works", "novelty_score", "feasibility_score", "status", "revision_count",
+        "novelty_reviews", "dataset_sources", "data_sources_found"],
+      "properties": {
+        "idea_id": {"type": "string", "pattern": "^H[1-9][0-9]*$"},
+        "hypothesis": {"type": "object"},
+        "statement": {"type": "string", "minLength": 12},
+        "proposed_method": {"type": "array", "items": {"type": "string"}},
+        "expected_benefit": {"type": "string", "minLength": 8},
+        "related_works": {"type": "array", "items": {"type": "object"}},
+        "novelty_score": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+        "feasibility_score": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+        "status": {"enum": ["GENERATED", "REVISING", "NOVELTY_ACCEPTED", "NOVELTY_REJECTED",
+          "INFEASIBLE", "DEFERRED", "FEASIBLE", "SOURCE_SEARCHED", "DATA_READY", "SELECTED",
+          "UNSELECTED", "DATA_BLOCKED"]},
+        "revision_count": {"type": "integer", "minimum": 0, "maximum": 2},
+        "novelty_reviews": {"type": "array", "items": {"$ref": "#/definitions/novelty_review"}},
+        "feasibility": {"$ref": "#/definitions/feasibility"},
+        "dataset_sources": {"type": "array", "items": {"type": "object"}},
+        "data_sources_found": {"type": "integer", "minimum": 0}
+      }
+    },
+    "novelty_review": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["iteration", "query", "search_status", "related_works", "decision",
+        "similarity_score", "comments", "evidence_refs"],
+      "properties": {
+        "iteration": {"type": "integer", "minimum": 1, "maximum": 3},
+        "query": {"type": "string", "minLength": 3, "maxLength": 180},
+        "search_status": {"enum": ["FOUND", "NO_RESULTS", "UNAVAILABLE"]},
+        "related_works": {"type": "array", "maxItems": 4, "items": {"type": "object"}},
+        "decision": {"enum": ["ACCEPT", "REVISE", "REJECT"]},
+        "similarity_score": {"type": "number", "minimum": 0, "maximum": 1},
+        "comments": {"type": "string", "minLength": 8},
+        "evidence_refs": {"type": "array", "items": {"type": "string"}},
+        "revision_reason": {"type": "string"}
+      }
+    },
+    "feasibility": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["decision", "score", "reason", "expected_cost"],
+      "properties": {
+        "decision": {"enum": ["FEASIBLE", "DEFER", "INFEASIBLE"]},
+        "score": {"type": "number", "minimum": 0, "maximum": 1},
+        "reason": {"type": "string", "minLength": 8},
+        "expected_cost": {
+          "type": "object", "additionalProperties": false,
+          "required": ["wall_minutes", "api_cost_usd"],
+          "properties": {"wall_minutes": {"type": "number", "minimum": 0},
+            "api_cost_usd": {"type": "number", "minimum": 0}}
+        }
+      }
+    },
+    "selection": {
+      "type": "object", "additionalProperties": false,
+      "required": ["hypothesis_id", "reason", "risks"],
+      "properties": {"hypothesis_id": {"type": "string", "pattern": "^H[1-9][0-9]*$"},
+        "reason": {"type": "string", "minLength": 8}, "risks": {"type": "array", "items": {"type": "string"}}}
+    },
+    "dataset_audit": {
+      "type": "object", "additionalProperties": false,
+      "required": ["status", "directory", "task_id", "record_sha256", "receipt_sha256", "feasibility"],
+      "properties": {"status": {"enum": ["APPROVED", "UNSUITABLE", "UNCERTAIN"]},
+        "directory": {"type": "string", "minLength": 1}, "task_id": {"type": "string", "minLength": 3},
+        "record_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "receipt_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "feasibility": {"type": "object", "additionalProperties": false,
+          "required": ["verdict", "reason"],
+          "properties": {"verdict": {"enum": ["SUITABLE", "UNSUITABLE", "UNCERTAIN"]},
+            "reason": {"type": "string", "minLength": 8}}}}
+    }
+  }
+}

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import re
 import time
 from typing import List
@@ -10,11 +11,16 @@ from ..capabilities.paper_enrichment import enrichment_summary
 from ..capabilities.sufficiency import evaluate
 from ..contracts.loader import (ContractError, now_iso, read_json, validate_artifact,
                                 write_json_atomic, write_jsonl_atomic)
+from ..analysis.service import DataAnalysisError
 from ..research.budget import BudgetError, ResearchChat, remaining_seconds
 from ..research.catalog import CATALOG
 from ..research.dataset_sources import DISCOVER, discover_sources
+from ..research.dataset_audit import load_innovation_dataset_audit, prepare_innovation_dataset
+from ..research.execution import ExecutionError, SupervisorAdapter
+from ..research.innovation import InnovationDiscoveryWorkflow, WORKFLOW_PATH
 from ..research.resources import GENERATED
-from ..research.intent import EXPLORATORY, KNOWLEDGE, MODE_PATH, select_research_mode
+from ..research.intent import (DATA_EXPLORATION, EXPLORATORY, INNOVATION, KNOWLEDGE, MODE_PATH,
+                               select_research_mode)
 from ..research.knowledge import REPORT_PATH, save_knowledge_report
 from ..research.models import ResearchBrief
 from ..research.planner import PlannerError, ResearchPlanner
@@ -29,6 +35,12 @@ class ResearchPlanStage:
     name = "PLAN"
     reads = ("task.yaml", "literature/")
     writes = ("plan/",)
+
+    def __init__(self, supervisor_root: Path | None = None) -> None:
+        """记录用于审核创新数据集的本机 Supervisor 评价器目录。"""
+        from ..supervisor.registry import BUNDLED_SUPERVISOR
+
+        self.supervisor_root = Path(supervisor_root or BUNDLED_SUPERVISOR)
 
     def run(self, ctx: StageContext) -> GateResult:
         """校验深读字段覆盖，随后综合文献并生成结构化候选假设。"""
@@ -46,7 +58,9 @@ class ResearchPlanStage:
             )
         except (BudgetError, PlannerError, ContractError) as exc:
             return GateResult(checks=[Check("RESEARCH-MODE", False, detail=str(exc))])
-        if decision["mode"] == EXPLORATORY:
+        if decision["mode"] == INNOVATION and (plan_dir / "research_plan.v1.json").is_file():
+            return _completed_innovation_plan(ctx, plan_dir)
+        if decision["mode"] in {EXPLORATORY, DATA_EXPLORATION}:
             _clear_request(plan_dir)
             return GateResult(
                 checks=[Check("NEEDS_USER_INPUT", False,
@@ -80,6 +94,11 @@ class ResearchPlanStage:
         summary = enrichment_summary(enrichments)
         write_json_atomic(plan_dir / "literature_enrichment.json", summary)
         missing = {"methods", "baselines", "datasets", "metrics"} & set(summary["missing_fields"])
+        if decision["mode"] == INNOVATION and not (evidence or enrichments):
+            return _innovation_knowledge_fallback(
+                ctx, plan_dir, brief, evidence, enrichments,
+                "没有可核验的 LIT 文献证据，无法审查创新空间",
+            )
         if missing:
             request = _build_deep_read_request(
                 ctx, int(ctx.task["budget"].get("max_deep_reads", 2)),
@@ -93,30 +112,38 @@ class ResearchPlanStage:
                     Check("RESEARCH-ENRICHMENT", True, detail="deep-read requested"),
                     Check("RESEARCH-ENRICHMENT-COVERAGE", False, "warn", ", ".join(sorted(missing))),
                 ], artifacts=["plan/reading_request.json"])
-            background = ctx.task.get("background", "")
-            explicit_source = ctx.task.get("dataset_input") or re.search(r"(?:https://|local:)[^\s]+", background)
-            can_discover = missing == {"datasets"} and not ctx.task.get("constraints", {}).get("offline")
-            if not evidence or not (explicit_source or can_discover):
-                _clear_request(plan_dir)
-                result = _blocked(plan_dir, summary, missing)
-                result.artifacts.append(MODE_PATH)
-                if evidence or enrichments:
-                    try:
-                        _knowledge_report(ctx, brief, evidence, enrichments)
-                        result.artifacts.append(REPORT_PATH)
-                    except (BudgetError, PlannerError, ContractError) as exc:
-                        result.checks.append(Check("RESEARCH-KNOWLEDGE", False, "warn", str(exc)))
-                return result
-            write_json_atomic(plan_dir / "literature_enrichment.json", {
-                **summary, "status": ("EXPLORATORY_WITH_EXPLICIT_SOURCE" if explicit_source
-                                      else "EXPLORATORY_WITH_DATASET_DISCOVERY"),
-                "missing_experiment_fields": sorted(missing),
-            })
+            if decision["mode"] == INNOVATION and evidence:
+                write_json_atomic(plan_dir / "literature_enrichment.json", {
+                    **summary, "status": "INNOVATION_WITH_EVIDENCE_GAPS",
+                    "missing_experiment_fields": sorted(missing),
+                })
+            else:
+                background = ctx.task.get("background", "")
+                explicit_source = ctx.task.get("dataset_input") or re.search(r"(?:https://|local:)[^\s]+", background)
+                can_discover = missing == {"datasets"} and not ctx.task.get("constraints", {}).get("offline")
+                if not evidence or not (explicit_source or can_discover):
+                    _clear_request(plan_dir)
+                    result = _blocked(plan_dir, summary, missing)
+                    result.artifacts.append(MODE_PATH)
+                    if evidence or enrichments:
+                        try:
+                            _knowledge_report(ctx, brief, evidence, enrichments)
+                            result.artifacts.append(REPORT_PATH)
+                        except (BudgetError, PlannerError, ContractError) as exc:
+                            result.checks.append(Check("RESEARCH-KNOWLEDGE", False, "warn", str(exc)))
+                    return result
+                write_json_atomic(plan_dir / "literature_enrichment.json", {
+                    **summary, "status": ("EXPLORATORY_WITH_EXPLICIT_SOURCE" if explicit_source
+                                          else "EXPLORATORY_WITH_DATASET_DISCOVERY"),
+                    "missing_experiment_fields": sorted(missing),
+                })
         _clear_request(plan_dir)
         try:
             chat = ResearchChat(ctx.run_dir)
+            protocol = None
             if ctx.state.get("workflow") == "research":
-                ProtocolManagement(ctx.run_dir, dict(ctx.state), dict(ctx.task), chat, chat.config.model).charter()
+                protocol = ProtocolManagement(ctx.run_dir, dict(ctx.state), dict(ctx.task), chat, chat.config.model)
+                protocol.charter()
             planner = ResearchPlanner(chat)
             synthesis = _load_synthesis(planner, brief, evidence, enrichments, plan_dir)
             if missing:
@@ -124,6 +151,19 @@ class ResearchPlanStage:
                 if caveat not in synthesis["unknowns"]:
                     synthesis["unknowns"].append(caveat)
                     write_json_atomic(plan_dir / "literature_synthesis.json", synthesis)
+            if decision["mode"] == INNOVATION:
+                if not (evidence or enrichments):
+                    return _innovation_knowledge_fallback(
+                        ctx, plan_dir, brief, evidence, enrichments,
+                        "没有可核验的 LIT 文献证据，无法审查创新空间",
+                    )
+                hypotheses = _load_innovative_ideas(
+                    planner, brief, synthesis, [*evidence, *enrichments], plan_dir,
+                )
+                if protocol is None:
+                    raise PlannerError("创新研究缺少研究 Charter 和数据审核协议管理器")
+                return _innovation_plan(ctx, plan_dir, brief, planner, protocol, self.supervisor_root,
+                                        evidence, enrichments, synthesis, hypotheses)
             hypotheses = _load_hypotheses(planner, brief, synthesis, [*evidence, *enrichments], plan_dir)
             sources = {}
             if ctx.state.get("workflow") == "research":
@@ -155,7 +195,8 @@ class ResearchPlanStage:
                 "plan/recommendation.json", "plan/hypothesis_pool.jsonl", "plan/hypotheses.md",
                 *(["plan/dataset_sources.json"] if sources else []),
             ])
-        except (BudgetError, PlannerError, ContractError, ValueError) as exc:
+        except (BudgetError, PlannerError, ContractError, DataAnalysisError, ExecutionError,
+                OSError, ValueError) as exc:
             return GateResult(checks=[Check("RESEARCH-PLAN", False, detail=str(exc))])
 
 
@@ -208,6 +249,198 @@ def _knowledge_report(ctx, brief, evidence, enrichments):
         ctx.run_dir, brief, evidence, enrichments,
         lambda item, sources: ResearchPlanner(ResearchChat(ctx.run_dir)).synthesize_knowledge(item, sources),
     )
+
+
+def _load_innovative_ideas(planner, brief, synthesis, evidence, plan_dir):
+    """加载或生成创新 Idea，并验证每项都能进入受控通用执行器。"""
+    path = plan_dir / "hypothesis_pool.jsonl"
+    hypotheses = (_read_jsonl(path) if path.exists()
+                  else planner.generate_innovative_ideas(brief, synthesis, evidence))
+    if not 3 <= len(hypotheses) <= 5:
+        raise PlannerError("创新探索需要 3–5 条候选 Idea")
+    valid_ids = {row.get("evidence_id") or row.get("paper_id") for row in evidence}
+    for idea in hypotheses:
+        validate_artifact("hypothesis", idea)
+        if idea["candidate_experiment_id"] != GENERATED or not set(idea["related_evidence_ids"]) <= valid_ids:
+            raise PlannerError(f"{idea.get('hypothesis_id')} 缺少创新执行能力或有效文献引文")
+    if len({idea["hypothesis_id"] for idea in hypotheses}) != len(hypotheses):
+        raise PlannerError("创新候选的 hypothesis_id 不得重复")
+    if not path.exists():
+        write_jsonl_atomic(path, hypotheses)
+    return hypotheses
+
+
+def _innovation_plan(ctx, plan_dir, brief, planner, protocol, supervisor_root, evidence, enrichments,
+                     synthesis, hypotheses):
+    """按创新状态机完成新颖性、数据来源、质量审计后才交给 EXP 设计 Pilot。"""
+    constraints = ctx.task.get("constraints", {})
+    byte_limit = int(float(constraints.get("max_dataset_gb", 1)) * 10**9)
+    try:
+        supervisor = SupervisorAdapter(
+            supervisor_root, input_run=ctx.run_dir, offline=bool(constraints.get("offline")),
+            max_resource_bytes=byte_limit,
+        )
+        workflow = InnovationDiscoveryWorkflow(
+            ctx.run_dir, dict(ctx.state), dict(ctx.task), brief, planner, protocol,
+            evidence, enrichments, synthesis,
+        )
+        result = workflow.run(
+            hypotheses,
+            lambda idea: _discover_innovation_sources(ctx, idea, evidence, synthesis),
+            lambda idea: prepare_innovation_dataset(
+                ctx.run_dir, idea, dict(ctx.task), dict(ctx.state), brief, planner, protocol,
+                supervisor.create_analysis_gateway, byte_limit=byte_limit,
+                offline=bool(constraints.get("offline")),
+            ),
+        )
+    except (DataAnalysisError, ExecutionError, OSError) as error:
+        return GateResult(
+            checks=[Check("INNOVATION-DATA-AUDIT", False, detail=str(error))],
+            artifacts=[MODE_PATH, WORKFLOW_PATH, "resources/manifest.json"], wait_for_human=True,
+        )
+    if result["status"] == "NEEDS_HUMAN":
+        return GateResult(
+            checks=[Check("INNOVATION-NOVELTY-SEARCH", False, detail=result["reason"])],
+            artifacts=[MODE_PATH, WORKFLOW_PATH, "plan/hypothesis_pool.jsonl"], wait_for_human=True,
+        )
+    if result["status"] == "KNOWLEDGE_FALLBACK":
+        return _innovation_knowledge_fallback(ctx, plan_dir, brief, evidence, enrichments, result["reason"])
+
+    plan = {
+        "schema_version": 1, "research_id": ctx.state["run_id"],
+        "research_question": brief.research_question, "literature_synthesis": synthesis,
+        "hypotheses": result["hypotheses"], "created_at": now_iso(),
+    }
+    validate_artifact("research_plan", plan)
+    recommendation = result["recommendation"]
+    _validate_recommendation(recommendation, result["hypotheses"], synthesis)
+    write_json_atomic(plan_dir / "recommendation.json", recommendation)
+    write_json_atomic(plan_dir / "research_plan.v1.json", plan)
+    _write_hypotheses_markdown(plan_dir / "hypotheses.md", result["hypotheses"], recommendation)
+    _write_innovation_markdown(plan_dir / "innovation.md", read_json(plan_dir / "innovation_discovery.json"))
+    audit = read_json(ctx.run_dir / "resources" / "manifest.json")["dataset_audit"]
+    return GateResult(
+        checks=[Check("INNOVATION-DISCOVERY", True, detail="创新筛查与所选数据审核完成"),
+                Check("RESEARCH-PLAN", True, detail="仅调度已冻结的首选 Idea"),
+                Check("RESEARCH-PLAN-REFERENCES", True),
+                Check("RESEARCH-ENRICHMENT-COVERAGE", not bool(
+                    {"methods", "baselines", "datasets", "metrics"} &
+                    set(enrichment_summary(enrichments)["missing_fields"])), "warn")],
+        artifacts=[MODE_PATH, "plan/literature_enrichment.json", "plan/literature_synthesis.json",
+                   "plan/innovation_discovery.json", "plan/innovation.md", "plan/dataset_sources.json",
+                   "plan/research_plan.v1.json", "plan/recommendation.json", "plan/hypothesis_pool.jsonl",
+                   "plan/hypotheses.md", "resources/manifest.json", audit["directory"]],
+    )
+
+
+def _discover_innovation_sources(ctx, hypothesis, evidence, synthesis):
+    """探测前排 Idea 的公开文件或可用本地快照，暂不下载任何数据。"""
+    dataset = hypothesis["generated_plan"]["dataset"]
+    source = dataset["source"]
+    if source.startswith(("https://", DISCOVER)):
+        resolved, saved = _verify_public_sources(ctx, [hypothesis], evidence, synthesis)
+        candidates = saved.get(hypothesis["hypothesis_id"], {}).get("candidates", [])
+        return resolved[0], candidates
+
+    available = True
+    reason = ""
+    if source == "input:dataset":
+        declared = ctx.task.get("dataset_input")
+        snapshot = ctx.path("inputs", "dataset")
+        available = bool(declared and snapshot.is_file() and declared.get("format") == dataset["format"])
+        reason = "用户数据快照缺失或格式不一致"
+    elif source.startswith("builtin:"):
+        from ..research.catalog import DATASET_LOADERS
+
+        available = source.removeprefix("builtin:") in DATASET_LOADERS
+        reason = "内置数据集未登记"
+    elif source.startswith("local:"):
+        raw = os.environ.get("SCIENTIST_RESOURCE_ROOT")
+        base = Path(raw).expanduser().resolve() if raw else None
+        resource = (base / source.removeprefix("local:")).resolve() if base else None
+        available = bool(resource and base and resource.is_relative_to(base) and resource.is_file())
+        reason = "用户授权目录中找不到本地数据集"
+    else:
+        available = False
+        reason = "该 Idea 使用的实验数据来源尚未实现"
+    candidate = {"url": source, "file_type": dataset["format"],
+                 "status": "AVAILABLE" if available else "UNAVAILABLE", **({} if available else {"reason": reason})}
+    saved_path = ctx.path("plan", "dataset_sources.json")
+    saved = read_json(saved_path) if saved_path.is_file() else {}
+    saved[hypothesis["hypothesis_id"]] = {"candidates": [candidate]}
+    write_json_atomic(saved_path, saved)
+    return hypothesis, [candidate]
+
+
+def _innovation_knowledge_fallback(ctx, plan_dir, brief, evidence, enrichments, reason):
+    """实验候选或可靠数据不足时冻结知识综合模式并交付文献结论。"""
+    mode = {"mode": KNOWLEDGE, "reason": "创新路径未通过证据或数据门禁，返回文献知识综合 · " + reason,
+            "source": "PLANNER"}
+    validate_artifact("research_mode", mode)
+    write_json_atomic(ctx.path(*MODE_PATH.split("/")), mode)
+    workflow_path = plan_dir / "innovation_discovery.json"
+    if workflow_path.is_file():
+        _write_innovation_markdown(plan_dir / "innovation.md", read_json(workflow_path))
+    try:
+        report = _knowledge_report(ctx, brief, evidence, enrichments)
+    except (BudgetError, PlannerError, ContractError, ValueError) as error:
+        return GateResult(checks=[Check("INNOVATION-KNOWLEDGE-FALLBACK", False, detail=str(error))],
+                          artifacts=[MODE_PATH, WORKFLOW_PATH])
+    return GateResult(
+        checks=[Check("INNOVATION-FALLBACK", False, "warn", reason),
+                Check("KNOWLEDGE-READY", report["summary"] is not None, "warn",
+                      "仅基于可核验文献作答，未下载数据或执行实验")],
+        artifacts=[MODE_PATH, REPORT_PATH, "plan/literature_enrichment.json",
+                   *([WORKFLOW_PATH, "plan/innovation.md"] if workflow_path.is_file() else [])],
+    )
+
+
+def _completed_innovation_plan(ctx, plan_dir):
+    """恢复已完成 PLAN 时复核冻结方向和数据回执，避免重做审查或下载。"""
+    try:
+        workflow = read_json(plan_dir / "innovation_discovery.json")
+        plan = read_json(plan_dir / "research_plan.v1.json")
+        recommendation = read_json(plan_dir / "recommendation.json")
+        validate_artifact("innovation_discovery", workflow)
+        validate_artifact("research_plan", plan)
+        _validate_recommendation(recommendation, plan["hypotheses"], plan["literature_synthesis"])
+        selected = next(item for item in plan["hypotheses"]
+                        if item["hypothesis_id"] == recommendation["recommended_hypothesis_id"])
+        load_innovation_dataset_audit(ctx.run_dir, selected, require_suitable=True)
+    except (ContractError, DataAnalysisError, KeyError, StopIteration, OSError, ValueError) as error:
+        return GateResult(checks=[Check("INNOVATION-RESUME", False, detail=str(error))],
+                          artifacts=[MODE_PATH, WORKFLOW_PATH], wait_for_human=True)
+    audit = read_json(ctx.path("resources", "manifest.json"))["dataset_audit"]
+    return GateResult(
+        checks=[Check("INNOVATION-DISCOVERY", True, detail="复用已审核的创新方向和数据快照")],
+        artifacts=[MODE_PATH, WORKFLOW_PATH, "plan/research_plan.v1.json", "plan/recommendation.json",
+                   "plan/hypothesis_pool.jsonl", "resources/manifest.json", audit["directory"]],
+    )
+
+
+def _write_innovation_markdown(path: Path, workflow: dict) -> None:
+    """生成 Idea 状态、修订次数、可行性和最终选题的简短审查摘要。"""
+    lines = ["# 创新 Idea 筛查", "", "| Idea | 新颖性审查 | 修订 | 可行性 | 数据源 | 状态 |",
+             "|---|---:|---:|---:|---:|---|"]
+    for idea in workflow["ideas"]:
+        feasibility = idea.get("feasibility")
+        score = f"{feasibility['score']:.2f}" if feasibility else "—"
+        source_count = sum(item.get("status") == "AVAILABLE" for item in idea["dataset_sources"])
+        lines.append(f"| {idea['idea_id']} | {len(idea['novelty_reviews'])} 轮 | "
+                     f"{idea['revision_count']} | {score} | {source_count} 可用 | {idea['status']} |")
+    for idea in workflow["ideas"]:
+        for review in idea["novelty_reviews"]:
+            lines.extend(["", f"## {idea['idea_id']} · 第 {review['iteration']} 轮", "",
+                          f"- 检索：{review['query']}", f"- 裁定：{review['decision']} · "
+                          f"相似度 {review['similarity_score']:.2f}",
+                          f"- 理由：{review['comments']}",
+                          f"- 证据：{', '.join(review['evidence_refs']) or '未找到直接引用'}"])
+    if workflow.get("selection"):
+        lines.extend(["", "## 首选方向", "", workflow["selection"]["hypothesis_id"], "",
+                      workflow["selection"]["reason"]])
+    if workflow.get("fallback_reason"):
+        lines.extend(["", "## 转入知识综合", "", workflow["fallback_reason"]])
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def _load_synthesis(planner, brief, evidence, enrichments, plan_dir):

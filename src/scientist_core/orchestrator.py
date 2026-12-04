@@ -24,6 +24,7 @@ from .contracts.loader import (
     write_json_atomic,
 )
 from .research.intent import KNOWLEDGE, MODE_PATH, load_research_mode
+from .research.innovation import WORKFLOW_PATH
 from .research.knowledge import REPORT_PATH, validate_knowledge_report
 from .stages.base import GateResult, Stage, StageContext, derive_verdict
 from .stages.registry import build_registry
@@ -331,6 +332,7 @@ ARTIFACT_SPECS = (
     ("paper_evidence", "literature/paper_evidence.jsonl", "jsonl"),
     ("research_plan", "plan/research_plan.v1.json", "json"),
     ("research_mode", MODE_PATH, "json"),
+    ("innovation_discovery", WORKFLOW_PATH, "json"),
     ("knowledge_report", REPORT_PATH, "json"),
     ("hypothesis", "plan/hypothesis_pool.jsonl", "jsonl"),
     ("research_tree", "research/tree.json", "json"),

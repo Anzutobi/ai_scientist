@@ -6,6 +6,7 @@ from ..contracts.loader import ContractError
 from ..research.budget import BudgetError, ResearchChat
 from ..research.execution import ExecutionError, SupervisorAdapter
 from ..research.generated_worker import DEFAULT_WORKER_REPAIRS
+from ..research.intent import INNOVATION, load_research_mode
 from ..research.layout import overview_path
 from ..research.manager import ExperimentManager
 from ..research.planner import PlannerError, ResearchPlanner
@@ -31,6 +32,7 @@ class ResearchExperimentStage:
             chat = ResearchChat(ctx.run_dir)
             protocol = ProtocolManagement(ctx.run_dir, dict(ctx.state), dict(ctx.task), chat, chat.config.model)
             planner = ResearchPlanner(chat)
+            mode = load_research_mode(ctx.run_dir)
             manager = ExperimentManager(
                 ctx.run_dir, dict(ctx.state), dict(ctx.task),
                 planner, SupervisorAdapter(
@@ -43,6 +45,7 @@ class ResearchExperimentStage:
                     enable_dataset_audit=True,
                     analysis_protocol_review=protocol.review_analysis,
                     dataset_feasibility_review=planner.assess_dataset,
+                    preflight_resources=ctx.run_dir if mode and mode["mode"] == INNOVATION else None,
                 ),
                 on_event=ctx.on_event,
                 protocol=protocol,

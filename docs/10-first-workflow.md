@@ -7,10 +7,10 @@
 `python -m scientist_core study` 从研究问题和资源预算开始，串起以下研究主线：
 
 1. 检索 OpenAlex 和 arXiv 文献，整理摘要和证据。需要方法细节时尝试获取开放全文。
-2. Planner 综合证据，生成候选假设、证伪预期和实验候选，并给出研究方向建议。
+2. Planner 判断用户意图。创新探索综合证据并生成 3–5 条 Idea，对每条检索相关工作，最多根据审查意见修订两次。`ACCEPT` 仅表示当前检索证据下未发现明显重复，不证明绝对原创。通过初筛的 Idea 按可行性排序，只探测前三条的数据来源，随后冻结一个方向。
 3. Manager 检查数据、指标、实验能力和预算，维护假设分支与运行状态。生成式实验的开放数据候选在推荐前进行可访问性和容量探测。
 4. 协议管理流程验证可执行规则，并请独立审稿模式检查实验设计。需要修改时记录字段和意见，审核通过后才绑定新协议版本。
-5. 生成式 Pilot 下载并冻结选定的数据，DA Worker 在隔离环境中统计数据质量，Supervisor 核验审计产物。Planner 确认可用后，Worker 才开始配对训练。确认实验沿用 Pilot 的资源与审核回执。登记式实验使用其目录内的数据。
+5. 创新探索在 PLAN 下载并冻结首选 Idea 的数据。DA Worker 在隔离环境中统计数据质量，Supervisor 核验审计产物。Planner 确认可用后，EXP 才设计 Pilot，随后进入协议审核与配对训练。确认实验沿用 Pilot 的数据和审核回执。无可用来源时转到文献知识报告，不启动 EXP。直接实验和登记式实验继续使用原有流程。
 6. 仓库内置 Supervisor 独立计算指标、检查提交和审计实验产物。Planner 根据核验结果和[诊断报告](04-error-analysis.md)决定继续确认、切换假设或结束研究。
 
 当前较成熟的可复现路径是 CPU 分类和回归实验。预登记实验目录见 [catalog.py](../src/scientist_core/research/catalog.py)。通用 Worker 当前面向受限的分类、回归和结构化预测契约，自定义数值指标也受限于执行器支持的安全配方。运行结束后会生成中文总览、假设状态、实验协议、训练记录和 Supervisor 核验记录。
@@ -146,6 +146,8 @@ runs/
     ├── gates/
     ├── literature/
     ├── plan/
+    ├── resources/              # 创新方向选定后冻结的数据和来源清单
+    ├── analysis/dataset_audit/ # PLAN 阶段 DA Worker 审计与 Supervisor 回执
     ├── research/
     │   ├── tree.json
     │   ├── llm_budget.json
@@ -157,7 +159,7 @@ runs/
     └── H2/
 ```
 
-建议先从任务根目录的 `总览.md` 查看推荐、状态、核验成绩和终止原因。`literature/` 保存检索与全文证据，`plan/` 保存文献综合、假设候选和推荐，`research/tree.json` 保存分支状态及事件。`H*/protocols/` 保存审核意见和版本，`H*/runs/` 保存实验方案、Worker 代码、数据资源清单、预测、EvaluationRecord、ArtifactGate 回执和审计记录。失败或待处理原因还会写入相应 gate、审核 JSON 和总览。
+建议先从任务根目录的 `总览.md` 查看推荐、状态、核验成绩和终止原因。`literature/` 保存检索与全文证据，`plan/` 保存文献综合、Idea 审查、数据来源候选、假设和推荐，`resources/` 与 `analysis/dataset_audit/` 保存创新方向在 Pilot 设计前冻结的数据及 DA Worker 审核，`research/tree.json` 保存分支状态及事件。`H*/protocols/` 保存审核意见和版本，`H*/runs/` 保存实验方案、Worker 代码、数据资源清单、预测、EvaluationRecord、ArtifactGate 回执和审计记录。失败或待处理原因还会写入相应 gate、审核 JSON 和总览。
 
 本机数据、模型下载和任务结果位于 `runs/`，默认由 `.gitignore` 排除，不会跟随代码提交。
 

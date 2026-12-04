@@ -402,3 +402,7 @@ class ProtocolManagement:
                  for index, item in enumerate(papers[:4], 1)]
         return {"query": query, "sources": sources, "retrieved_at": now_iso(),
                 "status": "FOUND" if found else "NO_RESULTS", "errors": errors}, found
+
+    def search_related_works(self, query: str) -> tuple[dict, list[dict]]:
+        """为创新创意复用 OpenAlex、arXiv 和 Crossref 的限量学术检索。"""
+        return self._search(query)

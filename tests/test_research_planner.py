@@ -91,6 +91,26 @@ class PlannerTests(unittest.TestCase):
         with self.assertRaises(ContractError):
             validate_artifact("hypothesis", item)
 
+    def test_innovation_review_rejects_unbound_references_and_enforces_budget(self):
+        """创新审核只能引用检索证据，超出任务额度的 Idea 不会排进数据搜索。"""
+        item = hypothesis()
+        references = [{"paper_id": "RELATED_1", "title": "Related work"}]
+        planner = ResearchPlanner(lambda _: {
+            "decision": "ACCEPT", "similarity_score": 0.2,
+            "comments": "当前检索材料没有显示明显重复。", "evidence_refs": ["UNKNOWN"],
+        })
+        with self.assertRaisesRegex(PlannerError, "evidence ID"):
+            planner.review_innovation_novelty(
+                self.brief(), item, references, [{"evidence_id": "EV_001"}], {}, 1,
+            )
+
+        planner = ResearchPlanner(lambda _: {
+            "decision": "FEASIBLE", "score": 0.9, "reason": "执行难度与目标相符。",
+            "wall_minutes": 30, "api_cost_usd": 0.1,
+        })
+        assessment = planner.assess_innovation_feasibility(self.brief(), item)
+        self.assertEqual(assessment["decision"], "INFEASIBLE")
+
     def test_pilot_output_is_clamped_and_schema_checked(self):
         """模型不能改变 Manager 传入的假设 ID、预算类型和实验来源。"""
         calls = iter([{

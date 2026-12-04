@@ -1,11 +1,20 @@
 """为生成式实验提供可复核的数据质量审核输入。"""
 from __future__ import annotations
 
+import hashlib
 import json
+from pathlib import Path
+import shutil
+import time
 
 import da_worker
 
-from ..analysis.service import DataAnalysisError
+from ..analysis.models import AnalysisTaskSpec
+from ..analysis.service import DataAnalysisError, DataAnalysisService
+from ..contracts.loader import read_json, sha256_file, write_json_atomic
+from ..research.budget import remaining_seconds
+from ..research.resources import prepare_resources, verify_resources
+from ..supervisor.analysis_artifact_gate import read_approved_analysis
 
 
 class DatasetAuditGenerator:
@@ -34,3 +43,136 @@ class DatasetAuditGenerator:
             raise DataAnalysisError("DA Worker 数据质量报告缺少必需字段")
         return da_worker.AnswerAction("提交数据质量统计供 Supervisor 审核",
                                       json.dumps(stats, ensure_ascii=False, sort_keys=True))
+
+
+def prepare_innovation_dataset(
+    root: Path, hypothesis: dict, task: dict, state: dict, brief, planner, protocol, gateway_factory,
+    *, byte_limit: int, offline: bool,
+) -> dict:
+    """在创新模式的 PLAN 阶段冻结数据并审核，成功后才允许 Planner 设计 Pilot。"""
+    root = Path(root).resolve()
+    config = hypothesis["generated_plan"]
+    manifest_path = root / "resources" / "manifest.json"
+    deadline = time.monotonic() + remaining_seconds(state, task)
+    if manifest_path.is_file():
+        manifest = read_json(manifest_path)
+        verify_resources(root, manifest)
+        if (manifest.get("dataset_contract_sha256")
+                and manifest["dataset_contract_sha256"] != _contract_sha256(config)):
+            raise DataAnalysisError("已冻结的数据来源绑定到另一份实验契约")
+        if manifest.get("dataset_audit"):
+            cached = load_innovation_dataset_audit(root, hypothesis)
+            return {**cached, "audit": cached["audit"]}
+    else:
+        manifest = prepare_resources(root, {"generated_plan": config}, deadline=deadline,
+                                     byte_limit=byte_limit, offline=offline, pilot=None,
+                                     input_run=root if task.get("dataset_input") else None)
+    resource = next((item for item in manifest["files"] if item["path"] == "dataset"), None)
+    if resource is None:
+        raise DataAnalysisError("创新数据快照缺少 dataset 资源")
+
+    generator = DatasetAuditGenerator(config["dataset"], config["task_type"])
+    task_spec = AnalysisTaskSpec(
+        task_id=f"dataset-audit-{hypothesis['hypothesis_id']}",
+        research_id=state["run_id"], hypothesis_id=hypothesis["hypothesis_id"],
+        analysis_type="dataset_audit", dataset_ref=config["dataset"]["ref"],
+        parameters={
+            "question": "在 Pilot 设计前，按冻结的数据格式与字段统计缺失、类型、标签、重复和潜在泄漏。",
+            "dataset_contract": dict(generator.arguments), "max_actions": 2,
+            "timeout_seconds": max(1, min(120, int(remaining_seconds(state, task)))),
+            "max_wall_seconds": max(1, min(600, int(remaining_seconds(state, task)))),
+        },
+    )
+    folder = root / "analysis" / "dataset_audit" / task_spec.task_id
+    if folder.is_symlink():
+        raise DataAnalysisError("数据审计目录不能是符号链接")
+    approved = False
+    if folder.exists():
+        receipt_path = folder / "supervisor" / "artifact_receipt.json"
+        if not receipt_path.is_file():
+            audit_root = (root / "analysis" / "dataset_audit").resolve()
+            if (folder.is_symlink() or not folder.resolve().is_relative_to(audit_root)
+                    or any(path.is_symlink() for path in folder.rglob("*"))):
+                raise DataAnalysisError("先前未完成的数据审计含越界或链接路径，保留检查点并停止重跑")
+            shutil.rmtree(folder)
+        else:
+            receipt = read_json(receipt_path)
+            if receipt.get("artifact_state") != "APPROVED":
+                raise DataAnalysisError("先前的数据审计已被 Supervisor 隔离，保留审查记录")
+            try:
+                record, receipt = read_approved_analysis(folder)
+            except (OSError, ValueError) as error:
+                raise DataAnalysisError("先前批准的数据审计无法复核，保留检查点并停止重跑") from error
+            if (record.get("task_id") != task_spec.task_id
+                    or record.get("source_sha256") != resource["sha256"]
+                    or record.get("status") != "COMPLETED"):
+                raise DataAnalysisError("先前数据审计与当前冻结的数据不匹配")
+            stats = read_json(folder / "answer.md")
+            approved = True
+    if not approved:
+        review = protocol.review_analysis(task_spec.to_dict(), resource["sha256"])
+        result = DataAnalysisService(
+            gateway_factory, generator=generator,
+        ).run(task_spec, dataset_path=root / "resources" / resource["path"],
+              experiment_directory=root, protocol_record=review)
+        record, receipt = result["record"], result["receipt"]
+        stats = read_json(result["answer_path"])
+
+    assessment = planner.assess_innovation_dataset(brief, hypothesis, stats, resource)
+    if stats.get("blockers") and assessment["verdict"] != "UNSUITABLE":
+        assessment = {"verdict": "UNSUITABLE", "reason": "；".join(stats["blockers"])}
+    audit = {
+        "scope": "research", "directory": f"analysis/dataset_audit/{task_spec.task_id}",
+        "task_id": task_spec.task_id, "record_sha256": sha256_file(folder / "analysis_record.json"),
+        "hypothesis_id": hypothesis["hypothesis_id"],
+        "artifact_receipt_sha256": sha256_file(folder / "supervisor" / "artifact_receipt.json"),
+        "artifact_state": receipt["artifact_state"], "feasibility": assessment,
+    }
+    manifest["dataset_contract_sha256"] = _contract_sha256(config)
+    manifest["dataset_audit"] = audit
+    write_json_atomic(manifest_path, manifest)
+    return {"audit": audit, "statistics": stats, "resource": resource}
+
+
+def load_innovation_dataset_audit(root: Path, hypothesis: dict, *, require_suitable: bool = False) -> dict:
+    """在 Planner 起草 Pilot 前复核冻结数据、Supervisor 回执及统计哈希。"""
+    root = Path(root).resolve()
+    manifest = read_json(root / "resources" / "manifest.json")
+    audit = manifest.get("dataset_audit", {})
+    folder = _audit_directory(root, audit)
+    try:
+        record, receipt = read_approved_analysis(folder, expected_record_sha256=audit["record_sha256"])
+    except (KeyError, OSError, ValueError) as error:
+        raise DataAnalysisError(f"所选 Idea 的数据质量审核无法复核 · {error}") from error
+    dataset = next((item for item in manifest.get("files", []) if item.get("path") == "dataset"), None)
+    if (audit.get("hypothesis_id") != hypothesis.get("hypothesis_id") or audit.get("scope") != "research"
+            or manifest.get("dataset_contract_sha256") != _contract_sha256(hypothesis["generated_plan"])
+            or not dataset or record.get("source_sha256") != dataset.get("sha256")
+            or receipt.get("artifact_state") != "APPROVED"
+            or audit.get("artifact_state") != "APPROVED"
+            or (require_suitable and audit.get("feasibility", {}).get("verdict") != "SUITABLE")):
+        raise DataAnalysisError("数据质量审核未批准当前 Idea")
+    verify_resources(root, manifest)
+    stats = read_json(folder / "answer.md")
+    return {"audit": audit, "statistics": stats, "resource": dataset}
+
+
+def _audit_directory(root: Path, audit: dict) -> Path:
+    """将研究级审计产物解析到运行根目录内，拒绝越界和符号链接。"""
+    relative = Path(audit.get("directory", ""))
+    if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+        raise DataAnalysisError("数据审计目录引用无效")
+    folder = root / relative
+    if (folder.is_symlink() or not folder.resolve().is_relative_to(root)
+            or (folder / "analysis_record.json").is_symlink()
+            or (folder / "supervisor" / "artifact_receipt.json").is_symlink()):
+        raise DataAnalysisError("数据审计路径离开运行目录")
+    if sha256_file(folder / "supervisor" / "artifact_receipt.json") != audit.get("artifact_receipt_sha256"):
+        raise DataAnalysisError("数据审计 Supervisor 回执已更改")
+    return folder
+
+
+def _contract_sha256(config: dict) -> str:
+    """为完整的生成式实验数据契约计算稳定指纹。"""
+    value = json.dumps(config, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()

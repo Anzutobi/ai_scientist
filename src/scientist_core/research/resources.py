@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 from http.client import HTTPException
+import hashlib
 import ipaddress
 import json
 import math
@@ -160,8 +161,9 @@ def _fetch(source: str, target: Path, root: Path | None, limit: int, deadline: f
 
 
 def prepare_resources(directory: Path, spec: dict, *, deadline: float, byte_limit: int,
-                      offline: bool, pilot: Path | None, input_run: Path | None = None) -> dict:
-    """冻结原始输入并记录来源，确认轮复制经过验证的预实验资源。"""
+                      offline: bool, pilot: Path | None, input_run: Path | None = None,
+                      frozen_from: Path | None = None) -> dict:
+    """冻结输入、复用创新阶段已审核的数据或复制经过验证的 Pilot 资源。"""
     config = spec["generated_plan"]
     validate_artifact("generated_plan", config)
     declared = load_task(input_run / "task.yaml").get("dataset_input") if input_run else None
@@ -179,8 +181,10 @@ def prepare_resources(directory: Path, spec: dict, *, deadline: float, byte_limi
             if time.monotonic() >= deadline:
                 raise TimeoutError("确认实验复制资源超时")
             shutil.copyfile(pilot / "resources" / item["path"], folder / item["path"])
-        if manifest.get("dataset_audit"):
+        if manifest.get("dataset_audit") and manifest["dataset_audit"].get("scope") != "research":
             manifest["dataset_audit"].setdefault("run_id", pilot.name)
+    elif frozen_from is not None:
+        manifest = _copy_frozen_resources(directory, spec, frozen_from, deadline)
     else:
         requested = [(config["dataset"], "dataset")] + [
             (asset, f"assets/{asset['name']}") for asset in config.get("assets", [])
@@ -197,6 +201,36 @@ def prepare_resources(directory: Path, spec: dict, *, deadline: float, byte_limi
             files.append({"path": relative, **record})
         manifest = {"files": files}
     write_json_atomic(folder / "manifest.json", manifest)
+    return manifest
+
+
+def _copy_frozen_resources(directory: Path, spec: dict, source: Path, deadline: float) -> dict:
+    """把创新阶段已审核的资源复制进 Pilot 快照并核对数据契约。"""
+    source = Path(source).resolve()
+    manifest = read_json(source / "resources" / "manifest.json")
+    verify_resources(source, manifest)
+    config = spec["generated_plan"]
+    contract_hash = hashlib.sha256(json.dumps(
+        config, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode("utf-8")).hexdigest()
+    if (manifest.get("dataset_contract_sha256") != contract_hash
+            or manifest.get("dataset_audit", {}).get("hypothesis_id") != spec.get("hypothesis_id")
+            or manifest.get("dataset_audit", {}).get("artifact_state") != "APPROVED"
+            or manifest.get("dataset_audit", {}).get("feasibility", {}).get("verdict") != "SUITABLE"):
+        raise ValueError("创新阶段数据审计与当前实验假设或数据契约不匹配")
+    for item in manifest["files"]:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("已审核实验资源复制超时")
+        relative = Path(item["path"])
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError("已审核资源清单含无效路径")
+        original = (source / "resources" / relative).resolve()
+        if not original.is_relative_to((source / "resources").resolve()) or not original.is_file():
+            raise ValueError("已审核资源离开冻结目录")
+        destination = directory / "resources" / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(original, destination)
+    verify_resources(directory, manifest)
     return manifest
 
 

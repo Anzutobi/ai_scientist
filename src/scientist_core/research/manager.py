@@ -13,6 +13,8 @@ from ..supervisor.analysis_artifact_gate import read_approved_analysis
 from .budget import BudgetError, BudgetExhausted, CallRetryExhausted, remaining_seconds
 from .catalog import experiment_entry
 from .execution import ExecutionError, SupervisorAdapter
+from .dataset_audit import load_innovation_dataset_audit
+from .intent import INNOVATION, load_research_mode
 from .layout import experiment_directory
 from .literature_refs import benchmark_rows
 from .models import ResearchBrief
@@ -252,9 +254,22 @@ class ExperimentManager:
         evidence = self._benchmark_evidence(hypothesis)
         feedback = None
         review_previous = previous
+        mode = load_research_mode(self.root)
+        dataset_audit = None
+        if kind == "PILOT" and mode and mode["mode"] == INNOVATION:
+            try:
+                verified_audit = load_innovation_dataset_audit(self.root, hypothesis, require_suitable=True)
+            except (DataAnalysisError, OSError, ValueError) as error:
+                raise PlannerError(f"Pilot 设计前无法复核所选 Idea 的数据质量审核 · {error}") from error
+            dataset_audit = {
+                "statistics": verified_audit["statistics"],
+                "feasibility": verified_audit["audit"]["feasibility"],
+                "source": {key: verified_audit["resource"].get(key) for key in
+                           ("source", "revision", "license", "bytes", "sha256")},
+            }
         while True:
             options = {"previous_assessment": previous and previous.get("assessment"),
-                       "benchmark_evidence": evidence}
+                       "benchmark_evidence": evidence, "dataset_audit": dataset_audit}
             if self.protocol and (feedback or request):
                 options["protocol_feedback"] = feedback or {
                     "change_request": request,

@@ -57,13 +57,15 @@ class SupervisorAdapter:
                  generated_chat: Callable | None = None, input_run: Path | None = None,
                  trusted_generated: bool = False, enable_dataset_audit: bool = False,
                  analysis_protocol_review: Callable[[dict, str], dict] | None = None,
-                 dataset_feasibility_review: Callable[[dict, dict, dict], dict] | None = None) -> None:
+                 dataset_feasibility_review: Callable[[dict, dict, dict], dict] | None = None,
+                 preflight_resources: Path | None = None) -> None:
         """读取监督项目中已批准的评价器登记，供执行前校验。"""
         self.root = root.resolve()
         self.worker_chat = worker_chat
         self.generated_chat = generated_chat or worker_chat
         self.max_resource_bytes, self.offline, self.max_repairs = max_resource_bytes, offline, max_repairs
         self.input_run = input_run
+        self.preflight_resources = Path(preflight_resources).resolve() if preflight_resources else None
         self.trusted_generated = trusted_generated
         self.enable_dataset_audit = enable_dataset_audit
         self.analysis_protocol_review = analysis_protocol_review
@@ -229,9 +231,15 @@ class SupervisorAdapter:
         try:
             container = None if self.trusted_generated else WorkerContainer(deadline)
             manifest = prepare_resources(directory, spec, deadline=deadline, byte_limit=self.max_resource_bytes,
-                                         offline=self.offline, pilot=pilot, input_run=self.input_run)
+                                         offline=self.offline, pilot=pilot, input_run=self.input_run,
+                                         frozen_from=(self.preflight_resources if pilot is None else None))
             if self.enable_dataset_audit and spec["experiment_kind"] == "PILOT" and pilot is None:
-                self._audit_dataset(research_id, spec, directory, manifest, deadline)
+                if manifest.get("dataset_audit"):
+                    self._verify_dataset_audit(directory, manifest)
+                    if manifest["dataset_audit"].get("feasibility", {}).get("verdict") != "SUITABLE":
+                        raise ExecutionError("FAILED_POLICY", "所选 Idea 缺少适用 Pilot 的数据审核结论")
+                else:
+                    self._audit_dataset(research_id, spec, directory, manifest, deadline)
             profile, references = prepare_cells(directory, spec, manifest)
             train(directory, spec, manifest, profile, self.generated_chat, deadline, pilot, self.max_repairs, container)
             verify_resources(directory, manifest)
@@ -412,13 +420,19 @@ class SupervisorAdapter:
         relative = Path(audit.get("directory", ""))
         if relative.is_absolute() or ".." in relative.parts or not relative.parts:
             raise ExecutionError("FAILED_POLICY", "Dataset audit path leaves its run directory")
-        audit_run_id = audit.get("run_id", directory.name)
-        if not isinstance(audit_run_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", audit_run_id):
-            raise ExecutionError("FAILED_POLICY", "数据审计的 Pilot 引用无效")
-        audit_run = directory.parent / audit_run_id
-        folder = audit_run / relative
-        if (audit_run.is_symlink() or folder.resolve() != directory.parent.resolve() / audit_run_id / relative):
-            raise ExecutionError("FAILED_POLICY", "数据审计路径离开关联实验目录")
+        if audit.get("scope") == "research":
+            research_root = directory.parents[2].resolve()
+            folder = research_root / relative
+            if folder.is_symlink() or not folder.resolve().is_relative_to(research_root):
+                raise ExecutionError("FAILED_POLICY", "数据审计路径离开研究目录")
+        else:
+            audit_run_id = audit.get("run_id", directory.name)
+            if not isinstance(audit_run_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", audit_run_id):
+                raise ExecutionError("FAILED_POLICY", "数据审计的 Pilot 引用无效")
+            audit_run = directory.parent / audit_run_id
+            folder = audit_run / relative
+            if (audit_run.is_symlink() or folder.resolve() != directory.parent.resolve() / audit_run_id / relative):
+                raise ExecutionError("FAILED_POLICY", "数据审计路径离开关联实验目录")
         record_path = folder / "analysis_record.json"
         receipt_path = folder / "supervisor" / "artifact_receipt.json"
         if (record_path.is_symlink() or receipt_path.is_symlink()
@@ -443,6 +457,12 @@ class SupervisorAdapter:
                 or receipt.get("file_hashes") != record.get("output_files")
                 or "answer.md" not in record.get("output_files", {})):
             raise ExecutionError("FAILED_POLICY", "Dataset audit is not bound to the frozen dataset and approved receipt")
+        if audit.get("scope") == "research" and (
+            audit.get("artifact_state") != "APPROVED"
+            or audit.get("feasibility", {}).get("verdict") != "SUITABLE"
+            or audit.get("hypothesis_id") != record.get("hypothesis_id")
+        ):
+            raise ExecutionError("FAILED_POLICY", "研究级数据审核未批准当前假设")
 
     def collect(self, directory: Path, spec: dict) -> dict:
         """核对恢复后的记录、源文件哈希、配对数据和 Gate 批准状态。"""
