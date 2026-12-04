@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+from http.client import HTTPException
 import ipaddress
 import json
 import math
@@ -16,9 +17,10 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from ..contracts.loader import load_task, read_json, sha256_file, validate_artifact, write_json_atomic
+from ..contracts.loader import load_task, now_iso, read_json, sha256_file, validate_artifact, write_json_atomic
 from .backends import GENERATED, ExecutionBackend
 from .catalog import DATASET_LOADERS, load_dataset
+from .dataset_sources import DISCOVER, dataset_size, open_public_dataset, validate_public_dataset_url
 
 GENERATED_CAPABILITY = {
     "executor_id": GENERATED,
@@ -26,7 +28,8 @@ GENERATED_CAPABILITY = {
     "scope": "按研究问题生成完整的 Python 训练代码，并准备外部数据和可选预训练权重",
     "resource_contract": """generated_plan 必填 task_type(classification/regression/structured/clustering)、dataset、metrics，可选 assets、packages。
 dataset 包含 ref、source、format(csv/json/jsonl)。监督任务必须指定 target；聚类只有外部参考标签时才指定 target。CSV 可选 delimiter。可用 features 显式指定输入列，max_rows 固定抽样上限。
-dataset.source 可用公开直达 HTTPS URL、builtin:<登记数据集 ID> 或 input:dataset。
+dataset.source 可用支持平台的公开直达 HTTPS 文件、builtin:<登记数据集 ID> 或 input:dataset。
+只知道公开数据集名称时写 discover:public，把所需名称放在 ref，并提供可核对的格式和字段需求。
 内置数据由加载器生成 CSV，使用 format=csv、target=target，输入列由系统命名，可省略 features。
 input:dataset 仅在 task_dataset_input 存在时使用，沿用其 format，目标列由用户背景或已知数据结构确定。
 本地 legacy 引用 local:相对路径须来自用户背景的明确声明。公开镜像须对应同一版本。不将目标别名或泄漏标签的列列为 features。
@@ -39,7 +42,7 @@ dataset_candidates 包含 dataset.ref，metric_candidates 包含指标名。base
 }
 
 
-def validate_dataset_source(dataset: dict, input_format: str | None) -> None:
+def validate_dataset_source(dataset: dict, input_format: str | None, *, pending: bool = False) -> None:
     """在计划与执行入口检查内置 ID 及任务数据的格式和来源。"""
     source = dataset["source"]
     if input_format:
@@ -49,11 +52,18 @@ def validate_dataset_source(dataset: dict, input_format: str | None) -> None:
             raise ValueError("任务本地数据使用本次文件快照")
     elif source == "input:dataset":
         raise ValueError("input:dataset 需要用户通过 --data 提供本地数据")
+    elif source == DISCOVER:
+        if not pending:
+            raise ValueError("公开数据集候选尚未解析")
     elif source.startswith("builtin:"):
         ref = source.removeprefix("builtin:")
         if (ref != dataset["ref"] or ref not in DATASET_LOADERS or dataset["format"] != "csv"
                 or dataset.get("target") != "target" or dataset.get("delimiter", ",") != ","):
             raise ValueError("内置数据需要使用登记 ID 对应的 builtin: 来源、CSV 格式和 target 列")
+    elif not pending:
+        for url in (source, *dataset.get("fallback_sources", [])):
+            if url.startswith("https://"):
+                validate_public_dataset_url(url)
 
 
 def validate_local_sources(config: dict, background: str) -> None:
@@ -106,7 +116,8 @@ class _PublicRedirect(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _fetch(source: str, target: Path, root: Path | None, limit: int, deadline: float) -> int:
+def _fetch(source: str, target: Path, root: Path | None, limit: int, deadline: float,
+           *, public_dataset: bool = False) -> int:
     """按时间与字节上限保存公开下载或已授权的本地文件。"""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -118,19 +129,33 @@ def _fetch(source: str, target: Path, root: Path | None, limit: int, deadline: f
         if not original.is_relative_to(root) or not original.is_file():
             raise ValueError("本地资源不存在或位于授权目录之外")
         incoming = original.open("rb")
+    elif public_dataset:
+        incoming = open_public_dataset(source, deadline)
     else:
         _public_url(source)
         incoming = build_opener(_PublicRedirect()).open(
             Request(source, headers={"User-Agent": "AI-Scientist/1.0"}), timeout=min(remaining, 20))
     count = 0
     with incoming, target.open("xb") as handle:
-        while batch := incoming.read(min(1024 * 1024, max(1, limit - count + 1))):
+        if public_dataset and incoming.status != 200:
+            raise ValueError("数据源未返回完整文件")
+        length = dataset_size(incoming.headers, limit) if public_dataset else None
+        read = incoming.read1 if public_dataset else incoming.read
+        if public_dataset:
+            first = incoming.peek(8)[:8]
+            if first.startswith((b"PK\x03\x04", b"\x1f\x8b", b"BZh", b"\xfd7zXZ", b"PAR1")):
+                raise ValueError("公开数据集需要直接使用 CSV、JSON 或 JSONL 文件")
+        while batch := read(min(1024 * 1024, max(1, limit - count + 1))):
             count += len(batch)
             if count > limit:
                 raise ValueError("实验资源超过文件容量额度")
             if time.monotonic() >= deadline:
                 raise TimeoutError("资源准备超过实验时限")
             handle.write(batch)
+        if public_dataset and count == 0:
+            raise ValueError("公开数据集为空")
+        if length is not None and count != length:
+            raise ValueError("公开数据集未完整下载")
     return count
 
 
@@ -154,6 +179,8 @@ def prepare_resources(directory: Path, spec: dict, *, deadline: float, byte_limi
             if time.monotonic() >= deadline:
                 raise TimeoutError("确认实验复制资源超时")
             shutil.copyfile(pilot / "resources" / item["path"], folder / item["path"])
+        if manifest.get("dataset_audit"):
+            manifest["dataset_audit"].setdefault("run_id", pilot.name)
     else:
         requested = [(config["dataset"], "dataset")] + [
             (asset, f"assets/{asset['name']}") for asset in config.get("assets", [])
@@ -165,7 +192,7 @@ def prepare_resources(directory: Path, spec: dict, *, deadline: float, byte_limi
         files = []
         for resource, relative in requested:
             record = _prepare_file(resource, folder / relative, root, byte_limit, deadline, offline,
-                                   input_run=input_run, declared=declared)
+                                   input_run=input_run, declared=declared, is_dataset=relative == "dataset")
             byte_limit -= record["bytes"]
             files.append({"path": relative, **record})
         manifest = {"files": files}
@@ -174,7 +201,8 @@ def prepare_resources(directory: Path, spec: dict, *, deadline: float, byte_limi
 
 
 def _prepare_file(resource: dict, destination: Path, root: Path | None, limit: int,
-                  deadline: float, offline: bool, *, input_run: Path | None, declared: dict | None) -> dict:
+                  deadline: float, offline: bool, *, input_run: Path | None, declared: dict | None,
+                  is_dataset: bool = False) -> dict:
     """依次尝试资源与镜像，只记录实际取得且校验通过的来源。"""
     errors = []
     for source in [resource["source"], *resource.get("fallback_sources", [])]:
@@ -191,11 +219,14 @@ def _prepare_file(resource: dict, destination: Path, root: Path | None, limit: i
             elif source.startswith("builtin:"):
                 count = _write_builtin(source.removeprefix("builtin:"), destination, limit, deadline)
             else:
-                count = _fetch(source, destination, root, limit, deadline)
+                count = _fetch(source, destination, root, limit, deadline,
+                               public_dataset=is_dataset and source.startswith("https://"))
+            if is_dataset and resource.get("size_bytes") not in (None, count):
+                raise ValueError("下载大小与来源探测记录不一致")
             digest = sha256_file(destination)
             if expected and expected.lower() != digest:
                 raise ValueError("资源校验和不匹配")
-        except (OSError, ValueError) as exc:
+        except (HTTPException, OSError, ValueError) as exc:
             destination.unlink(missing_ok=True)
             if isinstance(exc, TimeoutError) and time.monotonic() >= deadline:
                 raise
@@ -204,7 +235,8 @@ def _prepare_file(resource: dict, destination: Path, root: Path | None, limit: i
             errors.append(error)
             continue
         return {"source": source, "revision": resource.get("revision"), "license": resource.get("license"),
-                "sha256": digest, "bytes": count}
+                "sha256": digest, "bytes": count,
+                **({"downloaded_at": now_iso()} if is_dataset and source.startswith("https://") else {})}
     raise ValueError(f"无法准备资源 {destination.name} · " + "；".join(errors))
 
 

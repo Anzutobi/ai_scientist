@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import time
 from typing import List
 
 from ..capabilities.paper_enrichment import enrichment_summary
@@ -11,6 +12,8 @@ from ..contracts.loader import (ContractError, now_iso, read_json, validate_arti
                                 write_json_atomic, write_jsonl_atomic)
 from ..research.budget import BudgetError, ResearchChat, remaining_seconds
 from ..research.catalog import CATALOG
+from ..research.dataset_sources import DISCOVER, discover_sources
+from ..research.resources import GENERATED
 from ..research.intent import EXPLORATORY, KNOWLEDGE, MODE_PATH, select_research_mode
 from ..research.knowledge import REPORT_PATH, save_knowledge_report
 from ..research.models import ResearchBrief
@@ -92,7 +95,8 @@ class ResearchPlanStage:
                 ], artifacts=["plan/reading_request.json"])
             background = ctx.task.get("background", "")
             explicit_source = ctx.task.get("dataset_input") or re.search(r"(?:https://|local:)[^\s]+", background)
-            if not evidence or not explicit_source:
+            can_discover = missing == {"datasets"} and not ctx.task.get("constraints", {}).get("offline")
+            if not evidence or not (explicit_source or can_discover):
                 _clear_request(plan_dir)
                 result = _blocked(plan_dir, summary, missing)
                 result.artifacts.append(MODE_PATH)
@@ -104,7 +108,8 @@ class ResearchPlanStage:
                         result.checks.append(Check("RESEARCH-KNOWLEDGE", False, "warn", str(exc)))
                 return result
             write_json_atomic(plan_dir / "literature_enrichment.json", {
-                **summary, "status": "EXPLORATORY_WITH_EXPLICIT_SOURCE",
+                **summary, "status": ("EXPLORATORY_WITH_EXPLICIT_SOURCE" if explicit_source
+                                      else "EXPLORATORY_WITH_DATASET_DISCOVERY"),
                 "missing_experiment_fields": sorted(missing),
             })
         _clear_request(plan_dir)
@@ -115,11 +120,14 @@ class ResearchPlanStage:
             planner = ResearchPlanner(chat)
             synthesis = _load_synthesis(planner, brief, evidence, enrichments, plan_dir)
             if missing:
-                caveat = "全文暂缺以下字段，实验采用明确提供的资源与本地配对基线 · " + ", ".join(sorted(missing))
+                caveat = "全文暂缺以下字段，实验资源需要在规划中独立确认 · " + ", ".join(sorted(missing))
                 if caveat not in synthesis["unknowns"]:
                     synthesis["unknowns"].append(caveat)
                     write_json_atomic(plan_dir / "literature_synthesis.json", synthesis)
             hypotheses = _load_hypotheses(planner, brief, synthesis, [*evidence, *enrichments], plan_dir)
+            sources = {}
+            if ctx.state.get("workflow") == "research":
+                hypotheses, sources = _verify_public_sources(ctx, hypotheses, [*evidence, *enrichments], synthesis)
             plan = {
                 "schema_version": 1, "research_id": ctx.state["run_id"],
                 "research_question": brief.research_question, "literature_synthesis": synthesis,
@@ -128,7 +136,9 @@ class ResearchPlanStage:
             validate_artifact("research_plan", plan)
             recommendation_path = plan_dir / "recommendation.json"
             recommendation = (read_json(recommendation_path) if recommendation_path.exists()
-                              else planner.recommend_hypothesis(hypotheses, synthesis, brief.budget))
+                              else planner.recommend_hypothesis(
+                                  hypotheses, synthesis, brief.budget,
+                                  **({"dataset_sources": sources} if sources else {})))
             _validate_recommendation(recommendation, hypotheses, synthesis)
             if not recommendation_path.exists():
                 write_json_atomic(recommendation_path, recommendation)
@@ -143,9 +153,54 @@ class ResearchPlanStage:
             ], artifacts=[
                 MODE_PATH, "plan/literature_enrichment.json", "plan/literature_synthesis.json", "plan/research_plan.v1.json",
                 "plan/recommendation.json", "plan/hypothesis_pool.jsonl", "plan/hypotheses.md",
+                *(["plan/dataset_sources.json"] if sources else []),
             ])
         except (BudgetError, PlannerError, ContractError, ValueError) as exc:
             return GateResult(checks=[Check("RESEARCH-PLAN", False, detail=str(exc))])
+
+
+def _verify_public_sources(ctx, hypotheses, evidence, synthesis):
+    """推荐前冻结已探测的公开文件，未获得可用来源的分支保留为不可执行候选。"""
+    plan_dir = ctx.path("plan")
+    path = plan_dir / "dataset_sources.json"
+    if not path.exists() and (plan_dir / "research_plan.v1.json").exists():
+        # 已规划的旧任务继续使用原有实验快照。
+        return read_json(plan_dir / "research_plan.v1.json")["hypotheses"], {}
+    saved = read_json(path) if path.exists() else {}
+    constraints = ctx.task.get("constraints", {})
+    byte_limit = int(constraints.get("max_dataset_gb", 1) * 10**9)
+    deadline = time.monotonic() + min(25, remaining_seconds(dict(ctx.state), ctx.task))
+    resolved = []
+    for hypothesis in hypotheses:
+        config = hypothesis.get("generated_plan", {})
+        dataset = config.get("dataset", {})
+        if (hypothesis["candidate_experiment_id"] != GENERATED
+                or not dataset["source"].startswith(("https://", DISCOVER))):
+            resolved.append(hypothesis)
+            continue
+        key = hypothesis["hypothesis_id"]
+        if key not in saved:
+            candidates = ([] if constraints.get("offline") else
+                          discover_sources(hypothesis, evidence, synthesis, deadline=deadline, byte_limit=byte_limit))
+            saved[key] = {"candidates": candidates}
+        available = next((row for row in saved[key]["candidates"] if row["status"] == "AVAILABLE"), None)
+        if available is None:
+            reason = "离线约束禁止发现公开数据" if constraints.get("offline") else "未找到可访问且格式匹配的开放数据源"
+            feasibility = {"score": 0, "reason": reason}
+            resolved.append({**hypothesis, "candidate_experiment_id": "unsupported", "feasibility": feasibility})
+            continue
+        frozen = {name: value for name, value in dataset.items()
+                  if name not in {"fallback_sources", "revision", "license", "sha256", "size_bytes"}}
+        frozen["source"] = available["url"]
+        for source_key, field in (("version", "revision"), ("license", "license"), ("sha256", "sha256"),
+                                  ("size_bytes", "size_bytes")):
+            if available.get(source_key) is not None:
+                frozen[field] = available[source_key]
+        validate_artifact("generated_plan", {**config, "dataset": frozen})
+        resolved.append({**hypothesis, "generated_plan": {**config, "dataset": frozen}})
+    if saved and not path.exists():
+        write_json_atomic(path, saved)
+    return resolved, saved
 
 
 def _knowledge_report(ctx, brief, evidence, enrichments):

@@ -11,9 +11,10 @@ import sys
 import time
 from typing import Callable
 
+import da_worker
 import yaml
 
-from ..contracts.loader import read_json, sha256_file, validate_artifact, write_json_atomic
+from ..contracts.loader import ContractError, read_json, sha256_file, validate_artifact, write_json_atomic
 from ..analysis.models import AnalysisTaskSpec
 from ..analysis.research_result_adapter import SAMPLE_SIDECARS
 from ..analysis.service import (DataAnalysisError, DataAnalysisService, ResearchAnalysisGenerator)
@@ -22,10 +23,12 @@ from ..supervisor.analysis_artifact_gate import read_approved_analysis
 from ..supervisor.registry import registry_paths
 from .backends import GENERATED, ExecutionBackend
 from .catalog import experiment_entry, load_dataset
+from .dataset_audit import DatasetAuditGenerator
 from .generated_evaluator import validate_metrics
 from .generated_worker import (DEFAULT_WORKER_REPAIRS, GeneratedWorkerError, WorkerRepairExhausted,
                                prepare_cells, train)
 from .layout import filesystem_path
+from .planner import PlannerError
 from .protocol_management import verify_binding
 from .resources import prepare_resources, verify_resources
 from .worker_container import IsolationError, WorkerContainer
@@ -53,7 +56,8 @@ class SupervisorAdapter:
                  max_resource_bytes: int = 10**9, offline: bool = False, max_repairs: int = DEFAULT_WORKER_REPAIRS,
                  generated_chat: Callable | None = None, input_run: Path | None = None,
                  trusted_generated: bool = False, enable_dataset_audit: bool = False,
-                 analysis_protocol_review: Callable[[dict, str], dict] | None = None) -> None:
+                 analysis_protocol_review: Callable[[dict, str], dict] | None = None,
+                 dataset_feasibility_review: Callable[[dict, dict, dict], dict] | None = None) -> None:
         """读取监督项目中已批准的评价器登记，供执行前校验。"""
         self.root = root.resolve()
         self.worker_chat = worker_chat
@@ -63,14 +67,12 @@ class SupervisorAdapter:
         self.trusted_generated = trusted_generated
         self.enable_dataset_audit = enable_dataset_audit
         self.analysis_protocol_review = analysis_protocol_review
-        self.analysis_service = None
-        if enable_dataset_audit:
-            if not callable(self.generated_chat) or not callable(analysis_protocol_review):
-                raise ExecutionError("FAILED_ENGINEERING", "数据审计需要 ResearchChat 和 ProtocolManagement 审核器")
-            self.analysis_service = DataAnalysisService(
-                self.create_analysis_gateway,
-                generator=ResearchAnalysisGenerator(self.generated_chat),
-            )
+        self.dataset_feasibility_review = dataset_feasibility_review
+        if enable_dataset_audit and not (callable(analysis_protocol_review) and callable(dataset_feasibility_review)):
+            raise ExecutionError("FAILED_ENGINEERING", "数据审计需要 ProtocolManagement 和 Planner 审核器")
+        self.analysis_service = (DataAnalysisService(
+            self.create_analysis_gateway, generator=ResearchAnalysisGenerator(self.generated_chat),
+        ) if callable(self.generated_chat) and callable(analysis_protocol_review) else None)
         registry_path, self.evaluator_root = registry_paths(self.root)
         if not registry_path.is_file():
             raise ExecutionError("FAILED_ENGINEERING", f"缺少 Supervisor 评价器登记表 {registry_path}")
@@ -132,8 +134,8 @@ class SupervisorAdapter:
 
     def create_analysis_gateway(self, *, task_spec: dict, workspace: Path, dataset_path: Path,
                                 experiment_directory: Path, verified_run: dict | None,
-                                protocol_record: dict | None, skills_directory: Path):
-        """Create a task-scoped Supervisor Gateway client for da-worker actions."""
+                                protocol_record: dict | None, skills_directory: Path | None = None):
+        """为 DA Worker 的分析任务创建专用的 Supervisor 网关。"""
         return SupervisorAnalysisGatewayClient(
             self,
             task_spec=task_spec,
@@ -142,7 +144,7 @@ class SupervisorAdapter:
             experiment_directory=experiment_directory,
             verified_run=verified_run,
             protocol_record=protocol_record,
-            skills_directory=skills_directory,
+            skills_directory=skills_directory or Path(da_worker.__file__).resolve().parent / "skills",
         )
 
     def verify_analysis_artifacts(self, analysis_directory: Path) -> dict:
@@ -245,15 +247,14 @@ class SupervisorAdapter:
 
     def _audit_dataset(self, research_id: str, spec: dict, directory: Path, manifest: dict,
                        deadline: float) -> None:
-        """Run one gated quality audit after source preparation and before the Pilot Worker."""
-        if self.analysis_service is None:
-            raise ExecutionError("FAILED_POLICY", "Dataset audit service is unavailable")
+        """下载冻结后审核数据质量，并在 Pilot 训练前取得 Planner 判断。"""
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise ExecutionError("TIMED_OUT", "数据审计开始前实验时间已耗尽")
         resource = next((item for item in manifest["files"] if item["path"] == "dataset"), None)
         if resource is None:
             raise ExecutionError("FAILED_POLICY", "正式数据集清单缺少 dataset 文件")
+        generator = DatasetAuditGenerator(spec["generated_plan"]["dataset"], spec["task_type"])
         task = AnalysisTaskSpec(
             task_id=f"dataset-audit-{directory.name}",
             research_id=research_id,
@@ -261,25 +262,30 @@ class SupervisorAdapter:
             analysis_type="dataset_audit",
             dataset_ref=spec["dataset_ref"],
             parameters={
-                "question": ("Audit the frozen dataset for row and column counts, types, missing values, "
-                             "outliers, distributions, target balance, duplicates and possible leakage signals. "
-                             f"Read the file as {spec['generated_plan']['dataset']['format']}. "
-                             f"The configured target column is {spec['generated_plan']['dataset'].get('target')!r}. "
-                             "Report observed evidence and limitations."),
-                "max_actions": 6,
+                "question": "按冻结的数据格式和任务字段统计缺失、类型、标签分布、重复和潜在泄漏。",
+                "dataset_contract": dict(generator.arguments),
+                "max_actions": 2,
                 "timeout_seconds": max(1, min(120, int(remaining))),
                 "max_wall_seconds": max(1, min(600, int(remaining))),
             },
         )
         try:
             protocol_record = self.analysis_protocol_review(task.to_dict(), resource["sha256"])
-            result = self.analysis_service.run(
+            analysis_service = DataAnalysisService(
+                self.create_analysis_gateway,
+                generator=generator,
+            )
+            if deadline <= time.monotonic():
+                raise TimeoutError("数据审计协议审核超过实验时限")
+            result = analysis_service.run(
                 task,
                 dataset_path=directory / "resources" / resource["path"],
                 experiment_directory=directory,
                 protocol_record=protocol_record,
             )
-        except (DataAnalysisError, OSError, TypeError, ValueError, TimeoutError) as error:
+        except TimeoutError:
+            raise
+        except (da_worker.WorkspaceError, DataAnalysisError, OSError, TypeError, ValueError) as error:
             raise ExecutionError("FAILED_ENGINEERING", f"Supervisor 数据审计未完成 · {error}") from error
         record_path = directory / "analysis" / "dataset_audit" / task.task_id / "analysis_record.json"
         receipt_path = directory / "analysis" / "dataset_audit" / task.task_id / "supervisor" / "artifact_receipt.json"
@@ -291,9 +297,25 @@ class SupervisorAdapter:
             "artifact_receipt_sha256": sha256_file(receipt_path),
             "artifact_state": result["receipt"]["artifact_state"],
         }
-        if manifest["dataset_audit"]["artifact_state"] != "APPROVED":
-            raise ExecutionError("FAILED_POLICY", "Dataset audit was not approved by Supervisor ArtifactGate")
-        write_json_atomic(directory / "resources" / "manifest.json", manifest)
+        self._verify_dataset_audit(directory, manifest)
+        stats = read_json(record_path.with_name("answer.md"))
+        # 先保留质量证据，Planner 超时或拒绝时仍能在总览中查看。
+        manifest_path = directory / "resources" / "manifest.json"
+        write_json_atomic(manifest_path, manifest)
+        if deadline <= time.monotonic():
+            raise TimeoutError("数据质量审核耗尽实验时间")
+        try:
+            assessment = self.dataset_feasibility_review(spec, stats, resource)
+        except PlannerError as exc:
+            raise ExecutionError("FAILED_ENGINEERING", f"Planner 数据可行性判断失败 · {exc}") from exc
+        if stats["blockers"] and assessment["verdict"] != "UNSUITABLE":
+            assessment = {"verdict": "UNSUITABLE", "reason": "；".join(stats["blockers"])}
+        manifest["dataset_audit"]["feasibility"] = assessment
+        write_json_atomic(manifest_path, manifest)
+        if deadline <= time.monotonic():
+            raise TimeoutError("Planner 数据可行性判断超时")
+        if assessment["verdict"] != "SUITABLE":
+            raise ExecutionError("FAILED_CONDITIONS", f"数据集无法支持本次实验 · {assessment['reason']}")
 
     def _verify_run(self, research_id: str, spec: dict, directory: Path, deadline: float) -> dict:
         """用同一 Supervisor 核验训练组并汇总回执。"""
@@ -383,27 +405,32 @@ class SupervisorAdapter:
 
     @staticmethod
     def _verify_dataset_audit(directory: Path, resources: dict) -> None:
-        """Recheck the approved audit record and every declared output on resumed runs."""
+        """在恢复和确认实验时复核 Pilot 的回执与质量统计。"""
         audit = resources.get("dataset_audit")
         if audit is None:
             return
         relative = Path(audit.get("directory", ""))
         if relative.is_absolute() or ".." in relative.parts or not relative.parts:
             raise ExecutionError("FAILED_POLICY", "Dataset audit path leaves its run directory")
-        source_run_id = audit.get("run_id", directory.name)
-        if not isinstance(source_run_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", source_run_id):
-            raise ExecutionError("FAILED_POLICY", "数据审计引用的 run ID 无效")
-        source_run = directory.parent / source_run_id
-        folder = source_run / relative
-        if source_run.is_symlink() or not folder.resolve().is_relative_to(directory.parent.resolve() / source_run_id):
-            raise ExecutionError("FAILED_POLICY", "数据审计路径越出实验目录")
+        audit_run_id = audit.get("run_id", directory.name)
+        if not isinstance(audit_run_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", audit_run_id):
+            raise ExecutionError("FAILED_POLICY", "数据审计的 Pilot 引用无效")
+        audit_run = directory.parent / audit_run_id
+        folder = audit_run / relative
+        if (audit_run.is_symlink() or folder.resolve() != directory.parent.resolve() / audit_run_id / relative):
+            raise ExecutionError("FAILED_POLICY", "数据审计路径离开关联实验目录")
         record_path = folder / "analysis_record.json"
         receipt_path = folder / "supervisor" / "artifact_receipt.json"
-        if (not record_path.is_file() or sha256_file(record_path) != audit.get("record_sha256")
+        if (record_path.is_symlink() or receipt_path.is_symlink()
+                or not receipt_path.resolve().is_relative_to(folder.resolve())
+                or not record_path.is_file() or sha256_file(record_path) != audit.get("record_sha256")
                 or not receipt_path.is_file()
                 or sha256_file(receipt_path) != audit.get("artifact_receipt_sha256")):
             raise ExecutionError("FAILED_POLICY", "Dataset audit record or receipt changed")
-        record, receipt = read_approved_analysis(folder, expected_record_sha256=audit["record_sha256"])
+        try:
+            record, receipt = read_approved_analysis(folder, expected_record_sha256=audit["record_sha256"])
+        except (ContractError, OSError) as error:
+            raise ExecutionError("FAILED_POLICY", f"Dataset audit approval failed verification: {error}") from error
         dataset = next((item for item in resources["files"] if item["path"] == "dataset"), None)
         if (record.get("task_id") != audit.get("task_id") or record.get("analysis_type") != "dataset_audit"
                 or record.get("verification_status") != "NOT_REQUIRED" or not dataset
@@ -413,7 +440,8 @@ class SupervisorAdapter:
                 or receipt.get("analysis_id") != record.get("task_id")
                 or receipt.get("analysis_record_sha256") != sha256_file(record_path)
                 or receipt.get("source_sha256") != record.get("source_sha256")
-                or receipt.get("file_hashes") != record.get("output_files")):
+                or receipt.get("file_hashes") != record.get("output_files")
+                or "answer.md" not in record.get("output_files", {})):
             raise ExecutionError("FAILED_POLICY", "Dataset audit is not bound to the frozen dataset and approved receipt")
 
     def collect(self, directory: Path, spec: dict) -> dict:
@@ -472,6 +500,10 @@ class SupervisorAdapter:
             resources = read_json(resource_manifest_path)
             verify_resources(directory, resources)
             self._verify_dataset_audit(directory, resources)
+            audit = resources.get("dataset_audit") or {}
+            feasibility = audit.get("feasibility")
+            if feasibility is not None and feasibility.get("verdict") != "SUITABLE":
+                raise ExecutionError("FAILED_POLICY", "本次运行的数据可行性判断未批准")
         elif generated:
             raise ExecutionError("FAILED_POLICY", "通用实验缺少已冻结的数据资源清单")
         if generated:

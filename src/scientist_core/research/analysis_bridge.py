@@ -31,7 +31,7 @@ class ContainerAnalysisExecutor:
             raise ValueError("Analysis executor context changed.")
         output = self.workspace / "output"
         output.mkdir(exist_ok=True)
-        artifact_dir = self.workspace / "executions" / f"supervisor-{uuid4().hex}"
+        artifact_dir = self.workspace / "executions" / f"supervisor-{uuid4().hex[:12]}"
         artifact_dir.mkdir(parents=True, exist_ok=False)
         parsed = da_worker.parse_action(action)
         if isinstance(parsed, da_worker.RunPythonAction):
