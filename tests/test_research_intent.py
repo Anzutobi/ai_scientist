@@ -11,7 +11,9 @@ import yaml
 from scientist_core import orchestrator
 from scientist_core.cli import build_parser
 from scientist_core.study_cli import _interview
-from scientist_core.contracts.loader import read_json, write_jsonl_atomic
+from scientist_core.contracts.loader import read_json, write_json_atomic, write_jsonl_atomic
+from scientist_core.research.intent import select_research_mode
+from scientist_core.research.models import ResearchBrief
 from scientist_core.stages.base import GateResult
 from scientist_core.stages.registry import build_registry
 
@@ -62,6 +64,7 @@ class ResearchIntentTests(unittest.TestCase):
 
     def test_open_questions_finish_without_experiment_or_protocol(self):
         for question in ("比较 KNN 和 K-means 的区别", "有什么方法能使小样本学习效果变好？",
+                         "有什么好的方法可以提升小样本学习的效果？", "如何提升小样本学习的分类准确率？",
                          "不用做实验，简述 KNN 和 K-means 的区别。"):
             with self.subTest(question=question):
                 root = self.run_dir(question)
@@ -80,6 +83,46 @@ class ResearchIntentTests(unittest.TestCase):
                 self.assertEqual(orchestrator.validate_artifacts(root)["knowledge_report"], 1)
         self.registry["EXP"].run.assert_not_called()
         self.registry["DIAG"].run.assert_not_called()
+
+    def test_resume_recovers_legacy_effect_misclassification(self):
+        root = self.run_dir("有什么好的方法可以提升小样本学习的效果？")
+        previous = {"mode": "EXPERIMENTAL_VALIDATION", "reason": "问题要求验证指定指标或基线上的效果"}
+        write_json_atomic(root / "plan/research_mode.json", previous)
+        charter = root / "research/protocols/charter-v001.json"
+        write_json_atomic(charter, {"verdict": "NEEDS_REVISION"})
+        state = orchestrator.load_state(root)
+        state.update(workflow="research", stage="PLAN", status="WAITING_HUMAN")
+        orchestrator.save_state(root, state)
+        self.registry["LIT"].run.side_effect = AssertionError("saved literature must be reused")
+        with patch("scientist_core.stages.research_plan.ProtocolManagement") as protocol:
+            orchestrator.resume(root)
+            result = orchestrator.run(root, self.registry, research=True)
+            protocol.assert_not_called()
+        self.assertEqual(result["status"], "DONE")
+        self.assertEqual(read_json(root / "plan/research_mode.previous.json"), previous)
+        self.assertEqual(read_json(root / "plan/research_mode.json")["mode"], "KNOWLEDGE_SYNTHESIS")
+        self.assertEqual(read_json(charter), {"verdict": "NEEDS_REVISION"})
+        self.assertTrue((root / "paper/knowledge_report.md").is_file())
+        self.assertEqual(read_json(root / "gates/03_exp.json")["verdict"], "SKIPPED_NOT_REQUIRED")
+        self.registry["EXP"].run.assert_not_called()
+
+    def test_active_experiment_keeps_its_mode(self):
+        question = "有什么好的方法可以提升小样本学习的效果？"
+        root = self.run_dir(question)
+        previous = {"mode": "EXPERIMENTAL_VALIDATION", "reason": "问题要求验证指定指标或基线上的效果"}
+        write_json_atomic(root / "plan/research_mode.json", previous)
+        write_json_atomic(root / "plan/research_plan.v1.json", {})
+        classify = Mock()
+        self.assertEqual(select_research_mode(root, ResearchBrief(question, "", {}, {}), classify), previous)
+        classify.assert_not_called()
+
+    def test_explicit_run_takes_priority_over_a_request_for_methods(self):
+        question = "有哪些方法可以提升小样本学习效果？请在 Iris 数据集上实测其中两种。"
+        root = self.run_dir(question)
+        classify = Mock()
+        decision = select_research_mode(root, ResearchBrief(question, "", {}, {}), classify)
+        self.assertEqual(decision["mode"], "EXPERIMENTAL_VALIDATION")
+        classify.assert_not_called()
 
     def test_experimental_intent_preserved_when_evidence_is_incomplete(self):
         root = self.run_dir("标准化在 Iris 数据集上是否提升 KNN 的分类准确率？")

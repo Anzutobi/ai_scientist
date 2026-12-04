@@ -91,7 +91,8 @@ class ResearchPlanner:
         return self._ask(
             "分类用户当前意图。知识解释、方法综述用 KNOWLEDGE_SYNTHESIS，检查用户数据用 "
             "EXPLORATORY_ANALYSIS，明确要求测量效果或验证假设用 EXPERIMENTAL_VALIDATION。"
-            "提供数据或者问及指标本身不构成执行实验的要求。不能判断时优先知识综合。"
+            "询问有哪些好方法能提升效果、怎么改善表现或推荐方法时，使用 KNOWLEDGE_SYNTHESIS。"
+            "提供数据、提到指标或使用提升、效果等词本身不构成执行实验的要求。不能判断时优先知识综合。"
             "只返回 mode 和 reason。",
             {"question": brief.research_question, "background": brief.background,
              "dataset_format": brief.dataset_format},
