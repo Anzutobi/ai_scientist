@@ -44,6 +44,29 @@ class ProtocolTests(unittest.TestCase):
         protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
         return ExperimentManager(self.root, self.state, self.task, planner, self.supervisor, protocol=protocol)
 
+    def test_analysis_task_is_protocol_reviewed_and_bound_to_dataset_hash(self):
+        calls = []
+
+        def reviewer(messages):
+            calls.append(json.loads(messages[-1]["content"])["protocol_review_kind"])
+            return APPROVE
+
+        protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
+        task = {
+            "task_id": "audit-001", "research_id": "research-001", "hypothesis_id": None,
+            "analysis_type": "dataset_audit", "parameters": {"max_actions": 4, "timeout_seconds": 30},
+            "dataset_ref": "input:dataset",
+        }
+        dataset_hash = "a" * 64
+
+        first = protocol.review_analysis(task, dataset_hash)
+        second = protocol.review_analysis(task, dataset_hash)
+
+        self.assertEqual(first["verdict"], "APPROVED")
+        self.assertEqual(first, second)
+        self.assertEqual(calls, ["charter", "analysis"])
+        self.assertEqual(read_json(self.root / first["path"])["draft"]["dataset_sha256"], dataset_hash)
+
     def test_scientific_revision_and_blocked_branch_do_not_consume_training_budget(self):
         """H1 待人工时继续 H2，H2 独立查证并重审后才执行。"""
         paper = Paper(title="A paper on evaluation protocols", authors=("Example Author",),

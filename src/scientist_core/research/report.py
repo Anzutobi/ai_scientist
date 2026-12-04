@@ -277,6 +277,14 @@ def _experiment(lines: list[str], directory: Path, report: Path, node: dict, hea
         lines.append(f"- [已生效协议 v{binding['version']}]({link})")
     if node.get("amendment_request"):
         lines.append(f"- Worker 请求重新审核 · {_text(node['amendment_request']['reason'])}")
+    error_analysis = node.get("error_analysis")
+    if error_analysis:
+        analysis_dir = directory / error_analysis["directory"]
+        link = Path(os.path.relpath(analysis_dir, report.parent)).as_posix()
+        receipt = Path(os.path.relpath(directory / error_analysis["artifact_receipt"], report.parent)).as_posix()
+        lines.append(f"- ErrorAnalysis · {_label(error_analysis['status'])} · "
+                     f"[统计报告]({link}/report.md)　[机器统计]({link}/stats.json)　"
+                     f"[Supervisor 产物回执]({receipt})")
     if node.get("error"):
         lines.append(f"- 停止原因 · {_text(node['error'])}")
     progress = _optional_json(directory / "worker_progress.json")
@@ -300,6 +308,13 @@ def _experiment(lines: list[str], directory: Path, report: Path, node: dict, hea
         if assets.is_file():
             link = Path(os.path.relpath(assets.parent, report.parent)).as_posix()
             lines.append(f"- 实验资源 · [数据和资产快照]({link}/manifest.json)")
+            resource_manifest = _optional_json(assets)
+            dataset_audit = resource_manifest.get("dataset_audit")
+            if dataset_audit:
+                audit_dir = directory / dataset_audit["directory"]
+                link = Path(os.path.relpath(audit_dir, report.parent)).as_posix()
+                lines.append(f"- DatasetAudit · {_label(dataset_audit['artifact_state'])} · "
+                             f"[审计报告]({link}/answer.md)　[结构化记录]({link}/analysis_record.json)")
         registration = directory / "evaluator_registration.json"
         if registration.is_file():
             link = Path(os.path.relpath(directory, report.parent)).as_posix()

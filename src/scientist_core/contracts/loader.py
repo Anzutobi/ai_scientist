@@ -29,6 +29,8 @@ SCHEMA_FILES = {
     "plan": "plan.schema.json",
     "run": "run.schema.json",
     "issue": "issue.schema.json",
+    "case": "case.schema.json",
+    "factor": "factor.schema.json",
     "proposal": "proposal.schema.json",
     "memory": "memory.schema.json",
     "research_plan": "research_plan.schema.json",
@@ -40,6 +42,8 @@ SCHEMA_FILES = {
     "run_assessment": "run_assessment.schema.json",
     "research_tree": "research_tree.schema.json",
     "paper_evidence": "paper_evidence.schema.json",
+    "analysis_task": "analysis_task.schema.json",
+    "analysis_record": "analysis_record.schema.json",
 }
 
 

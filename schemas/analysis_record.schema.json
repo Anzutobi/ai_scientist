@@ -1,0 +1,37 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.local/ai_scientist/analysis_record.schema.json",
+  "title": "AnalysisRecord",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "task_id", "research_id", "hypothesis_id", "experiment_run_id",
+    "analysis_type", "status", "verification_status", "source_sha256", "output_files", "generated_at"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "task_id": {"type": "string", "minLength": 3},
+    "research_id": {"type": "string", "minLength": 8},
+    "hypothesis_id": {"type": ["string", "null"]},
+    "experiment_run_id": {"type": ["string", "null"]},
+    "analysis_type": {"enum": ["dataset_audit", "error_diagnostic", "exploratory"]},
+    "status": {"enum": ["COMPLETED", "LIMITED"]},
+    "verification_status": {"enum": ["VERIFIED", "NOT_REQUIRED"]},
+    "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "source_manifest_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "source_result_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "experiment_protocol_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "output_files": {
+      "type": "object",
+      "additionalProperties": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+    },
+    "generated_at": {"type": "string", "format": "date-time"},
+    "limitations": {"type": "array", "items": {"type": "string"}}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"analysis_type": {"const": "error_diagnostic"}}, "required": ["analysis_type"]},
+      "then": {"required": ["source_manifest_sha256", "source_result_sha256", "experiment_protocol_sha256"]}
+    }
+  ]
+}
