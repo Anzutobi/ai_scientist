@@ -311,10 +311,16 @@ def _experiment(lines: list[str], directory: Path, report: Path, node: dict, hea
             resource_manifest = _optional_json(assets)
             dataset_audit = resource_manifest.get("dataset_audit")
             if dataset_audit:
-                audit_dir = directory / dataset_audit["directory"]
+                audit_run = directory.parent / dataset_audit.get("run_id", directory.name)
+                audit_dir = audit_run / dataset_audit["directory"]
                 link = Path(os.path.relpath(audit_dir, report.parent)).as_posix()
                 lines.append(f"- DatasetAudit · {_label(dataset_audit['artifact_state'])} · "
-                             f"[审计报告]({link}/answer.md)　[结构化记录]({link}/analysis_record.json)")
+                             f"[质量统计]({link}/answer.md)　[审核记录]({link}/analysis_record.json)")
+                feasibility = dataset_audit.get("feasibility")
+                if feasibility:
+                    label = {"SUITABLE": "可用", "UNSUITABLE": "不适用", "UNCERTAIN": "证据不足"}
+                    lines.append(f"- Planner 数据可行性 · {label[feasibility['verdict']]} · "
+                                 f"{_text(feasibility['reason'])}")
         registration = directory / "evaluator_registration.json"
         if registration.is_file():
             link = Path(os.path.relpath(directory, report.parent)).as_posix()

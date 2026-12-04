@@ -27,7 +27,7 @@ class ContainerAnalysisExecutor:
             raise ValueError("Analysis executor context changed.")
         output = self.workspace / "output"
         output.mkdir(exist_ok=True)
-        artifact_dir = self.workspace / "executions" / f"supervisor-{uuid4().hex}"
+        artifact_dir = self.workspace / "executions" / f"supervisor-{uuid4().hex[:12]}"
         artifact_dir.mkdir(parents=True, exist_ok=False)
         parsed = da_worker.parse_action(action)
         if isinstance(parsed, da_worker.RunPythonAction):
@@ -60,7 +60,8 @@ class ContainerAnalysisExecutor:
                 mounts=mounts,
                 workdir="/analysis",
                 tmpfs_mounts=(("/analysis/output", "20m"),),
-                copy_from=("/analysis/output/.", output),
+                copy_from=(None if isinstance(parsed, da_worker.RunSkillAction)
+                           and parsed.tool == "audit_dataset_quality" else ("/analysis/output/.", output)),
                 stdin_path=stdin_path,
             )
         except (IsolationError, OSError, TimeoutError) as error:

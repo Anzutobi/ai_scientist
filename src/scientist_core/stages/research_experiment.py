@@ -30,9 +30,10 @@ class ResearchExperimentStage:
         try:
             chat = ResearchChat(ctx.run_dir)
             protocol = ProtocolManagement(ctx.run_dir, dict(ctx.state), dict(ctx.task), chat, chat.config.model)
+            planner = ResearchPlanner(chat)
             manager = ExperimentManager(
                 ctx.run_dir, dict(ctx.state), dict(ctx.task),
-                ResearchPlanner(chat), SupervisorAdapter(
+                planner, SupervisorAdapter(
                     self.supervisor_root, worker_chat=chat.request,
                     generated_chat=partial(chat.request, max_tokens=2048),
                     max_resource_bytes=int(constraints.get("max_dataset_gb", 1) * 10**9),
@@ -41,6 +42,7 @@ class ResearchExperimentStage:
                     input_run=ctx.run_dir,
                     enable_dataset_audit=True,
                     analysis_protocol_review=protocol.review_analysis,
+                    dataset_feasibility_review=planner.assess_dataset,
                 ),
                 on_event=ctx.on_event,
                 protocol=protocol,
