@@ -347,11 +347,40 @@ class DiagStageTest(unittest.TestCase):
             self.assertEqual(stats["comparison"]["baseline_cell"], "c01")
             self.assertEqual(stats["descriptive"]["accuracy"]["n"], 6)
             self.assertEqual(stats["hypotheses"][0]["outcome"], "not_supported")
-            self.assertGreaterEqual(stats["cases"]["bad"], 1)
+            self.assertEqual(stats["cases"]["bad"], 0)
             self.assertGreaterEqual(stats["cases"]["good"], 1)
-            self.assertGreaterEqual(len(stats["factors"]), 1)
+            self.assertEqual(stats["factors"], [])
             validate_jsonl(root / "analysis" / "cases.jsonl", "case")
             validate_jsonl(root / "analysis" / "factors.jsonl", "factor")
+
+    def test_healthy_run_without_bad_case_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_fixture(root, diffs=[0.10, 0.11, 0.09, 0.12, 0.10])
+
+            # 所有样例都分类正确：没有坏例，不应因此 fail。
+            raw = root / "experiment" / "raw" / "c01.jsonl"
+            rows = [json.loads(line) for line in raw.read_text(encoding="utf-8").splitlines() if line.strip()]
+            for row in rows:
+                for example in row.get("examples") or []:
+                    example["y_pred"] = example["y_true"]
+            raw.write_text(
+                "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows),
+                encoding="utf-8",
+            )
+
+            result, verdict = _run(root)
+
+            self.assertEqual(verdict, "PASS")
+            stats = json.loads((root / "analysis" / "stats.json").read_text(encoding="utf-8"))
+            self.assertEqual(stats["cases"]["bad"], 0)
+            self.assertGreaterEqual(stats["cases"]["good"], 1)
+            self.assertEqual(stats["factors"], [])
+            checks = {check.id: check for check in result.checks}
+            self.assertTrue(checks["DIAG-CASES"].ok)
+            self.assertTrue(checks["DIAG-FACTORS"].ok)
+            self.assertTrue(checks["DIAG-FEEDBACK"].ok)
+            self.assertIn("no bad case", checks["DIAG-CASES"].detail)
 
     def test_narrator_updates_wording_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

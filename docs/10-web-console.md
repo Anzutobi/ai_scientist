@@ -38,14 +38,14 @@ py -m scientist_core serve --runs-root ../runs --port 8800
 
 | 区域 | 内容 |
 |---|---|
-| 左侧 | run 列表（悬停显示删除）、搜索、状态点、7 个阶段门禁迷你条、当前 PLAN/EXP/DIAG/LLM 后端 |
+| 左侧 | run 列表（悬停显示删除）、搜索、状态点、7 个阶段门禁迷你条、当前 PLAN/EXP/DIAG/WRITE/LLM 后端 |
 | 顶部 | 问题、run_id、task_id、状态、stage；刷新 / 校验 / 运行 / 人审后继续 |
 | 概览 | 阶段 stepper、门禁 verdict、每条 check、历史时间线、当前后台任务 |
 | 分析 | DIAG 产物：主检验（效应量/CI/p）、坏例/好例表、因子与反馈、问题表、report.md |
 | 文件 | run 目录树 + 文本查看器（JSON/JSONL/YAML/Markdown/日志），支持复制和下载 |
 | 任务 | task.yaml 的问题、背景、预算使用量、原始 YAML |
 | 日志 | 本次后台任务的阶段事件、补充检索、深度阅读、中止/错误；以及 state 历史 |
-| 设置 | 左下角「配置」打开：切换 PLAN/EXP/DIAG 后端，编辑 LLM/OpenCode 参数；保存后立即生效 |
+| 设置 | 左下角「配置」打开：切换 PLAN/EXP/DIAG/WRITE 后端，编辑 LLM/OpenCode 参数；保存后立即生效 |
 
 “离线”勾选后，运行使用 `build_registry(live=False)`，只跑空阶段，用于验证状态机；
 不勾选时使用正常阶段，LIT 会联网检索，PLAN/EXP 是否调用 LLM/opencode 由环境变量决定。

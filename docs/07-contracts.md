@@ -48,9 +48,17 @@ runs/<run_id>/
 │   ├── stats.json
 │   └── figures/
 ├── paper/
+│   ├── paper.tex
+│   ├── paper.template.tex
 │   ├── paper.md
 │   ├── claims.jsonl
+│   ├── narration.json
+│   ├── refs.bib
+│   ├── tables/
 │   ├── figures/
+│   ├── README.md
+│   ├── Makefile
+│   ├── build.ps1
 │   └── checklist.md
 ├── memory/
 │   └── scratch.md            本次运行的便签（不参与跨 run 检索）
@@ -147,6 +155,7 @@ runs/<run_id>/
 | `schemas/issue.schema.json` | `analysis/issues.jsonl` 每行 | root_cause、retryable、learnable、scientific_outcome、action |
 | `schemas/case.schema.json` | `analysis/cases.jsonl` 每行 | kind（bad/good）、source、selection_rule、exploratory |
 | `schemas/factor.schema.json` | `analysis/factors.jsonl` 每行 | level、supports/controls、status、falsification、feedback |
+| `schemas/claim.schema.json` | `paper/claims.jsonl` 每行 | text、type、supports、evidence、uncertainty、section |
 | `schemas/proposal.schema.json` | `evolution/proposals.jsonl` 每行 | class、target、change、expected_effect、eval、rollback |
 | `schemas/memory.schema.json` | `memory/*.jsonl` 每行 | kind、scope、provenance、outcome、status |
 

@@ -11,9 +11,11 @@ PLAN / EXP 支持临时后端，便于在正式实现完成前先跑通：
 * ``SCIENTIST_EXP_BACKEND=stub``（默认）→ 空实现；
 * ``SCIENTIST_EXP_BACKEND=opencode`` → ``OpencodeExpStage``；
 * ``SCIENTIST_DIAG_BACKEND=rules``（默认）→ ``DiagStage``（确定性统计 + 坏例/因子）；
-* ``SCIENTIST_DIAG_BACKEND=stub`` → 空实现。
+* ``SCIENTIST_DIAG_BACKEND=stub`` → 空实现；
+* ``SCIENTIST_WRITE_BACKEND=rules``（默认）→ ``WriteStage``（LaTeX/Markdown 论文 + 图表）；
+* ``SCIENTIST_WRITE_BACKEND=stub`` → 空实现。
 
-未知值按安全默认处理：PLAN 回退 ``rules``，EXP 回退 ``stub``，DIAG 回退 ``rules``。
+未知值按安全默认处理：PLAN 回退 ``rules``，EXP 回退 ``stub``，DIAG/WRITE 回退 ``rules``。
 临时适配器是独立模块，正式实现到位后删掉对应 import 即可。
 """
 
@@ -29,6 +31,7 @@ from .stubs import STAGE_IO, StubStage
 PLAN_BACKEND_ENV = "SCIENTIST_PLAN_BACKEND"
 EXP_BACKEND_ENV = "SCIENTIST_EXP_BACKEND"
 DIAG_BACKEND_ENV = "SCIENTIST_DIAG_BACKEND"
+WRITE_BACKEND_ENV = "SCIENTIST_WRITE_BACKEND"
 
 
 def build_registry(live: bool = False) -> Dict[str, object]:
@@ -65,6 +68,18 @@ def build_registry(live: bool = False) -> Dict[str, object]:
         from .diag import DiagStage
 
         registry["DIAG"] = DiagStage()
+
+    write_backend = _backend(WRITE_BACKEND_ENV, "rules")
+    if write_backend == "rules":
+        from .write import WriteStage
+
+        registry["WRITE"] = WriteStage()
+    elif write_backend == "stub":
+        pass
+    else:
+        from .write import WriteStage
+
+        registry["WRITE"] = WriteStage()
 
     return registry
 

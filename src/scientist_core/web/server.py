@@ -86,6 +86,8 @@ SETTING_SPECS: Dict[str, Dict[str, Any]] = {
     "SCIENTIST_PLAN_BACKEND": {"label": "PLAN 后端", "choices": ["rules", "llm", "stub"]},
     "SCIENTIST_EXP_BACKEND": {"label": "EXP 后端", "choices": ["stub", "opencode"]},
     "SCIENTIST_DIAG_BACKEND": {"label": "DIAG 后端", "choices": ["rules", "stub"]},
+    "SCIENTIST_WRITE_BACKEND": {"label": "WRITE 后端", "choices": ["rules", "stub"]},
+    "SCIENTIST_WRITE_NARRATOR": {"label": "WRITE LLM 润色", "choices": ["off", "llm"]},
     "SCIENTIST_LLM_BASE_URL": {"label": "LLM base URL"},
     "SCIENTIST_LLM_MODEL": {"label": "LLM model"},
     "SCIENTIST_LLM_API_KEY": {"label": "LLM API key", "secret": True},
@@ -404,6 +406,8 @@ class WebApp:
             "plan_backend": os.environ.get("SCIENTIST_PLAN_BACKEND") or "rules",
             "exp_backend": os.environ.get("SCIENTIST_EXP_BACKEND") or "stub",
             "diag_backend": os.environ.get("SCIENTIST_DIAG_BACKEND") or "rules",
+            "write_backend": os.environ.get("SCIENTIST_WRITE_BACKEND") or "rules",
+            "write_narrator": os.environ.get("SCIENTIST_WRITE_NARRATOR") or "off",
             "llm_configured": llm.is_configured(),
             "llm_key_configured": bool(
                 (os.environ.get("SCIENTIST_LLM_API_KEY") or "").strip()

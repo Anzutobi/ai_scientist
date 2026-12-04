@@ -249,7 +249,7 @@ py -m scientist_core serve --runs-root ../runs --port 8800 --open
 | 4 | `PLAN` 充分性 + 定向阅读 + 深度阅读 | ✅（正式方案生成待做；临时 LLM 协议见 §3.2） |
 | 5 | `EXP` + 沙箱 | 未开始（临时 opencode 骨架见 §3.2） |
 | 6 | `DIAG` + 统计 | ✅ 基础版：确定性统计（配对 t / 符号检验回退 / Holm-BH）、坏例/好例、因子与反馈、可选 LLM 叙述；`SCIENTIST_DIAG_BACKEND=rules`（默认）/`stub` |
-| 7 | `WRITE` + claim 绑定 | 未开始 |
+| 7 | `WRITE` + claim 绑定 | ✅ 基础版：LaTeX/Markdown、claims、booktabs 表格、matplotlib 图、可选受约束 LLM 润色；`SCIENTIST_WRITE_BACKEND=rules`（默认）/`stub` |
 | 8 | `EVOLVE` + 回归脚本 | 未开始 |
 | 9 | `MEM` + 检索 | 未开始 |
 | 10 | skills 加载器 | ✅ 基础版：LIT/PLAN 的 LLM 调用已注入 |

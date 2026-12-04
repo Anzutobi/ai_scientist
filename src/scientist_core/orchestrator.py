@@ -292,6 +292,7 @@ ARTIFACT_SPECS = (
     ("issue", "analysis/issues.jsonl", "jsonl"),
     ("case", "analysis/cases.jsonl", "jsonl"),
     ("factor", "analysis/factors.jsonl", "jsonl"),
+    ("claim", "paper/claims.jsonl", "jsonl"),
     ("proposal", "evolution/proposals.jsonl", "jsonl"),
 )
 

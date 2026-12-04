@@ -3,7 +3,7 @@
 > 参考 [OpenScience](https://github.com/synthetic-sciences/openscience) 的「薄运行时（thin runtime）」思路，
 > 为本科毕设设计的半自动、六阶段科研流水线。
 >
-> **当前状态：第 1–4 步 + DIAG 误差分析（issues / cases / factors / feedback）
+> **当前状态：第 1–4 步 + DIAG 误差分析 + WRITE 论文模块（LaTeX/claims/图表）
 > + 基础技能加载器 + 本地 Web 控制台。正式方案生成仍是 noop 占位；PLAN/EXP 另有可删除的
 > 临时适配器（LLM 协议 / opencode 执行），见 `src/README.md` §3.2 与
 > [docs/10-web-console.md](docs/10-web-console.md)。**
@@ -144,7 +144,7 @@ ai_scientist/
 4. ✅ `PLAN` 证据充分性 + 定向阅读 + 深度阅读（正式方案生成/预注册待做）
 5. `EXP` 的 manifest/env.lock 与失败分类（临时 opencode 骨架已可切换）
 6. ✅ `DIAG` 的统计、坏例/好例、因子与反馈（`SCIENTIST_DIAG_BACKEND=rules`，可选 LLM 叙述）
-7. `WRITE` 的 claim 绑定与自检
+7. ✅ `WRITE` 的 claim 绑定、LaTeX 论文与图表（可选 `SCIENTIST_WRITE_NARRATOR=llm` 受约束润色）
 8. `EVOLVE` 的复盘与回归验证——最后做，因为它依赖前五个阶段的产物质量
 
 ### 快速验证（第 1–4 步）

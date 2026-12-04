@@ -59,17 +59,21 @@ description: >-
 
 ### Step 2 数字对账
 
-- 正文数字只来自 `stats.json` 或 `manifest.json`；
+- `claims.jsonl`、表格与确定性模板的数字必须来自 `stats.json` 或 `manifest.json`；
 - 小数位统一，四舍五入规则写进 `checklist.md`；
-- 表格、正文、摘要三处必须一致，以 `stats.json` 为准。
+- LLM 叙述允许引入相关上下文数字，不做硬拦截；`narration.json` 记录
+  `numbers_verified=false`，提交前人工复核；
+- 表格/模板与 `stats.json` 不一致时以 `stats.json` 为准。
 
 ### Step 3 写正文
 
 固定结构：Abstract / Introduction / Related Work / Method / Experimental Setup /
-Results / Analysis / Limitations / Reproducibility / Appendix。
+Results / Discussion / Limitations / Conclusion / Reproducibility / Appendix A-C。
 
-- Related Work 只引用证据库，按主题分组；
-- Method 对齐 `protocol.json`，偏离写进 Analysis 或 Appendix；
+- Related Work 只引用证据库，按主题综合方法、结论与摘要层面的局限；
+- Method 对齐 `protocol.json`，偏离写进 Discussion 或 Appendix；
+- Introduction 从具体张力切入，最后给出主要发现；
+- Limitations 按内部/外部/统计/构念效度与成本组织，不抄执行日志；
 - Results 报效应量与 CI，不解释原因；解释放 Discussion/Analysis。
 
 ### Step 4 负结果与不确定性
@@ -94,7 +98,7 @@ Results / Analysis / Limitations / Reproducibility / Appendix。
 | ID | 检查 |
 |---|---|
 | `WRITE-CLAIM-EVIDENCE` | 每条 claim 至少 1 个证据引用 |
-| `WRITE-NUMBER-TRACE` | 正文数字能在 stats/manifest 找到 |
+| `WRITE-NUMBER-TRACE` | `claims.jsonl` 的数字能在 stats/manifest 找到 |
 | `WRITE-CITATION` | 所有引用都在证据库 |
 | `WRITE-NO-NEW-CLAIM` | 没有超出统计范围的新结论 |
 | `WRITE-LIMITATIONS` | 覆盖数据/规模/外推/成本 |
@@ -102,16 +106,23 @@ Results / Analysis / Limitations / Reproducibility / Appendix。
 | `WRITE-NEGATIVE` | 负结果如实呈现 |
 | `WRITE-EXPLORATORY` | 探索性结论已标注 |
 | `WRITE-REPRO` | 有可执行的最短复现步骤 |
-| `WRITE-CONSISTENCY` | 表格/正文/摘要数字一致 |
+| `WRITE-CONSISTENCY` | `stats.json` 的效应量出现在正文中 |
 
 ## 输出契约
 
 ```text
-paper/paper.md
-paper/claims.jsonl    每行一条 claim（字段见上）
-paper/figures/
-paper/checklist.md
+paper/paper.tex       LaTeX 论文（默认 ctexart，xelatex 编译）
+paper/paper.md        可读 Markdown 版
+paper/claims.jsonl    每行一条 claim（字段见上，过 claim schema）
+paper/refs.bib        BibTeX 导出（可选）
+paper/tables/         booktabs 表格
+paper/figures/        matplotlib 生成的 PDF/PNG
+paper/README.md       编译与模板切换说明
+paper/checklist.md    门禁自检表
 ```
+
+正文只使用 `\section`、`\input`、`booktabs`、`graphicx` 等标准命令，便于迁移到
+ACL/NeurIPS/中文论文模板；切换模板只替换 preamble，保留 `tables/` 与 `figures/`。
 
 ## 反模式
 

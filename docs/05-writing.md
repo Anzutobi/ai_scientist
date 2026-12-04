@@ -33,13 +33,32 @@
 
 ```text
 paper/
-├── paper.md        报告/论文草稿（结构见下）
-├── claims.jsonl    一条结论一行，绑定证据
-├── figures/        图 + 生成脚本的引用（脚本本体在 experiment/ 或 analysis/）
-└── checklist.md    交付前自检表（门禁的可读版）
+├── paper.tex        LaTeX 论文（默认 ctexart，中文；xelatex 编译）
+├── paper.template.tex 未经 LLM 润色的确定性模板（可复核基准）
+├── paper.md         同一内容的可读 Markdown 版
+├── claims.jsonl     一条结论一行，绑定证据
+├── narration.json   LLM 润色记录：哪些 section 接受/拒绝、原因
+├── refs.bib         从 evidence.jsonl 生成的 BibTeX（可选）
+├── tables/          booktabs 表格：hypotheses/cells/cases/factors/issues
+├── figures/         matplotlib 生成的 PDF/PNG：effects/cells
+├── README.md        编译说明与模板切换说明
+├── Makefile         `make paper.pdf`
+├── build.ps1        Windows 编译脚本
+└── checklist.md     交付前自检表（门禁的可读版）
 ```
 
-`paper.md` 结构（可按会议/课程要求裁剪，但顺序不变）：
+**LaTeX 模板**：默认 `ctexart`（中文），用 `xelatex` 编译两遍。正文只用
+`\section`、`\input`、`booktabs`、`graphicx` 等标准命令，便于迁移到会议模板：
+
+- ACL：https://github.com/acl-org/acl-style-files
+- NeurIPS：https://neurips.cc/Conferences/2025/PaperInformation/StyleFiles
+- 中文论文：https://ctan.org/pkg/ctex
+
+切换模板时只替换 preamble/documentclass，保留正文与 `tables/`、`figures/`。
+会议模板是英文的，提交前需要翻译正文；不要把第三方样式文件直接复制进仓库，
+除非其许可证允许。可用 `SCIENTIST_PAPER_TEMPLATE=ctexart|article` 切换基础 class。
+
+`paper.tex` / `paper.md` 结构（可按会议/课程要求裁剪，但顺序不变）：
 
 ```text
 Abstract
@@ -48,10 +67,11 @@ Abstract
 3. Method             协议的可读版：假设、变量、基线、统计
 4. Experimental Setup 数据、环境、预算、评价指标
 5. Results            主表 + 主图 + 效应量/CI；负结果单独小节
-6. Analysis           误差来源、敏感性、失败 cell、坏例/好例、因子
-7. Limitations        数据/规模/外推/成本
-8. Reproducibility    命令、版本、校验和、运行时长
-Appendix              逐 run 复核表、完整统计、偏离记录
+6. Discussion         误差来源、敏感性、失败 cell、坏例/好例、因子
+7. Limitations        内部/外部/统计/构念效度与成本
+8. Conclusion         结论与适用边界
+9. Reproducibility    命令、版本、校验和、运行时长
+Appendix A/B/C        逐 run 复核表、claim/证据、问题/案例/因子
 ```
 
 `claims.jsonl` 字段：
@@ -89,9 +109,12 @@ Appendix              逐 run 复核表、完整统计、偏离记录
 
 **4.2 数字对账**
 
-- 正文中的数字只能来自 `stats.json` 或 `manifest.json`；
-- 小数位统一（如统一 1 位或 2 位），四舍五入规则写进 `checklist.md`；
-- 表格与正文数字必须一致；不一致时以 `stats.json` 为准并回改正文。
+- `claims.jsonl`、表格和确定性模板中的数字必须能追溯到 `stats.json` 或
+  `manifest.json`；`WRITE-NUMBER-TRACE` 检查的是这一部分；
+- 小数位尽量统一，四舍五入规则写进 `checklist.md`；
+- LLM 叙述允许引入相关上下文数据，不做硬性数字拦截；`narration.json` 记录
+  `numbers_verified=false`，提交前必须人工复核；
+- 表格与模板数字不一致时以 `stats.json` 为准。
 
 **4.3 引用**
 
@@ -111,14 +134,45 @@ Appendix              逐 run 复核表、完整统计、偏离记录
 - 引用 `env.lock` 与 `checksums.sha256`；
 - 报告实际成本与时长（分开：LLM / 计算 / 人工）。
 
+**4.6 LLM 润色与分析（可选）**
+
+`SCIENTIST_WRITE_NARRATOR=llm` 时，WRITE 会让 LLM 以论文口吻改写/补写：
+
+```text
+Abstract / Introduction / Related Work / Method
+Results / Discussion / Limitations / Conclusion
+```
+
+写作约束：
+
+- **禁止内部元信息**：不能出现 `stats.json`、`manifest.json`、本次运行、pipeline、
+  证据库、claim 数量等字样；不能写“预注册假设结果为……”这类实验记录式句子；
+- **Related Work 必须做综合**：按主题分组，说明已有工作的方法/做法，并指出摘要层面的
+  局限；不能只罗列标题；
+- **Introduction 要具体**：从现象/张力切入，说明难点、已有证据、具体空白、贡献，
+  最后给出主要发现；不能写成泛泛的定义；
+- **Limitations 按效度组织**：内部效度、外部效度、统计结论效度、构念效度、成本；
+  不写执行日志、raw 文件、exit code 或“无偏离”，要把执行问题转成效度威胁；
+- **引用只能来自 `evidence.jsonl`**：未知 citation 会使该 section 回退模板；
+- **不能注入 LaTeX 命令**：`\section`、`\input`、`\bibliography` 等会被拒绝；
+- **claim/表格/图仍由代码生成**：`claims.jsonl` 与附录 claims 表不被 narrator 改写；
+- **数字不做硬校验**：允许 LLM 引入上下文数据，`narration.json` 记录
+  `numbers_verified=false`，需要人工复核；
+- 每个 section 独立回退；LLM 不可用/超时/非法 JSON 时保留模板；
+- `paper.template.tex` 永远保留确定性版本，`paper.tex` 才是最终版。
+
+`WRITE-NUMBER-TRACE` 仍检查 `claims.jsonl` 的数字是否来自 `stats/manifest`；
+它不限制 narrator 段落中的上下文数字。
+
 ---
 
 ## 5. 门禁
 
 | ID | 检查 | 失败级别 |
 |---|---|---|
+| `WRITE-INPUT` | `analysis/stats.json`、`plan/protocol.json`、`experiment/manifest.json` 存在且可读 | fail |
 | `WRITE-CLAIM-EVIDENCE` | 每条 claim 至少 1 个证据引用 | fail |
-| `WRITE-NUMBER-TRACE` | 正文数字都能在 `stats.json`/`manifest.json` 找到 | fail |
+| `WRITE-NUMBER-TRACE` | `claims.jsonl` 的数字都能在 `stats.json`/`manifest.json` 找到（不检查 narrator 段落） | fail |
 | `WRITE-CITATION` | 所有引用都在 `evidence.jsonl` 中 | fail |
 | `WRITE-NO-NEW-CLAIM` | 没有超出 `stats.json` 范围的新结论 | fail |
 | `WRITE-LIMITATIONS` | 有 Limitations 且覆盖数据/规模/外推/成本 | fail |
@@ -126,7 +180,11 @@ Appendix              逐 run 复核表、完整统计、偏离记录
 | `WRITE-NEGATIVE` | 负结果被如实呈现 | fail |
 | `WRITE-EXPLORATORY` | 探索性结论标注清楚，未混入主结论 | fail |
 | `WRITE-REPRO` | 有可执行的最短复现步骤 | warn |
-| `WRITE-CONSISTENCY` | 表格/正文/摘要数字一致 | fail |
+| `WRITE-CONSISTENCY` | `stats.json` 的效应量出现在正文中 | fail |
+| `WRITE-TEX` | `paper.tex` 有完整的 document 环境 | fail |
+| `WRITE-TABLE` | `paper/tables/` 至少 1 个 booktabs 表格 | fail |
+| `WRITE-FIGURE` | `paper/figures/` 至少有 1 个图（matplotlib 不可用则 warn） | warn |
+| `WRITE-NARRATION` | LLM 各 section 通过引用/LaTeX 检查；失败回退模板并 warn | warn |
 
 ---
 
@@ -135,12 +193,13 @@ Appendix              逐 run 复核表、完整统计、偏离记录
 | 反模式 | 后果 | 对策 |
 |---|---|---|
 | 先写故事再找数据 | 结论先行 | claim 先行 + 证据绑定 |
-| 摘要比正文乐观 | 过度概括 | 摘要数字必须来自 claims |
+| 摘要比正文乐观 | 过度概括 | 摘要关键结果对齐 claims；LLM 摘要人工复核 |
 | 引用幻觉 | 学术不端风险 | 引用只来自证据库 + 可解析校验 |
 | 隐藏失败 cell | 不可复现 | Appendix 逐 run 复核表 |
 | 「显著」当「重要」 | 误导 | 必须同时报效应量与 CI |
 | 把探索性写成确认性 | HARKing | `type` 字段 + 门禁 |
 | 把 proposed 反馈写成已实施 | 夸大改动 | 只引用 `confirmations.md` 中已确认的因子 |
+| LLM 伪造引用/注入命令 | 论文不可复核 | 引用/LaTeX 检查 + 失败回退 `paper.template.tex`；数字人工复核 |
 
 ---
 

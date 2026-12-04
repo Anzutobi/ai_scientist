@@ -213,7 +213,8 @@ factor →  PLAN revision（仅当 feedback.requires_plan_revision=true）
 - **抽样规则**必须可复现（阈值、排序、top-k、匹配键），写进 `selection_rule`；
 - 每个案例必须能定位到 `run_id + cell_id + seed + record`，并附证据路径；
 - 看到结果之后才选的案例，`exploratory=true`；
-- 好例数量应与坏例相当；**只有坏例的分析不合格**（见 `DIAG-CASES`）。
+- **有坏例时**必须有对照好例；**没有失败/误分类时只记录好例，不强行制造坏例**；
+  全绿运行允许 `bad=0`，门禁不会因此失败。
 
 案例写 `analysis/cases.jsonl`，一个案例一行；同一记录可以既是某问题的证据，又是某因子的对照。
 
@@ -242,6 +243,9 @@ factor →  PLAN revision（仅当 feedback.requires_plan_revision=true）
 confirmatory  预注册假设的检验结果 → 必须引用 hypothesis_ref（H1…）
 exploratory   看到结果后才提出的因子 → 一律 exploratory
 ```
+
+**没有异常时允许没有因子**：如果所有 run 都成功、没有误分类/离群/失败，`factors.jsonl`
+可以为空，`DIAG-FACTORS` / `DIAG-FEEDBACK` 仍然通过；报告会写「未发现可复现异常」。
 
 归因结论必须附证据路径；不能只写「可能是实现问题」。
 
@@ -277,9 +281,9 @@ exploratory   看到结果后才提出的因子 → 一律 exploratory
 | `DIAG-EFFECT` | 主结论都有效应量与 CI | fail |
 | `DIAG-CORRECTION` | 多重比较已校正或说明为何不需要 | fail |
 | `DIAG-SENSITIVITY` | 至少 1 项敏感性分析 | warn |
-| `DIAG-CASES` | 至少 1 个坏例和 1 个好例，均有可复现 `selection_rule` 与证据路径 | fail |
-| `DIAG-FACTORS` | 每个因子有 `supports` + `controls` + `falsification` + 证据路径 | fail |
-| `DIAG-FEEDBACK` | 每个因子有 `proposed`/`no_action` 反馈，且含 `target` 与 `verification` | fail |
+| `DIAG-CASES` | 至少 1 个好例；有坏例时必须有对照好例；均有可复现 `selection_rule` 与证据路径 | fail |
+| `DIAG-FACTORS` | 有因子时每个因子有 `supports` + `controls` + `falsification` + 证据；无异常时允许 0 因子 | fail |
+| `DIAG-FEEDBACK` | 有因子时每个因子有 `proposed`/`no_action` 反馈；无异常时允许 0 反馈 | fail |
 | `DIAG-NO-HARK` | 看到结果后才提出的因子标为 `exploratory`；`confirmatory` 必须引用预注册假设 | fail |
 | `DIAG-HUMAN-CONFIRM` | 反馈只提议；未经 `analysis/confirmations.md` 确认不得改 `plan/`、`experiment/` 或代码 | fail |
 | `DIAG-ATTRIBUTION` | 每条 issue 有 `root_cause + retryable + learnable` 与 evidence 路径；`scientific` 必须带 `scientific_outcome` | fail |
@@ -299,6 +303,7 @@ exploratory   看到结果后才提出的因子 → 一律 exploratory
 | 删掉不利的 cell | 选择性报告 | 排除必须写理由并做敏感性分析 |
 | 「不显著 = 无效应」 | 误读统计 | 报 CI，讨论功效 |
 | 只看坏例 | 因子无法排除混杂，过度归因 | 坏例 + 好例对照（`DIAG-CASES`） |
+| 为了凑门禁制造坏例 | 把正常 run 误判为失败 | 无异常时 `bad=0`，只记好例 |
 | 看到结果才编假设 | HARKing，假阳性 | `exploratory` 标注 + 预注册核对（`DIAG-NO-HARK`） |
 | DIAG 直接改协议/代码 | 绕过人工确认，事后调参 | 只提议，`confirmations.md` 确认（`DIAG-HUMAN-CONFIRM`） |
 | 归因写「可能」 | 无法行动 | `action`/`falsification` 必须可验证 |

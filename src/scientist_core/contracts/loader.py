@@ -32,6 +32,7 @@ SCHEMA_FILES = {
     "issue": "issue.schema.json",
     "case": "case.schema.json",
     "factor": "factor.schema.json",
+    "claim": "claim.schema.json",
     "proposal": "proposal.schema.json",
     "memory": "memory.schema.json",
 }

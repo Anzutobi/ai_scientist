@@ -259,6 +259,7 @@ function renderSidebar() {
       <span class="backend-pill">PLAN <b>${esc(config.plan_backend || 'rules')}</b></span>
       <span class="backend-pill">EXP <b>${esc(config.exp_backend || 'stub')}</b></span>
       <span class="backend-pill">DIAG <b>${esc(config.diag_backend || 'rules')}</b></span>
+      <span class="backend-pill">WRITE <b>${esc(config.write_backend || 'rules')}</b></span>
       <span class="backend-pill">LLM <b>${config.llm_configured ? 'on' : 'off'}</b></span>
     </div>
     <div class="footer-links">

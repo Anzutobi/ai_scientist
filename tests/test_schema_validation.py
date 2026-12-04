@@ -134,6 +134,20 @@ FACTOR = {
     "created_at": "2026-11-24T00:00:00Z",
 }
 
+CLAIM = {
+    "claim_id": "c-001",
+    "text": "H1 supported: mean paired difference is 0.10 (95% CI [0.02, 0.18]).",
+    "type": "confirmatory",
+    "supports": ["H1"],
+    "evidence": [
+        {"kind": "stats", "ref": "analysis/stats.json#/hypotheses/0"},
+        {"kind": "run", "ref": "experiment/raw/c01.jsonl"},
+        {"kind": "literature", "ref": "evidence:ev-001"},
+    ],
+    "uncertainty": "n=5; single dataset; CI reported.",
+    "section": "Results",
+}
+
 PROPOSAL = {
     "proposal_id": "p-001",
     "class": "skill",
@@ -176,6 +190,7 @@ class SchemaValidationTest(unittest.TestCase):
             ("issue", ISSUE),
             ("case", CASE),
             ("factor", FACTOR),
+            ("claim", CLAIM),
             ("proposal", PROPOSAL),
             ("memory", MEMORY),
         ):
@@ -273,6 +288,17 @@ class SchemaValidationTest(unittest.TestCase):
         with self.assertRaises(ContractError):
             validate_artifact("factor", bad)
 
+    def test_claim_requires_evidence_and_uncertainty(self) -> None:
+        bad = copy.deepcopy(CLAIM)
+        bad["evidence"] = []
+        with self.assertRaises(ContractError):
+            validate_artifact("claim", bad)
+
+        no_uncertainty = copy.deepcopy(CLAIM)
+        del no_uncertainty["uncertainty"]
+        with self.assertRaises(ContractError):
+            validate_artifact("claim", no_uncertainty)
+
     def test_proposal_requires_rollback(self) -> None:
         bad = copy.deepcopy(PROPOSAL)
         del bad["rollback"]
@@ -317,6 +343,14 @@ class SchemaValidationTest(unittest.TestCase):
             self.assertEqual(counts["issue"], 1)
             self.assertEqual(counts["case"], 1)
             self.assertEqual(counts["factor"], 1)
+
+            paper = run_dir / "paper"
+            paper.mkdir()
+            (paper / "claims.jsonl").write_text(
+                json.dumps(CLAIM) + "\n", encoding="utf-8"
+            )
+            counts = orchestrator.validate_artifacts(run_dir)
+            self.assertEqual(counts["claim"], 1)
 
 
 if __name__ == "__main__":

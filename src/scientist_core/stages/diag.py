@@ -720,15 +720,17 @@ def _select_cases(
             meta[case["case_id"]] = {"kind": "example", "example": example, "row": row}
         return cases, meta
 
-    worst = _worst_row(rows, metric)
+    if good_examples:
+        good_examples = _dedupe_examples(good_examples)[:CASE_LIMIT]
+        for row, example in good_examples:
+            case = _example_case(cases, run_id, row, example, kind="good")
+            cases.append(case)
+            meta[case["case_id"]] = {"kind": "example", "example": example, "row": row}
+        return cases, meta
+
+    # 没有失败 run、没有误分类样例：只记录好例，不强行制造坏例。
     best = _best_row(rows, metric)
-    if worst is not None:
-        case = _run_case(cases, run_id, worst, metric, kind="bad")
-        cases.append(case)
-        meta[case["case_id"]] = {"kind": "run", "status": worst.get("status"), "row": worst}
-    if best is not None and (best is not worst or len(rows) > 1):
-        if best is worst:
-            best = rows[-1]
+    if best is not None:
         case = _run_case(cases, run_id, best, metric, kind="good")
         cases.append(case)
         meta[case["case_id"]] = {"kind": "run", "status": best.get("status"), "row": best}
@@ -1380,31 +1382,45 @@ def _checks(
         ),
         Check(
             "DIAG-CASES",
-            bool(bad) and bool(good) and all(
+            bool(good)
+            and (not bad or bool(good))
+            and all(
                 case.get("selection_rule") and case.get("evidence") for case in cases
             ),
-            detail=f"bad={len(bad)}, good={len(good)}",
+            detail=(
+                f"bad={len(bad)}, good={len(good)}"
+                if bad
+                else f"no bad case; good={len(good)} (all runs passed)"
+            ),
         ),
         Check(
             "DIAG-FACTORS",
-            bool(factors) and all(
-                factor.get("supports")
-                and factor.get("controls")
-                and factor.get("falsification")
-                and factor.get("evidence")
-                for factor in factors
+            (not factors and not bad)
+            or (
+                bool(factors)
+                and all(
+                    factor.get("supports")
+                    and factor.get("controls")
+                    and factor.get("falsification")
+                    and factor.get("evidence")
+                    for factor in factors
+                )
             ),
-            detail=f"{len(factors)} factor(s)",
+            detail=f"{len(factors)} factor(s)" if factors else "no anomaly -> no factor required",
         ),
         Check(
             "DIAG-FEEDBACK",
-            bool(factors) and all(
-                factor.get("feedback", {}).get("status") in ("proposed", "no_action")
-                and factor.get("feedback", {}).get("target")
-                and factor.get("feedback", {}).get("verification")
-                for factor in factors
+            (not factors and not bad)
+            or (
+                bool(factors)
+                and all(
+                    factor.get("feedback", {}).get("status") in ("proposed", "no_action")
+                    and factor.get("feedback", {}).get("target")
+                    and factor.get("feedback", {}).get("verification")
+                    for factor in factors
+                )
             ),
-            detail=f"{len(factors)} feedback(s)",
+            detail=f"{len(factors)} feedback(s)" if factors else "no anomaly -> no feedback required",
         ),
         Check(
             "DIAG-NO-HARK",

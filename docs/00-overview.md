@@ -53,7 +53,7 @@ task.yaml ──► runs/<run_id>/
                  ├── plan/                evaluation / request / plan(placeholder) / decision
                  ├── experiment/          env.lock / manifest / raw / logs / artifacts
                  ├── analysis/            report / issues / cases / factors / stats
-                 ├── paper/               paper / claims / figures
+                 ├── paper/               paper.tex / paper.md / claims / tables / figures
                  ├── memory/              scratch（本次便签，不跨 run）
                  └── evolution/           retro / proposals / applied
 
@@ -69,7 +69,7 @@ memory/  ← run 结束后由 MEM 写入
 - `task.yaml`、`protocol.json`、`plan.sha1` 一旦写入即**只读**。要改方案，必须开新的 `protocol.rev`，
   并在 `state.json` 里记录「因为什么退回」。
 - 每个模块只能写自己的子目录；跨目录写入视为违约（便于权限与审计）。
-- 汇总视图（如 `paper/paper.md`）不得成为唯一事实来源，原始 run 永远优先。
+- 汇总视图（如 `paper/paper.tex`、`paper/paper.md`）不得成为唯一事实来源，原始 run 永远优先。
 
 ---
 
