@@ -4,7 +4,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Callable
 
-from ..contracts.loader import ContractError, now_iso, read_json, validate_artifact, write_json_atomic
+from ..analysis.error_analysis import ErrorAnalysisService
+from ..contracts.loader import ContractError, now_iso, read_json, sha256_file, validate_artifact, write_json_atomic
 from .budget import BudgetError, BudgetExhausted, CallRetryExhausted, remaining_seconds
 from .catalog import experiment_entry
 from .execution import ExecutionError, SupervisorAdapter
@@ -27,7 +28,8 @@ class ExperimentManager:
     def __init__(self, root: Path, state: dict, task: dict, planner: ResearchPlanner,
                  supervisor: SupervisorAdapter, decision_policy: DecisionPolicy | None = None,
                  on_event: Callable[[dict], None] | None = None,
-                 protocol: ProtocolManagement | None = None) -> None:
+                 protocol: ProtocolManagement | None = None,
+                 error_analysis: ErrorAnalysisService | None = None) -> None:
         """绑定实验服务、进度回调以及默认采用 Planner 建议的决策策略。"""
         self.root = root.resolve()
         self.state, self.task = state, task
@@ -36,6 +38,7 @@ class ExperimentManager:
         self.decision_policy = decision_policy or PlannerRecommendationPolicy()
         self.on_event = on_event
         self.protocol = protocol
+        self.error_analysis = error_analysis or ErrorAnalysisService()
         self.path = self.root / "research" / "tree.json"
         self.budget = task["budget"]
 
@@ -682,6 +685,23 @@ class ExperimentManager:
             self._save(tree, "RUN_VERIFIED", node["run_id"])
         elif node["result"] != result:
             raise ExecutionError("FAILED_POLICY", "核验后的结果已改变")
+        analysis_directory = directory / "analysis" / "error_analysis"
+        if (directory / "manifest.json").is_file():
+            record = self.error_analysis.analyze(directory, node)
+            verify_artifacts = getattr(self.supervisor, "verify_analysis_artifacts", None)
+            if not callable(verify_artifacts):
+                raise ExecutionError("FAILED_POLICY", "Supervisor ArtifactGate 不支持误差分析产物")
+            receipt = verify_artifacts(analysis_directory)
+            if receipt.get("artifact_state") != "APPROVED":
+                raise ExecutionError("FAILED_POLICY", "ErrorAnalysis 产物未通过 Supervisor ArtifactGate")
+            node["error_analysis"] = {
+                "status": record["status"],
+                "directory": "analysis/error_analysis",
+                "record_sha256": sha256_file(analysis_directory / "analysis_record.json"),
+                "source_sha256": record["source_sha256"],
+                "artifact_receipt": "analysis/error_analysis/supervisor/artifact_receipt.json",
+            }
+            self._save(tree, "ERROR_ANALYSIS_VERIFIED", node["run_id"])
         if self.on_event:
             self.on_event({"type": "experiment_verified", "experiment_id": spec["experiment_id"]})
         if self.protocol and not node.get("result_visibility"):
@@ -704,6 +724,7 @@ class ExperimentManager:
                     for item in tree["nodes"] if item.get("assessment")
                     and item.get("hypothesis_id") == hypothesis["hypothesis_id"]
                 ][-3:],
+                "error_analysis": node.get("error_analysis"),
             })
             validate_artifact("run_assessment", assessment)
         if (assessment.get("verification_status") != "VERIFIED"

@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>da_worker</title>
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body>
+    <div class="app">
+      <header class="topbar">
+        <strong>da_worker</strong>
+        <span class="system-state" id="system-state" role="status">
+          <span class="system-dot" aria-hidden="true"></span>
+          <span id="system-label">Checking</span>
+        </span>
+      </header>
+
+      <main>
+        <section class="panel">
+          <h1>Run analysis</h1>
+
+          <form id="run-form" novalidate>
+            <div class="field-heading">
+              <label for="file-input">Files</label>
+              <span id="file-count">0 selected</span>
+            </div>
+            <label class="drop-zone" id="drop-zone" for="file-input">
+              <input id="file-input" name="files" type="file" multiple>
+              <span>Choose files</span>
+            </label>
+            <ul class="file-list" id="file-list" aria-live="polite"></ul>
+
+            <label for="question">Question</label>
+            <textarea
+              id="question"
+              name="question"
+              rows="4"
+              maxlength="20000"
+              placeholder="What should be analyzed?"
+              required
+            ></textarea>
+
+            <details class="settings">
+              <summary>Options</summary>
+              <div class="settings-row">
+                <label for="max-actions">Action limit</label>
+                <input
+                  id="max-actions"
+                  name="max_actions"
+                  type="number"
+                  min="1"
+                  max="24"
+                  value="8"
+                >
+              </div>
+            </details>
+
+            <button class="run-button" id="run-button" type="submit">
+              <span>Run analysis</span>
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <path d="M4 10h11m-4-4 4 4-4 4"/>
+              </svg>
+            </button>
+            <p class="form-message" id="form-message" role="alert"></p>
+          </form>
+        </section>
+
+        <section class="panel output-panel">
+          <div class="output-header">
+            <div>
+              <span class="run-id" id="run-id">No run</span>
+              <h2>Process and result</h2>
+            </div>
+            <div class="run-meta">
+              <span class="run-status" id="run-status">Idle</span>
+              <span id="run-clock">00:00</span>
+            </div>
+          </div>
+
+          <p class="empty-state" id="empty-state">No run yet.</p>
+
+          <div id="run-content" hidden>
+            <div class="run-strip">
+              <span><b id="loop-count">0</b> / <b id="loop-limit">8</b> loops</span>
+              <span id="event-count">0 events</span>
+            </div>
+
+            <ol class="stage-rail" id="stage-rail" aria-label="Stages">
+              <li data-stage="think">Think</li>
+              <li data-stage="act">Act</li>
+              <li data-stage="observe">Observe</li>
+              <li data-stage="answer">Answer</li>
+            </ol>
+
+            <div class="trace-wrap">
+              <div class="trace" id="trace" role="log" aria-live="polite"></div>
+            </div>
+
+            <section class="result-card" id="result-section" hidden>
+              <div class="result-heading">
+                <h3 id="result-title">Result</h3>
+                <span class="result-badge" id="result-badge">Complete</span>
+              </div>
+              <div class="result-body" id="result-body"></div>
+              <div class="result-error" id="result-error" hidden></div>
+              <div class="result-meta" id="result-meta"></div>
+            </section>
+          </div>
+        </section>
+
+        <section class="panel console-panel">
+          <h2>Console</h2>
+          <pre id="console-output" aria-live="polite"></pre>
+        </section>
+      </main>
+    </div>
+
+    <script src="/app.js" defer></script>
+  </body>
+</html>

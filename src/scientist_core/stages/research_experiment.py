@@ -29,6 +29,7 @@ class ResearchExperimentStage:
         constraints = ctx.task.get("constraints", {})
         try:
             chat = ResearchChat(ctx.run_dir)
+            protocol = ProtocolManagement(ctx.run_dir, dict(ctx.state), dict(ctx.task), chat, chat.config.model)
             manager = ExperimentManager(
                 ctx.run_dir, dict(ctx.state), dict(ctx.task),
                 ResearchPlanner(chat), SupervisorAdapter(
@@ -38,9 +39,11 @@ class ResearchExperimentStage:
                     offline=constraints.get("offline", False),
                     max_repairs=ctx.task["budget"].get("max_worker_repairs", DEFAULT_WORKER_REPAIRS),
                     input_run=ctx.run_dir,
+                    enable_dataset_audit=True,
+                    analysis_protocol_review=protocol.review_analysis,
                 ),
                 on_event=ctx.on_event,
-                protocol=ProtocolManagement(ctx.run_dir, dict(ctx.state), dict(ctx.task), chat, chat.config.model),
+                protocol=protocol,
             )
             tree = manager.run()
         except (ContractError, BudgetError, PlannerError, ExecutionError, OSError) as exc:

@@ -1,0 +1,92 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.local/ai_scientist/factor.schema.json",
+  "title": "Factor",
+  "description": "analysis/factors.jsonl 的一行：由坏例/好例对照归纳出的解释因子，附带只可提议、不可自动执行的反馈。",
+  "type": "object",
+  "required": [
+    "factor_id",
+    "statement",
+    "level",
+    "mechanism",
+    "supports",
+    "controls",
+    "confidence",
+    "status",
+    "evidence",
+    "falsification",
+    "feedback",
+    "human_confirmed",
+    "created_at"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "factor_id": {"type": "string", "pattern": "^fac-[0-9]{3,}$"},
+    "statement": {"type": "string", "minLength": 8, "description": "一句话、可检验的因子陈述"},
+    "level": {
+      "enum": ["environment", "data", "code", "configuration", "service", "analysis", "scientific"],
+      "description": "与 issue.root_cause 共用同一枚举，不另造分类"
+    },
+    "mechanism": {"type": "string", "minLength": 8, "description": "该因子如何导致坏例的差异"},
+    "supports": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"type": "string", "pattern": "^case-[0-9]{3,}$"},
+      "description": "支持该因子的坏例"
+    },
+    "controls": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"type": "string", "pattern": "^case-[0-9]{3,}$"},
+      "description": "好例/对照：因子在这些样例上不成立；缺对照的因子不足以采信"
+    },
+    "confidence": {"enum": ["low", "medium", "high"]},
+    "status": {
+      "enum": ["confirmatory", "exploratory"],
+      "description": "看到结果后才提出的因子一律 exploratory；confirmatory 必须对应预注册假设"
+    },
+    "hypothesis_ref": {
+      "type": "string",
+      "pattern": "^H[0-9]+$",
+      "description": "confirmatory 因子必须引用 plan/protocol.json 中预注册的假设 id"
+    },
+    "evidence": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"type": "string", "minLength": 3}
+    },
+    "falsification": {
+      "type": "string",
+      "minLength": 8,
+      "description": "下一步如何验证或反驳该因子；没有可证伪路径的因子不得写入"
+    },
+    "feedback": {
+      "type": "object",
+      "required": ["action", "target", "verification", "scope", "requires_plan_revision", "status"],
+      "additionalProperties": false,
+      "properties": {
+        "action": {"type": "string", "minLength": 8},
+        "target": {"type": "string", "minLength": 3, "description": "文件/字段/参数路径"},
+        "verification": {"type": "string", "minLength": 8, "description": "做完后如何判断已解决"},
+        "expected_effect": {"type": "string"},
+        "scope": {"enum": ["experiment", "data", "code", "environment", "plan"]},
+        "requires_plan_revision": {"type": "boolean"},
+        "status": {
+          "enum": ["proposed", "no_action"],
+          "description": "DIAG 只能写 proposed/no_action；adopted/rejected 由人工确认或 EVOLVE 记录"
+        }
+      }
+    },
+    "human_confirmed": {
+      "type": "boolean",
+      "description": "DIAG 输出必须为 false；确认记录在 analysis/confirmations.md"
+    },
+    "created_at": {"type": "string", "format": "date-time"}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"status": {"const": "confirmatory"}}, "required": ["status"]},
+      "then": {"required": ["hypothesis_ref"]}
+    }
+  ]
+}

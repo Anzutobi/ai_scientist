@@ -14,6 +14,7 @@ SUPERVISOR_ROOT = Path(os.environ.get("SCIENTIST_SUPERVISOR_ROOT", ROOT.parents[
 sys.path.insert(0, str(ROOT / "src"))
 
 from scientist_core.research.execution import SupervisorAdapter
+from scientist_core.analysis.error_analysis import ErrorAnalysisService
 from scientist_core.contracts.loader import read_json
 from scientist_core.research.worker_agent import source_for
 
@@ -65,6 +66,11 @@ class ResearchExecutionIntegrationTests(unittest.TestCase):
             self.assertEqual(result["metrics"]["n_seeds"], 1.0)
             restored = adapter.collect(directory, spec)
             self.assertEqual(result, restored)
+            analysis_node = {"run_id": result["run_id"], "status": "VERIFIED", "spec": spec, "result": result}
+            record = ErrorAnalysisService().analyze(directory, analysis_node)
+            receipt = adapter.verify_analysis_artifacts(directory / "analysis" / "error_analysis")
+            self.assertEqual(record["verification_status"], "VERIFIED")
+            self.assertEqual(receipt["artifact_state"], "APPROVED")
 
     def test_regression_uses_registered_evaluator_and_keeps_targets_out_of_worker_inputs(self):
         """训练岭回归和随机森林，核对 MAE 的改善方向与 Supervisor 的评价。"""

@@ -164,6 +164,46 @@ class ProtocolManagement:
                 "charter_sha256": digest(charter), "evaluation_sha256": digest(evaluation),
                 "evaluation_path": evaluation["path"]}
 
+    def review_analysis(self, task_spec: dict, dataset_sha256: str) -> dict:
+        """审理一个数据审计或探索分析任务，并为 Supervisor 锁定批准边界。"""
+        task = dict(task_spec)
+        validate_artifact("analysis_task", task)
+        if not re.fullmatch(r"[0-9a-f]{64}", dataset_sha256):
+            raise ContractError("分析数据集必须绑定有效 SHA-256")
+        draft = {"task": task, "dataset_sha256": dataset_sha256}
+        identity = digest({"draft": draft, "rules": RULESET, "prompt": REVIEW_PROMPT_VERSION,
+                           "model": self.model, "charter_sha256": digest(self.charter())})
+        path = self.root / "research" / "analysis_protocols" / f"{task['task_id']}.json"
+        if path.is_file():
+            previous = read_json(path)
+            if previous.get("input_sha256") == identity and previous.get("draft") == draft:
+                return previous
+        parameters = task["parameters"]
+        problems = []
+        if task["analysis_type"] == "error_diagnostic":
+            problems.append(issue("analysis_type", "错误诊断必须由确定性的统计服务执行",
+                                  "使用 ErrorAnalysisService，不通过生成式代码执行统计结论"))
+        if parameters.get("max_actions", 1) > 64 or parameters.get("timeout_seconds", 60) > 1800:
+            problems.append(issue("parameters", "分析任务超过 Supervisor 支持的动作数或单次时限",
+                                  "将 max_actions 限制在 64 内并将 timeout_seconds 限制在 1800 秒内"))
+        if parameters.get("max_wall_seconds", 7200) > 7200:
+            problems.append(issue("parameters.max_wall_seconds", "分析任务超过 Supervisor 支持的总时限",
+                                  "将 max_wall_seconds 限制在 7200 秒内"))
+        charter = self.charter()
+        context = {
+            "purpose": "数据集质量审计或探索性数据分析，不产生正式实验假设验证结论",
+            "dataset_sha256": dataset_sha256,
+            "execution_boundary": "仅使用 task 声明的数据副本、Supervisor 分配的分析目录和已登记 Skill",
+            "cannot": ["执行训练实验", "改变研究 Charter", "修改实验协议", "写入核准产物目录"],
+        }
+        review = self._review("analysis", draft, charter["draft"], [], problems, context)
+        review.update(input_sha256=identity, charter_sha256=digest(charter),
+                      path=path.relative_to(self.root).as_posix())
+        write_json_atomic(path, review)
+        if review["verdict"] != "APPROVED":
+            raise ContractError(f"分析任务协议待处理 · {review['reason']}")
+        return review
+
     def assert_active(self, spec: dict) -> None:
         """运行前重新核对批准记录及其上游审核摘要。"""
         verify_binding(spec)
