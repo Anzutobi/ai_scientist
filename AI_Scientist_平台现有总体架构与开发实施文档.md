@@ -1,8 +1,9 @@
 # AI Scientist 平台现有总体架构与开发实施文档
 
-> **文档版本：** V1.0  
-> **设计基准日期：** 2026-11-30  
-> **目标：** 在现有 `ai_scientist` 文献检索/方案评估平台和 `SupervisorSystem` 运行时监督原型的基础上，逐步实现一个高度自主、以性能改进和科学发现兼顾为目标的 AI Scientist 平台。  
+> **文档版本：** V1.1
+> **设计基准日期：** 2026-12-04
+> **代码现状核查：** scientist_first_workflow，截至 c7b809b。创新型选题流程是目标设计，尚未接入运行代码。
+> **目标：** 在现有 `ai_scientist` 文献检索/方案评估平台和 `SupervisorSystem` 运行时监督原型的基础上，逐步建设一个高度自主、优先追求科学发现并保留实证验证能力的 AI Scientist 平台。
 > **设计原则：** 少量 Agent、明确的数据契约、由 Manager 管理研究进展树、由 Planner 负责科学决策、由 Supervisor 控制可信执行。
 
 ---
@@ -11,11 +12,11 @@
 
 本文分为三类内容：
 
-- **现有能力：** 来自本次提供的《AI Scientist 目前工作.md》和《平台功能与接入指南.md》，表示截至 2026-11-30 项目说明中记录的实际实现。
-- **目标设计：** 本文为后续 AI Scientist 平台提出的整体架构、模块职责、数据结构和运行流程。
-- **待开发项：** 当前未实现、仅有 Schema/占位/设计意图，或现有原型尚不支持的功能。
+- **现有能力：** 按上述代码基线核对 ai_scientist 源码、Schema 和测试。SupervisorSystem 的实现以其对应版本源码为准。
+- **目标设计：** 本文为后续平台提出的整体架构、职责、数据结构和运行流程。
+- **待开发项：** 当前未实现或仅有 Schema、占位代码和设计意图的功能。
 
-本文依据项目功能与接入说明整理，**不是对两个项目源代码逐文件审计后的结论**。实现时仍需以代码、测试和运行产物为准。不得把本文中的目标架构误认为当前已经完成的能力。
+文中明确区分现状和目标。架构方案、建议的状态、产物与验收项不得误读为已经实现。
 
 ### 0.1 最终系统定位
 
@@ -28,6 +29,7 @@
 系统目标不是保证每次都能得到性能提升或发表级论文，而是：
 
 - 尽可能找到有价值且可执行的研究方向；
+- 对明确要求创新研究的问题，先通过相关工作检索、相似工作挑战和有界迭代形成有证据支撑的暂定新颖方向，再进入数据与实验准备；
 - 在预算范围内高效检验研究假设；
 - 对性能提升进行公平、重复和可追溯的验证；
 - 即使性能没有提升，也尽可能保留有价值的负面结果、机制证据和适用边界；
@@ -47,13 +49,15 @@
 8. **默认单活跃假设、单 GPU 实验串行执行。** 可保留多个文本候选假设，但默认只激活一个研究分支；后续根据资源能力扩展有限并行。
 9. **现有 `ai_scientist` 是主平台和唯一科研编排器。** `SupervisorSystem` 作为运行时监督依赖/适配服务接入，不再另建一套并行 Orchestrator。
 
+10. **创新型研究先通过有证据支撑的选题门禁。** IdeaCandidate 的最近邻挑战、暂定新颖性与预算评估完成后，再筛查数据来源。Manager 选定候选后，系统才冻结正式数据并启动实验。
+
 ---
 
 # 1. 两个现有项目的能力盘点
 
 ## 1.1 `ai_scientist` 当前实现
 
-截至项目说明核查日期 2026-11-30，当前平台已经能够：
+截至 2026-12-04 的代码基线，当前平台已经能够：
 
 - 将研究问题转换为检索查询；
 - 使用 OpenAlex 和 arXiv 等来源检索候选论文；
@@ -63,21 +67,23 @@
 - 在证据缺口存在时请求补充检索；
 - 对可访问的 HTML、arXiv HTML 或开放 PDF 进行全文深读；
 - 在深读结果中抽取 methods、baselines、datasets、metrics、experimental_design、useful_methods 和 limitations；
-- 使用 CLI、run state、阶段门禁、运行历史和 Schema 校验推进任务。
+- 使用 CLI、run state、阶段门禁、运行历史和 Schema 校验推进任务；
+- 在 PLAN 由 Planner 将请求分类为知识综合、探索分析或实验验证，并为知识综合生成带文献引用的 LITERATURE_ONLY 报告；
+- 在受控实验路线中由 Manager 建立候选研究树，审查协议，安排 Pilot/Confirmation，并通过 Supervisor 核验。
 
 当前阶段接入情况：
 
 | 阶段 | 当前状态 | 当前实际行为 |
 |---|---|---|
 | LIT | 已接入 | 多源检索、候选排序、claim 抽取、证据整理、补查和全文深读 |
-| PLAN | 部分接入 | 证据充分性评估、缺项分析、补查/深读请求、风险标记；尚未真正生成完整研究假设和可执行研究计划 |
-| EXP | 占位 | 还没有真正的实验矩阵、环境锁定、模型训练和原始实验记录 |
-| DIAG | 占位 | 统计分析、误差归因和问题记录尚未执行 |
-| WRITE | 占位 | 论文草稿和论文主张到实验数据的绑定尚未实现 |
+| PLAN | 部分接入 | Planner 意图分类、知识报告或实验假设规划、补查/深读与部分协议审核；没有相似工作挑战和候选点子新颖性迭代。探索分析模式目前暂停等待，未接入分析 Worker |
+| EXP | 已接入研究闭环 | Manager 初始化研究树，按候选进行资源/评价审核，运行登记式或生成式 Worker，支持 Pilot、Confirmation 和 Supervisor 核验；不是创新度审查器 |
+| DIAG | 部分/占位 | 实验结果分析主要在 EXP 的 Manager/Planner 闭环内；独立 DIAG 尚未接入标准误差分析 |
+| WRITE | 部分接入 | 知识综合路线可写知识报告；实验论文草稿和完整 Claim-to-Evidence 写作尚未实现，正式实验研究目前在 EXP 结束 |
 | EVOLVE | 占位 | 自我改进、回归 A/B 和回滚尚未实现 |
 | MEM | 占位 | 跨次研究记忆的读写尚未接入 |
 
-当前真实 `run` 主要由 LIT 和部分 PLAN 构成。其他 StubStage 返回空检查表，因此即使状态显示 DONE，也不能据此认定实验或写作阶段已经完成。
+当前没有 NOVELTY_DRIVEN_DISCOVERY 研究模式。实验路线的 HypothesisSpec 有 novelty_gap 和文献引用字段，但这些字段是 Planner 生成的主张，不等于系统已经检索最近邻工作、核验重叠或迭代修订选题。候选规划会较早绑定具体 generated_plan 数据与指标。Manager 检查可执行性和预算，但没有“新颖性先行、数据筛选后置”的门禁。协议审核可以指出研究范围过宽，却不能替代系统化的选题创新过程。当前实验入口适合受控实验可行性验证，不能描述为已经具备完整的创新选题工作流。
 
 ### 1.1.1 现有 LIT 与 PLAN 组件可复用点
 
@@ -261,6 +267,9 @@ Research Planner 是系统唯一的科学决策 Agent。它不仅在研究启动
 | 模式 | 触发时机 | 输入 | 输出 |
 |---|---|---|---|
 | `literature_synthesis` | LIT 检索/深读完成后 | PaperEvidence、检索覆盖、冲突证据 | LiteratureSynthesis、ResearchGapCandidates |
+| intent_routing | 新研究开始时 | ResearchBrief、背景和数据说明 | 四类研究模式及理由 |
+| idea_generation | 用户明确要求创新发现时 | ResearchBrief、研究趋势、ResearchGapCandidates | 多个待挑战 IdeaCandidate |
+| novelty_challenge | IdeaCandidate 每轮生成后 | 候选、最近邻工作和定向检索证据 | 重叠分析、补查/修订/驳回建议 |
 | `hypothesis_generation` | 研究计划初始化或需要新方向时 | ResearchBrief、LiteratureSynthesis | HypothesisPool |
 | `hypothesis_review` | 候选假设筛选时 | HypothesisPool、证据、预算 | 假设推荐及理由 |
 | `experiment_design` | 假设选定后或新实验分支创建时 | HypothesisSpec、当前 Findings、资源预算 | ExperimentSpec / PilotSpec |
@@ -268,11 +277,15 @@ Research Planner 是系统唯一的科学决策 Agent。它不仅在研究启动
 | `followup_design` | 实验结果不确定、部分支持或需要机制验证时 | RunAssessment、Research Tree、剩余预算 | FollowupExperimentSpec |
 | `termination_summary` | 研究任务准备终止时 | 全部分支状态、Findings、证据缺口 | ResearchConclusionDraft |
 
+该表中的 Intent Routing、Idea Generation 和 Novelty Challenge 是目标模式，当前 Planner 尚未接入创新选题闭环。
+
 ## **完整科研流程**
 
 **Step 1 · Human Research Input**
 
 人类提供研究问题和资源预算
+
+下列线性步骤说明普通实验验证路线。明确要求创新发现的任务转入 3.1.2.1 节所述的选题发现和相似工作挑战流程。
 
 **Step 2 · Literature Analysis**
 
@@ -329,6 +342,43 @@ Manager 判断研究任务满足终止条件。
 
 
 
+
+### 3.1.2.1 创新型研究的选题发现闭环
+
+本节描述目标设计。Planner 理解到用户希望提出新解法、探索未解决问题或取得新的科学发现时启用该路线。泛知识问答走 Knowledge Synthesis，指定指标或基线的实验走 Experimental Validation。Planner 结合语义、背景和用户期望交付物分流，不因“提升”“效果”“准确率”等单词就触发实验。
+
+~~~text
+Research Brief
+    -> Planner Intent Routing
+    -> Literature Landscape and Gap Map
+    -> Idea Candidates
+    -> Nearest-Work Challenge
+       -> high overlap or insufficient evidence
+          -> mine cited limitations or a distinct research angle
+          -> revise and run targeted retrieval again
+       -> provisional distinction and budget feasibility
+          -> screen literature-grounded public dataset sources
+          -> READY_CANDIDATE
+          -> Planner recommends; Manager selects
+          -> inspect and freeze the selected dataset
+          -> Protocol Review -> Pilot -> Confirmation
+~~~
+
+阶段约束：
+
+1. **界定问题与发现目标。** Planner 将宽泛主题拆成任务对象、预期贡献类型、研究对象/数据条件和已知限制。只在会改变研究路线时澄清关键歧义。
+2. **建立领域图景。** LIT 检索多篇相关工作并深读代表论文，提取方法、研究对象、机制、数据、结论和局限。单篇论文或摘要不构成完整领域判断。
+3. **提出可区分的点子。** Planner 产生有限个 IdeaCandidate，描述研究问题、作用机制、相对已有工作的预期差异、可观察预测、反证条件和粗略资源成本。此时不冻结具体数据 URL、划分或指标协议。
+4. **主动寻找最近邻反例。** 对每个候选生成定向检索词，查找研究问题或贡献最接近的工作。比较任务定义、研究对象、干预机制、数据条件、结果指标和贡献范围，不只比较标题或向量相似度。
+5. **据证据迭代。** 若发现高度覆盖工作，候选不进入正式队列。Planner 可根据原文局限提出更窄、更正交或机制不同的方向，再做新一轮最近邻检索。保留每轮查询、证据、意见、候选版本和修订理由。迭代次数受预算约束。
+6. **评估暂定新颖性与可行性。** 候选说明最近邻工作、重叠部分、差异贡献、检索覆盖和尚未排除的相似工作，同时提出可证伪的粗略实验方案和成本。高重叠退回修订，证据不足触发补查，仍不确定则暂停或输出限定结论。
+7. **点子通过后筛查数据源。** 从多篇代表论文的数据集描述和可用信息中生成选项，比较任务适配、版本、许可、规模、官方划分和入口状态。来源页面可达不等于数据已下载、许可已核实或质量已验证。
+8. **形成可选择的研究候选。** 暂定新颖性、粗略预算可行性以及至少一个有文献依据且来源可核对的数据选项通过后，才进入 READY_CANDIDATE。Planner 推荐，Manager 按硬约束、预算、发现价值和证据质量选择。
+9. **正式选定后准备实验数据。** Manager 选定候选后才解析具体数据版本、许可、文件清单与访问要求，按授权和预算下载并计算哈希。通过数据检查、评价协议和 Baseline 审核后才启动 Pilot。未选中的点子不下载数据、不占训练预算。
+
+新颖性只能根据检索范围和现有证据作暂定判断，不能声称穷尽全世界文献或证明绝对原创。记录检索日期、来源、查询范围、最近邻工作、证据等级、冲突和未解决的不确定性。相似度检索只用于召回候选，不作为自动拒绝或认定原创的唯一指标。
+
+复用同一个 Research Planner、现有 LIT/Deep Read、补查机制、预算账本、Manager 和 Supervisor，不新增多 Agent 协作系统。ProtocolManagement 负责候选确定后的研究边界与可执行协议审查，不代替最近邻工作核验。宽泛主题可先用于生成研究方向，不应在具体 IdeaCandidate 形成之前被当作最终实验协议要求评判。
 
 ### 3.1.3 Planner 必须完成的科学工作
 
@@ -692,6 +742,49 @@ ResearchPlan 表示整个研究任务的总体计划，不是某一次 Run 的�
 
 ResearchPlan 可以随着证据更新生成新版本，但每个版本都必须保留历史，不允许静默覆盖旧研究计划。
 
+### 5.2.1 研究模式与 IdeaCandidate
+
+Planner 应区分 Knowledge Synthesis、Exploratory Analysis、Experimental Validation 和 Novelty-Driven Discovery。创新路线先基于检索证据形成暂定新颖性评估和粗略可行性判断，再把通过选题门禁的方向转成实验 HypothesisSpec。
+
+建议引入独立于实验 HypothesisSpec 的 IdeaCandidate 契约。这是目标设计的数据契约，尚未实现：
+
+~~~json
+{
+  "idea_id": "I001",
+  "version": 2,
+  "research_question": "...",
+  "mechanism": "...",
+  "nearest_work_refs": ["PAPER_001", "PAPER_004"],
+  "overlap_dimensions": [
+    {"dimension": "intervention", "assessment": "PARTIAL_OVERLAP", "evidence_refs": ["PAPER_001"]}
+  ],
+  "distinguishing_contribution": "...",
+  "predictions": ["..."],
+  "falsification_criteria": ["..."],
+  "budget_estimate": {"wall_minutes": 0, "api_cost_usd": 0},
+  "data_options": [],
+  "novelty_status": "CHALLENGE_PENDING",
+  "iteration": 2
+}
+~~~
+
+建议状态包括 DRAFT、CHALLENGE_PENDING、REFINE_REQUIRED、NOVELTY_UNCLEAR、PROVISIONALLY_DISTINCT、READY_FOR_DATA_SCREEN、READY_CANDIDATE、SELECTED、REJECTED 和 INFEASIBLE。Planner 提供带证据引用的建议，Manager 校验并持久化状态。
+
+每轮保留不可覆盖的 IdeaCandidate 版本、定向检索请求、检索证据、最近邻工作、重叠维度、修订理由、成本估算和挑战结果。达到迭代或预算上限仍无法排除高度重叠时，不得强行批准候选。系统输出已发现工作、未排除风险和知识缺口。
+
+data_options 只保留文献中提及的资源名称、来源论文、候选公开入口、许可线索、任务适配说明和访问/元数据核对状态。它不包含未选候选的完整数据副本。Manager 选定后再冻结具体版本与文件哈希并进入实验流程。
+
+### 5.2.2 创新候选的数据筛选和预算顺序
+
+| 阶段 | 检查对象 | 可接受的证据 | 暂不做的操作 |
+|---|---|---|---|
+| IdeaCandidate 迭代 | 相关工作、贡献差异、机制、粗略实验方案、预算 | 多篇论文、全文局限、近邻工作、可检验假设 | 冻结最终协议、下载大数据、启动 Worker |
+| 数据源筛查 | 代表论文的数据描述和公开入口 | 多篇论文数据描述、官方来源元数据、许可线索、版本和页面/元数据状态 | 把页面可达说成已下载、已获授权或质量合格 |
+| 正式候选选择 | READY_CANDIDATE、数据选项、剩余预算 | Planner 推荐与 Manager 的约束检查 | 为未选方向消耗完整下载和训练预算 |
+| 正式实验准备 | Manager 选定的候选及数据选项 | 许可/访问确认、固定 revision、清单、SHA256、数据检查 | 未冻结数据和评价协议就开放确认结果 |
+
+数据源最好由多篇相关工作交叉描述。只有一个来源时记录其局限。论文提及数据集不代表当前可访问，公开网页可达不代表许可适合当前研究。没有满足贡献需要的数据时，应保留“新颖但当前不可验证”与“实验已完成”之间的状态区别。
+
 ## 5.3 HypothesisSpec
 
 每个候选假设都需要可验证，而不是泛泛的目标描述。
@@ -729,9 +822,11 @@ ResearchPlan 可以随着证据更新生成新版本，但每个版本都必须�
 
 ### 硬条件过滤
 
-候选假设必须尽可能满足：
+候选筛选分别记录“研究点子可进入候选池”和“已具备启动实验的条件”。创新路线在进入 READY_CANDIDATE 前，需要通过暂定新颖性挑战、明确差异贡献、具备可证伪预测、粗略预算可行，并找到来源可核对且看起来适配的数据选项，但不要求完整下载或批准协议。
 
-- 存在可访问的数据集或可接受的数据获取方案；
+对直接实验验证路线及已被 Manager 选中的 READY_CANDIDATE，进入实验调度还必须满足：
+
+- 选定的数据集版本、访问条件和数据副本已通过相应检查；
 - 存在可复现或可构建的 Baseline；
 - 有可信 Evaluator 或可以建立经过验证的 Evaluator；
 - 有可以观测的 Prediction 和 Falsification Criteria；
@@ -744,11 +839,11 @@ ResearchPlan 可以随着证据更新生成新版本，但每个版本都必须�
 
 至少考虑：
 
-- 性能提升潜力；
-- 科学信息增益；
-- 创新潜力及其文献依据；
-- 实现可行性；
-- 数据和 Baseline 的可用性；
+- 预期科学贡献和相对最近邻工作的差异；
+- 研究假设能否被证伪及预期信息增益；
+- 资源预算和初步实验设计的可行性；
+- 选题方向的代表性数据源是否存在及其公开/许可线索；
+- 正式选中后 Baseline、Evaluator 和执行环境是否能建立；
 - 实验成本；
 - 失败后是否能产生可解释的负面发现。
 
@@ -758,7 +853,7 @@ ResearchPlan 可以随着证据更新生成新版本，但每个版本都必须�
 
 V1 默认：
 
-- Planner 可以生成 3～5 个候选假设；
+- Planner 可生成多个 IdeaCandidate，并在相似工作挑战后形成若干 READY_CANDIDATE。3～5 个只是目标范围，不是必须凑足的配额；
 - Manager 选择一个活跃假设；
 - 其他假设保留在候选池，不创建 GPU Run；
 - 当前分支终止或被判定不值得继续后，Manager 再选择下一个假设；
@@ -1675,9 +1770,9 @@ class ResourceManager:
 
 ---
 
-# 12. 系统实际执行顺序（端到端）
+# 12. 目标系统执行顺序（端到端）
 
-这是 V1 的标准运行流程。正常情况下，人类只输入研究问题和资源预算，后续由系统自主推进。
+以下编号描述 Manager 已选中实验型候选后的执行链。知识问答、探索分析和创新选题在 12.1 Mermaid 中显示其不同入口。
 
 | 顺序 | 模块 | 具体行动 | 主要产物/检查点 |
 |---:|---|---|---|
@@ -1697,33 +1792,37 @@ class ResourceManager:
 | 14 | Manager | 更新全部分支和 Findings，评估是否还存在值得执行的假设；检查全局终止条件、预算和剩余研究价值 | Frozen Research Tree、Final Findings Package |
 | 15 | Paper Writer | 读取获批证据、文献和研究树终态，生成论文及 Claim-to-Evidence Map，核对所有定量主张和结论边界 | PaperDraft、WritingAuditResult、Final Report |
 
+本节是目标架构，不代表当前代码已有完整的创新选题流程。当前代码仍由 LIT 后进入 PLAN，再区分知识综合与受控实验。创新发现流程见第 3.1.2.1 节。
+
 ### 12.1 主流程 Mermaid
 
 ```mermaid
 flowchart TD
-    A[Human: Research Question + Budget] --> B[Planner: call LIT]
-    B --> C[Paper Enrichment / Deep Read]
-    C --> D[Planner: Literature Synthesis + Hypothesis Pool]
-    D --> E[Manager: select one active hypothesis]
-    E --> F[Planner: choose dataset/baseline/evaluator, design Pilot]
-    F --> G[Manager: create node, reserve budget]
-    G --> H[Supervisor: compile TaskSpec + Runtime Protocol]
-    H --> I[Worker: Preflight + Pilot execution]
-    I --> J[Supervisor: evaluate + ArtifactGate + audit]
-    J --> K{Verified?}
-    K -->|No| L[Manager: quarantine / engineering recovery]
-    L --> I
-    K -->|Yes| M[Planner: assess evidence and recommend]
-    M --> N[Manager: update Research Tree]
-    N --> O{Next action?}
-    O -->|Full/Follow-up| P[Planner: design next ExperimentSpec]
-    P --> G
-    O -->|Switch hypothesis| E
-    O -->|Terminate branch| Q[Manager: select remaining hypothesis]
-    Q -->|Candidate exists| E
-    Q -->|No candidate or global stop| R[Manager: global termination]
-    O -->|Global termination| R
-    R --> S[Paper Writer: evidence-grounded paper]
+    A[Human Research Brief] --> B[Planner semantic intent route]
+    B -->|Knowledge| K[LIT and Knowledge Synthesis]
+    K --> KR[Evidence-grounded answer]
+    B -->|Exploration| X[Data exploration path]
+    B -->|Controlled validation| V[LIT and existing experiment path]
+    B -->|Novel discovery| L[LIT and literature landscape]
+    L --> G[Gap map and IdeaCandidate pool]
+    G --> C[Targeted nearest-work search and novelty challenge]
+    C --> D{Evidence supports provisional distinction?}
+    D -->|High overlap| R[Use limitations or distinct mechanism to refine]
+    R --> G
+    D -->|Evidence incomplete| S[Targeted supplement within budget]
+    S --> C
+    D -->|Yes| F[Estimate falsifiable experiment and budget]
+    F --> DS[Screen representative public data options]
+    DS --> Q{Candidate meets readiness gates?}
+    Q -->|No| R
+    Q -->|Yes| M[Planner recommends and Manager selects]
+    M --> DL[Resolve and freeze selected dataset]
+    DL --> P[Protocol review and Pilot]
+    V --> P
+    P --> W[Supervisor verifies and Planner assesses]
+    W --> N[Manager follows up or terminates]
+    N --> P
+    N --> OUT[Evidence-grounded conclusion]
 ```
 
 ### 12.2 人类介入条件
@@ -2190,11 +2289,11 @@ Claim C1: 方法在 Dataset A 的 few-shot 设置下提升 Accuracy
 
 给定研究问题，能够得到一批候选论文，并对 Top-K 论文形成结构化 PaperEvidence；缺失内容能够明确标记，不会被模型补造。
 
-## Phase 2：实现 ResearchPlan 和 Hypothesis Generation
+## Phase 2：实现 ResearchPlan 和受控实验假设规划
 
 ### 目标
 
-让 PLAN 从“证据是否充分”升级为真正生成研究规划。
+让 PLAN 为明确指定的实证验证任务生成可审查的研究假设和实验规划。创新选题闭环由 Phase 2A 和 Phase 2B 单独实现。
 
 ### 工作项
 
@@ -2212,6 +2311,55 @@ Claim C1: 方法在 Dataset A 的 few-shot 设置下提升 Accuracy
 ### 验收
 
 给定若干研究问题，系统能输出可解释的候选假设和可执行方案；关键数据、Baseline 和指标选择有来源，信息不足时不虚构。
+
+## Phase 2A：实现 Novelty-Driven Discovery 的候选迭代
+
+### 目标
+
+在不重建 Agent 或顶层 Orchestrator 的前提下，把“先验证点子与最近邻工作，再决定是否找数据”作为独立的 PLAN 子流程。
+
+### 工作项
+
+1. 扩展 Planner 语义路由，加入 NOVELTY_DRIVEN_DISCOVERY，与知识综述、探索分析和直接实证明确区分；
+2. 定义版本化 IdeaCandidate、NoveltyChallengeRecord、GapMap Schema，不复用绑定具体 generated_plan 的实验 HypothesisSpec；
+3. 复用 LIT、Deep Read、Supplement 和证据引用，为 IdeaCandidate 核心术语生成定向最近邻检索；
+4. 增加 adversarial novelty-challenge Planner 模式，输入检索证据，输出任务、对象、机制、数据和贡献维度的重叠分析及修订建议；
+5. 高重叠候选只能进入修订或拒绝状态；全文证据不足只能补查或标记 NOVELTY_UNCLEAR；
+6. 将候选版本、查询、证据、修订理由、预算账本和当前迭代状态持久化；
+7. 设置可配置轮数及预算上限，达到上限时如实结束为未决，不能自动放宽门槛；
+8. 暂定新颖性通过后再审核可证伪性和实验预算，然后进入数据源筛查。
+
+### 验收
+
+- 高度覆盖已有工作的候选能根据证据被修订或拒绝，且可追溯；
+- 修改后的核心贡献会重新触发最近邻检索；
+- 同一主题的知识问答、实验验证和创新选题进入不同流程；
+- 断点恢复能重用 IdeaCandidate 版本和检索记录；
+- 不凭模型自评或检索零结果把候选标记为绝对原创；
+- 预算耗尽或全文不可用时不跳过 novelty challenge。
+
+## Phase 2B：选题通过后筛查数据来源，再延后正式下载
+
+### 目标
+
+验证数据选项的基本可信度和可获取线索，同时避免为未选方向下载完整数据。
+
+### 工作项
+
+1. 仅对通过暂定新颖性和预算检查的 IdeaCandidate 建立 DatasetOption；
+2. 从多篇相关代表工作交叉提取数据名称、版本、许可、规模、划分和官方来源；
+3. 记录数据页/API 元数据核对状态与核对时间，区分论文报告、来源定位、元数据可达、许可确认、下载冻结；
+4. 为候选选择适配的数据方案，附带可用性风险和证据引用；
+5. Planner 推荐且 Manager 正式选择候选后，再启动完整资源解析和冻结流程；
+6. 选中后固定 revision、文件清单、许可和哈希并执行数据检查；
+7. 许可未知、登录要求、格式不匹配和无可访问源分别记录，不以猜测 URL 或无关内置数据替代。
+
+### 验收
+
+- 未选中的 IdeaCandidate 不创建完整数据副本；
+- 数据选项关联来源论文与入口核对状态，不把论文提及误认为可访问；
+- 只有 Manager 选中候选后才完整获取、版本冻结并进入 Pilot；
+- 访问或许可问题会退回该候选的数据备选项或重新评估方向。
 
 ## Phase 3：实现 Research Tree 和 Experiment Manager
 
@@ -2387,6 +2535,14 @@ Claim C1: 方法在 Dataset A 的 few-shot 设置下提升 Accuracy
 
 ## 21.1 Research Planner 测试
 
+- 是否按意图区分知识问答、探索分析、指定假设验证和创新选题；
+- 对相同主题的知识问题和创新研究请求，是否结合交付物正确路由；
+- 是否生成引用最近邻工作的 IdeaCandidate、贡献重叠维度和可追溯挑战记录；
+- 发现高度覆盖工作后是否退回修订，而不让点子直接进入实验队列；
+- 修改后的核心机制是否触发新的最近邻检索；
+- 是否把“检索未发现高度重叠”表述为范围受限的暂定判断，而非绝对原创证明；
+- 预算或迭代上限耗尽时是否如实输出未决点，不伪造 READY_CANDIDATE；
+- 是否只为 Manager 选中的候选进入正式数据冻结和下载；
 - 是否生成明确、可证伪的假设；
 - 假设是否引用真实 PaperEvidence；
 - 是否区分摘要抽取、全文抽取和系统复现；

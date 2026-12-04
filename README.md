@@ -1,6 +1,6 @@
 # AI Scientist（简化骨架）
 
-首轮科研流程从研究问题和预算出发，经过文献检索、候选假设、预实验及确认实验，交付有核验依据的可行性报告。架构参考 OpenScience 的薄运行时思路。[OpenScience](https://github.com/synthetic-sciences/openscience)
+当前实证路线从研究问题和预算出发，经过文献检索、候选假设、预实验及确认实验，交付有核验依据的可行性报告。创新型选题的最近邻工作挑战与有界迭代仍是后续设计，[总体架构与开发实施文档](AI_Scientist_平台现有总体架构与开发实施文档.md)。架构参考 OpenScience 的薄运行时思路。[OpenScience](https://github.com/synthetic-sciences/openscience)
 
 ## 启动可行性研究
 
@@ -10,7 +10,7 @@
 python -m scientist_core study
 ~~~
 
-终端会先请你描述研究问题，再询问可选背景、时间预算、API 费用上限和结果保存位置。可选项按回车使用默认值。确认后，程序会自动创建本次研究文件夹，保存初始任务协议，先检索文献，再由 PLAN 中的 Planner 根据研究问题和背景判断意图。模式和理由保存在 `plan/research_mode.json`，补查和恢复时复用。知识问题生成带出处的知识报告，标记 `LITERATURE_ONLY`。验证性问题进入协议审核、预实验及确认实验。
+终端会先请你描述研究问题，再询问可选背景、时间预算、API 费用上限和结果保存位置。可选项按回车使用默认值。确认后，程序会自动创建本次研究文件夹，保存初始任务协议，先检索文献，再由 PLAN 中的 Planner 根据研究问题和背景判断意图。模式和理由保存在 `plan/research_mode.json`，补查和恢复时复用。知识问题生成带出处的知识报告，标记 `LITERATURE_ONLY`。验证性问题进入协议审核、预实验及确认实验。创新选题的重复工作检索、候选点子迭代和后置数据筛选已写入总体架构文档，当前代码尚未实现这一创新选题路线。
 
 研究预算按最长运行时间和 API 费用执行，模型调用次数保留在预算账本中供复核。训练单元数仍可在 `configs/feasibility_task.yaml` 中调整。
 
