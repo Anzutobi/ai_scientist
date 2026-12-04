@@ -14,6 +14,19 @@ from .resources import (GENERATED, GENERATED_CAPABILITY, generated_entry, valida
 
 ChatJson = Callable[[List[Dict[str, str]]], Dict[str, Any]]
 
+INTENT_SYSTEM = """你是 Research Planner 的研究意图判断模式。结合研究问题、研究背景、领域和是否附有数据，
+判断用户这一次希望得到的交付物。返回 JSON 对象，字段为 mode 和 reason。reason 用简短中文说明具体依据。
+KNOWLEDGE_SYNTHESIS 用于解释、综述、推荐方法、比较适用性，或基于已有文献回答效果问题。
+EXPLORATORY_ANALYSIS 用于检查给定的数据、了解分布或发现规律。
+EXPERIMENTAL_VALIDATION 用于用户希望系统实际运行对照、测量效果或验证具体可检验假设的任务。
+例如“有什么好的方法可以提升小样本学习的效果？”希望获得方法建议，属于 KNOWLEDGE_SYNTHESIS。
+“有没有研究比较过两种方法的准确率？”希望了解已有证据，属于 KNOWLEDGE_SYNTHESIS。
+“实际比较这两个方法在 Iris 上的留出集准确率”属于 EXPERIMENTAL_VALIDATION。
+“先看看这份数据的缺失和类别分布，再讨论可以怎么做实验”属于 EXPLORATORY_ANALYSIS。
+理解否定、条件和背景中的限定。仅提到数据、指标、提升或实验不能推定用户要求实测。
+实验条件缺失时仍按用户意图分类，具体可行性留给后续审核。意图无法确定时选择 KNOWLEDGE_SYNTHESIS。
+"""
+
 LITERATURE_SYSTEM = """你是 Research Planner 的文献综合模式。只根据提供的文献证据回答。
 区分论文作者报告、带原文位置的全文证据、摘要线索和未知信息。不要补造文献或结果。
 只返回 JSON 对象，字段为 summary、research_gaps、existing_methods、existing_baselines、datasets、metrics、conflicts、unknowns、evidence_refs。
@@ -87,16 +100,13 @@ class ResearchPlanner:
         self.calls = 0
 
     def classify_intent(self, brief: ResearchBrief) -> dict:
-        """对规则无法判定的请求选择最贴近用户目标的研究模式。"""
-        return self._ask(
-            "分类用户当前意图。知识解释、方法综述用 KNOWLEDGE_SYNTHESIS，检查用户数据用 "
-            "EXPLORATORY_ANALYSIS，明确要求测量效果或验证假设用 EXPERIMENTAL_VALIDATION。"
-            "询问有哪些好方法能提升效果、怎么改善表现或推荐方法时，使用 KNOWLEDGE_SYNTHESIS。"
-            "提供数据、提到指标或使用提升、效果等词本身不构成执行实验的要求。不能判断时优先知识综合。"
-            "只返回 mode 和 reason。",
-            {"question": brief.research_question, "background": brief.background,
-             "dataset_format": brief.dataset_format},
-        )
+        """根据用户期望的交付物选择研究模式。"""
+        return self._ask(INTENT_SYSTEM, {
+            "question": brief.research_question,
+            "background": brief.background,
+            "domain": brief.domain,
+            "dataset_format": brief.dataset_format,
+        })
 
     def synthesize_knowledge(self, brief: ResearchBrief, sources: list[dict]) -> dict:
         """用有原文定位的证据回答知识问题。"""

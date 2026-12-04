@@ -34,6 +34,9 @@ class StubPlanner:
     def __init__(self, _chat):
         self.value = plan_fixture()
 
+    def classify_intent(self, brief):
+        return {"mode": "EXPERIMENTAL_VALIDATION", "reason": "Measure the effect of scaling on classification."}
+
     def synthesize_literature(self, brief, evidence, enrichments):
         return self.value["literature_synthesis"]
 

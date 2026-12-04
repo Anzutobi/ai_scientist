@@ -40,6 +40,8 @@ def model_response(messages, config):
     plan = plan_fixture()
     if "目录标题" in system:
         response = {"title": "Iris：KNN 标准化"}
+    elif "研究意图判断模式" in system:
+        response = {"mode": "EXPERIMENTAL_VALIDATION", "reason": "比较 Iris 分类的实测准确率。"}
     elif "protocol_review_kind" in value:
         response = {"verdict": "APPROVED", "reason": "The fixture protocol has a matched holdout and metric.",
                     "issues": [], "evidence_refs": []}

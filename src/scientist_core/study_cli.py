@@ -130,7 +130,9 @@ def _interview(data: Path | None = None, *, from_knowledge: Path | None = None) 
             if source.is_file():
                 shutil.copyfile(source, literature / name)
         shutil.copyfile(from_knowledge / REPORT_PATH, literature / "prior_knowledge_report.json")
-        write_json_atomic(run_dir / MODE_PATH, {"mode": EXPERIMENTAL, "reason": "用户明确要求验证已有知识报告"})
+        write_json_atomic(run_dir / MODE_PATH, {
+            "mode": EXPERIMENTAL, "reason": "用户明确要求验证已有知识报告", "source": "EXPLICIT_REQUEST",
+        })
         state.update(stage="PLAN", knowledge_origin=origin)
         orchestrator.append_history(state, "LIT", "LITERATURE_REUSED", detail=origin["run_id"])
     orchestrator.save_state(run_dir, state)

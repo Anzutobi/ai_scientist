@@ -1,4 +1,5 @@
 """通过生产阶段注册表验证知识综合和实证研究的分流。"""
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -12,7 +13,7 @@ from scientist_core import orchestrator
 from scientist_core.cli import build_parser
 from scientist_core.study_cli import _interview
 from scientist_core.contracts.loader import read_json, write_json_atomic, write_jsonl_atomic
-from scientist_core.research.intent import select_research_mode
+from scientist_core.research.intent import EXPERIMENTAL, EXPLORATORY, KNOWLEDGE, select_research_mode
 from scientist_core.research.models import ResearchBrief
 from scientist_core.stages.base import GateResult
 from scientist_core.stages.registry import build_registry
@@ -29,10 +30,23 @@ class ResearchIntentTests(unittest.TestCase):
         self.registry["EXP"] = Mock()
         self.registry["EXP"].run.return_value = GateResult()
         self.registry["DIAG"] = Mock()
-        self.chat = Mock(return_value=self.knowledge_response())
+        self.mode_response = {"mode": KNOWLEDGE, "reason": "用户希望了解已有研究和方法。"}
+        self.reference = "ev-001"
+        self.chat = Mock(side_effect=self.model_response)
         patcher = patch("scientist_core.stages.research_plan.ResearchChat", return_value=self.chat)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def model_response(self, messages):
+        if "研究意图判断模式" in messages[0]["content"]:
+            return self.mode_response
+        return self.knowledge_response(reference=self.reference)
+
+    def intent_calls(self):
+        return [
+            json.loads(call.args[0][-1]["content"]) for call in self.chat.call_args_list
+            if "研究意图判断模式" in call.args[0][0]["content"]
+        ]
 
     @staticmethod
     def knowledge_response(reference="ev-001"):
@@ -43,10 +57,10 @@ class ResearchIntentTests(unittest.TestCase):
             "limitations": ["当前来源仅有摘要。"], "unanswered_questions": [],
         }
 
-    def run_dir(self, question, *, with_evidence=True):
+    def run_dir(self, question, *, with_evidence=True, background=""):
         config = Path(__file__).resolve().parents[1] / 'configs/feasibility_task.yaml'
         task = yaml.safe_load(config.read_text(encoding='utf-8'))
-        task.update(task_id='research-test', question=question)
+        task.update(task_id='research-test', question=question, background=background)
         task['budget'].update(max_reading_rounds=0, max_deep_reads=0)
         source = self.root / "task.yaml"
         source.write_text(yaml.safe_dump(task, allow_unicode=True), encoding="utf-8")
@@ -75,6 +89,9 @@ class ResearchIntentTests(unittest.TestCase):
                 self.assertFalse((root / "plan/hypothesis_pool.jsonl").exists())
                 self.assertFalse((root / "research/protocols").exists())
                 self.assertFalse((root / "research/tree.json").exists())
+                mode = read_json(root / "plan/research_mode.json")
+                self.assertEqual(mode, {**self.mode_response, "source": "PLANNER"})
+                self.assertEqual(self.intent_calls()[-1]["question"], question)
                 report = read_json(root / "plan/knowledge_report.json")
                 self.assertEqual(report["verification_status"], "LITERATURE_ONLY")
                 self.assertEqual(report["sources"]["ev-001"]["year"], 2024)
@@ -100,7 +117,8 @@ class ResearchIntentTests(unittest.TestCase):
             protocol.assert_not_called()
         self.assertEqual(result["status"], "DONE")
         self.assertEqual(read_json(root / "plan/research_mode.previous.json"), previous)
-        self.assertEqual(read_json(root / "plan/research_mode.json")["mode"], "KNOWLEDGE_SYNTHESIS")
+        self.assertEqual(read_json(root / "plan/research_mode.json"), {**self.mode_response, "source": "PLANNER"})
+        self.assertEqual(len(self.intent_calls()), 1)
         self.assertEqual(read_json(charter), {"verdict": "NEEDS_REVISION"})
         self.assertTrue((root / "paper/knowledge_report.md").is_file())
         self.assertEqual(read_json(root / "gates/03_exp.json")["verdict"], "SKIPPED_NOT_REQUIRED")
@@ -116,15 +134,30 @@ class ResearchIntentTests(unittest.TestCase):
         self.assertEqual(select_research_mode(root, ResearchBrief(question, "", {}, {}), classify), previous)
         classify.assert_not_called()
 
-    def test_explicit_run_takes_priority_over_a_request_for_methods(self):
-        question = "有哪些方法可以提升小样本学习效果？请在 Iris 数据集上实测其中两种。"
-        root = self.run_dir(question)
-        classify = Mock()
-        decision = select_research_mode(root, ResearchBrief(question, "", {}, {}), classify)
-        self.assertEqual(decision["mode"], "EXPERIMENTAL_VALIDATION")
-        classify.assert_not_called()
+    def test_planner_can_route_the_same_question_by_background(self):
+        question = "Iris 上标准化能改善 KNN 的分类准确率吗？"
+        for background, expected in (
+            ("只需梳理已发表的比较结果。", KNOWLEDGE),
+            ("请实测，并用相同的留出划分比较。", EXPERIMENTAL),
+        ):
+            with self.subTest(background=background):
+                self.mode_response = {"mode": expected, "reason": background}
+                root = self.run_dir(question, background=background)
+                orchestrator.run(root, self.registry, research=True)
+                self.assertEqual(read_json(root / "plan/research_mode.json")["mode"], expected)
+                self.assertEqual(self.intent_calls()[-1]["background"], background)
+
+    def test_invalid_planner_mode_leaves_the_run_at_plan(self):
+        self.mode_response = {"mode": "UNKNOWN", "reason": "测试无效模式。"}
+        root = self.run_dir("研究一下这是什么。")
+        state = orchestrator.run(root, self.registry, research=True)
+        self.assertEqual((state["stage"], state["status"]), ("PLAN", "WAITING_HUMAN"))
+        self.assertEqual(read_json(root / "gates/02_plan.json")["checks"][0]["id"], "RESEARCH-MODE")
+        self.assertFalse((root / "plan/research_mode.json").exists())
+        self.registry["EXP"].run.assert_not_called()
 
     def test_experimental_intent_preserved_when_evidence_is_incomplete(self):
+        self.mode_response = {"mode": EXPERIMENTAL, "reason": "需要实际比较留出集准确率。"}
         root = self.run_dir("标准化在 Iris 数据集上是否提升 KNN 的分类准确率？")
         state = orchestrator.run(root, self.registry, research=True)
         self.assertEqual(state["status"], "WAITING_HUMAN")
@@ -139,16 +172,18 @@ class ResearchIntentTests(unittest.TestCase):
         self.assertEqual(read_json(root / "plan/research_mode.json"), mode)
 
     def test_unavailable_exploration_does_not_schedule_an_experiment(self):
+        self.mode_response = {"mode": EXPLORATORY, "reason": "用户希望检查数据质量。"}
         root = self.run_dir("请先检查这份数据能否用于实验")
         state = orchestrator.run(root, self.registry, research=True)
         self.assertEqual(state["status"], "WAITING_HUMAN")
         self.assertEqual(read_json(root / "plan/research_mode.json")["mode"], "EXPLORATORY_ANALYSIS")
         self.registry["EXP"].run.assert_not_called()
-        self.chat.assert_not_called()
+        self.assertEqual(self.chat.call_count, 1)
+        self.assertEqual(len(self.intent_calls()), 1)
 
     def test_unknown_reference_stops_report_delivery(self):
         root = self.run_dir("What is the difference between K-means and KNN?")
-        self.chat.return_value = self.knowledge_response(reference="invented")
+        self.reference = "invented"
         state = orchestrator.run(root, self.registry, research=True)
         self.assertEqual(state["stage"], "PLAN")
         self.assertEqual(state["status"], "WAITING_HUMAN")
@@ -169,7 +204,9 @@ class ResearchIntentTests(unittest.TestCase):
         state = orchestrator.load_state(next_run)
         self.assertEqual(state["stage"], "PLAN")
         self.assertEqual(state["knowledge_origin"]["run_id"], orchestrator.load_state(previous)["run_id"])
-        self.assertEqual(read_json(next_run / "plan/research_mode.json")["mode"], "EXPERIMENTAL_VALIDATION")
+        mode = read_json(next_run / "plan/research_mode.json")
+        self.assertEqual(mode["mode"], EXPERIMENTAL)
+        self.assertEqual(mode["source"], "EXPLICIT_REQUEST")
         for path in ("literature/evidence.jsonl", "literature/prior_knowledge_report.json", "inputs/dataset"):
             self.assertTrue((next_run / path).is_file())
         self.assertFalse((next_run / "research/tree.json").exists())
@@ -181,4 +218,5 @@ class ResearchIntentTests(unittest.TestCase):
         report = read_json(root / "plan/knowledge_report.json")
         self.assertIsNone(report["summary"])
         self.assertEqual(report["unanswered_questions"], ["KNN 与 K-means 有什么区别？"])
-        self.chat.assert_not_called()
+        self.assertEqual(self.chat.call_count, 1)
+        self.assertEqual(len(self.intent_calls()), 1)
