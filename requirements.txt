@@ -13,4 +13,5 @@ huggingface-hub>=0.28,<3
 requests>=2.32,<3
 rich>=13.9,<16
 python-dotenv>=1.0,<2
+openai>=1.60,<3
 pyarrow>=18,<27

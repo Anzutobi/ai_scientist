@@ -11,10 +11,15 @@ requires-python = ">=3.10"
 dependencies = [
   "PyYAML>=6.0",
   "jsonschema>=4.0",
+  "openai>=1.60,<3",
+  "python-dotenv>=1.0",
+  "numpy>=2.0,<3",
+  "pandas>=2.2,<3",
 ]
 
 [project.scripts]
 scientist-core = "scientist_core.cli:main"
+da-worker = "da_worker.cli:main"
 
 [project.optional-dependencies]
 research = ["scikit-learn>=1.4", "pypdf"]
@@ -24,4 +29,16 @@ package-dir = { "" = "src" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
-include = ["scientist_core*"]
+include = ["scientist_core*", "da_worker*"]
+
+[tool.setuptools.package-data]
+da_worker = [
+  "prompts/*.txt",
+  "skills/*/SKILL.md",
+  "skills/*/scripts/*.py",
+  "web/*.py",
+  "web/*.html",
+  "web/*.js",
+  "web/*.css",
+  "web/*.md",
+]

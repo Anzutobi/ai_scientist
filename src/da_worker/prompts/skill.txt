@@ -1,0 +1,9 @@
+## Skill: $NAME
+
+$DESCRIPTION
+
+### Instructions
+
+$INSTRUCTIONS
+
+$TOOLS_SECTION
