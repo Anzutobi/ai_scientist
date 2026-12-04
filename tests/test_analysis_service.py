@@ -43,6 +43,20 @@ class FakeSupervisorGateway:
 
 
 class DataAnalysisServiceTests(unittest.TestCase):
+    def test_dataset_audit_requires_protocol_approval(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dataset = root / "data.csv"
+            dataset.write_text("x,y\n1,2\n", encoding="utf-8")
+            run_directory = root / "runs" / "run-001"
+            run_directory.mkdir(parents=True)
+            task = AnalysisTaskSpec("audit-001", "research-001", "dataset_audit", {}, dataset_ref="dataset:v1")
+            service = DataAnalysisService(lambda **_: FakeSupervisorGateway(), generator=ScriptedGenerator())
+
+            with self.assertRaisesRegex(DataAnalysisError, "ProtocolManagement approval"):
+                service.run(task, dataset_path=dataset, experiment_directory=run_directory)
+            self.assertFalse((run_directory / "analysis").exists())
+
     def test_task_runs_actions_through_gateway_and_gates_outputs(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
