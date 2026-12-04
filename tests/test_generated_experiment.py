@@ -14,7 +14,7 @@ from scientist_core.research.manager import ExperimentManager
 from scientist_core.research.models import ResearchBrief
 from scientist_core.research.planner import ResearchPlanner
 from scientist_core.research.resources import GENERATED, generated_entry, load_rows, prepare_resources
-from scientist_core.stages.registry import supervisor_root
+from scientist_core.supervisor.registry import BUNDLED_SUPERVISOR
 
 from tests.test_research_manager import plan_fixture
 
@@ -52,7 +52,6 @@ class BuiltinDatasetTests(unittest.TestCase):
             self.assertEqual(manifest["files"][0]["source"], "builtin:sklearn.iris")
 
 
-@unittest.skipUnless((supervisor_root() / "registry/evaluators.yaml").is_file(), "需要本机 SupervisorSystem")
 class GeneratedExperimentTests(unittest.TestCase):
     """通过正常 Manager 与真实 Supervisor 验证目录外实验。"""
 
@@ -143,7 +142,7 @@ class GeneratedExperimentTests(unittest.TestCase):
 
             with patch.dict(os.environ, {"SCIENTIST_RESOURCE_ROOT": str(inputs)}):
                 manager = ExperimentManager(root, state, task, ResearchPlanner(planner_chat),
-                                            SupervisorAdapter(supervisor_root(), worker_chat=worker_chat, offline=True,
+                                            SupervisorAdapter(BUNDLED_SUPERVISOR, worker_chat=worker_chat, offline=True,
                                                               trusted_generated=True))
                 tree = manager.run()
                 self.assertEqual(manager.run(), tree)

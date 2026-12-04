@@ -1,0 +1,3 @@
+
+# Evaluator registry binds the exact shipped source bytes.
+src/scientist_core/supervisor/evaluators/*.py text eol=lf

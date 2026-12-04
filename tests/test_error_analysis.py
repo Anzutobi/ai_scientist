@@ -23,7 +23,7 @@ def verified_run(root: Path, seeds: tuple[int, ...] = (42, 43, 44)) -> tuple[Pat
     spec = {
         "experiment_id": "EXP001-H1",
         "hypothesis_id": "H1",
-        "experiment_kind": "PILOT",
+        "experiment_kind": "PILOT" if len(seeds) == 1 else "CONFIRMATION",
         "dataset_ref": "sklearn.iris",
         "primary_metric": "accuracy",
         "secondary_metrics": ["macro_f1"],
@@ -112,7 +112,9 @@ class ErrorAnalysisTests(unittest.TestCase):
             self.assertEqual(stats["seed_count"], 3)
             self.assertEqual(cases, 6)
             self.assertEqual(validate_jsonl(analysis / "issues.jsonl", "issue"), 0)
-            self.assertEqual(validate_jsonl(analysis / "factors.jsonl", "factor"), 0)
+            self.assertEqual(validate_jsonl(analysis / "factors.jsonl", "factor"), 1)
+            self.assertEqual(stats["exploration_questions"][0]["question_id"], "class-error-difference")
+            self.assertEqual([row["seed"] for row in stats["metrics"]["accuracy"]["paired_by_seed"]], [42, 43, 44])
             self.assertIn("diagnostic only", (analysis / "report.md").read_text(encoding="utf-8"))
 
     def test_refuses_result_before_supervisor_verification(self):
@@ -144,7 +146,25 @@ class ErrorAnalysisTests(unittest.TestCase):
             issue = json.loads(issues_path.read_text(encoding="utf-8").strip())
             self.assertEqual(record["status"], "LIMITED")
             self.assertIsNone(stats["metrics"]["accuracy"]["ci95"])
+            self.assertIsNone(stats["metrics"]["accuracy"]["p_value"])
+            self.assertEqual(stats["analysis_plan"]["interpretation"], "feasibility_signal_only")
+            self.assertEqual(validate_jsonl(issues_path.with_name("cases.jsonl"), "case"), 0)
             self.assertFalse(issue["needs_rerun"])
+
+    def test_verified_aggregates_survive_missing_sample_sidecars(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory, node = verified_run(Path(temporary))
+            for cell in directory.glob("cell-*-candidate"):
+                (cell / "evaluator/reference.json").unlink()
+            record = ErrorAnalysisService().analyze(directory, node)
+            analysis = directory / "analysis/error_analysis"
+            stats = read_json(analysis / "stats.json")
+            self.assertEqual(record["status"], "LIMITED")
+            self.assertFalse(stats["sample_level_available"])
+            self.assertIsNotNone(stats["metrics"]["accuracy"]["ci95"])
+            self.assertEqual(stats["exploration_questions"], [])
+            self.assertEqual(validate_jsonl(analysis / "cases.jsonl", "case"), 0)
+            self.assertFalse((analysis / "verified_samples.jsonl").exists())
 
 
 if __name__ == "__main__":

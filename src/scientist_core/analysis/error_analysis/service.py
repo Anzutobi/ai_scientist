@@ -1,6 +1,7 @@
 """Create deterministic diagnostics from verified paired experiment results."""
 from __future__ import annotations
 
+from collections import Counter
 import math
 from pathlib import Path
 from typing import Any
@@ -8,7 +9,8 @@ from typing import Any
 from ...contracts.loader import (now_iso, sha256_file, validate_artifact, write_json_atomic,
                                  write_jsonl_atomic)
 from ..models import AnalysisTaskSpec
-from ..research_result_adapter import ResearchResultAdapter, SamplePredictions, VerifiedResearchRun
+from ..research_result_adapter import (AnalysisInput, ResearchResultAdapter, SamplePredictions,
+                                       verified_prediction_jsonl)
 from .statistics import adjust_pvalues, describe, paired_t_test, sign_test
 
 CASE_LIMIT = 3
@@ -24,7 +26,10 @@ class ErrorAnalysisService:
     def analyze(self, experiment_directory: Path, node: dict) -> dict:
         """Write reproducible statistical records to this experiment run's analysis directory."""
         directory = experiment_directory.resolve()
-        verified = self.adapter.adapt(directory, node)
+        return self.analyze_input(directory, self.adapter.adapt(directory, node))
+
+    def analyze_input(self, directory: Path, verified: AnalysisInput) -> dict:
+        """Diagnose a typed, verified aggregate result with optional retained sample evidence."""
         task = AnalysisTaskSpec(
             task_id=f"error-analysis-{verified.run_id}",
             research_id=verified.research_id,
@@ -45,24 +50,35 @@ class ErrorAnalysisService:
         write_json_atomic(analysis_dir / "analysis_task.json", task.to_dict())
 
         statistics = self._statistics(verified)
-        cases = _cases(verified)
+        cases = _cases(verified) if verified.experiment_kind == "CONFIRMATION" else []
         issues = _issues(verified, statistics)
-        factors: list[dict[str, Any]] = []
+        questions = _exploration_questions(verified, statistics)
+        if questions:
+            # Retain a bounded handoff only when there is a question to approve.
+            sample_data = verified_prediction_jsonl(verified.candidate_samples, max_bytes=8_000_000)
+            if sample_data is None:
+                questions = []
+                statistics["limitations"].append("Verified sample export exceeds the supplementary exploration budget.")
+            else:
+                (analysis_dir / "verified_samples.jsonl").write_bytes(sample_data)
+        statistics["exploration_questions"] = questions
         write_json_atomic(analysis_dir / "stats.json", statistics)
         write_jsonl_atomic(analysis_dir / "issues.jsonl", issues)
         write_jsonl_atomic(analysis_dir / "cases.jsonl", cases)
-        write_jsonl_atomic(analysis_dir / "factors.jsonl", factors)
+        write_jsonl_atomic(analysis_dir / "factors.jsonl", _factors(questions, cases))
         _ensure_confirmations(analysis_dir / "confirmations.md")
         (analysis_dir / "report.md").write_text(_render_report(verified, statistics, cases, issues), encoding="utf-8")
 
         output_names = (
             "analysis_task.json", "stats.json", "issues.jsonl", "cases.jsonl", "factors.jsonl",
-            "confirmations.md", "report.md",
+            "confirmations.md", "report.md", *(("verified_samples.jsonl",) if questions else ()),
         )
         output_files = {name: sha256_file(analysis_dir / name) for name in output_names}
         limitations = list(statistics["limitations"])
-        if not verified.candidate_samples:
-            limitations.append("Supervisor-verified result does not expose reference targets for sample-level error cases.")
+        if not verified.sample_level_available:
+            limitations.append("No eligible sample IDs, targets, and predictions are available; diagnosis uses verified aggregate metrics only.")
+        elif len(verified.candidate_samples) < statistics["seed_count"]:
+            limitations.append("Sample-level details cover only the seeds with retained verified sidecars.")
         record = {
             "schema_version": 1,
             "task_id": task.task_id,
@@ -85,10 +101,11 @@ class ErrorAnalysisService:
         return record
 
     @staticmethod
-    def _statistics(verified: VerifiedResearchRun) -> dict:
+    def _statistics(verified: AnalysisInput) -> dict:
         metrics = {}
         p_values = []
         p_metric_names = []
+        pilot = verified.experiment_kind == "PILOT"
         for name in verified.metrics:
             pair = verified.paired_values[name]
             baseline = pair["baseline"]
@@ -96,9 +113,18 @@ class ErrorAnalysisService:
             raw_differences = [right - left for left, right in zip(baseline, candidate)]
             sign = 1.0 if verified.directions[name] == "maximize" else -1.0
             improvements = [sign * value for value in raw_differences]
-            test = paired_t_test(improvements, ALPHA)
+            test = (paired_t_test(improvements, ALPHA) if not pilot else {
+                "test": "not_run_pilot_descriptive_only",
+                "n": len(improvements),
+                "mean_diff": sum(improvements) / len(improvements) if improvements else 0.0,
+                "p_value": None,
+                "ci95": None,
+                "effect_size": None,
+                "usable": False,
+                "reason": "Pilot is a feasibility signal and does not estimate statistical significance.",
+            })
             fallback = None
-            if not test["usable"] and len(improvements) >= 2:
+            if not pilot and not test["usable"] and len(improvements) >= 2:
                 fallback = sign_test(improvements)
             p_value = (test["p_value"] if test["usable"] else
                        fallback.get("p_value") if fallback and fallback.get("usable") else None)
@@ -112,13 +138,18 @@ class ErrorAnalysisService:
                 "candidate": describe(candidate),
                 "paired_delta": describe(raw_differences),
                 "paired_improvement": describe(improvements),
+                "paired_by_seed": [
+                    {"seed": seed, "baseline": base, "candidate": cand, "improvement": gain}
+                    for seed, base, cand, gain in zip(verified.seeds, baseline, candidate, improvements)
+                ],
                 "test": test,
                 "fallback_test": fallback,
                 "p_value": p_value,
                 "p_adjusted": p_adjusted,
                 "ci95": test["ci95"] if test["usable"] else None,
                 "effect_size": test["effect_size"] if test["usable"] else None,
-                "sensitivity_leave_one_seed_out": _sensitivity(improvements),
+                "sensitivity_leave_one_seed_out": (_sensitivity(improvements) if not pilot else
+                                                      _sensitivity([])),
             }
         adjusted, used = adjust_pvalues(p_values, "holm") if len(p_values) > 1 else (p_values, "none")
         for metric, value in zip(p_metric_names, adjusted):
@@ -126,7 +157,9 @@ class ErrorAnalysisService:
         limitations = []
         if len(verified.paired_values[verified.primary_metric]["baseline"]) < 2:
             limitations.append("Fewer than two paired seeds prevent an uncertainty interval and a seed-level significance test.")
-        limitations.append("The active experiment protocol has no registered statistical plan, so tests are diagnostic and exploratory.")
+        if not pilot:
+            limitations.append("Few seeds and a potentially shared holdout limit inference; seed-level intervals do not measure population generalization.")
+            limitations.append("The active experiment protocol has no registered statistical plan, so tests are diagnostic and exploratory.")
         return {
             "schema_version": 1,
             "run_id": verified.run_id,
@@ -136,13 +169,15 @@ class ErrorAnalysisService:
             "experiment_kind": verified.experiment_kind,
             "primary_metric": verified.primary_metric,
             "seed_count": len(verified.paired_values[verified.primary_metric]["baseline"]),
+            "sample_level_available": verified.sample_level_available,
+            "features_available": any(cell.features is not None for cell in verified.candidate_samples),
             "analysis_plan": {
-                "test": "paired_t_test",
-                "fallback": "sign_test_when_t_test_is_unusable",
-                "alpha": ALPHA,
+                "test": "descriptive_only" if pilot else "paired_t_test",
+                "fallback": None if pilot else "sign_test_when_t_test_is_unusable",
+                "alpha": None if pilot else ALPHA,
                 "p_adjustment": used,
                 "preregistered": False,
-                "interpretation": "diagnostic_only",
+                "interpretation": "feasibility_signal_only" if pilot else "diagnostic_only",
             },
             "metrics": metrics,
             "limitations": limitations,
@@ -160,12 +195,12 @@ def _sensitivity(values: list[float]) -> dict:
     return {"available": True, "leave_one_seed_out_means": means, "direction_stable": stable}
 
 
-def _cases(verified: VerifiedResearchRun) -> list[dict]:
+def _cases(verified: AnalysisInput) -> list[dict]:
     errors: list[tuple[SamplePredictions, int, str, float]] = []
     correct: list[tuple[SamplePredictions, int, str, float]] = []
     for cell in verified.candidate_samples:
         for index, (sample_id, target, prediction) in enumerate(zip(cell.sample_ids, cell.targets, cell.predictions)):
-            if cell.target_name == "labels":
+            if verified.task_type == "classification":
                 mismatch = target != prediction
                 score = 1.0 if mismatch else 0.0
             else:
@@ -173,18 +208,26 @@ def _cases(verified: VerifiedResearchRun) -> list[dict]:
                     error = abs(float(target) - float(prediction))
                 except (TypeError, ValueError):
                     continue
-                mismatch = not math.isclose(error, 0.0, abs_tol=1e-12)
+                mismatch = True
                 score = error
             item = (cell, index, str(sample_id), score)
             (errors if mismatch else correct).append(item)
     errors.sort(key=lambda item: (-item[3], item[0].seed, item[2]))
     correct.sort(key=lambda item: (item[3], item[0].seed, item[2]))
+    if verified.task_type == "regression":
+        # Contrasting high and low residuals is meaningful even without an exact fit.
+        if len(errors) > 1 and errors[0][3] > errors[-1][3]:
+            low = errors[-1][3]
+            correct = [item for item in reversed(errors) if item[3] == low][:CASE_LIMIT]
+            errors = [item for item in errors if item[3] > low]
+        else:
+            errors = []
     selected = [("bad", item) for item in errors[:CASE_LIMIT]] + [("good", item) for item in correct[:CASE_LIMIT]]
     records = []
     for number, (kind, (cell, index, sample_id, score)) in enumerate(selected, 1):
         target, prediction = cell.targets[index], cell.predictions[index]
         observation = f"Candidate predicted {prediction!r} for sample {sample_id}, verified target was {target!r}."
-        if cell.target_name == "targets":
+        if verified.task_type == "regression":
             observation += f" Absolute residual was {score:.6g}."
         relative = f"{cell.cell_id}/evaluator/reference.json#/{cell.target_name}/{index}"
         prediction_ref = f"{cell.cell_id}/worker/predictions.json#/predictions/{index}"
@@ -195,7 +238,8 @@ def _cases(verified: VerifiedResearchRun) -> list[dict]:
                        "record": index + 1, "path": relative},
             "observation": observation,
             "expectation": "The candidate prediction should match its Supervisor-verified target.",
-            "gap": "Prediction differs from target." if kind == "bad" else "Prediction matches target.",
+            "gap": (f"Absolute residual {score:.6g}." if verified.task_type == "regression" else
+                    "Prediction differs from target." if kind == "bad" else "Prediction matches target."),
             "selection_rule": ("Largest absolute verified prediction error, ordered by seed and sample ID."
                                if kind == "bad" else "Smallest verified prediction error, ordered by seed and sample ID."),
             "evidence": [relative, prediction_ref],
@@ -208,7 +252,57 @@ def _cases(verified: VerifiedResearchRun) -> list[dict]:
     return records
 
 
-def _issues(verified: VerifiedResearchRun, statistics: dict) -> list[dict]:
+def _exploration_questions(verified: AnalysisInput, stats: dict) -> list[dict]:
+    """Propose questions tied to observed discrepancies with usable sample evidence."""
+    if not verified.sample_level_available:
+        return []
+    metric = verified.primary_metric
+    if stats["metrics"][metric]["sensitivity_leave_one_seed_out"]["direction_stable"] is False:
+        return [{"question_id": "seed-instability",
+                 "question": "Which verified holdout samples or categories contribute to the change in direction across seeds?",
+                 "evidence_refs": [f"stats.json#/metrics/{metric}"]}]
+    if verified.task_type != "classification":
+        return []
+    rows = []
+    for cell in verified.candidate_samples:
+        counts = Counter(cell.targets)
+        errors = Counter(target for target, prediction in zip(cell.targets, cell.predictions) if target != prediction)
+        comparable = [errors[label] / count for label, count in counts.items() if count > 1]
+        if len(comparable) > 1 and max(comparable) > min(comparable):
+            rows.append({"seed": cell.seed, "classes": [
+                {"label": label, "sample_count": count, "errors": errors[label]}
+                for label, count in sorted(counts.items())
+            ]})
+    if not rows:
+        return []
+    return [{"question_id": "class-error-difference",
+             "question": "Which verified target categories have higher candidate error rates, and does the pattern repeat across available seeds?",
+             "evidence_refs": ["stats.json#/exploration_questions/0"], "observations": rows}]
+
+
+def _factors(questions: list[dict], cases: list[dict]) -> list[dict]:
+    """Document candidate factors with supporting and comparison cases when available."""
+    bad = [case["case_id"] for case in cases if case["kind"] == "bad"]
+    good = [case["case_id"] for case in cases if case["kind"] == "good"]
+    if not questions or not bad or not good or questions[0]["question_id"] != "class-error-difference":
+        return []
+    factor = {
+        "factor_id": "fac-001", "level": "data",
+        "statement": "The candidate's error rate varies across verified target categories in at least one seed.",
+        "mechanism": "Target category may be associated with prediction difficulty. The underlying mechanism is unknown.",
+        "supports": bad, "controls": good, "confidence": "low", "status": "exploratory",
+        "evidence": questions[0]["evidence_refs"],
+        "falsification": "Compare class-wise error rates and sample counts separately across the available seeds.",
+        "feedback": {"action": questions[0]["question"], "target": "verified_samples.jsonl",
+                     "verification": "Report each category denominator and consistency across seeds.",
+                     "scope": "data", "requires_plan_revision": False, "status": "proposed"},
+        "human_confirmed": False, "created_at": now_iso(),
+    }
+    validate_artifact("factor", factor)
+    return [factor]
+
+
+def _issues(verified: AnalysisInput, statistics: dict) -> list[dict]:
     if statistics["seed_count"] >= 2:
         return []
     record = {
@@ -227,7 +321,7 @@ def _issues(verified: VerifiedResearchRun, statistics: dict) -> list[dict]:
     return [record]
 
 
-def _render_report(verified: VerifiedResearchRun, statistics: dict, cases: list[dict], issues: list[dict]) -> str:
+def _render_report(verified: AnalysisInput, statistics: dict, cases: list[dict], issues: list[dict]) -> str:
     lines = [
         "# Error Analysis",
         "",
@@ -236,7 +330,9 @@ def _render_report(verified: VerifiedResearchRun, statistics: dict, cases: list[
         f"- Supervisor verification: `{verified.manifest_sha256}`",
         f"- Paired seeds: {statistics['seed_count']}",
         "",
-        "Statistical tests are diagnostic only because the active experiment protocol has no registered statistical plan.",
+        ("Pilot is a feasibility signal. Statistical significance and confidence intervals are not estimated."
+         if verified.experiment_kind == "PILOT" else
+         "Statistical tests are diagnostic only because the active experiment protocol has no registered statistical plan."),
         "",
         "## Metric summaries",
         "",
@@ -260,7 +356,12 @@ def _render_report(verified: VerifiedResearchRun, statistics: dict, cases: list[
                  f"{sum(case['kind'] == 'good' for case in cases)} correct cases from verified candidate predictions.")
     lines.extend(["", "## Issues", ""])
     lines.extend([f"- {issue['impact']} Next action · {issue['action']}" for issue in issues] or ["- No statistical-analysis issue was recorded."])
-    lines.extend(["", "No causal factor was inferred because the current Supervisor result does not carry verified feature metadata.", ""])
+    lines.extend(["", "## Limitations", "", *[f"- {item}" for item in statistics["limitations"]]])
+    if not verified.sample_level_available:
+        lines.append("- Sample-level diagnosis was unavailable. This report uses verified aggregate metrics.")
+    lines.extend(["", "## Questions for Planner review", ""])
+    lines.extend(f"- {item['question']}" for item in statistics["exploration_questions"])
+    lines.append("")
     return "\n".join(lines)
 
 

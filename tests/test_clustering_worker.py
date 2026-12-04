@@ -14,7 +14,7 @@ from scientist_core.research.generated_evaluator import score, validate_metrics
 from scientist_core.research.generated_worker import GeneratedWorkerError, _validate_source, prepare_cells
 from scientist_core.research.resources import GENERATED
 from scientist_core.research.worker_container import WorkerContainer
-from scientist_core.stages.registry import supervisor_root
+from scientist_core.supervisor.registry import BUNDLED_SUPERVISOR
 from tests.test_research_manager import experiment
 
 
@@ -101,7 +101,6 @@ class ClusteringContractTests(unittest.TestCase):
                 _validate_source(source, [])
 
 
-@unittest.skipUnless((supervisor_root() / "registry/evaluators.yaml").is_file(), "需要本机 SupervisorSystem")
 class ClusteringExecutionTests(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory(prefix="science-cluster-")
@@ -119,7 +118,7 @@ class ClusteringExecutionTests(unittest.TestCase):
             self.assertEqual(payload["data"]["clustering"]["distance"], "manhattan")
             return {"source": BASELINE_CODE if payload["arm"] == "baseline" else CLUSTER_CODE}
 
-        adapter = SupervisorAdapter(supervisor_root(), generated_chat=chat, offline=True, trusted_generated=True)
+        adapter = SupervisorAdapter(BUNDLED_SUPERVISOR, generated_chat=chat, offline=True, trusted_generated=True)
         destination = self.root / "pilot"
         with patch.dict(os.environ, {"SCIENTIST_RESOURCE_ROOT": str(self.root)}):
             result = adapter.execute("clustering-study", self.spec, destination)
@@ -134,7 +133,7 @@ class ClusteringExecutionTests(unittest.TestCase):
         self.assertIsNone(read_json(destination / "cell-01-candidate/evaluator_input.json")["targets"])
 
     def test_isolated_backend_fails_closed_without_image(self):
-        adapter = SupervisorAdapter(supervisor_root(), offline=True)
+        adapter = SupervisorAdapter(BUNDLED_SUPERVISOR, offline=True)
         with patch.dict(os.environ, {"SCIENTIST_WORKER_IMAGE": ""}), \
              patch("scientist_core.research.execution.train") as train:
             with self.assertRaisesRegex(ExecutionError, "SCIENTIST_WORKER_IMAGE") as error:

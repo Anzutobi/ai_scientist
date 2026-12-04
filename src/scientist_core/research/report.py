@@ -41,6 +41,8 @@ EVENTS = {
     "RESEARCH_INITIALIZED": "建立研究树", "HYPOTHESIS_ACTIVATED": "启动假设",
     "EXPERIMENT_RESERVED": "预留实验资源", "RUN_STARTED": "进入执行与核验",
     "RUN_VERIFIED": "收到 Supervisor 核验结果", "ASSESSMENT_APPLIED": "应用 Planner 建议",
+    "ERROR_ANALYSIS_VERIFIED": "误差分析产物已核验", "EXPLORATION_REVIEWED": "Planner 已审核补充探索",
+    "EXPLORATION_FINISHED": "已记录补充探索结果",
     "EVALUATION_APPROVED": "分支评价审核通过", "EVALUATION_REVISED": "Planner 修订评价",
     "PROTOCOL_BLOCKED": "协议待处理，分支暂缓", "RESULT_EXPOSED": "开放结果供 Planner 分析",
     "RESOURCE_INFEASIBLE": "资源预估超出任务边界", "CALL_RETRY_EXHAUSTED": "单次调用重试耗尽",
@@ -285,6 +287,15 @@ def _experiment(lines: list[str], directory: Path, report: Path, node: dict, hea
         lines.append(f"- ErrorAnalysis · {_label(error_analysis['status'])} · "
                      f"[统计报告]({link}/report.md)　[机器统计]({link}/stats.json)　"
                      f"[Supervisor 产物回执]({receipt})")
+    exploration_review = node.get("exploration_review")
+    exploration = node.get("exploratory_analysis")
+    if exploration and exploration["status"] == "APPROVED":
+        folder = directory / exploration["directory"]
+        link = Path(os.path.relpath(folder, report.parent)).as_posix()
+        lines.append(f"- 补充探索 · {_text(exploration_review['question'])} · [探索报告]({link}/answer.md)")
+    elif exploration or exploration_review:
+        detail = exploration or exploration_review
+        lines.append(f"- 补充探索 · {_text(detail['reason'])}")
     if node.get("error"):
         lines.append(f"- 停止原因 · {_text(node['error'])}")
     progress = _optional_json(directory / "worker_progress.json")
@@ -311,7 +322,7 @@ def _experiment(lines: list[str], directory: Path, report: Path, node: dict, hea
             resource_manifest = _optional_json(assets)
             dataset_audit = resource_manifest.get("dataset_audit")
             if dataset_audit:
-                audit_dir = directory / dataset_audit["directory"]
+                audit_dir = directory.parent / dataset_audit.get("run_id", directory.name) / dataset_audit["directory"]
                 link = Path(os.path.relpath(audit_dir, report.parent)).as_posix()
                 lines.append(f"- DatasetAudit · {_label(dataset_audit['artifact_state'])} · "
                              f"[审计报告]({link}/answer.md)　[结构化记录]({link}/analysis_record.json)")

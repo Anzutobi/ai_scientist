@@ -4,7 +4,7 @@
 
 ## 启动可行性研究
 
-在项目根目录配置好 Python 环境、模型 API 和同级 SupervisorSystem 后，启动研究只需运行这一条命令。首次安装和不使用 Conda 的 venv 步骤见[功能说明与上手指南](docs/10-first-workflow.md)。
+在项目根目录配置好 Python 环境和模型 API 后，启动研究只需运行这一条命令。首次安装和不使用 Conda 的 venv 步骤见[功能说明与上手指南](docs/10-first-workflow.md)。
 
 ~~~powershell
 python -m scientist_core study
@@ -41,7 +41,7 @@ runs/
 
 ### 直接试跑本地训练
 
-在项目根目录激活 `AIScientist` 环境后，从下面选一条命令。两种示例都在 CPU 上运行，由本地 SupervisorSystem 计算指标并核验提交。
+在项目根目录激活 `AIScientist` 环境后，从下面选一条命令。两种示例都在 CPU 上运行，由仓库内置 Supervisor 计算指标并核验提交。
 
 ~~~powershell
 python -m scientist_core demo iris
@@ -57,7 +57,7 @@ Iris 示例对比 KNN 与随机森林、标准化逻辑回归。Diabetes 示例�
 | Iris、Wine、Breast Cancer、Digits | 分类 | Iris 用 KNN，其余用逻辑回归 | `builtin.classification.v1` | Accuracy、Macro F1 |
 | Diabetes | 回归 | 岭回归 | `builtin.regression.v1` | MAE、RMSE |
 
-数据集、基线、候选方法和指标的登记表位于 [catalog.py](src/scientist_core/research/catalog.py)。监督平台的批准评价器清单位于 `SupervisorSystem/registry/evaluators.yaml`，评价实现位于 `SupervisorSystem/src/evaluators/builtin/`。Iris 等内置小数据文件位于当前 Conda 环境的 `Lib/site-packages/sklearn/datasets/data/`。
+数据集、基线、候选方法和指标的登记表位于 [catalog.py](src/scientist_core/research/catalog.py)。监督平台的批准评价器清单位于 `src/scientist_core/supervisor/evaluators.yaml`，评价实现位于 `src/scientist_core/supervisor/evaluators/`。Iris 等内置小数据文件位于当前 Conda 环境的 `Lib/site-packages/sklearn/datasets/data/`。
 
 ### 实验协议如何审核
 
@@ -98,7 +98,7 @@ python -m scientist_core study --data "D:\我的数据\samples.csv"
 
 已有 `.env` 时直接编辑。首次配置时复制 `.env.example` 为项目根目录的 `.env`，填写接口地址、模型名及 `SCIENTIST_LLM_API_KEY`。文献提取、Planner 和 Worker 共用这一组模型配置。远程端点还需要在同一文件配置每百万输入和输出 token 的美元单价，供程序核对任务预算。本地零费用端点可以在访谈中把 API 预算填为 `0`。
 
-应用会自动查找同级项目目录中的 `SupervisorSystem`。如果另外存放，可在启动终端设置环境变量 `SCIENTIST_SUPERVISOR_ROOT` 指向其根目录。
+应用默认使用仓库内置 Supervisor。需要自有评价器登记表时，可以设置 `SCIENTIST_SUPERVISOR_ROOT` 指向它的目录。分析组件的工作流见[分析指南](docs/04-error-analysis.md)。
 
 ### Planner、Worker 与 Manager 如何协作
 

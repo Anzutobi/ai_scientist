@@ -175,7 +175,8 @@ def _verified_candidate_samples(directory: Path, spec: dict, result: dict) -> li
     run = ResearchResultAdapter().adapt(directory, node)
     return [
         {"cell_id": sample.cell_id, "seed": sample.seed, "metric_values": sample.metric_values,
-         "sample_ids": sample.sample_ids, "targets": sample.targets, "predictions": sample.predictions}
+         "sample_ids": sample.sample_ids, "targets": sample.targets, "predictions": sample.predictions,
+         "features": sample.features}
         for sample in run.candidate_samples
     ]
 

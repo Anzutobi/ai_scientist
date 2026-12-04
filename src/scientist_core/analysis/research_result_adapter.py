@@ -6,9 +6,12 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 from typing import Any, Mapping
 
 from ..contracts.loader import read_json, sha256_file
+
+SAMPLE_SIDECARS = ("worker/predictions.json", "evaluator/reference.json", "split.json")
 
 
 class ResearchResultError(ValueError):
@@ -26,11 +29,12 @@ class SamplePredictions:
     targets: tuple[Any, ...]
     predictions: tuple[Any, ...]
     target_name: str
+    features: tuple[Mapping[str, Any], ...] | None = None
 
 
 @dataclass(frozen=True)
-class VerifiedResearchRun:
-    """A run whose protocol, result summary, inputs, and receipts agree."""
+class AnalysisInput:
+    """Unified aggregate and sample-level input verified from a Research run."""
 
     run_id: str
     verification_status: str
@@ -42,25 +46,31 @@ class VerifiedResearchRun:
     primary_metric: str
     metrics: tuple[str, ...]
     directions: dict[str, str]
+    task_type: str
     paired_values: dict[str, dict[str, tuple[float, ...]]]
+    seeds: tuple[int, ...]
     candidate_samples: tuple[SamplePredictions, ...]
     manifest_sha256: str
     protocol_sha256: str
     result_sha256: str
     source_sha256: str
 
+    @property
+    def sample_level_available(self) -> bool:
+        return bool(self.candidate_samples)
+
 
 class ResearchResultAdapter:
     """Verify a current run directory before exposing its research outputs."""
 
-    def adapt(self, experiment_directory: Path, node: dict) -> VerifiedResearchRun:
+    def adapt(self, experiment_directory: Path, node: dict) -> AnalysisInput:
         """Read the verified run manifest and bind metrics to approved cell files."""
         directory = experiment_directory.resolve()
         result = node.get("result")
         spec = node.get("spec")
         if node.get("status") != "VERIFIED" or not isinstance(result, dict):
             raise ResearchResultError("ErrorAnalysis accepts only a VERIFIED ResearchTree node")
-        if result.get("verification_status") != "VERIFIED":
+        if result.get("verification_status") != "VERIFIED" or not isinstance(spec, dict):
             raise ResearchResultError("Supervisor did not verify this research result")
         manifest_path = directory / "manifest.json"
         manifest = read_json(manifest_path)
@@ -100,13 +110,20 @@ class ResearchResultAdapter:
             verified = read_json(verified_path)
             report_relative = verified.get("report")
             report_path = (folder / report_relative).resolve() if isinstance(report_relative, str) else None
-            expected_report = (folder / "supervisor" / cell.get("run_id") / "artifacts" / "approved"
-                               / receipt.get("submission_id", "") / "report.json").resolve()
+            cell_run_id = f"{run_id}-{cell_id}"
+            submission = receipt.get("submission_id")
+            if not isinstance(submission, str) or not re.fullmatch(r"submission_[0-9]+", submission):
+                raise ResearchResultError(f"{cell_id} has an invalid Supervisor receipt ID")
+            expected_report = (folder / "supervisor" / cell_run_id / "artifacts" / "approved"
+                               / submission / "report.json").resolve()
             if (receipt.get("state") != "APPROVED" or verified.get("run_id") != cell.get("run_id")
-                    or report_path != expected_report or not report_path.is_file()
+                    or cell.get("run_id") != cell_run_id or report_path != expected_report
+                    or not expected_report.is_relative_to(folder.resolve()) or not report_path.is_file()
                     or sha256_file(report_path) != verified.get("report_sha256")):
                 raise ResearchResultError(f"{cell_id} lacks its matching approved Supervisor report")
-            if (verified.get("metrics") != cell.get("metrics")
+            approved = read_json(report_path)
+            if (approved.get("run_id") != cell_run_id or approved.get("metrics") != cell.get("metrics")
+                    or verified.get("metrics") != cell.get("metrics")
                     or verified.get("evaluation_ids") != cell.get("evaluation_ids")):
                 raise ResearchResultError(f"{cell_id} result differs from the ResearchTree summary")
             inputs = verified.get("inputs")
@@ -114,9 +131,13 @@ class ResearchResultAdapter:
                 raise ResearchResultError(f"{cell_id} Supervisor receipt is missing its source hashes")
             for relative, expected_hash in inputs.items():
                 source = (folder / relative).resolve()
-                if not source.is_relative_to(folder.resolve()) or not source.is_file() or sha256_file(source) != expected_hash:
+                if not source.is_relative_to(folder.resolve()):
+                    raise ResearchResultError(f"{cell_id} verified input path leaves the cell: {relative}")
+                if relative in SAMPLE_SIDECARS and not source.exists():
+                    continue
+                if not source.is_file() or sha256_file(source) != expected_hash:
                     raise ResearchResultError(f"{cell_id} verified input hash differs: {relative}")
-            cell_by_seed_arm[(seed, arm)] = {**cell, "cell_id": cell_id}
+            cell_by_seed_arm[(seed, arm)] = {**cell, "inputs": inputs}
             values = cell.get("metrics")
             if not isinstance(values, dict):
                 raise ResearchResultError("verified cell is missing its metric values")
@@ -143,14 +164,18 @@ class ResearchResultAdapter:
             if directions[metric] not in {"minimize", "maximize"}:
                 raise ResearchResultError(f"metric direction is invalid for {metric}")
 
-        samples = tuple(self._candidate_samples(directory, spec, expected_seeds, cell_by_seed_arm))
+        task_type = spec.get("task_type")
+        if task_type is None:
+            task_type = "regression" if spec.get("evaluator_ref") == "builtin.regression.v1" else "classification"
+        samples = (tuple(self._candidate_samples(directory, expected_seeds, cell_by_seed_arm))
+                   if task_type in {"classification", "regression"} else ())
         result_hash = hashlib.sha256(_canonical_json(result)).hexdigest()
         manifest_hash = sha256_file(manifest_path)
         source_hash = hashlib.sha256(_canonical_json({
             "manifest_sha256": manifest_hash,
             "result_sha256": result_hash,
         })).hexdigest()
-        return VerifiedResearchRun(
+        return AnalysisInput(
             run_id=run_id,
             verification_status="VERIFIED",
             research_id=manifest["research_id"],
@@ -161,8 +186,10 @@ class ResearchResultAdapter:
             primary_metric=spec["primary_metric"],
             metrics=metric_names,
             directions=directions,
+            task_type=task_type,
             paired_values={metric: {"baseline": baseline_values[metric], "candidate": candidate_values[metric]}
                            for metric in metric_names},
+            seeds=expected_seeds,
             candidate_samples=samples,
             manifest_sha256=manifest_hash,
             protocol_sha256=sha256_file(protocol_path),
@@ -185,23 +212,17 @@ class ResearchResultAdapter:
                     raise ResearchResultError(f"verified summary differs from cell values for {name}")
 
     @staticmethod
-    def _candidate_samples(directory: Path, spec: dict, seeds: tuple[int, ...], cells: dict) -> list[SamplePredictions]:
+    def _candidate_samples(directory: Path, seeds: tuple[int, ...], cells: dict) -> list[SamplePredictions]:
         samples = []
         for index, seed in enumerate(seeds, 1):
             cell = cells[(seed, "candidate")]
             cell_id = f"cell-{index:02d}-candidate"
             folder = directory / cell_id
-            receipt = read_json(folder / "receipt.json")
-            verified = read_json(folder / "verified.json")
-            if receipt.get("state") != "APPROVED" or verified.get("run_id") != cell.get("run_id"):
-                raise ResearchResultError(f"{cell_id} has no matching approved Supervisor receipt")
-            prediction_path = folder / "worker" / "predictions.json"
-            reference_path = folder / "evaluator" / "reference.json"
-            split_path = folder / "split.json"
-            for path in (prediction_path, reference_path, split_path):
-                relative = path.relative_to(folder).as_posix()
-                if verified.get("inputs", {}).get(relative) != sha256_file(path):
-                    raise ResearchResultError(f"{cell_id} input hash differs from its verified receipt")
+            verified_inputs = cell["inputs"]
+            if any(name not in verified_inputs or not (folder / name).is_file() for name in SAMPLE_SIDECARS):
+                continue
+            prediction_path, reference_path, split_path = (folder / name for name in SAMPLE_SIDECARS)
+            training_path = folder / "worker/training_data.json"
             prediction = read_json(prediction_path)
             reference = read_json(reference_path)
             split = read_json(split_path)
@@ -211,10 +232,20 @@ class ResearchResultAdapter:
                 raise ResearchResultError(f"{cell_id} prediction IDs do not match the frozen split")
             target_name = "labels" if "labels" in reference else "targets"
             targets = reference.get(target_name)
-            if targets is None:
+            if not ids or targets is None:
                 continue
-            if len(targets) != len(ids):
+            if not isinstance(targets, list) or len(targets) != len(ids):
                 raise ResearchResultError(f"{cell_id} verified targets do not match the frozen split")
+            features = None
+            training_hash = verified_inputs.get("worker/training_data.json")
+            if training_hash and training_path.is_file() and sha256_file(training_path) == training_hash:
+                training = read_json(training_path)
+                values = training.get("evaluation_features")
+                if training.get("evaluation_ids") == ids and isinstance(values, list) and len(values) == len(ids):
+                    if all(isinstance(row, dict) for row in values):
+                        features = tuple(values)
+                    elif all(isinstance(row, list) for row in values):
+                        features = tuple({f"feature_{i}": value for i, value in enumerate(row)} for row in values)
             samples.append(SamplePredictions(
                 cell_id=cell_id,
                 seed=seed,
@@ -223,6 +254,7 @@ class ResearchResultAdapter:
                 targets=tuple(targets),
                 predictions=tuple(predicted),
                 target_name=target_name,
+                features=features,
             ))
         return samples
 
@@ -237,22 +269,32 @@ def _canonical_json(value: Any) -> bytes:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
-def verified_prediction_jsonl(samples: Any) -> bytes:
-    """Serialize only verified candidate predictions and labels as stable JSONL."""
-    lines = []
+def verified_prediction_jsonl(samples: Any, *, max_bytes: int | None = None) -> bytes | None:
+    """Serialize verified sample evidence, returning no export if the bound is exceeded."""
+    result = bytearray()
     for sample in samples:
         if isinstance(sample, SamplePredictions):
             cell_id, seed, metrics = sample.cell_id, sample.seed, sample.metric_values
             identifiers, targets, predictions = sample.sample_ids, sample.targets, sample.predictions
+            features = sample.features
         elif isinstance(sample, Mapping):
             cell_id, seed, metrics = sample["cell_id"], sample["seed"], sample["metric_values"]
             identifiers, targets, predictions = sample["sample_ids"], sample["targets"], sample["predictions"]
+            features = sample.get("features")
         else:
             raise ResearchResultError("verified sample data has an invalid representation")
         if not (len(identifiers) == len(targets) == len(predictions)):
             raise ResearchResultError(f"verified sample row count differs for {cell_id}")
-        for identifier, target, prediction in zip(identifiers, targets, predictions):
+        for index, (identifier, target, prediction) in enumerate(zip(identifiers, targets, predictions)):
             row = {"cell_id": cell_id, "seed": seed, "sample_id": identifier,
                    "target": target, "prediction": prediction, "metrics": metrics}
-            lines.append(json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False))
-    return ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
+            if features is not None:
+                if len(features) != len(identifiers):
+                    raise ResearchResultError(f"verified feature row count differs for {cell_id}")
+                row["features"] = features[index]
+            line = json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                              allow_nan=False).encode("utf-8") + b"\n"
+            if max_bytes is not None and len(result) + len(line) > max_bytes:
+                return None
+            result.extend(line)
+    return bytes(result)

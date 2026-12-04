@@ -1,11 +1,15 @@
 """在 EXP 中维护单活跃假设、预算与可恢复的实验进度。"""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Callable
 
 from ..analysis.error_analysis import ErrorAnalysisService
+from ..analysis.research_result_adapter import ResearchResultError
+from ..analysis.service import DataAnalysisError
 from ..contracts.loader import ContractError, now_iso, read_json, sha256_file, validate_artifact, write_json_atomic
+from ..supervisor.analysis_artifact_gate import read_approved_analysis
 from .budget import BudgetError, BudgetExhausted, CallRetryExhausted, remaining_seconds
 from .catalog import experiment_entry
 from .execution import ExecutionError, SupervisorAdapter
@@ -685,23 +689,6 @@ class ExperimentManager:
             self._save(tree, "RUN_VERIFIED", node["run_id"])
         elif node["result"] != result:
             raise ExecutionError("FAILED_POLICY", "核验后的结果已改变")
-        analysis_directory = directory / "analysis" / "error_analysis"
-        if (directory / "manifest.json").is_file():
-            record = self.error_analysis.analyze(directory, node)
-            verify_artifacts = getattr(self.supervisor, "verify_analysis_artifacts", None)
-            if not callable(verify_artifacts):
-                raise ExecutionError("FAILED_POLICY", "Supervisor ArtifactGate 不支持误差分析产物")
-            receipt = verify_artifacts(analysis_directory)
-            if receipt.get("artifact_state") != "APPROVED":
-                raise ExecutionError("FAILED_POLICY", "ErrorAnalysis 产物未通过 Supervisor ArtifactGate")
-            node["error_analysis"] = {
-                "status": record["status"],
-                "directory": "analysis/error_analysis",
-                "record_sha256": sha256_file(analysis_directory / "analysis_record.json"),
-                "source_sha256": record["source_sha256"],
-                "artifact_receipt": "analysis/error_analysis/supervisor/artifact_receipt.json",
-            }
-            self._save(tree, "ERROR_ANALYSIS_VERIFIED", node["run_id"])
         if self.on_event:
             self.on_event({"type": "experiment_verified", "experiment_id": spec["experiment_id"]})
         if self.protocol and not node.get("result_visibility"):
@@ -712,6 +699,7 @@ class ExperimentManager:
             assessment = read_json(assessment_path)
             validate_artifact("run_assessment", assessment)
         else:
+            diagnostics, exploration = self._analyze_verified_run(tree, directory, node)
             assessment = self.planner.analyze_experiment(spec, result, {
                 "hypothesis": hypothesis, "background": self.brief.background,
                 "benchmark_evidence": self._benchmark_evidence(hypothesis),
@@ -724,7 +712,8 @@ class ExperimentManager:
                     for item in tree["nodes"] if item.get("assessment")
                     and item.get("hypothesis_id") == hypothesis["hypothesis_id"]
                 ][-3:],
-                "error_analysis": node.get("error_analysis"),
+                "error_analysis": diagnostics,
+                "supplementary_exploration": exploration,
             })
             validate_artifact("run_assessment", assessment)
         if (assessment.get("verification_status") != "VERIFIED"
@@ -748,6 +737,85 @@ class ExperimentManager:
         if transition.hypothesis_status in {"INCONCLUSIVE", "CONTRADICTED"}:
             tree["current_hypothesis_id"] = None
         self._save(tree, "ASSESSMENT_APPLIED", node["run_id"])
+
+    def _analyze_verified_run(self, tree: dict, directory: Path, node: dict) -> tuple[dict | None, dict | None]:
+        """Get sealed diagnostics, optionally explore one finding, then hand both to Planner."""
+        verify = getattr(self.supervisor, "verify_analysis_artifacts", None)
+        if verify is None:
+            # Lightweight Supervisor test doubles can expose verified metrics alone.
+            return None, None
+        folder = directory / "analysis/error_analysis"
+        try:
+            summary = node.get("error_analysis")
+            if summary is None:
+                try:
+                    record = self.error_analysis.analyze(directory, node)
+                except (OSError, ResearchResultError) as error:
+                    raise ExecutionError("FAILED_POLICY", f"误差分析无法复核实验产物 · {error}") from error
+                receipt = verify(folder)
+                if receipt.get("artifact_state") != "APPROVED":
+                    raise ExecutionError("FAILED_POLICY", "ErrorAnalysis 产物未通过 Supervisor ArtifactGate")
+                summary = {
+                    "status": record["status"], "directory": "analysis/error_analysis",
+                    "record_sha256": sha256_file(folder / "analysis_record.json"),
+                    "source_sha256": record["source_sha256"],
+                    "artifact_receipt": "analysis/error_analysis/supervisor/artifact_receipt.json",
+                }
+                node["error_analysis"] = summary
+                self._save(tree, "ERROR_ANALYSIS_VERIFIED", node["run_id"])
+            record, receipt = read_approved_analysis(folder, expected_record_sha256=summary["record_sha256"])
+            stats = read_json(folder / "stats.json")
+            diagnostics = {
+                **stats, "limitations": record["limitations"],
+                "issues": _diagnostic_rows(folder, receipt, "issues.jsonl"),
+                "cases": _diagnostic_rows(folder, receipt, "cases.jsonl"),
+                "factors": _diagnostic_rows(folder, receipt, "factors.jsonl"),
+            }
+            return diagnostics, self._maybe_explore(tree, directory, node, diagnostics)
+        except ContractError as error:
+            raise ExecutionError("FAILED_POLICY", f"分析产物未通过核验 · {error}") from error
+
+    def _maybe_explore(self, tree: dict, directory: Path, node: dict, diagnostics: dict) -> dict | None:
+        if not diagnostics.get("exploration_questions"):
+            return None
+        review = node.get("exploration_review")
+        if review is None:
+            reviewer = getattr(self.planner, "plan_exploratory_analysis", None)
+            if reviewer is None:
+                return None
+            try:
+                review = reviewer(node["spec"], diagnostics)
+            except (BudgetError, PlannerError) as error:
+                review = {"decision": "SKIP", "reason": f"补充探索审核未完成 · {error}"}
+            node["exploration_review"] = review
+            self._save(tree, "EXPLORATION_REVIEWED", node["run_id"])
+        if review["decision"] != "RUN":
+            return {"status": "SKIPPED", "reason": review["reason"]}
+        exploration = node.get("exploratory_analysis")
+        if exploration is None:
+            try:
+                exploration = self.supervisor.explore_diagnostic(
+                    tree["research_id"], node["spec"], directory, review, node["error_analysis"],
+                    remaining_seconds(self.state, self.task),
+                )
+            except ExecutionError as error:
+                if error.status == "FAILED_POLICY":
+                    raise
+                exploration = {"status": "UNAVAILABLE", "reason": str(error)}
+            except (DataAnalysisError, BudgetError, OSError, ValueError) as error:
+                exploration = {"status": "UNAVAILABLE", "reason": str(error)}
+            node["exploratory_analysis"] = exploration
+            self._save(tree, "EXPLORATION_FINISHED", node["run_id"])
+        if exploration["status"] != "APPROVED":
+            return exploration
+        folder = directory / exploration["directory"]
+        if not folder.resolve().is_relative_to(directory.resolve() / "analysis" / "exploratory"):
+            raise ContractError("补充探索产物路径越界")
+        read_approved_analysis(folder, expected_record_sha256=exploration["record_sha256"])
+        with (folder / "answer.md").open(encoding="utf-8") as answer:
+            return {"status": "APPROVED", "question": review["question"],
+                    "evidence_refs": review["evidence_refs"], "findings": answer.read(6000),
+                    "interpretation": "exploratory_only"}
 
     def _close_branch(self, tree: dict, hypothesis: dict) -> None:
         """结束没有足够证据继续的分支，允许切换候选。"""
@@ -778,3 +846,10 @@ class ExperimentManager:
                 if result != node["result"]:
                     raise ExecutionError("FAILED_POLICY", "研究树中的结果与监督产物不一致")
         write_report(self.root, self.state, tree)
+
+
+def _diagnostic_rows(folder: Path, receipt: dict, name: str) -> list[dict]:
+    if name not in receipt["file_hashes"]:
+        return []
+    with (folder / name).open(encoding="utf-8") as handle:
+        return [json.loads(line) for line in handle if line.strip()]

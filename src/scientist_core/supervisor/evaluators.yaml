@@ -1,0 +1,31 @@
+# 项目级评价器注册表。当前先采用简单的“直接注册并复用”方式。
+evaluators:
+  - evaluator_ref: builtin.classification.v1
+    status: APPROVED
+    implementation: evaluators/classification.py
+    implementation_sha256: 47affac2142b50b0e67fe56cd5604decc9e4bc4f578478ce69ef89b695ef973a
+    factory: create_evaluator
+    input_contract: classification_input_v1
+    supported_metrics: [accuracy, macro_f1]
+    input_kind: classification_labels_and_predictions
+    description: 通用分类准确率和宏平均 F1 评价器 v1
+
+  - evaluator_ref: builtin.accuracy.v1
+    status: APPROVED
+    implementation: evaluators/classification.py
+    implementation_sha256: 47affac2142b50b0e67fe56cd5604decc9e4bc4f578478ce69ef89b695ef973a
+    factory: create_evaluator
+    input_contract: classification_input_v1
+    supported_metrics: [accuracy]
+    input_kind: classification_labels_and_predictions
+    description: 通用分类准确率评价器 v1
+
+  - evaluator_ref: builtin.regression.v1
+    status: APPROVED
+    implementation: evaluators/regression.py
+    implementation_sha256: a94db373f4626c8709d318cfebb97bbfe43a00cf990069f1dc6fc8fec8417a12
+    factory: create_evaluator
+    input_contract: regression_input_v1
+    supported_metrics: [mae, rmse]
+    input_kind: regression_targets_and_predictions
+    description: 通用回归 MAE 和 RMSE 评价器 v1

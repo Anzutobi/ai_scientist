@@ -16,9 +16,10 @@ from .stubs import STAGE_IO, StubStage
 
 
 def supervisor_root() -> Path:
-    """读取 SupervisorSystem 位置，默认查找本机相邻项目。"""
-    sibling = Path(__file__).resolve().parents[5] / "SupervisorSystem"
-    return Path(os.environ.get("SCIENTIST_SUPERVISOR_ROOT") or sibling)
+    """默认使用仓库内的监督运行时，也接受操作者配置的评价器登记目录。"""
+    from ..supervisor.registry import BUNDLED_SUPERVISOR
+
+    return Path(os.environ.get("SCIENTIST_SUPERVISOR_ROOT") or BUNDLED_SUPERVISOR)
 
 
 def build_registry(live: bool = False, research: bool = False) -> Dict[str, object]:

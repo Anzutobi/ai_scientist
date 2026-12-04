@@ -146,6 +146,8 @@ def prepare_resources(directory: Path, spec: dict, *, deadline: float, byte_limi
     if pilot is not None:
         manifest = read_json(pilot / "resources/manifest.json")
         verify_resources(pilot, manifest)
+        if audit := manifest.get("dataset_audit"):
+            audit.setdefault("run_id", pilot.name)
         if sum(item["bytes"] for item in manifest["files"]) > byte_limit:
             raise ValueError("冻结实验资源超过当前容量预算")
         for item in manifest["files"]:

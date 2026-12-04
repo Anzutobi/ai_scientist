@@ -11,7 +11,7 @@
 3. Manager 检查数据、指标、实验能力和预算，维护假设分支与运行状态。
 4. 协议管理流程验证可执行规则，并请独立审稿模式检查实验设计。需要修改时记录字段和意见，审核通过后才绑定新协议版本。
 5. Worker 执行登记式机器学习实验，或按受限的数据、算法和评价契约生成 Python 训练实现。
-6. 同级 `SupervisorSystem` 独立计算指标、检查提交和审计实验产物。Planner 根据核验结果决定继续确认、切换假设或结束研究。
+6. 仓库内置 Supervisor 独立计算指标、检查提交和审计实验产物。Planner 根据核验结果和[诊断报告](04-error-analysis.md)决定继续确认、切换假设或结束研究。
 
 当前较成熟的可复现路径是 CPU 分类和回归实验。预登记实验目录见 [catalog.py](../src/scientist_core/research/catalog.py)。通用 Worker 当前面向受限的分类、回归和结构化预测契约，自定义数值指标也受限于执行器支持的安全配方。运行结束后会生成中文总览、假设状态、实验协议、训练记录和 Supervisor 核验记录。
 
@@ -39,7 +39,7 @@ SCIENTIST_LLM_OUTPUT_USD_PER_MILLION=输出单价
 
 ## 3. 不使用 Conda 的安装方式
 
-推荐使用 Python 3.12，与当前 SupervisorSystem 的环境声明一致。AI Scientist 本身在 `pyproject.toml` 声明 Python 3.10 及以上，但集成运行时还依赖同级 SupervisorSystem，使用 Python 3.12 更容易保持兼容。
+推荐使用 Python 3.12。AI Scientist 在 `pyproject.toml` 中声明支持 Python 3.10 及以上。
 
 在 Windows PowerShell 的项目根目录执行：
 
@@ -88,7 +88,7 @@ python -m scientist_core demo generated
 
 聚类的 `target` 是可选的外部参考标签列，Worker 只收特征和种子。无标签实验可用 silhouette。有参考标签时也可使用 ARI 或 NMI。协议可冻结距离和是否按训练集统计量标准化。要比较的方法需预先定义簇数选择规则，以及如何为留出样本分配簇。
 
-集成实验还要求本机可以访问 SupervisorSystem 源码目录，其中应有 `src/supervisor/gateway/tool_gateway.py`、`src/executor/agent/tool_interface.py` 和 `registry/evaluators.yaml`。默认路径是与 `ai_scientist` 并列的 `SupervisorSystem` 目录。如路径不同，在 PowerShell 设置：
+实验默认使用仓库内置的 Supervisor 和评价器。需要自有评价器时，可设置目录，其中包含 `registry/evaluators.yaml` 和 `src/evaluators/`。
 
 ```powershell
 $env:SCIENTIST_SUPERVISOR_ROOT = "D:\项目\SupervisorSystem"
@@ -98,7 +98,7 @@ $env:SCIENTIST_SUPERVISOR_ROOT = "D:\项目\SupervisorSystem"
 
 ## 4. 启动、查看和恢复
 
-确认虚拟环境已经激活、依赖安装完成、SupervisorSystem 路径可用，并配置了 `.env` 后，在项目根目录启动：
+确认虚拟环境已经激活、依赖安装完成，并配置了 `.env` 后，在项目根目录启动：
 
 ```powershell
 python -m scientist_core study

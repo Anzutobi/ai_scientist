@@ -9,6 +9,10 @@ import sys
 import yaml
 
 from ..contracts.loader import read_json, sha256_file, write_json_atomic
+from ..supervisor.experiment_gateway import ToolGateway
+from ..supervisor.protocol import Protocol
+from ..supervisor.registry import registry_paths
+from ..supervisor.tool_interface import dispatch_function_call
 from .layout import filesystem_path
 from .protocol_management import verify_binding
 from .resources import GENERATED
@@ -16,8 +20,6 @@ from .resources import GENERATED
 
 def check_protocol(directory: Path) -> None:
     """在模型和训练启动之前，使用 Supervisor 校验运行时协议。"""
-    from supervisor.protocol import Protocol
-
     directory = filesystem_path(directory)
     protocol = Protocol.load(directory / "runtime_protocol.yaml")
     task = read_json(directory / "task_spec.json")
@@ -38,8 +40,6 @@ def check_protocol(directory: Path) -> None:
 
 def verify_cell(cell: Path, external_root: Path, research_id: str, experiment_id: str, run_id: str) -> None:
     """为单个候选冻结协议，核验评价和提交并保存交接记录。"""
-    from supervisor.gateway import ToolGateway
-    from executor.agent.tool_interface import dispatch_function_call
     cell = filesystem_path(cell)
     check_protocol(cell.parent)
     spec = read_json(cell.parent / "experiment_spec.json")
@@ -51,13 +51,13 @@ def verify_cell(cell: Path, external_root: Path, research_id: str, experiment_id
         if entry["evaluator_ref"] != spec["evaluator_ref"] or entry["status"] != "APPROVED":
             raise ValueError("实验级评价登记与协议不匹配")
     else:
-        registry_path = external_root / "registry/evaluators.yaml"
+        registry_path, evaluator_root = registry_paths(external_root)
         registry = yaml.safe_load(registry_path.read_text(encoding="utf-8"))["evaluators"]
         entry = next((row for row in registry if row["evaluator_ref"] == spec["evaluator_ref"]), None)
         if not entry or entry["status"] != "APPROVED":
             raise ValueError("实验评价器未获注册批准")
         plugin = (external_root / entry["implementation"]).resolve()
-        if not plugin.is_relative_to((external_root / "src/evaluators").resolve()):
+        if not plugin.is_relative_to(evaluator_root.resolve()):
             raise ValueError("评价器实现路径越界")
     paths = (cell.parent / "runtime_protocol.yaml", cell / "evaluator_input.json",
              cell.parent / "worker_task.md")
@@ -102,16 +102,20 @@ def verify_cell(cell: Path, external_root: Path, research_id: str, experiment_id
             "records": [{**record, "run_id": run_id, "evaluator_ref": spec["evaluator_ref"]}
                         for record in gateway.tool.records],
         })
+        input_paths = [
+            cell / "worker/predictions.json", cell / "worker/training.json",
+            cell / "worker/generated_experiment.py", cell / "split.json",
+            cell / "evaluator_input.json", cell / "evaluator/reference.json",
+            cell / "evaluation_records.json", gateway.protocol.path,
+            gateway.tool.path, gateway.tool.code_path, gateway.ledger.path,
+        ]
+        training_data = cell / "worker/training_data.json"
+        if training_data.is_file():
+            input_paths.append(training_data)
         write_json_atomic(cell / "verified.json", {
             "run_id": run_id, "metrics": scores, "report": report.relative_to(cell).as_posix(),
             "report_sha256": sha256_file(report),
-            "inputs": {path.relative_to(cell).as_posix(): sha256_file(path) for path in (
-                cell / "worker/predictions.json", cell / "worker/training.json",
-                cell / "worker/generated_experiment.py", cell / "split.json",
-                cell / "evaluator_input.json", cell / "evaluator/reference.json",
-                cell / "evaluation_records.json", gateway.protocol.path,
-                gateway.tool.path, gateway.tool.code_path, gateway.ledger.path,
-            )},
+            "inputs": {path.relative_to(cell).as_posix(): sha256_file(path) for path in input_paths},
             "evaluation_ids": [f"{run_id}/{identifier}" for identifier in approved["evaluation_ids"].values()],
         })
     finally:

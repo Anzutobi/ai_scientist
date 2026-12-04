@@ -2,16 +2,20 @@
 from __future__ import annotations
 
 import argparse
+from base64 import b64decode
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import re
 import shutil
-import sys
+import subprocess
 import time
 from uuid import uuid4
 
 import da_worker
 
 from ..contracts.loader import read_json, sha256_file, write_json_atomic
+from ..supervisor import AnalysisArtifactGate, AnalysisToolGateway, Ledger
+from .analysis_runner import ARTIFACT_MARKER, MAX_FILES
 from .worker_container import IsolationError, WorkerContainer
 
 
@@ -33,7 +37,6 @@ class ContainerAnalysisExecutor:
         if isinstance(parsed, da_worker.RunPythonAction):
             source_path = artifact_dir / "code.py"
             source_path.write_text(parsed.code, encoding="utf-8")
-            arguments = [f"/analysis/{source_path.relative_to(self.workspace).as_posix()}"]
             stdin_path = None
         elif isinstance(parsed, da_worker.RunSkillAction):
             source = _skill_path(parsed.tool)
@@ -41,7 +44,6 @@ class ContainerAnalysisExecutor:
             shutil.copyfile(source, source_path)
             stdin_path = artifact_dir / "input.json"
             write_json_atomic(stdin_path, {"arguments": dict(parsed.arguments)})
-            arguments = [f"/analysis/{source_path.relative_to(self.workspace).as_posix()}"]
         else:
             raise ValueError("Only executable analysis actions may reach the Supervisor executor.")
 
@@ -50,23 +52,22 @@ class ContainerAnalysisExecutor:
         if timeout <= 0:
             return _failed("Analysis task wall-clock budget has expired.", artifact_dir)
         log_path = artifact_dir / "executor.log"
-        mounts = [(self.workspace, "/analysis")]
+        runner = Path(__file__).with_name("analysis_runner.py")
+        mounts = [(runner, "/runner.py"), (source_path, "/action.py"),
+                  (self.workspace / "data", "/analysis-data"), (output, "/analysis-previous")]
+        deadline = time.monotonic() + timeout
         try:
-            container = WorkerContainer(time.monotonic() + timeout)
+            container = WorkerContainer(deadline)
+            byte_limit = min(int(policy["max_artifact_bytes"]), 20_000_000)
             exit_code = container.run(
-                arguments,
-                log_path,
-                time.monotonic() + timeout,
-                mounts=mounts,
-                workdir="/analysis",
-                tmpfs_mounts=(("/analysis/output", "20m"),),
-                copy_from=("/analysis/output/.", output),
-                stdin_path=stdin_path,
+                ["/runner.py", "/action.py", str(byte_limit)], log_path, deadline,
+                mounts=mounts, stdin_path=stdin_path,
             )
-        except (IsolationError, OSError, TimeoutError) as error:
+        except (IsolationError, OSError, TimeoutError, subprocess.TimeoutExpired) as error:
             return _failed(f"Isolated analysis execution failed: {type(error).__name__}", artifact_dir)
-        output_text = _tail(log_path, int(policy["max_output_chars"]))
-        _validate_output_tree(output, int(policy["max_artifact_bytes"]))
+        output_limit = int(policy["max_output_chars"])
+        output_text = (_save_outputs(log_path, output, byte_limit, output_limit)
+                       if exit_code == 0 else _tail(log_path, output_limit))
         return {"ok": exit_code == 0, "exit_code": exit_code,
                 "stdout": output_text if exit_code == 0 else "",
                 "stderr": "" if exit_code == 0 else output_text,
@@ -87,9 +88,7 @@ def main() -> None:
         policy = read_json(workspace / "supervisor" / "analysis_protocol.json")
         action = read_json(action_path)
         executor = ContainerAnalysisExecutor(workspace, policy)
-        from supervisor.gateway import ToolGateway
-
-        gateway = ToolGateway.for_analysis(workspace, executor.execute)
+        gateway = AnalysisToolGateway(workspace, executor.execute)
         response = gateway.execute_analysis_action(action, workspace=workspace)
         write_json_atomic(response_path, response)
         return
@@ -105,11 +104,12 @@ def main() -> None:
             or record.get("task_id") != task.get("task_id")
             or record.get("source_sha256") != policy.get("source_sha256")):
         raise ValueError("Analysis task, protocol, and record bindings differ")
-    from supervisor.artifact import AnalysisArtifactGate
-    from supervisor.audit import Ledger
-
-    ledger = Ledger(supervisor_dir, resume=(supervisor_dir / "audit.jsonl").exists())
-    receipt = AnalysisArtifactGate(supervisor_dir, workspace, task, policy, ledger).validate(record)
+    if "dataset_relpath" in policy:
+        gateway = AnalysisToolGateway(workspace, ContainerAnalysisExecutor(workspace, policy).execute)
+        receipt = gateway.validate_analysis_artifacts(record, workspace)
+    else:
+        ledger = Ledger(supervisor_dir, resume=(supervisor_dir / "audit.jsonl").exists())
+        receipt = AnalysisArtifactGate(supervisor_dir, workspace, task, policy, ledger).validate(record)
     if receipt["artifact_state"] != "APPROVED":
         raise RuntimeError(receipt["decision"]["reason"])
 
@@ -130,17 +130,38 @@ def _tail(path: Path, limit: int) -> str:
         return handle.read().decode("utf-8", errors="replace")[-limit:]
 
 
-def _validate_output_tree(directory: Path, byte_limit: int) -> None:
-    total = 0
-    files = 0
-    for path in directory.rglob("*"):
-        if path.is_symlink():
-            raise ValueError("Analysis output cannot contain symlinks.")
-        if path.is_file():
-            total += path.stat().st_size
-            files += 1
-            if total > byte_limit or files > 512:
-                raise ValueError("Analysis output exceeds the approved file-count or byte limit.")
+def _save_outputs(log: Path, destination: Path, byte_limit: int, output_limit: int) -> str:
+    """Validate container output before writing any result to the host."""
+    body = log.read_bytes()
+    messages, marker, payload = body.rpartition(b"\n" + ARTIFACT_MARKER)
+    if not marker:
+        raise ValueError("The isolated analysis returned no artifact inventory")
+    inventory = json.loads(payload)
+    if not isinstance(inventory, dict) or len(inventory) > MAX_FILES:
+        raise ValueError("Invalid analysis artifact inventory")
+    files = {}
+    names = set()
+    for name, value in inventory.items():
+        parts = name.split("/")
+        if any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_. -]{0,99}", part)
+               or part.endswith((".", " ")) or PureWindowsPath(part).is_reserved() for part in parts):
+            raise ValueError("Invalid analysis artifact filename")
+        path = destination.joinpath(*parts)
+        if (path.is_symlink() or not path.resolve().is_relative_to(destination.resolve())
+                or name.casefold() in names or (path.exists() and not path.is_file())):
+            raise ValueError("Analysis artifact path leaves its output directory or is ambiguous")
+        names.add(name.casefold())
+        files[path] = b64decode(value, validate=True)
+    previous = [path for path in destination.rglob("*") if path.is_file() and path not in files]
+    total = sum(map(len, files.values())) + sum(path.stat().st_size for path in previous)
+    if total > byte_limit or len(previous) + len(files) > MAX_FILES:
+        raise ValueError("Analysis artifacts exceed the cumulative output limit")
+    for path, data in files.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    # Keep the textual log separate from the already persisted file bytes.
+    log.write_bytes(messages)
+    return messages.decode("utf-8", errors="replace")[-output_limit:]
 
 
 def _failed(reason: str, artifact_dir: Path) -> dict:

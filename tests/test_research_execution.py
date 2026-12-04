@@ -3,25 +3,23 @@ from __future__ import annotations
 
 from pathlib import Path
 from importlib.util import find_spec
-import os
 import sys
 import tempfile
 import unittest
 import json
 
 ROOT = Path(__file__).resolve().parents[1]
-SUPERVISOR_ROOT = Path(os.environ.get("SCIENTIST_SUPERVISOR_ROOT", ROOT.parents[1] / "SupervisorSystem"))
 sys.path.insert(0, str(ROOT / "src"))
 
 from scientist_core.research.execution import SupervisorAdapter
 from scientist_core.analysis.error_analysis import ErrorAnalysisService
 from scientist_core.contracts.loader import read_json
 from scientist_core.research.worker_agent import source_for
+from scientist_core.supervisor.registry import BUNDLED_SUPERVISOR
 
 
 @unittest.skipUnless(
-    find_spec("sklearn") and (SUPERVISOR_ROOT / "src/supervisor/gateway/tool_gateway.py").is_file(),
-    "需要同级的 SupervisorSystem 项目",
+    find_spec("sklearn"), "需要 scikit-learn",
 )
 class ResearchExecutionIntegrationTests(unittest.TestCase):
     """保证科研训练产物确实经过 Supervisor 运行时核验。"""
@@ -56,7 +54,7 @@ class ResearchExecutionIntegrationTests(unittest.TestCase):
                     "candidate": source_for(request["candidate_method"]),
                 }
 
-            adapter = SupervisorAdapter(SUPERVISOR_ROOT, worker_chat=fake_worker_chat)
+            adapter = SupervisorAdapter(BUNDLED_SUPERVISOR, worker_chat=fake_worker_chat)
             result = adapter.execute("2026-11-30-001", spec, directory)
             self.assertEqual(result["verification_status"], "VERIFIED")
             self.assertEqual(len(result["cells"]), 2)
@@ -71,6 +69,15 @@ class ResearchExecutionIntegrationTests(unittest.TestCase):
             receipt = adapter.verify_analysis_artifacts(directory / "analysis" / "error_analysis")
             self.assertEqual(record["verification_status"], "VERIFIED")
             self.assertEqual(receipt["artifact_state"], "APPROVED")
+
+            (directory / "cell-01-candidate/worker/predictions.json").unlink()
+            self.assertEqual(adapter.collect(directory, spec), result)
+            record = ErrorAnalysisService().analyze(directory, analysis_node)
+            stats = read_json(directory / "analysis/error_analysis/stats.json")
+            self.assertEqual(record["status"], "LIMITED")
+            self.assertFalse(stats["sample_level_available"])
+            self.assertEqual(adapter.verify_analysis_artifacts(directory / "analysis/error_analysis")["artifact_state"],
+                             "APPROVED")
 
     def test_regression_uses_registered_evaluator_and_keeps_targets_out_of_worker_inputs(self):
         """训练岭回归和随机森林，核对 MAE 的改善方向与 Supervisor 的评价。"""
@@ -101,7 +108,7 @@ class ResearchExecutionIntegrationTests(unittest.TestCase):
                     "candidate": request["candidate_template"].replace("n_estimators=50", "n_estimators=100"),
                 }
 
-            adapter = SupervisorAdapter(SUPERVISOR_ROOT, worker_chat=regression_worker)
+            adapter = SupervisorAdapter(BUNDLED_SUPERVISOR, worker_chat=regression_worker)
             result = adapter.execute("regression-research", spec, directory)
             self.assertEqual(result["verification_status"], "VERIFIED")
             implementation = read_json(directory / "worker_implementation.json")

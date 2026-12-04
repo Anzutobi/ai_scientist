@@ -1,73 +1,30 @@
-# ErrorAnalysis 与 DataAnalysis
+# Research 工作流中的分析组件
 
-本页说明集成后的确定性误差分析和 `da-worker` 探索分析。两者共用 `AnalysisTaskSpec`、研究运行目录、Supervisor 动作审计和 ArtifactGate 产物回执，执行职责相互独立。
+| 时机 | 调用 | 用途 |
+| --- | --- | --- |
+| 正式数据下载或任务数据快照写入后，Pilot 训练前 | DataAnalysisWorker | 审计字段类型、缺失、异常值、分布和潜在泄漏 |
+| Pilot 获得 Supervisor 核验后 | ErrorAnalysis | 报告单次配对变化和可行性信号 |
+| Confirmation 获得 Supervisor 核验后 | ErrorAnalysis | 检查配对差异、效应量、种子一致性、适用的区间和错误案例 |
+| ErrorAnalysis 提出具体问题，且 Planner 批准后 | DataAnalysisWorker | 用核验过的样本补充探索 |
+| 上述结果形成后 | Planner | 结合假设、文献、协议、诊断和预算决定推进、修订、切换或结束 |
 
-## 文件组织
+数据审计针对冻结的正式资源。Confirmation 复用 Pilot 的冻结数据与审计回执，已登记的内置数据直接由其加载器提供。审计与探索各自经 ProtocolManagement 审核，运行时策略绑定任务与数据 SHA-256。未通过审计的正式数据无法进入 Pilot 训练。
 
-```text
-src/scientist_core/analysis/
-├── models.py
-├── service.py
-├── supervisor_gateway.py
-├── research_result_adapter.py
-└── error_analysis/
-    ├── service.py
-    └── statistics.py
+### 监督层和输入
 
-src/da_worker/                         上游 da-worker 包及其 Skills
-schemas/analysis_task.schema.json
-schemas/analysis_record.schema.json
-schemas/case.schema.json
-schemas/factor.schema.json
-```
+实验 Gateway、Evaluator 注册表、ArtifactGate、分析 Gateway 与审计日志位于 `src/scientist_core/supervisor/`。Research CLI 默认使用仓库内置实现。`SCIENTIST_SUPERVISOR_ROOT` 仍可指定自有评价器登记目录。
 
-`research/` 保存实验设计和执行。`analysis/` 接收已经冻结的数据或经过 Supervisor 核验的结果，并将记录写回对应 run。
+`ResearchResultAdapter` 将批准的实验产物转换为统一 `AnalysisInput`。配对指标来自已核验的分数及评价记录。样本级分析需要 Supervisor 回执绑定的预测、独立评价端目标值和一致的留出样本 ID。文件缺失或没有被回执绑定时，相应种子只参与聚合诊断。已有文件哈希不一致会中止核验。具有同样哈希绑定和样本顺序的留出特征可用于探索。
 
-## 分析任务契约
+### 分析深度和推进
 
-`AnalysisTaskSpec` 使用 `task_id`、`research_id`、`hypothesis_id`、`analysis_type`、`parameters` 和 `dataset_ref` 标识一次任务。`analysis_type` 支持 `dataset_audit`、`error_diagnostic` 和 `exploratory`。
+Pilot 的单种子结果只报告原始指标、改善方向和局限，不输出显著性、置信区间或标准化效应量。Confirmation 通常有 3–5 个配对种子。诊断记录每组配对差异、整体效应和留一敏感性；方差退化时使用适用的回退检验并标明不可估计的量。当前实验协议未登记统计检验计划。诊断性区间只描述当前设置下的种子差异，少量种子和共用留出集限制可推广范围。
 
-数据审计和探索任务需要经 ProtocolManagement 审核的任务草案与数据 SHA-256。误差诊断需要 `parameters.experiment_run_id`，并且输入只能由 `ResearchResultAdapter` 从 Supervisor 核验产物导出。
+样本证据齐备时，Confirmation 输出可追溯的错误与对照案例。观察到的类别错误率差异可以记录为候选因素，证据仅支持探索性解释。ErrorAnalysis 提出具体问题后，Planner 可批准其中一个，也可跳过。补充探索的回答单独写入日志和产物，Planner 查看经 ArtifactGate 批准的摘要后完成评估。实验分数、预登记判据和证据 ID 来自 Supervisor 核验结果。
 
-## da-worker 与 Supervisor
+### 产物和运行条件
 
-`DataAnalysisService` 通过上游 `da_worker.DataAnalysisWorker` 运行生成器、Executor、Reviewer 和 SkillRegistry。动作先经过 Supervisor 分析 Gateway 的策略检查，再由科研 Worker 的 `WorkerContainer` 执行。容器禁用网络、以只读根文件系统运行，并仅开放大小受限的临时输出目录。每个动作都写入追加式 Supervisor 审计日志。
-
-数据审计在正式资源快照完成后、Pilot Worker 启动前运行。Manager 为同一假设的后续阶段复用已审计资源。探索分析由调用者提交 `exploratory` 任务，任务同样须经 ProtocolManagement 审核。
-
-任务工作区位于所属实验 run 的 `analysis/<analysis_type>/<task_id>/`。其中保存 `analysis_task.json`、`analysis_record.json`、`answer.md`、`run.json`、`history.jsonl`、执行日志和任务产物。Supervisor ArtifactGate 核对任务、来源哈希、输出清单、文件哈希、大小限制和审计完整性。
-
-当前 SupervisorSystem 通过 `ToolGateway.for_analysis` 开放这个独立工具入口。原有 `evaluate_model`、协议变更和实验报告 ArtifactGate 路径保持原接口。
-
-## ErrorAnalysis 输入与时机
-
-ResearchManager 在 Pilot 或 Confirmation 获得 `VERIFIED` 结果后调用 `ErrorAnalysisService`。`ResearchResultAdapter` 重新读取运行目录，核对 ResearchTree 节点、实验规格、运行清单、协议哈希、配对种子、Supervisor 批准回执、评价报告及预测和标签文件的 SHA-256。
-
-不完整、被篡改或缺少批准回执的结果会被拒绝。Worker 自报指标和未经 Supervisor 核验的预测不会进入统计分析。候选预测和 Supervisor 核验目标被转换成只读 JSONL，作为可选的后续 DataAnalysis 输入。
-
-## 统计输出
-
-ErrorAnalysis 不调用 `da-worker` 计算核心统计量。它使用标准库统计函数生成配对差值的描述统计、配对 t 检验、退化情况下的符号检验、Holm 多重比较校正、效应量、区间估计和逐种子留一敏感性检查。分类任务和回归任务都可使用验证过的样本预测生成案例。
-
-```text
-<run>/analysis/error_analysis/
-├── analysis_task.json
-├── analysis_record.json
-├── stats.json
-├── issues.jsonl
-├── cases.jsonl
-├── factors.jsonl
-├── confirmations.md
-├── report.md
-└── supervisor/artifact_receipt.json
-```
-
-事后挑选的错误案例和正确案例标记为探索性。未观察到特征级验证元数据时不推断因果因子。统计检验没有登记进当前实验协议时，报告将结果标记为诊断用途。单个配对种子不产生统计显著性或置信区间结论，并记录分析限制。
-
-`issues.jsonl`、`cases.jsonl` 和 `factors.jsonl` 按对应 Schema 校验。人工确认表由服务首次创建，后续运行不会覆盖已有内容。ErrorAnalysis 不重跑实验、不修改实验协议，也不自动执行反馈建议。
-
-## 本地配置
-
-探索型分析使用现有 `ResearchChat` 和研究任务的 API 费用、调用次数及时限预算。代码和 Skills 在 `SCIENTIST_WORKER_IMAGE` 指定的本地 Docker 镜像中运行。镜像应安装任务获批使用的分析依赖。API 密钥由模型调用器管理，不传递给分析容器。
-
-测试包括 `tests/test_da_worker_*.py`、`tests/test_analysis_service.py`、`tests/test_error_analysis.py`、`tests/test_research_execution.py`，以及 SupervisorSystem 的 `tests/unit/test_analysis_gateway.py`。需要同级 SupervisorSystem 和 Docker 镜像的容器执行尚未由纯 Python 单元测试覆盖。
+- 数据审计保存在实验 run 的 `analysis/dataset_audit/<task_id>/`。补充探索保存在 `analysis/exploratory/<task_id>/`。
+- ErrorAnalysis 在 `analysis/error_analysis/` 保存 `stats.json`、`cases.jsonl`、`factors.jsonl`、`issues.jsonl` 和人工确认表。当有可审查的探索问题时，目录还包含获准交接的样本快照。
+- 各任务保存 `analysis_record.json` 和 `supervisor/artifact_receipt.json`。研究树记录 Planner 的探索审核及执行状态。
+- DataAnalysisWorker 生成的代码和登记 Skill 通过本地 Docker 镜像执行。将 `SCIENTIST_WORKER_IMAGE` 指向已准备的镜像。内置评价器和确定性 ErrorAnalysis 可以在 CPU 上执行。

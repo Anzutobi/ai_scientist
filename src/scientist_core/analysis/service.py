@@ -150,6 +150,7 @@ class DataAnalysisService:
             experiment_directory=run_directory,
             verified_run=verified_payload,
             protocol_record=dict(protocol_record) if protocol_record is not None else None,
+            skills_directory=self.skills_directory,
         )
         worker = da_worker.DataAnalysisWorker(
             generator=self.generator or _default_generator(),
@@ -199,7 +200,9 @@ def _question(task: AnalysisTaskSpec, dataset_name: str) -> str:
         question = f"Provide supplementary exploratory diagnostics for verified run {task.parameters['experiment_run_id']}."
     else:
         question = f"Explore the data in data/{dataset_name} and answer the research question."
-    return (question + " Save generated tables and figures only under output/. The dataset under data/ is read-only.")
+    return (question + " The frozen dataset is under data/. Save tables and figures under output/. "
+            "Files from completed actions are readable under previous_output/. "
+            "Keep raw sample rows out of the answer and tool logs. Summarize findings with their denominators and caveats.")
 
 
 def _default_generator() -> Any:

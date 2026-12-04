@@ -35,22 +35,13 @@ class WorkerContainer:
             raise IsolationError("Docker 本地训练镜像不可用 · " + info.stderr.strip()[-600:])
 
     def command(self, name: str, args: list[str], mounts: list[tuple[Path, str]], *,
-                workdir: str = "/tmp", writable_targets: tuple[str, ...] = (),
-                tmpfs_mounts: tuple[tuple[str, str], ...] = (), keep_container: bool = False) -> list[str]:
-        """Build a container command with explicitly named writable bind mounts."""
-        targets = {target for _, target in mounts}
-        if not isinstance(workdir, str) or not workdir.startswith("/"):
-            raise IsolationError("Container workdir must be an absolute path")
-        if not set(writable_targets) <= targets:
-            raise IsolationError("Writable container paths must match declared bind mounts")
-        if any(not target.startswith("/") or target in targets or not re.fullmatch(r"[1-9][0-9]*[kmgt]", size)
-               for target, size in tmpfs_mounts):
-            raise IsolationError("Tmpfs mounts must use unique absolute targets and bounded sizes")
-        command = [self.docker, "run", *([] if keep_container else ["--rm"]), "--name", name,
+                interactive: bool = False) -> list[str]:
+        """Build the shared read-only container command with optional stdin."""
+        command = [self.docker, "run", "--rm", *(["--interactive"] if interactive else []), "--name", name,
                    "--pull=never", "--network=none",
             "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
             "--user=65534:65534", "--pids-limit=128", "--cpus=2", "--memory=2g", "--memory-swap=2g",
-            "--no-healthcheck", "--log-driver=none", f"--workdir={workdir}", "--entrypoint=python",
+            "--no-healthcheck", "--log-driver=none", "--workdir=/tmp", "--entrypoint=python",
             "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=256m,mode=1777",
         ]
         for key, value in {
@@ -60,24 +51,15 @@ class WorkerContainer:
             command.extend(["--env", f"{key}={value}"])
         for path, target in mounts:
             buffer = StringIO()
-            options = ["type=bind", f"source={path.resolve()}", f"target={target}"]
-            if target not in writable_targets:
-                options.append("readonly")
-            options.append("bind-recursive=disabled")
-            csv.writer(buffer).writerow(options)
+            csv.writer(buffer).writerow(["type=bind", f"source={path.resolve()}", f"target={target}",
+                                        "readonly", "bind-recursive=disabled"])
             command.extend(["--mount", buffer.getvalue().rstrip("\r\n")])
-        for target, size in tmpfs_mounts:
-            command.append(f"--tmpfs={target}:rw,noexec,nosuid,nodev,size={size},mode=1777")
         return [*command, self.image_id, "-I", "-X", "utf8", *args]
 
     def run(self, args: list[str], log_path: Path, deadline: float,
-            mounts: list[tuple[Path, str]] | None = None, *, workdir: str = "/tmp",
-            writable_targets: tuple[str, ...] = (), tmpfs_mounts: tuple[tuple[str, str], ...] = (),
-            copy_from: tuple[str, Path] | None = None, stdin_path: Path | None = None) -> int:
+            mounts: list[tuple[Path, str]] | None = None, *, stdin_path: Path | None = None) -> int:
         name = f"scientist-worker-{uuid4().hex}"
-        keep_container = copy_from is not None
-        command = self.command(name, args, mounts or [], workdir=workdir, writable_targets=writable_targets,
-                               tmpfs_mounts=tmpfs_mounts, keep_container=keep_container)
+        command = self.command(name, args, mounts or [], interactive=stdin_path is not None)
         overflow = False
 
         def drain(process, log):
@@ -108,18 +90,11 @@ class WorkerContainer:
                     raise
                 finally:
                     reader.join()
-                cleanup = overflow or status == 125 or keep_container
+                cleanup = overflow or status == 125
                 if overflow:
                     raise IsolationError("Worker 日志及预测输出超出 32 MiB")
                 if status == 125:
                     raise IsolationError("Docker 无法启动隔离 Worker，详见运行日志")
-                if copy_from is not None:
-                    source, destination = copy_from
-                    copied = subprocess.run([self.docker, "cp", f"{name}:{source}", str(destination)],
-                                             capture_output=True, timeout=_remaining(deadline))
-                    if copied.returncode:
-                        detail = copied.stderr.decode("utf-8", errors="replace")[-600:]
-                        raise IsolationError("无法从隔离容器取回分析产物 · " + detail)
                 return status
         finally:
             if input_handle is not None:

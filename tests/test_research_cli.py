@@ -16,7 +16,7 @@ from scientist_core.research.worker_agent import source_for
 from tests.test_research_manager import experiment, plan_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
-SUPERVISOR = Path(os.environ.get("SCIENTIST_SUPERVISOR_ROOT", ROOT.parents[1] / "SupervisorSystem"))
+SUPERVISOR = ROOT / "src/scientist_core/supervisor"
 QUOTE = "We evaluated the nearest-neighbor classifier on Iris against raw KNN using accuracy."
 HTML = f"<html><h2>4 Experimental Setup</h2><p>{QUOTE}</p></html>"
 
@@ -94,7 +94,7 @@ def model_response(messages, config):
 
 
 @unittest.skipUnless(find_spec("sklearn") and
-                     (SUPERVISOR / "src/supervisor/gateway/tool_gateway.py").is_file(),
+                     (SUPERVISOR / "experiment_gateway.py").is_file(),
                      "需要 research 依赖和本地 SupervisorSystem")
 class ResearchCliTests(unittest.TestCase):
     """通过正式命令行路径覆盖阶段推进、真实训练和诚实的终止状态。"""

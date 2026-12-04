@@ -42,3 +42,4 @@ da_worker = [
   "web/*.css",
   "web/*.md",
 ]
+"scientist_core.supervisor" = ["evaluators.yaml", "evaluators/*.py"]
