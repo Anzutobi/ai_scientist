@@ -73,7 +73,9 @@ Results / Discussion / Limitations / Conclusion / Reproducibility / Appendix A-C
 - Related Work 只引用证据库，按主题综合方法、结论与摘要层面的局限；
 - Method 对齐 `protocol.json`，偏离写进 Discussion 或 Appendix；
 - Introduction 从具体张力切入，最后给出主要发现；
-- Limitations 按内部/外部/统计/构念效度与成本组织，不抄执行日志；
+- Discussion 权衡方法设计、数据/测量与随机性三类解释，不能只归因于种子；
+- Limitations 优先写真正威胁结论的问题，覆盖方法/设计、数据、统计、构念与成本，
+  不机械枚举固定小节；方法层面的单一模型/数据集/指标/窄干预等必须能出现；
 - Results 报效应量与 CI，不解释原因；解释放 Discussion/Analysis。
 
 ### Step 4 负结果与不确定性
@@ -101,7 +103,7 @@ Results / Discussion / Limitations / Conclusion / Reproducibility / Appendix A-C
 | `WRITE-NUMBER-TRACE` | `claims.jsonl` 的数字能在 stats/manifest 找到 |
 | `WRITE-CITATION` | 所有引用都在证据库 |
 | `WRITE-NO-NEW-CLAIM` | 没有超出统计范围的新结论 |
-| `WRITE-LIMITATIONS` | 覆盖数据/规模/外推/成本 |
+| `WRITE-LIMITATIONS` | 覆盖数据/规模/外推，并包含方法或统计限制 |
 | `WRITE-UNCERTAINTY` | 每条主结论有不确定性说明 |
 | `WRITE-NEGATIVE` | 负结果如实呈现 |
 | `WRITE-EXPLORATORY` | 探索性结论已标注 |

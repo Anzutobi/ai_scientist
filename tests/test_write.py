@@ -154,6 +154,11 @@ class WriteStageTest(unittest.TestCase):
                 templates["abstract"] += "（润色）"
                 templates["intro"] += "（润色）"
                 templates["related_work"] = templates.pop("related") + "（润色）"
+                templates["analysis"] = "讨论：方法设计、数据与随机性都可能解释结果。"
+                templates["limitations"] = (
+                    "局限：数据与样本规模有限，结论不能外推，计算成本有限；"
+                    "方法设计只覆盖单一模型。"
+                )
                 return templates
 
             result = WriteStage(use_narrator=True, narrator=narrator).run(_context(root))
@@ -211,6 +216,34 @@ class WriteStageTest(unittest.TestCase):
             self.assertTrue(narration["sections"]["method"])
             self.assertNotIn("method", narration["rejected"])
             self.assertFalse(narration["numbers_verified"])
+
+    def test_narrator_normalizes_escaped_citations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_fixture(root, diffs=[0.10, 0.11, 0.09, 0.12, 0.10])
+            _add_evidence(root)
+            DiagStage().run(_context(root))
+
+            def narrator(payload):
+                templates = dict(payload["templates"])
+                templates["method"] += r" \cite\{ev-001\}"
+                templates["intro"] = (
+                    "引言：既有工作支持该方向。\x00cite\\{ev-002\\}。"
+                    r"另有工作给出相反证据。\textbackslash{}cite\{ev-002\}。"
+                )
+                return templates
+
+            result = WriteStage(use_narrator=True, narrator=narrator).run(_context(root))
+
+            self.assertEqual(derive_verdict(result.checks), "PASS")
+            paper = root / "paper"
+            final_tex = (paper / "paper.tex").read_text(encoding="utf-8")
+            self.assertIn(r"\cite{ev-001}", final_tex)
+            self.assertIn(r"\cite{ev-002}", final_tex)
+            self.assertNotIn("\x00", final_tex)
+            narration = json.loads((paper / "narration.json").read_text(encoding="utf-8"))
+            self.assertTrue(narration["sections"]["intro"])
+            self.assertTrue(narration["sections"]["method"])
 
     def test_narrator_unknown_citation_falls_back(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -114,7 +114,7 @@ class WriteStage:
             "related": _related_work(evidence, synthesis_text),
             "method": _paper_method(protocol),
             "results": _paper_results(stats, claims),
-            "analysis": _paper_analysis(stats, issues, cases, factors),
+            "analysis": _paper_analysis(protocol, stats, issues, cases, factors),
             "limitations": _paper_limitations(protocol, issues, deviations_text),
             "conclusion": _paper_conclusion(stats, claims),
         }
@@ -721,7 +721,7 @@ def _render_tex(
         ]
     lines += [
         r"\section{讨论}",
-        prose.get("analysis") or _paper_analysis(stats, issues, cases, factors),
+        prose.get("analysis") or _paper_analysis(protocol, stats, issues, cases, factors),
         "",
         r"\section{局限}",
         prose.get("limitations") or _paper_limitations(protocol, issues, deviations_text),
@@ -853,14 +853,17 @@ def _related_work(
         if not key:
             continue
         if texts is not None and key in texts:
-            body = _tex(texts[key])
+            body = _tex_narration(texts[key])
         else:
             title = _short(str(row.get("title") or ""), 120)
             claim = _short(str(row.get("claim") or ""), 180)
             body = f"{_tex(title)}。该工作报告：{_tex(claim)}。摘要未系统说明其局限。"
         lines.append(rf"\cite{{{key}}} {body}")
     if synthesis_text:
-        lines.append("综合来看，" + _tex(_short(synthesis_text.replace("#", "").strip(), 400)))
+        lines.append(
+            "综合来看，"
+            + _tex_narration(_short(synthesis_text.replace("#", "").strip(), 400))
+        )
     return "\n\n".join(lines)
 
 
@@ -917,53 +920,61 @@ def _paper_results(stats: Mapping[str, Any], claims: Sequence[Mapping[str, Any]]
 
 
 def _paper_analysis(
+    protocol: Mapping[str, Any],
     stats: Mapping[str, Any],
     issues: Sequence[Mapping[str, Any]],
     cases: Sequence[Mapping[str, Any]],
     factors: Sequence[Mapping[str, Any]],
 ) -> str:
-    parts = [
-        "为理解结果的形成机制，本文进一步检查了执行质量、统计前提与误差来源。"
-    ]
-    if issues:
-        causes: Dict[str, int] = {}
-        cause_labels = {
-            "environment": "环境",
-            "data": "数据",
-            "code": "代码",
-            "configuration": "配置",
-            "service": "服务",
-            "analysis": "统计",
-            "scientific": "科学结论",
-        }
-        for issue in issues:
-            cause = str(issue.get("root_cause") or "unknown")
-            label = cause_labels.get(cause, cause)
-            causes[label] = causes.get(label, 0) + 1
+    variables = protocol.get("variables") or {}
+    independent = "；".join(str(item) for item in variables.get("independent") or []) or "主要干预"
+    controlled = "；".join(str(item) for item in variables.get("controlled") or [])
+    parts = ["结果可以从方法设计、数据与测量、随机性三个层面理解。"]
+    if controlled:
         parts.append(
-            "分析共记录 "
-            + str(len(issues))
-            + " 个问题，涉及 "
-            + "、".join(f"{_tex(key)} {value} 个" for key, value in sorted(causes.items()))
-            + "。"
+            f"在方法设计上，本文只操纵了{_tex(_short(independent, 120))}，"
+            f"并固定了{_tex(_short(controlled, 220))}。"
+            "这种设计有利于把差异归因到干预本身，但也意味着模型族、超参数、阈值、"
+            "指标或预处理组合的变化是否改变结论，本文没有做系统消融；"
+            "因此结果是该配置下的条件性证据，而不是对干预作用的一般性结论。"
         )
+    hypotheses = list(stats.get("hypotheses") or [])
+    if hypotheses:
+        summaries = []
+        for item in hypotheses:
+            summaries.append(
+                f"{_tex(item.get('id'))} 的 {_tex(item.get('metric'))} 配对差异为 "
+                f"{_fmt(item.get('mean_diff'))}（95% CI {_ci_text(item.get('ci95') or [])}，"
+                f"p={_fmt_p(item.get('p_value'))}）"
+            )
+        parts.append("从统计结果看，" + "；".join(summaries) + "。")
+    if issues:
+        data_issues = [
+            str(item.get("impact"))
+            for item in issues
+            if item.get("impact") and str(item.get("root_cause") or "") != "scientific"
+        ]
+        if data_issues:
+            parts.append(
+                "在数据与测量层面，"
+                + _tex("；".join(data_issues[:3]))
+                + "。这限制了误差分析的粒度，使部分解释只能停留在聚合指标上。"
+            )
     bad = [case for case in cases if case.get("kind") == "bad"]
     good = [case for case in cases if case.get("kind") == "good"]
     if bad:
         parts.append(
-            f"我们检查了 {len(bad)} 个坏例和 {len(good)} 个好例，"
-            "坏例主要来自失败运行或误分类样例，其具体记录见附录。"
+            f"案例层面共检查 {len(bad)} 个坏例和 {len(good)} 个好例；"
+            "这些案例用于说明误差的表现形式，而不是证明某个机制。"
         )
-    else:
-        parts.append("本次运行没有出现失败或误分类样例，因此误差分析以好例和统计诊断为主。")
     if factors:
         parts.append(
-            "因子分析给出以下解释：" + "；".join(
-                _tex(item.get("statement")) for item in factors[:6]
-            ) + "。这些因子标记为 exploratory，需要后续实验验证。"
+            "探索性因子分析给出以下候选解释："
+            + "；".join(_tex(item.get("statement")) for item in factors[:6])
+            + "。这些解释是事后提出的，需要独立实验验证，不能反过来当作主假设的证据。"
         )
     else:
-        parts.append("在当前抽样规则下未发现可复现的异常因子。")
+        parts.append("在当前抽样规则下未发现可复现的异常因子；这不等于不存在其他解释。")
     return "\n\n".join(parts)
 
 
@@ -971,17 +982,26 @@ def _paper_limitations(
     protocol: Mapping[str, Any], issues: Sequence[Mapping[str, Any]], deviations_text: str
 ) -> str:
     data = protocol.get("data") or {}
+    variables = protocol.get("variables") or {}
     execution = protocol.get("execution") or {}
     budget = protocol.get("budget") or {}
+    independent = "；".join(str(item) for item in variables.get("independent") or []) or "主要干预"
+    controlled = "；".join(str(item) for item in variables.get("controlled") or [])
+    dependent = "；".join(str(item) for item in variables.get("dependent") or [])
     parts = [
-        f"内部效度。研究使用{_tex(data.get('source'))}，采用固定划分（{_tex(data.get('split_policy'))}），"
-        "并保持数据、划分、模型与评价指标不变；这降低了实现差异带来的干扰，但也意味着结论依赖于该固定配置。",
-        f"外部效度。实验覆盖 {_tex(execution.get('cells'))} 个 cell 与种子 {_tex(execution.get('seeds'))}；"
-        "样本规模与数据分布有限，结论不能直接外推到其他数据集、模型族或更大的样本。",
-        "统计结论效度。受种子数与重复次数限制，统计功效有限，置信区间可能较宽；"
-        "本文报告效应量与区间，而不是只报告点估计，并保留不支持的假设。",
-        "构念效度。主指标只覆盖任务的一个侧面；更换指标、阈值或评价协议可能改变结论的方向与幅度。",
-        f"成本与可复现性。预算为 {_tex(budget.get('wall_minutes'))} 分钟、"
+        f"方法与设计限制。本文只检验了{_tex(_short(independent, 120))}"
+        + (f"，并固定了{_tex(_short(controlled, 240))}" if controlled else "")
+        + "。这一范围不足以支持对更广模型族、超参数、阈值或预处理组合的推广；"
+        "方法层面的替代解释（例如模型容量、任务饱和或指标选择）没有被系统排除，"
+        "因此结果应理解为特定配置下的条件性证据。",
+        f"数据与外推限制。研究使用{_tex(data.get('source'))}，样本规模与数据分布有限；"
+        "结论不能直接外推到其他数据集、类别分布或更大的样本。",
+        f"统计限制。实验覆盖 {_tex(len(execution.get('seeds') or []))} 个种子；"
+        "重复次数有限，置信区间可能较宽，点估计对划分与种子选择敏感。"
+        "不显著不等于效应为零，区间仍可能覆盖小幅正负效应。",
+        f"构念与测量限制。评价指标为{_tex(dependent or '任务主指标')}，"
+        "只覆盖任务表现的一个侧面；更换指标、阈值或评价协议可能改变结论的方向与幅度。",
+        f"成本与规模限制。预算为 {_tex(budget.get('wall_minutes'))} 分钟、"
         f"{_tex(budget.get('llm_calls'))} 次 LLM 调用；更大规模实验的时间与计算成本未在本文覆盖。",
     ]
     for risk in protocol.get("risks") or []:
@@ -993,9 +1013,9 @@ def _paper_limitations(
     ]
     if data_impacts:
         parts.append(
-            "数据与测量限制。"
+            "数据粒度限制。"
             + _tex("；".join(data_impacts))
-            + "。这些限制降低了细粒度误差分析的可行性，也使部分结论只能停留在聚合层面。"
+            + "。这些限制降低了细粒度误差归因的可行性，也使部分结论只能停留在聚合层面。"
         )
     if deviations_text:
         if re.search(r"no deviation changes", deviations_text, re.IGNORECASE):
@@ -1359,7 +1379,11 @@ def _narrate(
             }
             for item in factors[:8]
         ],
-        "templates": dict(prose),
+        "templates": {
+            key: value
+            for key, value in prose.items()
+            if key not in {"analysis", "limitations"}
+        },
     }
     try:
         response = narrator(payload)
@@ -1463,15 +1487,23 @@ def _default_narrator(payload: Mapping[str, Any]) -> Dict[str, Any]:
                 "phenomenon, then explain why it is hard, what the evidence reports, "
                 "the specific gap, and 2-3 contributions, and close with the main "
                 "finding and its implication rather than contributions alone; avoid "
-                "generic definitions and filler. Limitations must be organized by "
-                "internal validity, external validity, statistical conclusion "
-                "validity, construct validity, and cost, using the provided data, "
-                "seeds, ranges, issues, and factors. Distinguish absence of evidence "
-                "from evidence of absence: a non-significant difference does not prove "
-                "the effect is zero. Do not mention execution logs, raw files, protocol "
-                "runs, exit codes, or 'no deviation'; translate execution problems "
-                "into validity threats and scope boundaries instead of copying log "
-                "text. "
+                "generic definitions and filler. Discussion must interpret the result, "
+                "not enumerate counts: weigh methodological/design choices (model "
+                "family, task saturation, metric, preprocessing, threshold, baseline), "
+                "data and measurement (sample size, distribution, granularity), and "
+                "randomness/statistical power. Do not reduce the result to seed noise; "
+                "label post-hoc explanations as exploratory. Limitations must identify "
+                "the most consequential threats, covering method/design, data, "
+                "statistics, construct validity, and cost as relevant, without "
+                "mechanically enumerating fixed headings. Include method-level "
+                "limitations such as a single model family, one dataset, one metric, a "
+                "narrow intervention, an arbitrary threshold, and missing ablations or "
+                "per-sample analysis; mention seeds only as one statistical limitation. "
+                "Distinguish absence of evidence from evidence of absence: a "
+                "non-significant difference does not prove the effect is zero. Do not "
+                "mention execution logs, raw files, protocol runs, exit codes, or 'no "
+                "deviation'; translate execution problems into validity threats and "
+                "scope boundaries instead of copying log text. "
                 "Results must use accurate numbers when referring to the experiment. "
                 "You may mention contextual data if it is clearly relevant, but do not invent citations, methods, datasets, or results. "
                 "Do not add LaTeX sectioning commands; plain prose only."
@@ -1501,6 +1533,15 @@ FORBIDDEN_TEX_RE = re.compile(
 )
 
 
+def _normalize_narration(text: str) -> str:
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text)
+    text = text.replace(r"\textbackslash{}", "\\")
+    text = text.replace(r"\{", "{").replace(r"\}", "}")
+    text = re.sub(r"(?<![\\A-Za-z])cite\s*\{", r"\\cite{", text)
+    text = re.sub(r"\\cite\s*\{", r"\\cite{", text)
+    return text
+
+
 def _safe_rewrite(
     original: Any,
     candidate: Any,
@@ -1510,7 +1551,7 @@ def _safe_rewrite(
 ) -> Tuple[Optional[str], str]:
     if not isinstance(candidate, str) or not candidate.strip():
         return None, "empty rewrite"
-    text = candidate.strip()
+    text = _normalize_narration(candidate.strip())
     if len(text) > max(600, len(str(original or "")) * 4):
         return None, "rewrite too long"
     if FORBIDDEN_TEX_RE.search(text):
@@ -1748,10 +1789,27 @@ def _checks(
         for token in _number_tokens(str(claim.get("text")))
     }
     missing_numbers = sorted(claim_numbers - allowed_numbers)
-    limitations_ok = any(word in tex for word in ("数据", "数据集")) and any(
-        word in tex for word in ("规模", "样本")
-    ) and any(word in tex for word in ("外推", "泛化", "推广")) and any(
-        word in tex for word in ("成本", "计算", "资源")
+    limitations_text = _section_text(tex, "局限")
+    limitations_ok = (
+        any(word in limitations_text for word in ("数据", "数据集"))
+        and any(word in limitations_text for word in ("规模", "样本"))
+        and any(word in limitations_text for word in ("外推", "泛化", "推广"))
+        and any(
+            word in limitations_text
+            for word in (
+                "方法",
+                "设计",
+                "模型",
+                "指标",
+                "基线",
+                "消融",
+                "统计",
+                "功效",
+                "置信",
+                "种子",
+                "随机",
+            )
+        )
     )
     negative = [item for item in stats.get("hypotheses") or [] if item.get("outcome") == "not_supported"]
     exploratory = [item for item in claims if item.get("type") == "exploratory"]
@@ -1808,7 +1866,7 @@ def _checks(
         Check(
             "WRITE-CONSISTENCY",
             all(
-                _fmt(item.get("mean_diff")) in tex
+                _contains_number(tex, item.get("mean_diff"))
                 for item in stats.get("hypotheses") or []
             ),
         ),
@@ -1947,6 +2005,22 @@ def _compact_numbers(text: str) -> str:
     return re.sub(r"(?<![\w.])-?\d+\.\d{5,}(?![\w.])", repl, text)
 
 
+def _tex_narration(value: Any) -> str:
+    tokens: Dict[str, str] = {}
+
+    def protect(match: re.Match) -> str:
+        token = f"@@CITE{len(tokens)}@@"
+        tokens[token] = match.group(0)
+        return token
+
+    text = str(value if value is not None else "")
+    protected = re.sub(r"\\cite\{[^}]+\}", protect, text)
+    escaped = _tex(protected)
+    for token, original in tokens.items():
+        escaped = escaped.replace(token, original)
+    return escaped
+
+
 def _tex(value: Any) -> str:
     text = " ".join(str(value if value is not None else "").split())
     mapping = {
@@ -2017,3 +2091,31 @@ def _number_variants(value: float) -> set:
 def _number_tokens(text: str) -> List[str]:
     cleaned = re.sub(r"\\(?:cite|ref|label)\{[^}]*\}", "", text)
     return re.findall(r"\d+(?:\.\d+)?", cleaned)
+
+
+def _section_text(tex: str, title: str) -> str:
+    marker = "\\section{" + title + "}"
+    start = tex.find(marker)
+    if start < 0:
+        return ""
+    end = tex.find("\\section", start + len(marker))
+    return tex[start:end] if end >= 0 else tex[start:]
+
+
+def _contains_number(text: str, value: Any) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        target = float(value)
+    except (TypeError, ValueError):
+        return False
+    for token in _number_tokens(text):
+        try:
+            found = float(token)
+        except ValueError:
+            continue
+        decimals = len(token.split(".", 1)[1]) if "." in token else 0
+        tolerance = 0.5 * (10 ** -decimals) if decimals else 1e-9
+        if abs(found - abs(target)) <= tolerance:
+            return True
+    return False

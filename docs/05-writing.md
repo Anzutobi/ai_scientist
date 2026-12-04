@@ -151,8 +151,13 @@ Results / Discussion / Limitations / Conclusion
   局限；不能只罗列标题；
 - **Introduction 要具体**：从现象/张力切入，说明难点、已有证据、具体空白、贡献，
   最后给出主要发现；不能写成泛泛的定义；
-- **Limitations 按效度组织**：内部效度、外部效度、统计结论效度、构念效度、成本；
-  不写执行日志、raw 文件、exit code 或“无偏离”，要把执行问题转成效度威胁；
+- **Discussion / Limitations 由 LLM 归纳，不套固定模板**：Discussion 要权衡方法设计
+  （模型族、任务饱和、指标、预处理、阈值、基线）、数据与测量、随机性三类解释，不能把
+  一切归因于种子噪声；Limitations 要优先写真正威胁结论的问题，覆盖方法/设计、数据、
+  统计、构念与成本，但不要机械枚举固定小节。方法层面的不足（单一模型、单一数据集、
+  单一指标、窄干预、缺少消融或逐样本分析）必须能出现，种子只是统计限制之一；
+- **不要复制执行日志**：不写 raw 文件、exit code、“无偏离”或协议运行流水账，
+  要把执行问题转成效度威胁；
 - **引用只能来自 `evidence.jsonl`**：未知 citation 会使该 section 回退模板；
 - **不能注入 LaTeX 命令**：`\section`、`\input`、`\bibliography` 等会被拒绝；
 - **claim/表格/图仍由代码生成**：`claims.jsonl` 与附录 claims 表不被 narrator 改写；
@@ -175,7 +180,7 @@ Results / Discussion / Limitations / Conclusion
 | `WRITE-NUMBER-TRACE` | `claims.jsonl` 的数字都能在 `stats.json`/`manifest.json` 找到（不检查 narrator 段落） | fail |
 | `WRITE-CITATION` | 所有引用都在 `evidence.jsonl` 中 | fail |
 | `WRITE-NO-NEW-CLAIM` | 没有超出 `stats.json` 范围的新结论 | fail |
-| `WRITE-LIMITATIONS` | 有 Limitations 且覆盖数据/规模/外推/成本 | fail |
+| `WRITE-LIMITATIONS` | 有 Limitations 且覆盖数据/规模/外推，并包含方法或统计限制 | fail |
 | `WRITE-UNCERTAINTY` | 每条主结论有不确定性说明 | fail |
 | `WRITE-NEGATIVE` | 负结果被如实呈现 | fail |
 | `WRITE-EXPLORATORY` | 探索性结论标注清楚，未混入主结论 | fail |
