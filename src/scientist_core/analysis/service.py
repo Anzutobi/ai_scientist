@@ -92,6 +92,8 @@ class DataAnalysisService:
         if not isinstance(task, AnalysisTaskSpec):
             raise DataAnalysisError("task must be an AnalysisTaskSpec")
         verified_payload = _mapping(verified_run) if verified_run is not None else None
+        if verified_run is not None and verified_payload is None:
+            raise DataAnalysisError("verified_run must be a Supervisor-verified result object")
         dataset = Path(dataset_path)
         try:
             if dataset.is_symlink() or not dataset.exists() or not (dataset.is_file() or dataset.is_dir()):
