@@ -4,8 +4,7 @@
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version", "mode", "research_question", "source", "hypothesis_id", "dataset",
-    "executor_id", "baseline", "candidate", "primary_metric", "secondary_metrics", "experiment_stages",
-    "fixed_fields", "field_sources",
+    "executor_id", "baseline", "candidate", "primary_metric", "secondary_metrics", "fixed_fields", "field_sources",
     "resolved_fields", "defaults_used", "spec_sha256"],
   "properties": {
     "schema_version": {"const": 1},

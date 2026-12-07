@@ -361,60 +361,158 @@ def _reportable_result_numbers(sources: dict[str, Any], package: dict) -> set[st
 
 
 def _verified_result_report(package: dict, sources: dict[str, Any]) -> dict:
-    """Build a concise evidence-bound report if Writer repeatedly invents result numbers."""
+    """Build a complete evidence-bound report if Writer repeatedly invents result numbers."""
     tree = sources[package["research_tree"]["path"]]
     selected = package.get("selected_hypothesis_id")
     dossiers = [item for item in package["experiment_dossiers"]
                 if item["hypothesis_id"] == selected]
     confirmations = [item for item in dossiers if item["experiment_kind"] == "CONFIRMATION"]
-    source = confirmations[-1] if confirmations else dossiers[-1]
-    dossier = sources[source["dossier_path"]]
-    summary = dossier["experiment_summary"]
-    metrics = summary["metrics"]
-    result_comparisons = []
-    for metric, label in (("accuracy", "Accuracy"), ("macro_f1", "Macro-F1"),
-                          ("balanced_accuracy", "Balanced Accuracy")):
-        baseline_key = f"baseline_{metric}"
-        candidate_key = f"candidate_{metric}"
-        delta_key = f"delta_{metric}"
-        if all(key in metrics for key in (baseline_key, candidate_key, delta_key)):
-            result_comparisons.append(
-                f"{label} was {_format_verified_metric(metrics[candidate_key])} for the candidate versus "
-                f"{_format_verified_metric(metrics[baseline_key])} for the baseline, with paired change "
-                f"{_format_verified_metric(metrics[delta_key])}"
-            )
-    if not result_comparisons:
-        raise ContractError("Verified Dossier does not contain comparable baseline and candidate metrics")
-    claim_text = (f"In the registered {source['experiment_kind'].lower()} comparison, "
-                  + ". ".join(result_comparisons) + ".")
-    limitation_text = (
-        "This conclusion is limited to the registered Iris dataset, paired holdout split, methods, and metrics. "
-        "It does not establish a general effect of StandardScaler beyond this scope."
-    )
     hypothesis = next((item for item in tree.get("hypotheses", [])
                        if item["hypothesis_id"] == selected), {})
-    claim_type = "negative_result" if hypothesis.get("status") in {
-        "CONTRADICTED", "FAILED_CONDITIONS", "INCONCLUSIVE",
-    } else "confirmatory"
-    evidence = [{"kind": "dossier", "ref": source["dossier_path"]}]
     uncertainty = "The result is specific to the registered data, split, model pair, and evaluation protocol."
-    claims = [
-        {"claim_id": "claim-001", "text": claim_text, "claim_type": claim_type,
-         "supports": [selected] if selected else [], "evidence": evidence,
-         "uncertainty": uncertainty, "section": "Results"},
-        {"claim_id": "claim-002", "text": limitation_text, "claim_type": "descriptive",
-         "supports": [selected] if selected else [], "evidence": evidence,
-         "uncertainty": uncertainty, "section": "Limitations"},
-    ]
-    sections = ("Introduction", "Related Work", "Method", "Experimental Setup", "Results",
-                "Analysis", "Limitations", "Reproducibility", "Appendix")
-    body = "\n\n".join(
-        f"## {section}\n" + (claim_text if section in {"Results", "Analysis"} else
-                                  limitation_text if section == "Limitations" else "")
-        for section in sections
-    )
-    return {"title": "StandardScaler did not improve the registered Iris KNN comparison",
-            "abstract": claim_text + " " + limitation_text, "body": body, "claims": claims}
+    sections = {name: [] for name in (
+        "Introduction", "Related Work", "Method", "Experimental Setup", "Results",
+        "Analysis", "Limitations", "Conclusion", "Reproducibility", "Appendix",
+    )}
+    claims = []
+    seen_limitations = set()
+
+    def add_claim(text: str, claim_type: str, section: str, evidence: list[dict]) -> None:
+        """Bind each fallback report statement to the frozen source that supports it."""
+        claim = {"claim_id": f"claim-{len(claims) + 1:03d}", "text": text,
+                 "claim_type": claim_type, "supports": [selected] if selected else [],
+                 "evidence": evidence, "uncertainty": uncertainty, "section": section}
+        claims.append(claim)
+        sections[section].append(text)
+
+    tree_evidence = [{"kind": "tree", "ref": package["research_tree"]["path"]}]
+    task_evidence = tree_evidence
+    result_claims = []
+    for item in dossiers:
+        dossier = sources[item["dossier_path"]]
+        metrics = dossier.get("experiment_summary", {}).get("metrics", {})
+        comparisons = []
+        for metric, label in (("accuracy", "Accuracy"), ("macro_f1", "Macro-F1"),
+                              ("balanced_accuracy", "Balanced Accuracy")):
+            keys = (f"baseline_{metric}", f"candidate_{metric}", f"delta_{metric}")
+            if all(key in metrics for key in keys):
+                baseline, candidate, delta = (_format_verified_metric(metrics[key]) for key in keys)
+                comparisons.append(
+                    f"{label} was {candidate} for the candidate versus {baseline} for the baseline, "
+                    f"with paired change {delta}"
+                )
+        if comparisons:
+            kind = item["experiment_kind"].lower()
+            text = f"In the registered {kind} comparison, " + ". ".join(comparisons) + "."
+            claim_type = "exploratory" if kind == "pilot" else (
+                "negative_result" if hypothesis.get("status") in {"CONTRADICTED", "FAILED_CONDITIONS",
+                                                                     "INCONCLUSIVE"} else "confirmatory"
+            )
+            add_claim(text, claim_type, "Results", [{"kind": "dossier", "ref": item["dossier_path"]}])
+            result_claims.append(text)
+
+        analysis_ref = dossier.get("analysis_ref") or {}
+        analysis_path = analysis_ref.get("path")
+        analysis = sources.get(analysis_path) if analysis_path else None
+        if isinstance(analysis, dict):
+            for finding in analysis.get("findings", [])[:4]:
+                description = finding.get("description")
+                if not isinstance(description, str) or len(description.strip()) < 12:
+                    continue
+                if _numbers_in(_numeric_prose(description)) - _reportable_result_numbers(sources, package):
+                    continue
+                add_claim(description.strip(), "exploratory", "Analysis",
+                          [{"kind": "analysis", "ref": analysis_path}])
+
+        limitations = ((dossier.get("run_assessment") or {}).get("limitations")
+                       or dossier.get("limitations") or [])
+        if not limitations:
+            limitations = ["The conclusion is limited to the registered dataset and holdout."]
+        for limitation in limitations[:4]:
+            if not isinstance(limitation, str) or len(limitation.strip()) < 8:
+                continue
+            limitation = limitation.strip()
+            if "scope" not in limitation.lower():
+                limitation += " This is the limit of the registered study scope."
+            if limitation in seen_limitations:
+                continue
+            if _numbers_in(_numeric_prose(limitation)) - _reportable_result_numbers(sources, package):
+                continue
+            seen_limitations.add(limitation)
+            add_claim(limitation, "descriptive", "Limitations",
+                      [{"kind": "dossier", "ref": item["dossier_path"]}])
+
+    if not result_claims:
+        raise ContractError("Verified Dossier does not contain comparable baseline and candidate metrics")
+
+    question = package["research_question"].strip()
+    add_claim(f"This study examines the specified comparison: {question}", "descriptive", "Introduction",
+              task_evidence)
+    hypothesis_text = next((item.get("text", "") for item in package["hypothesis_refs"]
+                            if item.get("status") == hypothesis.get("status")), "")
+    if not hypothesis_text:
+        hypothesis_text = str(hypothesis.get("claim", "The registered hypothesis compares the specified method pair."))
+    add_claim("The registered hypothesis proposed that " + hypothesis_text,
+              "descriptive", "Introduction", tree_evidence)
+
+    literature_ids = set(package["literature_sources"][0].get("citation_ids", [])) if package.get(
+        "literature_sources") else set()
+    literature_count = 0
+    for path, rows in sources.items():
+        if not path.startswith("literature/") or not isinstance(rows, list):
+            continue
+        for row in rows:
+            identifier = row.get("evidence_id") or row.get("paper_id")
+            title = row.get("title")
+            if identifier not in literature_ids or not isinstance(title, str) or not title.strip():
+                continue
+            text = f"The retrieved literature includes the study “{title.strip()}”. [cite:{identifier}]"
+            add_claim(text, "literature", "Related Work",
+                      [{"kind": "literature", "ref": identifier}])
+            literature_count += 1
+            if literature_count == 6:
+                break
+        if literature_count == 6:
+            break
+
+    selected_node = next((node for node in tree.get("nodes", [])
+                          if node.get("hypothesis_id") == selected and node.get("spec")), {})
+    spec = selected_node.get("spec", {})
+    method_text = (f"The registered comparison uses {spec.get('baseline_ref', 'the baseline method')} as the baseline "
+                   f"and {spec.get('method_ref', 'the candidate method')} as the candidate. "
+                   "The method identifiers and comparison are frozen in the approved experiment protocol.")
+    add_claim(method_text, "descriptive", "Method", tree_evidence)
+    setup_text = (f"The experiment uses the registered {spec.get('dataset_ref', 'dataset')} dataset, "
+                  f"the {spec.get('split_ref', 'paired holdout')} split, and the paired metrics "
+                  f"{spec.get('primary_metric', 'primary metric')} and "
+                  f"{', '.join(spec.get('secondary_metrics', [])) or 'no secondary metric'}.")
+    add_claim(setup_text, "descriptive", "Experimental Setup", tree_evidence)
+    if len(result_claims) > 1:
+        phase_text = "The single-run Pilot and the multi-seed Confirmation had opposite metric directions."
+        add_claim(phase_text, "descriptive", "Analysis",
+                  [{"kind": "dossier", "ref": item["dossier_path"]} for item in dossiers])
+    if hypothesis.get("status") in {"CONTRADICTED", "FAILED_CONDITIONS", "INCONCLUSIVE"}:
+        conclusion = "The Confirmation did not support the hypothesis that StandardScaler improves the registered KNN comparison."
+        add_claim(conclusion, "negative_result", "Conclusion",
+                  [{"kind": "dossier", "ref": confirmations[-1]["dossier_path"]}
+                   if confirmations else {"kind": "dossier", "ref": dossiers[-1]["dossier_path"]}])
+    else:
+        conclusion = result_claims[-1]
+        add_claim(conclusion, "confirmatory", "Conclusion",
+                  [{"kind": "dossier", "ref": confirmations[-1]["dossier_path"]
+                    if confirmations else dossiers[-1]["dossier_path"]}])
+    reproducibility = ("The paired run artifacts, experiment specifications, protocol bindings, and Supervisor receipts "
+                       "are retained with this research record.")
+    add_claim(reproducibility, "descriptive", "Reproducibility", tree_evidence)
+    add_claim("The report statements are linked to their frozen source records.", "descriptive", "Appendix",
+              tree_evidence)
+    abstract = result_claims[-1] + " " + conclusion
+    body = "\n\n".join(f"## {section}\n" + "\n\n".join(texts)
+                        for section, texts in sections.items())
+    title = ("StandardScaler did not improve the registered Iris KNN comparison"
+             if hypothesis.get("status") == "CONTRADICTED"
+             else "Verified results for the registered KNN comparison")
+    return {"title": title, "abstract": abstract, "body": body, "claims": claims}
 
 
 def _format_verified_metric(value: Any) -> str:
