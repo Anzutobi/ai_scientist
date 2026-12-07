@@ -8,6 +8,7 @@ from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import subprocess
+import sys
 import time
 from uuid import uuid4
 
@@ -16,7 +17,7 @@ import da_worker
 from ..contracts.loader import read_json, sha256_file, write_json_atomic
 from ..supervisor import AnalysisArtifactGate, AnalysisToolGateway, Ledger
 from .analysis_runner import ARTIFACT_MARKER, MAX_FILES
-from .worker_container import IsolationError, WorkerContainer
+from .worker_container import IsolationError, WorkerContainer, execution_mode
 
 
 class ContainerAnalysisExecutor:
@@ -57,12 +58,13 @@ class ContainerAnalysisExecutor:
                   (self.workspace / "data", "/analysis-data"), (output, "/analysis-previous")]
         deadline = time.monotonic() + timeout
         try:
-            container = WorkerContainer(deadline)
             byte_limit = min(int(policy["max_artifact_bytes"]), 20_000_000)
-            exit_code = container.run(
-                ["/runner.py", "/action.py", str(byte_limit)], log_path, deadline,
-                mounts=mounts, stdin_path=stdin_path,
-            )
+            if execution_mode() == "local":
+                exit_code = _run_local_analysis(artifact_dir, mounts, stdin_path, log_path, deadline, byte_limit)
+            else:
+                container = WorkerContainer(deadline)
+                exit_code = container.run(["/runner.py", "/action.py", str(byte_limit)], log_path, deadline,
+                                          mounts=mounts, stdin_path=stdin_path)
         except (IsolationError, OSError, TimeoutError, subprocess.TimeoutExpired) as error:
             return _failed(f"Isolated analysis execution failed: {type(error).__name__}", artifact_dir)
         output_limit = int(policy["max_output_chars"])
@@ -72,6 +74,29 @@ class ContainerAnalysisExecutor:
                 "stdout": output_text if exit_code == 0 else "",
                 "stderr": "" if exit_code == 0 else output_text,
                 "timed_out": False, "artifact_dir": str(artifact_dir)}
+
+
+def _run_local_analysis(artifact_dir: Path, mounts: list[tuple[Path, str]], stdin_path: Path | None,
+                        log_path: Path, deadline: float, byte_limit: int) -> int:
+    """在项目解释器的临时工作目录运行同一分析 Runner。"""
+    sources = {target: source for source, target in mounts}
+    workspace = artifact_dir / "workspace"
+    workspace.mkdir()
+    shutil.copytree(sources["/analysis-data"], workspace / "data")
+    shutil.copytree(sources["/analysis-previous"], workspace / "previous_output")
+    (workspace / "output").mkdir()
+    command = [sys.executable, "-I", "-X", "utf8", str(sources["/runner.py"]),
+               str(sources["/action.py"]), str(byte_limit)]
+    stdin = stdin_path.open("rb") if stdin_path else None
+    try:
+        with log_path.open("wb") as log:
+            process = subprocess.run(command, cwd=workspace, stdin=stdin or subprocess.DEVNULL,
+                                     stdout=log, stderr=subprocess.STDOUT,
+                                     timeout=max(0.1, deadline - time.monotonic()), check=False)
+    finally:
+        if stdin is not None:
+            stdin.close()
+    return process.returncode
 
 
 def main() -> None:

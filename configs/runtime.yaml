@@ -1,0 +1,2 @@
+# Worker code executes in this environment. Use docker for isolation or local to use this project's Python environment.
+worker_execution: local

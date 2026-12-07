@@ -61,7 +61,7 @@ feasibility、performance_value、discovery_value 各含 0–1 的 score 和理�
 candidate_experiment_id 可以使用登记目录、python.generated.v1 或 unsupported。related_evidence_ids 只能引用输入证据 ID。
 登记 sklearn 后端用于受控表格分类或回归。需要自定义实现或聚类时使用 python.generated.v1，
 提供 generated_plan；packages 填 Python 导入名，例如 scikit-learn 的导入名为 sklearn。baseline_candidates 和 method_candidates 使用独立于执行后端的科学方法标识。
-若提供了 task_dataset_input，可执行实验必须使用它。否则使用公开文件直链、discover:public 或可用的内置数据。
+若提供了 task_dataset_input，可执行实验必须使用它。研究问题或背景若明确点名数据集、Hub 仓库、文件链接或目标列，该来源与字段要求是硬约束，禁止替换成名称相似的内置数据。只有用户未指定具体来源时才可自行选择公开文件或内置数据。
 例如 sklearn.digits 的 dataset 可写 {"ref":"sklearn.digits","source":"builtin:sklearn.digits","format":"csv","target":"target"}，并且 dataset_candidates 必须包含完全相同的 "sklearn.digits"。baseline_candidates[0] 与 method_candidates 中至少一项必须是不同方法标识，二者都须是 worker 已知能力中可实现的不同机制，不可重复填写同一方法。
 如果已有证据不足，明确把缺项写入 novelty_gap 和 confounders，不要把未知内容写成事实。
 只返回 JSON 对象，格式为 {"hypotheses": [...]}。

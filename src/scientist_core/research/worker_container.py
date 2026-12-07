@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 from threading import Thread
 import time
 from uuid import uuid4
@@ -17,10 +18,25 @@ class IsolationError(RuntimeError):
     """隔离运行环境不可用或执行失败。"""
 
 
+def execution_mode() -> str:
+    """读取全局 Worker 模式，环境变量可覆盖项目配置。"""
+    from ..contracts.loader import read_yaml
+
+    config = read_yaml(Path(__file__).resolve().parents[3] / "configs" / "runtime.yaml")
+    mode = os.environ.get("SCIENTIST_WORKER_EXECUTION", config.get("worker_execution", "docker"))
+    if mode not in {"docker", "local"}:
+        raise IsolationError("worker_execution 只能是 docker 或 local")
+    return mode
+
+
 class WorkerContainer:
     """使用冻结的本地镜像 ID 和受限的运行权限。"""
 
     def __init__(self, deadline: float) -> None:
+        if execution_mode() == "local":
+            self.docker = None
+            self.image_id = "local:" + sys.executable
+            return
         image = os.environ.get("SCIENTIST_WORKER_IMAGE", "").strip()
         docker = shutil.which("docker")
         if not image or not docker:

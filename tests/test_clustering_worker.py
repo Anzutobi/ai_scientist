@@ -134,7 +134,7 @@ class ClusteringExecutionTests(unittest.TestCase):
 
     def test_isolated_backend_fails_closed_without_image(self):
         adapter = SupervisorAdapter(BUNDLED_SUPERVISOR, offline=True)
-        with patch.dict(os.environ, {"SCIENTIST_WORKER_IMAGE": ""}), \
+        with patch.dict(os.environ, {"SCIENTIST_WORKER_EXECUTION": "docker", "SCIENTIST_WORKER_IMAGE": ""}), \
              patch("scientist_core.research.execution.train") as train:
             with self.assertRaisesRegex(ExecutionError, "SCIENTIST_WORKER_IMAGE") as error:
                 adapter.execute("clustering-study", self.spec, self.root / "pilot")

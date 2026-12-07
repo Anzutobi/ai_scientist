@@ -31,7 +31,7 @@ from .layout import filesystem_path
 from .planner import PlannerError
 from .protocol_management import verify_binding
 from .resources import prepare_resources, verify_resources
-from .worker_container import IsolationError, WorkerContainer
+from .worker_container import IsolationError, WorkerContainer, execution_mode
 from .worker_agent import prepare_implementation
 
 SOURCE_FILES = ("worker.py", "worker_agent.py", "supervisor_bridge.py", "execution.py", "manager.py", "catalog.py")
@@ -229,7 +229,8 @@ class SupervisorAdapter:
             raise ExecutionError("FAILED_POLICY", "确认与预实验的评价器版本不同")
         self._invoke("supervisor_bridge", ["--check", directory], directory, deadline, "FAILED_POLICY")
         try:
-            container = None if self.trusted_generated else WorkerContainer(deadline)
+            container = (None if self.trusted_generated or execution_mode() == "local"
+                         else WorkerContainer(deadline))
             manifest = prepare_resources(directory, spec, deadline=deadline, byte_limit=self.max_resource_bytes,
                                          offline=self.offline, pilot=pilot, input_run=self.input_run,
                                          frozen_from=(self.preflight_resources if pilot is None else None))
