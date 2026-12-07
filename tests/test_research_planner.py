@@ -44,6 +44,29 @@ class PlannerTests(unittest.TestCase):
         return ResearchBrief("Does scaling improve classifier accuracy?", "machine-learning",
                              {"max_wall_minutes": 20}, {})
 
+    def test_repairs_plain_text_knowledge_summary_once(self):
+        """模型把 summary 写成普通文字时，按知识报告契约定向修复一次。"""
+        source = {"id": "ev-001", "title": "Few-shot learning", "url": "https://example.org/paper",
+                  "year": 2024, "evidence_level": "ABSTRACT", "locators": ["abstract"]}
+        valid = {
+            "summary": {"text": "数据增强可能改善小样本分类。", "support": "SYNTHESIS",
+                        "scope": "仅适用于所引分类任务", "evidence_refs": ["ev-001"]},
+            "comparison_dimensions": [], "recommendations": [],
+            "limitations": ["证据来自摘要，尚需全文核对。"], "unanswered_questions": [],
+        }
+        responses = iter([{
+            "summary": "数据增强可能改善小样本分类。", "comparison_dimensions": [],
+            "recommendations": [], "limitations": ["证据来自摘要。"], "unanswered_questions": [],
+        }, valid])
+        messages = []
+        planner = ResearchPlanner(lambda request: messages.append(request) or next(responses))
+
+        result = planner.synthesize_knowledge(self.brief(), [source])
+
+        self.assertEqual(result, valid)
+        self.assertEqual(planner.calls, 2)
+        self.assertIn("validation_error", messages[1][1]["content"])
+
     def test_rejects_hypothesis_with_unknown_paper(self):
         """不接受模型引用到 LIT 没有返回的文献 ID。"""
         calls = iter([

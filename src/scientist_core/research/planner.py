@@ -134,16 +134,37 @@ class ResearchPlanner:
 
     def synthesize_knowledge(self, brief: ResearchBrief, sources: list[dict]) -> dict:
         """用有原文定位的证据回答知识问题。"""
-        return self._ask(
-            "基于输入证据回答研究问题。每条结论对象需有 text、support、scope、evidence_refs。"
+        prompt = (
+            "基于输入证据回答研究问题。summary 必须为 null 或结论对象，不能写成普通字符串。"
+            "每条结论对象需有 text、support、scope、evidence_refs。"
             "support 为 DIRECT、SYNTHESIS 或 INFERENCE，区分直接支持、归纳和推断。"
             "scope 给出适用任务、数据与条件。只引用输入的 id，保留矛盾和证据局限。"
             "结论不得声称本系统执行了实验。证据无法回答时 summary 为 null。"
             "输出 summary、comparison_dimensions（每项有 dimension 和结论对象数组 items）、"
-            "recommendations（结论对象数组）、limitations（非空文字数组）、unanswered_questions（文字数组）。",
-            {"question": brief.research_question, "domain": brief.domain,
-             "background": brief.background, "sources": _compact(sources[:24], 900)},
+            "recommendations（结论对象数组）、limitations（非空文字数组）、unanswered_questions（文字数组）。"
+            '格式示例：{"summary":{"text":"结论","support":"SYNTHESIS",'
+            '"scope":"适用范围","evidence_refs":["输入中的 ID"]},'
+            '"comparison_dimensions":[],"recommendations":[],"limitations":["证据限制"],'
+            '"unanswered_questions":[]}。summary 不得使用示例以外的字符串格式。'
         )
+        request = {
+            "question": brief.research_question, "domain": brief.domain,
+            "background": brief.background, "sources": _compact(sources[:24], 900),
+            "claim_schema": load_schema("knowledge_report")["definitions"]["claim"],
+        }
+        result = self._ask(prompt, request)
+        issue = _knowledge_synthesis_issue(result, brief, sources)
+        if issue:
+            result = self._ask(
+                "修复知识综合 JSON 的结构错误，只返回符合字段和 claim_schema 的 JSON 对象。"
+                "summary 必须为 null 或包含 text、support、scope、evidence_refs 的结论对象，"
+                "不得把 summary 写成字符串。保留原结论含义，只能引用输入来源 ID。",
+                {**request, "validation_error": issue, "invalid_response": result},
+            )
+            issue = _knowledge_synthesis_issue(result, brief, sources)
+            if issue:
+                raise PlannerError(issue, field_path="summary")
+        return result
 
     def synthesize_literature(
         self, brief: ResearchBrief, evidence: Iterable[Mapping[str, Any]], paper_evidence: Iterable[Mapping[str, Any]]
@@ -732,6 +753,47 @@ def _truncate_value(value: Any, max_chars: int) -> Any:
     if isinstance(value, dict):
         return {str(key): _truncate_value(item, max_chars) for key, item in value.items()}
     return value
+
+
+def _knowledge_synthesis_issue(payload: Mapping[str, Any], brief: ResearchBrief,
+                               sources: list[dict]) -> str | None:
+    """校验知识回答体；模型字段异常时供一次定向修复调用使用。"""
+    source_by_id = {row["id"]: row for row in sources if isinstance(row.get("id"), str)}
+    claims = []
+    summary = payload.get("summary")
+    if isinstance(summary, Mapping):
+        claims.append(summary)
+    dimensions = payload.get("comparison_dimensions")
+    for dimension in dimensions if isinstance(dimensions, list) else []:
+        if isinstance(dimension, Mapping):
+            items = dimension.get("items")
+            if isinstance(items, list):
+                claims.extend(item for item in items if isinstance(item, Mapping))
+    recommendations = payload.get("recommendations")
+    if isinstance(recommendations, list):
+        claims.extend(item for item in recommendations if isinstance(item, Mapping))
+    refs = {
+        ref for claim in claims
+        for ref in (claim.get("evidence_refs") if isinstance(claim.get("evidence_refs"), list) else [])
+        if isinstance(ref, str)
+    }
+    unknown_refs = refs - source_by_id.keys()
+    if unknown_refs:
+        return "知识回答引用了输入中不存在的来源 ID：" + ", ".join(sorted(unknown_refs))
+    report = {
+        **dict(payload), "mode": "KNOWLEDGE_SYNTHESIS", "question": brief.research_question,
+        "verification_status": "LITERATURE_ONLY",
+        "sources": {
+            ref: {key: source_by_id[ref][key] for key in
+                  ("title", "url", "year", "evidence_level", "locators")}
+            for ref in refs
+        },
+    }
+    try:
+        validate_artifact("knowledge_report", report)
+    except ContractError as exc:
+        return str(exc)
+    return None
 
 
 def _string_list(value: Any) -> List[str]:
