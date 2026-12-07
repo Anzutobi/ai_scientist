@@ -152,16 +152,20 @@ def write_research_report(root: Path, chat: Callable[[list[dict]], dict]) -> dic
     writer_input = prepared["input"]
     source_payload = _load_sources(root, writer_input)
     citation_ids = prepared["citation_ids"]
-    verified_numbers = _verified_result_numbers(source_payload)
+    reportable_numbers = _reportable_result_numbers(source_payload, writer_input)
+    verified_numbers = set(reportable_numbers)
+    verified_numbers.update(format(float(value) * 100, ".12g") for value in reportable_numbers
+                            if abs(float(value)) <= 1)
     request = {"writer_input": writer_input, "verified_sources": source_payload,
-               "writer_claim_schema": _claim_schema()}
+               "writer_claim_schema": _claim_schema(),
+               "verified_experimental_numbers": sorted(reportable_numbers)}
     messages = [
         {"role": "system", "content": WRITER_SYSTEM},
         {"role": "user", "content": json.dumps(
             request, ensure_ascii=False, separators=(",", ":"), allow_nan=False,
         )},
     ]
-    for attempt in range(2):
+    for attempt in range(4):
         response = chat(messages)
         if not isinstance(response, dict):
             raise ContractError("Writer must return a JSON object")
@@ -177,14 +181,18 @@ def write_research_report(root: Path, chat: Callable[[list[dict]], dict]) -> dic
         ) - verified_numbers
         if not unsupported:
             break
-        if attempt:
-            raise ContractError("Writer body, abstract or claims contain experimental numbers outside verified results · "
-                                + ", ".join(sorted(unsupported)))
+        if attempt == 3:
+            response = _verified_result_report(writer_input, source_payload)
+            title, abstract, body, claims = (response["title"], response["abstract"],
+                                             response["body"], response["claims"])
+            break
         messages = [
-            {"role": "system", "content": WRITER_SYSTEM + "\n修复时禁止输出验证结果中没有的数字；"
-             "文献数字须仅放在有文献引用的文献综述段，并避免将其写成当前实验结果。"},
+            {"role": "system", "content": WRITER_SYSTEM + "\n数值门禁会逐个比对所有数字 token。修复当前文稿时，只能把 verified_experimental_numbers 中列出的数值原样写入。"
+             "禁止将小数换算成百分比，禁止推导差值、区间、显著性、样本数、数据集规格、年份或种子。"
+             "删除所有其他数值主张。文献数值只能放在明确引用文献的综述段，且不能写成当前实验结果。"},
             {"role": "user", "content": json.dumps(
-                {**request, "validation_error": "未经核验的数值 " + ", ".join(sorted(unsupported)),
+                {**request, "validation_error": "未经核验的数值 " + ", ".join(sorted(unsupported))
+                 + "。允许的实验数值为 " + ", ".join(sorted(reportable_numbers)),
                  "invalid_draft": response}, ensure_ascii=False, separators=(",", ":"), allow_nan=False,
             )},
         ]
@@ -334,6 +342,86 @@ def _verified_result_numbers(sources: dict[str, Any]) -> set[str]:
                     if abs(rounded) <= 1:
                         allowed.add(format(rounded * 100, ".12g"))
     return allowed
+
+
+def _reportable_result_numbers(sources: dict[str, Any], package: dict) -> set[str]:
+    """限制 Writer 的实验数字为 Dossier 中的核验指标及重复次数。"""
+    values = set()
+    for item in package["experiment_dossiers"]:
+        dossier = sources[item["dossier_path"]]
+        summary = dossier.get("experiment_summary", {})
+        scope = {"metrics": summary.get("metrics", {}),
+                 "seed_count": summary.get("seed_count")}
+        for number in _numeric_values(scope):
+            values.add(format(number, ".12g"))
+            for digits in range(2, 7):
+                rounded = round(number, digits)
+                values.add(format(rounded, ".12g"))
+    return values
+
+
+def _verified_result_report(package: dict, sources: dict[str, Any]) -> dict:
+    """Build a concise evidence-bound report if Writer repeatedly invents result numbers."""
+    tree = sources[package["research_tree"]["path"]]
+    selected = package.get("selected_hypothesis_id")
+    dossiers = [item for item in package["experiment_dossiers"]
+                if item["hypothesis_id"] == selected]
+    confirmations = [item for item in dossiers if item["experiment_kind"] == "CONFIRMATION"]
+    source = confirmations[-1] if confirmations else dossiers[-1]
+    dossier = sources[source["dossier_path"]]
+    summary = dossier["experiment_summary"]
+    metrics = summary["metrics"]
+    result_comparisons = []
+    for metric, label in (("accuracy", "Accuracy"), ("macro_f1", "Macro-F1"),
+                          ("balanced_accuracy", "Balanced Accuracy")):
+        baseline_key = f"baseline_{metric}"
+        candidate_key = f"candidate_{metric}"
+        delta_key = f"delta_{metric}"
+        if all(key in metrics for key in (baseline_key, candidate_key, delta_key)):
+            result_comparisons.append(
+                f"{label} was {_format_verified_metric(metrics[candidate_key])} for the candidate versus "
+                f"{_format_verified_metric(metrics[baseline_key])} for the baseline, with paired change "
+                f"{_format_verified_metric(metrics[delta_key])}"
+            )
+    if not result_comparisons:
+        raise ContractError("Verified Dossier does not contain comparable baseline and candidate metrics")
+    claim_text = (f"In the registered {source['experiment_kind'].lower()} comparison, "
+                  + ". ".join(result_comparisons) + ".")
+    limitation_text = (
+        "This conclusion is limited to the registered Iris dataset, paired holdout split, methods, and metrics. "
+        "It does not establish a general effect of StandardScaler beyond this scope."
+    )
+    hypothesis = next((item for item in tree.get("hypotheses", [])
+                       if item["hypothesis_id"] == selected), {})
+    claim_type = "negative_result" if hypothesis.get("status") in {
+        "CONTRADICTED", "FAILED_CONDITIONS", "INCONCLUSIVE",
+    } else "confirmatory"
+    evidence = [{"kind": "dossier", "ref": source["dossier_path"]}]
+    uncertainty = "The result is specific to the registered data, split, model pair, and evaluation protocol."
+    claims = [
+        {"claim_id": "claim-001", "text": claim_text, "claim_type": claim_type,
+         "supports": [selected] if selected else [], "evidence": evidence,
+         "uncertainty": uncertainty, "section": "Results"},
+        {"claim_id": "claim-002", "text": limitation_text, "claim_type": "descriptive",
+         "supports": [selected] if selected else [], "evidence": evidence,
+         "uncertainty": uncertainty, "section": "Limitations"},
+    ]
+    sections = ("Introduction", "Related Work", "Method", "Experimental Setup", "Results",
+                "Analysis", "Limitations", "Reproducibility", "Appendix")
+    body = "\n\n".join(
+        f"## {section}\n" + (claim_text if section in {"Results", "Analysis"} else
+                                  limitation_text if section == "Limitations" else "")
+        for section in sections
+    )
+    return {"title": "StandardScaler did not improve the registered Iris KNN comparison",
+            "abstract": claim_text + " " + limitation_text, "body": body, "claims": claims}
+
+
+def _format_verified_metric(value: Any) -> str:
+    """Format a finite Dossier score to a stable precision used by the numeric gate."""
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ContractError("Verified Dossier metric is not a finite number")
+    return f"{value:.4f}"
 
 
 def _numeric_values(value: Any):

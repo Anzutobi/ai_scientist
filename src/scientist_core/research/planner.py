@@ -11,6 +11,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 from ..capabilities import llm
 from ..contracts.loader import ContractError, load_schema, read_json, validate_artifact
 from .budget import BudgetError
+from .generated_evaluator import validate_metrics
 from .models import ResearchBrief
 from .resources import (GENERATED, GENERATED_CAPABILITY, generated_entry, validate_dataset_source,
                         validate_local_sources)
@@ -461,6 +462,7 @@ class ResearchPlanner:
 
     def select_innovation_idea(
         self, hypotheses: Iterable[Mapping[str, Any]], sources: Mapping[str, Any], budget: Mapping[str, Any],
+        *, brief: ResearchBrief | None = None,
     ) -> dict:
         """从可行 Idea 与其可访问来源中同时冻结唯一方向和精确文件版本。"""
         eligible = [dict(item) for item in hypotheses if item.get("hypothesis_id") in sources]
@@ -507,8 +509,19 @@ class ResearchPlanner:
             )
             selected, source_id, reason, risks = parse_selection(result)
         if selected is None:
+            fallback_reason = "Planner returned invalid Idea ID twice"
+            constraint_checks = self._check_innovation_fallback_candidates(eligible, sources, brief)
+            allowed = [item for item in eligible
+                       if constraint_checks.get(item["hypothesis_id"], {}).get("passed")
+                       and self._innovation_fallback_executable(item, sources[item["hypothesis_id"]], brief)]
+            if not allowed:
+                return {"recommended_hypothesis_id": None, "selected_dataset_source_id": None,
+                        "reason": "兜底候选未通过任务一致性、数据约束、方法范围和执行条件检查，需人工确认。",
+                        "risks": [], "evidence_refs": [], "selection_source": "score_fallback",
+                        "fallback_reason": fallback_reason, "selected_idea_id": None,
+                        "task_constraint_check": "failed"}
             ranked = sorted(
-                eligible,
+                allowed,
                 key=lambda item: (
                     float(item.get("discovery_value", {}).get("score", 0)),
                     float(item.get("feasibility", {}).get("score", 0)),
@@ -520,11 +533,83 @@ class ResearchPlanner:
             selected_idea = ranked[0]
             selected = selected_idea["hypothesis_id"]
             source_id = sorted(source_ids[selected])[0]
-            reason = ("Planner 两次未返回有效候选 ID，按已记录的 discovery、feasibility、performance 分数"
-                      "排序，并冻结该 Idea 的首个可用版本化数据源。")
-            risks = ["选题排序使用程序化分数兜底，建议在报告中注明。"]
+            reason = "两次候选 ID 校验失败后，仅在通过任务约束检查的 Idea 中按登记分数排序。"
+            risks = ["选题使用经任务约束核验的程序化分数兜底，报告中会注明。"]
+            return {"recommended_hypothesis_id": selected, "reason": reason,
+                    "selected_dataset_source_id": source_id, "risks": risks, "evidence_refs": [],
+                    "selection_source": "score_fallback", "fallback_reason": fallback_reason,
+                    "selected_idea_id": selected, "task_constraint_check": "passed"}
         return {"recommended_hypothesis_id": selected, "reason": reason.strip(),
-                "selected_dataset_source_id": source_id, "risks": risks, "evidence_refs": []}
+                "selected_dataset_source_id": source_id, "risks": risks, "evidence_refs": [],
+                "selection_source": "planner", "selected_idea_id": selected}
+
+    def _check_innovation_fallback_candidates(
+        self, ideas: list[dict], sources: Mapping[str, Any], brief: ResearchBrief | None,
+    ) -> dict[str, dict]:
+        """只有模型逐项核对原任务、数据要求和方法范围后，候选才可进入兜底排序。"""
+        if brief is None:
+            return {}
+        result = self._ask(
+            INNOVATION_GUIDANCE + "\n你正在审查程序化选题兜底候选。逐项检查每个 Idea 是否符合用户原始任务、"
+            "数据集约束、研究方法范围，并具备实际执行条件。按要求检查用户指定的目标列、排除列、"
+            "数据版本和许可证。任何一项不明确或不符合都判为 false。只返回 checks 数组，"
+            "每项包含 idea_id、task_match、dataset_constraints、method_scope、execution_ready 和 reason。",
+            {"research_question": brief.research_question, "background": brief.background,
+             "hard_constraints": dict(brief.hard_constraints), "dataset_format": brief.dataset_format,
+             "ideas": ideas,
+             "available_sources": {key: list(value) for key, value in sources.items()}},
+        )
+        checks = result.get("checks")
+        if not isinstance(checks, list):
+            return {}
+        normalized = {}
+        for item in checks:
+            if (not isinstance(item, dict) or item.get("idea_id") not in {idea["hypothesis_id"] for idea in ideas}
+                    or item["idea_id"] in normalized
+                    or any(type(item.get(field)) is not bool for field in
+                           ("task_match", "dataset_constraints", "method_scope", "execution_ready"))
+                    or not isinstance(item.get("reason"), str) or len(item["reason"].strip()) < 8):
+                return {}
+            passed = all(item[field] for field in
+                         ("task_match", "dataset_constraints", "method_scope", "execution_ready"))
+            normalized[item["idea_id"]] = {"passed": passed, "reason": item["reason"].strip()}
+        return normalized
+
+    @staticmethod
+    def _innovation_fallback_executable(idea: dict, sources: Iterable[Mapping[str, Any]],
+                                        brief: ResearchBrief | None) -> bool:
+        """独立复核兜底 Idea 的实验登记、指标定义、数据来源和预算。"""
+        if brief is None or not idea.get("generated_plan"):
+            return False
+        try:
+            config = idea["generated_plan"]
+            validate_artifact("generated_plan", config, source="score fallback Idea")
+            validate_metrics(config["metrics"], config["task_type"],
+                             has_targets="target" in config["dataset"],
+                             distance=config.get("clustering", {}).get("distance", "euclidean"))
+            entry = generated_entry(idea)
+        except (ArithmeticError, ContractError, KeyError, SyntaxError, TypeError, ValueError):
+            return False
+        cost = idea.get("expected_cost", {})
+        if (idea.get("feasibility", {}).get("score", 0) <= 0
+                or cost.get("wall_minutes", float("inf")) > brief.budget.get("max_wall_minutes", 0)
+                or cost.get("api_cost_usd", float("inf")) > brief.budget.get("max_cost_usd", 0)
+                or not entry.get("metrics")):
+            return False
+        byte_limit = float(brief.hard_constraints.get("max_dataset_gb", 1)) * 10**9
+        for source in sources:
+            if source.get("status") != "AVAILABLE" or not isinstance(source.get("source_id"), str):
+                continue
+            if source.get("file_type") != config["dataset"]["format"]:
+                continue
+            size_bytes = source.get("size_bytes")
+            if size_bytes is not None and (type(size_bytes) is not int or size_bytes > byte_limit):
+                continue
+            if source.get("url", "").startswith("https://") and not (
+                    source.get("version") and source.get("license")):
+                continue
+            return True
+        return False
 
     def assess_innovation_dataset(
         self, brief: ResearchBrief, hypothesis: Mapping[str, Any], audit: Mapping[str, Any], resource: Mapping[str, Any],
@@ -663,6 +748,8 @@ class ResearchPlanner:
                     primary_metric=user_experiment_spec["primary_metric"],
                     secondary_metrics=list(user_experiment_spec["secondary_metrics"]),
                     seeds=list(user_experiment_spec["resolved_fields"]["confirmation_seeds"]),
+                    resource_budget={**payload.get("resource_budget", {}),
+                                     "max_evaluator_calls": 1 + len(user_experiment_spec["secondary_metrics"])},
                 )
         for key in ("task_type", "dataset_name"):
             if key in entry:
@@ -985,9 +1072,11 @@ def _normalize_import_packages(packages: list[str]) -> list[str]:
         for module, names in packages_distributions().items()
         for distribution in names
     }
+    known_imports = {"imbalanced-learn": "imblearn"}
     normalized = []
     for package in packages:
-        module = modules_by_distribution.get(package.lower().replace("_", "-"), package)
+        distribution = package.lower().replace("_", "-")
+        module = modules_by_distribution.get(distribution, known_imports.get(distribution, package))
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", module):
             raise ContractError(f"依赖 {package} 没有可用的 Python 导入名")
         normalized.append(module)

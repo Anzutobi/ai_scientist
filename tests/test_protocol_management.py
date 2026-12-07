@@ -83,8 +83,10 @@ class ProtocolTests(unittest.TestCase):
                 "standardize": True,
             }},
             "primary_metric": "accuracy", "secondary_metrics": ["macro_f1"],
+            "experiment_stages": ["PILOT", "CONFIRMATION"],
             "resolved_fields": {"split_ref": "paired-holdout-v1", "pilot_seeds": [42],
-                                "confirmation_seeds": [42, 43, 44]},
+                                "confirmation_seeds": [42, 43, 44],
+                                "estimator_params": {"n_neighbors": 5, "weights": "uniform"}},
             "defaults_used": {"seeds": {"pilot": [42], "confirmation": [42, 43, 44]}},
         }
         spec = {"executor_id": "sklearn.iris.v1", "dataset_ref": "sklearn.iris",
@@ -396,9 +398,15 @@ class ProtocolTests(unittest.TestCase):
 
     def test_protocol_generation_revisions_are_counted_per_field(self):
         """同一位置最多退修两次，另一个字段仍有自己的修订额度。"""
+        from scientist_core.research.manager import _hypothesis_for_planner
+
         manager = self.manager(FakePlanner(), lambda _: APPROVE)
         tree = manager._initialize(self.plan)
         candidate = tree["hypotheses"][0]
+        candidate["protocol_revision_attempts"] = {"experiment:seeds": 1}
+        manager._load_protocol_revision_state(tree)
+        self.assertNotIn("protocol_revision_attempts", candidate)
+        self.assertEqual(manager.protocol_revision_state["H1"]["experiment:seeds"], 1)
         review = {"kind": "experiment", "issues": [
             {"field": "controls", "reason": "缺少配对说明", "action": "补充说明"},
         ]}
@@ -409,6 +417,15 @@ class ProtocolTests(unittest.TestCase):
             {"field": "seeds", "reason": "重复次数不足", "action": "修订次数"},
         ]}
         self.assertIsNotNone(manager._revision_feedback(tree, candidate, other))
+        second_hypothesis = tree["hypotheses"][1]
+        self.assertIsNotNone(manager._revision_feedback(tree, second_hypothesis, other))
+        self.assertEqual(manager.protocol_revision_state["H1"]["experiment:controls"], 2)
+        self.assertEqual(manager.protocol_revision_state["H2"]["experiment:seeds"], 1)
+        self.assertNotIn("protocol_revision_attempts", candidate)
+        planner_hypothesis = _hypothesis_for_planner(candidate)
+        self.assertNotIn("node_type", planner_hypothesis)
+        self.assertNotIn("status", planner_hypothesis)
+        self.assertEqual(tree["protocol_revision_state"], manager.protocol_revision_state)
 
     def test_legacy_saved_revision_assessment_remains_readable(self):
         """旧版运行记录中的 REVISE_EXPERIMENT 无请求字段时仍可恢复。"""

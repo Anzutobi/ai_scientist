@@ -1,8 +1,9 @@
 """在 EXP 中维护单活跃假设、预算与可恢复的实验进度。"""
 from __future__ import annotations
 
-import json
+import copy
 import hashlib
+import json
 from pathlib import Path
 import time
 from typing import Callable
@@ -35,6 +36,18 @@ TERMINAL = {"FEASIBILITY_COMPLETE", "CONDITIONS_LIMITED", "INCONCLUSIVE", "PROTO
             "SUPERVISION_BLOCKED"}
 PAUSED = {"BUDGET_EXHAUSTED", "BUDGET_PAUSED", "COMPONENT_PAUSED"}
 MAX_DERIVED_HYPOTHESES = 3
+
+
+def _hypothesis_for_planner(hypothesis: dict, *, status: str | None = None) -> dict:
+    """给 Planner 传入符合 Hypothesis Schema 的业务数据副本，不暴露 Manager 状态。"""
+    payload = copy.deepcopy(hypothesis)
+    for field in ("node_type", "parent_id", "status", "evaluation_review", "protocol_review",
+                  "failure_reason", "protocol_revision_attempts", "protocol_change_history"):
+        payload.pop(field, None)
+    if status is not None:
+        payload["status"] = status
+    validate_artifact("hypothesis", payload, source="Manager Planner input")
+    return payload
 
 
 def apply_user_research_decision(root: Path, choice: str) -> dict:
@@ -144,12 +157,14 @@ class ExperimentManager:
         self.error_analysis = error_analysis or ErrorAnalysisService()
         self.path = self.root / "research" / "tree.json"
         self.budget = task["budget"]
+        self.protocol_revision_state = {}
 
     def run(self) -> dict:
         """恢复或初始化研究树，按预算推进，直到形成可行性结论。"""
         plan = read_json(self.root / "plan" / "research_plan.v1.json")
         validate_artifact("research_plan", plan)
         tree = read_json(self.path) if self.path.exists() else self._initialize(plan)
+        self._load_protocol_revision_state(tree)
         validate_artifact("research_tree", tree)
         if tree["status"] in PAUSED:
             tree["budget"]["limits"] = dict(self.budget)
@@ -415,6 +430,7 @@ class ExperimentManager:
         tree = {
             "schema_version": 1, "research_id": plan["research_id"], "research_question": plan["research_question"],
             "status": "RESEARCHING", "current_hypothesis_id": None, "hypotheses": hypotheses,
+            "protocol_revision_state": self.protocol_revision_state,
             "nodes": [{"node_type": "RESEARCH_ROOT", "node_id": plan["research_id"]}],
             "budget": {"cells_used": 0, "limits": budget}, "events": [],
         }
@@ -521,7 +537,8 @@ class ExperimentManager:
                     **({"worker_request": request} if request["requested_by"] == "worker" else {}),
                 }
             try:
-                spec = self.planner.design_pilot(brief, hypothesis, tree["research_id"], [entry], experiment_id,
+                spec = self.planner.design_pilot(brief, _hypothesis_for_planner(hypothesis),
+                                                 tree["research_id"], [entry], experiment_id,
                                                  kind, previous and previous.get("spec"), **options)
             except (PlannerError, ContractError) as exc:
                 if not self.protocol:
@@ -638,7 +655,7 @@ class ExperimentManager:
         evidence = self._benchmark_evidence(hypothesis)
         fields = ("node_type", "parent_id", "status", "evaluation_review", "protocol_review")
         if request:
-            original = {key: value for key, value in hypothesis.items() if key not in fields}
+            original = _hypothesis_for_planner(hypothesis)
             try:
                 revised = self.planner.revise_evaluation(original, request, self.brief)
             except (PlannerError, ContractError, ValueError) as exc:
@@ -655,7 +672,7 @@ class ExperimentManager:
                 feedback = self._revision_feedback(tree, hypothesis, review)
                 if feedback is None:
                     break
-            original = {key: value for key, value in hypothesis.items() if key not in fields}
+            original = _hypothesis_for_planner(hypothesis)
             try:
                 revised = self.planner.revise_evaluation(original, feedback, self.brief)
             except (PlannerError, ContractError, ValueError) as exc:
@@ -741,17 +758,33 @@ class ExperimentManager:
 
     def _revision_feedback(self, tree: dict, hypothesis: dict, review: dict) -> dict | None:
         """为当前尚未达到两次上限的问题计入一次 Planner 修订。"""
-        attempts = hypothesis.setdefault("protocol_revision_attempts", {})
+        hypothesis_id = hypothesis["hypothesis_id"]
+        attempts = self.protocol_revision_state.setdefault(hypothesis_id, {})
         eligible = [key for key in self._revision_keys(review) if attempts.get(key, 0) < 2]
         if not eligible:
             return None
         for key in eligible:
             attempts[key] = attempts.get(key, 0) + 1
+        tree["protocol_revision_state"] = self.protocol_revision_state
         allowed_fields = {key.split(":", 1)[1] for key in eligible}
         feedback = {**review, "issues": [item for item in review.get("issues", [])
                                           if item.get("field") in allowed_fields]}
         self._save(tree, "PROTOCOL_REVISION_REQUESTED", hypothesis["hypothesis_id"])
         return feedback
+
+    def _load_protocol_revision_state(self, tree: dict) -> None:
+        """恢复 Manager 独立修订计数，并迁移旧版写在假设对象里的计数。"""
+        self.protocol_revision_state = {
+            key: dict(value) for key, value in tree.get("protocol_revision_state", {}).items()
+            if isinstance(value, dict)
+        }
+        for hypothesis in tree["hypotheses"]:
+            legacy = hypothesis.pop("protocol_revision_attempts", {})
+            if legacy:
+                current = self.protocol_revision_state.setdefault(hypothesis["hypothesis_id"], {})
+                for field_path, count in legacy.items():
+                    current[field_path] = max(current.get(field_path, 0), count)
+        tree["protocol_revision_state"] = self.protocol_revision_state
 
     def _record_amendment(self, tree: dict, hypothesis: dict, request: dict,
                           base_spec: dict, base_version: int) -> dict:
@@ -994,7 +1027,7 @@ class ExperimentManager:
                 diagnostics, exploration = self._analyze_verified_run(tree, directory, node)
                 assessment = self.planner.analyze_experiment(spec, result, {
                     "run_dir": str(self.root),
-                    "hypothesis": hypothesis, "background": self.brief.background,
+                    "hypothesis": _hypothesis_for_planner(hypothesis), "background": self.brief.background,
                     "benchmark_evidence": self._benchmark_evidence(hypothesis),
                     "remaining_wall_seconds": int(remaining_seconds(self.state, self.task)),
                     "remaining_experiment_cells": self.budget.get("max_experiment_cells", 24)
@@ -1052,12 +1085,12 @@ class ExperimentManager:
                     assessment,
                     {"hypothesis_id": hypothesis["hypothesis_id"], "experiment_id": spec["experiment_id"],
                      "experiment_kind": spec["experiment_kind"],
-                     "source_hypothesis": {key: value for key, value in hypothesis.items()
-                                           if key not in {"node_type", "parent_id", "status", "failure_reason"}},
+                     "source_hypothesis": _hypothesis_for_planner(hypothesis),
                      "allowed_derived_ids": allowed_derived_ids,
                      "analysis_report": (diagnostics or {}).get("analysis_report") if diagnostics else None,
                      "dossier_outcome": "VERIFIED_RESULT"},
-                    [item for item in tree["hypotheses"] if item["status"] in {"QUEUED", "PROMISING"}],
+                    [_hypothesis_for_planner(item, status="QUEUED") for item in tree["hypotheses"]
+                     if item["status"] in {"QUEUED", "PROMISING"}],
                     [{"hypothesis_id": item.get("hypothesis_id"), "run_id": item.get("run_id"),
                       "status": item.get("status"), "failure_category": (item.get("failure") or {}).get("category")}
                      for item in tree["nodes"] if item.get("hypothesis_id")],
@@ -1322,7 +1355,7 @@ class ExperimentManager:
         if callable(selector):
             try:
                 selection = selector(
-                    dossier, remaining,
+                    dossier, [_hypothesis_for_planner(item, status="QUEUED") for item in remaining],
                     [{"hypothesis_id": item.get("hypothesis_id"), "run_id": item.get("run_id"),
                       "status": item.get("status"), "failure_category": (item.get("failure") or {}).get("category")}
                      for item in tree["nodes"] if item.get("hypothesis_id")],
@@ -1428,7 +1461,7 @@ class ExperimentManager:
                                                       * 10**9))
             try:
                 selection = self.planner.select_innovation_idea(
-                    [derived], {derived["hypothesis_id"]: sources}, self.brief.budget,
+                    [derived], {derived["hypothesis_id"]: sources}, self.brief.budget, brief=self.brief,
                 )
             except PlannerError as error:
                 return f"衍生假设的数据源选择未通过 · {error}"
@@ -1572,6 +1605,7 @@ class ExperimentManager:
 
     def _save(self, tree: dict, event: str, identifier: str) -> None:
         """将事件与状态写入同一个原子文件，避免两份日志失配。"""
+        tree["protocol_revision_state"] = self.protocol_revision_state
         at = now_iso()
         tree["updated_at"] = at
         tree["events"].append({"at": at, "event": event, "id": identifier})

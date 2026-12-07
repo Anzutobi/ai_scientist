@@ -97,6 +97,8 @@ class InnovationDiscoveryWorkflow:
             if not available:
                 return self._fallback("前排可行创意没有可访问且符合预算的数据源")
             self._select_idea(available)
+        if self.workflow["phase"] == "NEEDS_HUMAN":
+            return {"status": "NEEDS_HUMAN", "reason": self.workflow["needs_human_reason"]}
         selected = next((idea for idea in self.workflow["ideas"]
                          if idea["idea_id"] == self.workflow["selection"]["hypothesis_id"]), None)
         if selected is None:
@@ -191,8 +193,13 @@ class InnovationDiscoveryWorkflow:
             return
         sources = {idea["idea_id"]: idea["dataset_sources"] for idea in available}
         selection = self.planner.select_innovation_idea(
-            [idea["hypothesis"] for idea in available], sources, self.brief.budget,
+            [idea["hypothesis"] for idea in available], sources, self.brief.budget, brief=self.brief,
         )
+        if selection.get("recommended_hypothesis_id") is None:
+            self.workflow["phase"] = "NEEDS_HUMAN"
+            self.workflow["needs_human_reason"] = selection["reason"]
+            self._save()
+            return
         selected_source_id = selection["selected_dataset_source_id"]
         for idea in self.workflow["ideas"]:
             if idea["idea_id"] == selection["recommended_hypothesis_id"]:
@@ -216,6 +223,13 @@ class InnovationDiscoveryWorkflow:
             elif idea["status"] in {"DATA_READY", "FEASIBLE"}:
                 idea["status"] = "UNSELECTED"
         self.workflow["selection"] = {"hypothesis_id": selection["recommended_hypothesis_id"],
+                                      "selected_idea_id": selection.get("selected_idea_id",
+                                                                         selection["recommended_hypothesis_id"]),
+                                      "selection_source": selection.get("selection_source", "planner"),
+                                      **({"fallback_reason": selection["fallback_reason"]}
+                                         if selection.get("fallback_reason") else {}),
+                                      **({"task_constraint_check": selection["task_constraint_check"]}
+                                         if selection.get("task_constraint_check") else {}),
                                       "dataset_source_id": selected_source_id,
                                       "reason": selection["reason"], "risks": selection["risks"]}
         self.workflow["phase"] = "IDEA_SELECTION"

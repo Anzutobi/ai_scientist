@@ -14,6 +14,8 @@
     "hypotheses": {"type": "array", "items": {"type": "object"}},
     "nodes": {"type": "array", "items": {"type": "object"}},
     "budget": {"type": "object"},
+    "protocol_revision_state": {"type": "object", "additionalProperties": {
+      "type": "object", "additionalProperties": {"type": "integer", "minimum": 0}}},
     "events": {"type": "array", "items": {"type": "object"}},
     "pending_decision": {"type": "object"},
     "termination_reason": {"type": ["string", "null"]},

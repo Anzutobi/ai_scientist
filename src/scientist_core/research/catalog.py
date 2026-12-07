@@ -8,10 +8,12 @@ from .backends import ExecutionBackend
 
 MODEL_CONFIGS: Dict[str, Dict[str, Any]] = {
     "classification.knn": {"task_type": "classification", "estimator": "KNeighborsClassifier",
-                           "params": {"n_neighbors": 5, "weights": "uniform", "n_jobs": 1}},
+                           "params": {"n_neighbors": 5, "weights": "uniform", "metric": "minkowski",
+                                      "p": 2, "n_jobs": 1}},
     "classification.scaled_knn": {"task_type": "classification", "estimator": "KNeighborsClassifier",
                                    "standardize": True,
-                                   "params": {"n_neighbors": 5, "weights": "uniform", "n_jobs": 1}},
+                                   "params": {"n_neighbors": 5, "weights": "uniform", "metric": "minkowski",
+                                              "p": 2, "n_jobs": 1}},
     "classification.logistic": {"task_type": "classification", "estimator": "LogisticRegression",
                                  "params": {"C": 1.0, "max_iter": 1000, "random_state": 42}},
     "classification.scaled_logistic": {"task_type": "classification", "estimator": "LogisticRegression",
@@ -55,13 +57,14 @@ METRICS = ("accuracy", "macro_f1")
 METHODS = ("knn.standardized", "knn.distance_weighted", "knn.standardized_distance")
 METHOD_ALIASES = {
     "knn.raw": ("classification", "KNeighborsClassifier", False,
-                {"n_neighbors": 5, "weights": "uniform", "n_jobs": 1}),
+                {"n_neighbors": 5, "weights": "uniform", "metric": "minkowski", "p": 2, "n_jobs": 1}),
     "knn.standardized": ("classification", "KNeighborsClassifier", True,
-                         {"n_neighbors": 5, "weights": "uniform", "n_jobs": 1}),
+                         {"n_neighbors": 5, "weights": "uniform", "metric": "minkowski", "p": 2, "n_jobs": 1}),
     "knn.distance_weighted": ("classification", "KNeighborsClassifier", False,
-                              {"n_neighbors": 5, "weights": "distance", "n_jobs": 1}),
+                              {"n_neighbors": 5, "weights": "distance", "metric": "minkowski", "p": 2, "n_jobs": 1}),
     "knn.standardized_distance": ("classification", "KNeighborsClassifier", True,
-                                  {"n_neighbors": 5, "weights": "distance", "n_jobs": 1}),
+                                  {"n_neighbors": 5, "weights": "distance", "metric": "minkowski", "p": 2,
+                                   "n_jobs": 1}),
 }
 DATASET_LOADERS = {
     "sklearn.iris": "load_iris", "sklearn.wine": "load_wine",

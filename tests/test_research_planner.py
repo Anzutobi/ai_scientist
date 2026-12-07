@@ -49,6 +49,7 @@ class PlannerTests(unittest.TestCase):
         """把模型常写的 scikit-learn 发行名转换为 Worker 可验证的 sklearn 导入名。"""
         self.assertEqual(_normalize_import_packages(["scikit-learn", "numpy", "sklearn"]),
                          ["sklearn", "numpy"])
+        self.assertEqual(_normalize_import_packages(["imbalanced-learn"]), ["imblearn"])
 
     def test_idea_revision_preserves_controller_owned_hypothesis_id(self):
         """修订稿即使重写了对象 ID，Planner 仍保留编排器分配的稳定身份。"""
@@ -107,6 +108,72 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(planner.calls, 2)
         self.assertIn("valid_source_ids_by_idea", requests[1][-1]["content"])
 
+    def test_innovation_selection_fallback_checks_task_constraints_before_ranking(self):
+        """模型两次选错后，只对通过任务/数据/方法/执行检查的 Idea 按分数兜底。"""
+        from tests.test_innovation_workflow import innovative_hypothesis
+
+        ideas = [innovative_hypothesis("H1"), innovative_hypothesis("H2")]
+        for index, idea in enumerate(ideas):
+            idea["discovery_value"]["score"] = 0.9 if index == 0 else 0.5
+            idea["feasibility"]["score"] = 0.9
+            idea["expected_cost"] = {"wall_minutes": 2, "api_cost_usd": 0.1}
+        source_rows = {
+            "H1": [{"status": "AVAILABLE", "source_id": "a" * 16,
+                    "url": "https://example.org/h1.csv", "file_type": "csv",
+                    "version": "1", "license": "cc0-1.0"}],
+            "H2": [{"status": "AVAILABLE", "source_id": "b" * 16,
+                    "url": "https://example.org/h2.csv", "file_type": "csv",
+                    "version": "1", "license": "cc0-1.0"}],
+        }
+        responses = iter([
+            {"selected_idea_id": "H9", "selected_dataset_source_id": "x",
+             "reason": "unknown id", "risks": []},
+            {"selected_idea_id": "H9", "selected_dataset_source_id": "x",
+             "reason": "unknown id", "risks": []},
+            {"checks": [
+                {"idea_id": "H1", "task_match": False, "dataset_constraints": True,
+                 "method_scope": True, "execution_ready": True, "reason": "Task mismatch detected."},
+                {"idea_id": "H2", "task_match": True, "dataset_constraints": True,
+                 "method_scope": True, "execution_ready": True, "reason": "All task constraints pass."},
+            ]},
+        ])
+        planner = ResearchPlanner(lambda _: next(responses))
+        brief = ResearchBrief("Study small medical classification datasets.", "machine-learning",
+                              {"max_wall_minutes": 30, "max_cost_usd": 1}, {},
+                              "Use public CSV datasets with verified licenses.")
+        result = planner.select_innovation_idea(
+            ideas, source_rows, brief.budget, brief=brief,
+        )
+        self.assertEqual(result["selected_idea_id"], "H2")
+        self.assertEqual(result["selection_source"], "score_fallback")
+        self.assertEqual(result["task_constraint_check"], "passed")
+        self.assertEqual(result["fallback_reason"], "Planner returned invalid Idea ID twice")
+
+    def test_innovation_selection_requests_human_if_no_fallback_candidate_passes(self):
+        """任务约束核验未通过时不自动选择分数更高的 Idea。"""
+        from tests.test_innovation_workflow import innovative_hypothesis
+
+        idea = innovative_hypothesis("H1")
+        idea["expected_cost"] = {"wall_minutes": 2, "api_cost_usd": 0.1}
+        source = {"H1": [{"status": "AVAILABLE", "source_id": "a" * 16,
+                          "url": "https://example.org/data.csv", "file_type": "csv",
+                          "version": "1", "license": "cc0-1.0"}]}
+        responses = iter([
+            {"selected_idea_id": "H9", "selected_dataset_source_id": "x",
+             "reason": "unknown id", "risks": []},
+            {"selected_idea_id": "H9", "selected_dataset_source_id": "x",
+             "reason": "unknown id", "risks": []},
+            {"checks": [{"idea_id": "H1", "task_match": False, "dataset_constraints": True,
+                         "method_scope": True, "execution_ready": True,
+                         "reason": "The task does not match."}]},
+        ])
+        planner = ResearchPlanner(lambda _: next(responses))
+        brief = ResearchBrief("A constrained medical classification task.", "machine-learning",
+                              {"max_wall_minutes": 30, "max_cost_usd": 1}, {}, "No extra constraints.")
+        result = planner.select_innovation_idea([idea], source, brief.budget, brief=brief)
+        self.assertIsNone(result["recommended_hypothesis_id"])
+        self.assertEqual(result["task_constraint_check"], "failed")
+
     def test_direct_experiment_resolves_registered_single_factor_methods(self):
         """直接实验规格只选择登记的原始/标准化 KNN 方法对。"""
         catalog = [{"executor_id": "sklearn.iris.v1", "dataset_ref": "sklearn.iris",
@@ -138,6 +205,45 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(result[0]["baseline_candidates"], ["knn.raw"])
         self.assertEqual(result[0]["method_candidates"], ["knn.standardized"])
         self.assertEqual(result[0]["metric_candidates"], ["accuracy", "macro_f1"])
+
+    def test_direct_confirmation_freezes_evaluator_calls_to_metric_count(self):
+        """Confirmation 增加种子数量时，独立评价器调用配置仍等于指标数量。"""
+        from scientist_core.research.catalog import CATALOG
+
+        entry = next(item for item in CATALOG if item["dataset_ref"] == "sklearn.iris")
+        user_spec = {
+            "dataset": "sklearn.iris", "executor_id": entry["executor_id"],
+            "baseline": {"method_ref": "classification.knn"},
+            "candidate": {"method_ref": "classification.scaled_knn"},
+            "primary_metric": "accuracy", "secondary_metrics": ["macro_f1"],
+            "resolved_fields": {"split_ref": "paired-holdout-v1",
+                                "confirmation_seeds": [42, 43, 44]},
+        }
+        previous = {
+            "schema_version": 1, "experiment_id": "EXP001-H1", "hypothesis_id": "H1",
+            "experiment_kind": "PILOT", "research_question": self.brief().research_question,
+            "executor_id": entry["executor_id"], "dataset_ref": entry["dataset_ref"],
+            "dataset_name": entry["dataset_name"], "task_type": entry["task_type"],
+            "split_ref": entry["split_ref"], "baseline_ref": user_spec["baseline"]["method_ref"],
+            "method_ref": user_spec["candidate"]["method_ref"], "evaluator_ref": entry["evaluator_ref"],
+            "primary_metric": "accuracy", "secondary_metrics": ["macro_f1"], "seeds": [42],
+            "min_effect": 0.02, "metric_directions": entry["metric_directions"],
+            "resource_budget": {"max_wall_seconds": 300, "max_evaluator_calls": 2},
+            "controls": {"same_data_split": True, "paired_seed": True},
+            "promotion_conditions": ["Pilot meets the registered minimum effect."],
+            "stop_conditions": ["Stop if the budget is exhausted."], "source_plan_version": "RP_v1",
+            "benchmark_context": "No comparable result was found.",
+        }
+        response = {**previous, "experiment_id": "EXP002-H1", "experiment_kind": "CONFIRMATION",
+                    "seeds": [42, 43, 44],
+                    "resource_budget": {"max_wall_seconds": 300, "max_evaluator_calls": 6}}
+        planner = ResearchPlanner(lambda _: response)
+        frozen = planner.design_pilot(
+            self.brief(), hypothesis(), "research-001", [entry], "EXP002-H1", "CONFIRMATION", previous,
+            user_experiment_spec=user_spec,
+        )
+        self.assertEqual(frozen["seeds"], [42, 43, 44])
+        self.assertEqual(frozen["resource_budget"]["max_evaluator_calls"], 2)
 
     def test_repairs_plain_text_knowledge_summary_once(self):
         """模型把 summary 写成普通文字时，按知识报告契约定向修复一次。"""

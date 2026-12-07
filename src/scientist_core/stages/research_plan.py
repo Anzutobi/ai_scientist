@@ -454,8 +454,14 @@ def _write_innovation_markdown(path: Path, workflow: dict) -> None:
     if workflow.get("selection"):
         lines.extend(["", "## 首选方向", "", workflow["selection"]["hypothesis_id"], "",
                       workflow["selection"]["reason"]])
+        if workflow["selection"].get("selection_source") == "score_fallback":
+            lines.extend(["", f"- 选择来源：{workflow['selection']['selection_source']}",
+                          f"- 兜底原因：{workflow['selection']['fallback_reason']}",
+                          f"- 任务约束检查：{workflow['selection']['task_constraint_check']}"])
     if workflow.get("fallback_reason"):
         lines.extend(["", "## 转入知识综合", "", workflow["fallback_reason"]])
+    if workflow.get("needs_human_reason"):
+        lines.extend(["", "## 需要人工确认", "", workflow["needs_human_reason"]])
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -514,12 +520,18 @@ def _write_user_experiment_spec(plan_dir, task, hypothesis, resolved):
         "candidate": {"method_ref": candidate_ref, "execution": candidate},
         "primary_metric": resolved["primary_metric"],
         "secondary_metrics": resolved["secondary_metrics"],
+        "experiment_stages": ["PILOT", "CONFIRMATION"],
         "executor_id": resolved["executor_id"],
-        "fixed_fields": ["dataset", "baseline", "candidate", "primary_metric", "secondary_metrics"],
+        "fixed_fields": ["dataset", "baseline", "candidate", "primary_metric", "secondary_metrics",
+                         "experiment_stages"],
         "resolved_fields": {
             "split_ref": "paired-holdout-v1",
             "pilot_seeds": [42],
             "confirmation_seeds": [42, 43, 44],
+            "estimator": baseline["estimator"],
+            "estimator_params": baseline["params"],
+            "distance_metric": baseline["params"].get("metric", "minkowski"),
+            "distance_p": baseline["params"].get("p", 2),
         },
         "defaults_used": {
             "split_ref": "paired-holdout-v1",
@@ -533,9 +545,11 @@ def _write_user_experiment_spec(plan_dir, task, hypothesis, resolved):
             "candidate": resolved["source"],
             "primary_metric": resolved["source"],
             "secondary_metrics": resolved["source"],
+            "experiment_stages": resolved["source"],
             "split_ref": {"source": "registered_default", "value": "paired-holdout-v1"},
             "pilot_seeds": {"source": "registered_default", "value": [42]},
             "confirmation_seeds": {"source": "registered_default", "value": [42, 43, 44]},
+            "estimator_params": {"source": "method_registry", "method_ref": baseline_ref},
             "baseline.execution": {"source": "method_registry", "method_ref": baseline_ref},
             "candidate.execution": {"source": "method_registry", "method_ref": candidate_ref},
         },

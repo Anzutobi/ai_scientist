@@ -14,7 +14,8 @@
     "ideas": {"type": "array", "minItems": 3, "maxItems": 5, "items": {"$ref": "#/definitions/idea"}},
     "selection": {"$ref": "#/definitions/selection"},
     "dataset_audit": {"$ref": "#/definitions/dataset_audit"},
-    "fallback_reason": {"type": "string", "minLength": 8}
+    "fallback_reason": {"type": "string", "minLength": 8},
+    "needs_human_reason": {"type": "string", "minLength": 8}
   },
   "definitions": {
     "idea": {
@@ -79,6 +80,10 @@
       "type": "object", "additionalProperties": false,
       "required": ["hypothesis_id", "dataset_source_id", "reason", "risks"],
       "properties": {"hypothesis_id": {"type": "string", "pattern": "^H[1-9][0-9]*$"},
+        "selected_idea_id": {"type": "string", "pattern": "^H[1-9][0-9]*$"},
+        "selection_source": {"enum": ["planner", "score_fallback"]},
+        "fallback_reason": {"type": "string", "minLength": 8},
+        "task_constraint_check": {"type": "string", "enum": ["passed", "failed"]},
         "dataset_source_id": {"type": "string", "minLength": 8},
         "reason": {"type": "string", "minLength": 8}, "risks": {"type": "array", "items": {"type": "string"}}}
     },

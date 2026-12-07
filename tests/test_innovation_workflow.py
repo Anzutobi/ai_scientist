@@ -92,7 +92,7 @@ class ScriptedPlanner:
         return {"decision": "FEASIBLE", "score": score, "reason": "CPU protocol and current task budget suffice.",
                 "expected_cost": {"wall_minutes": 5.0, "api_cost_usd": 0.05}}
 
-    def select_innovation_idea(self, hypotheses, sources, budget):
+    def select_innovation_idea(self, hypotheses, sources, budget, *, brief=None):
         self.selections += 1
         selected = "H2" if "H2" in sources else next(iter(sources))
         available = [item for item in sources[selected] if item["status"] == "AVAILABLE"]
@@ -202,6 +202,59 @@ class InnovationWorkflowTests(unittest.TestCase):
         self.assertTrue(all(idea["status"] == "NOVELTY_REJECTED" for idea in saved["ideas"]))
         self.assertTrue(all(idea["revision_count"] == 2 for idea in saved["ideas"]))
         self.assertTrue(all(planner.reviews[idea] == 3 for idea in planner.reviews))
+
+    def test_no_constraint_approved_fallback_stops_for_human_review(self):
+        """候选兜底未找到任务约束合格项时停在 NEEDS_HUMAN，不启动数据审核。"""
+        class PlannerWithoutFallback(ScriptedPlanner):
+            def select_innovation_idea(self, hypotheses, sources, budget, *, brief=None):
+                return {"recommended_hypothesis_id": None, "selected_dataset_source_id": None,
+                        "reason": "No fallback candidate passed the task-constraint checks.",
+                        "selection_source": "score_fallback", "fallback_reason": "invalid IDs twice",
+                        "selected_idea_id": None, "task_constraint_check": "failed", "risks": []}
+
+        workflow = self.workflow(PlannerWithoutFallback())
+        result = workflow.run(
+            [innovative_hypothesis(f"H{index}") for index in range(1, 4)],
+            source_resolver(),
+            lambda _: self.fail("a human decision is required before data audit"),
+        )
+        saved = read_json(self.root / "plan/innovation_discovery.json")
+        self.assertEqual(result["status"], "NEEDS_HUMAN")
+        self.assertEqual(saved["phase"], "NEEDS_HUMAN")
+        self.assertIn("task-constraint checks", saved["needs_human_reason"])
+        self.assertNotIn("selection", saved)
+
+    def test_innovation_selection_provenance_is_kept_in_workflow_record(self):
+        """有约束通过的兜底方向在结构化筛查记录中保留来源和原因。"""
+        class FallbackPlanner(ScriptedPlanner):
+            def select_innovation_idea(self, hypotheses, sources, budget, *, brief=None):
+                result = super().select_innovation_idea(hypotheses, sources, budget, brief=brief)
+                return {**result, "selection_source": "score_fallback",
+                        "fallback_reason": "Planner returned invalid Idea ID twice",
+                        "selected_idea_id": result["recommended_hypothesis_id"],
+                        "task_constraint_check": "passed"}
+
+        audit = {
+            "audit": {"status": "APPROVED", "scope": "research",
+                      "directory": "analysis/dataset_audit/dataset-audit-H2",
+                      "task_id": "dataset-audit-H2", "record_sha256": "a" * 64,
+                      "artifact_receipt_sha256": "b" * 64, "artifact_state": "APPROVED",
+                      "hypothesis_id": "H2",
+                      "feasibility": {"verdict": "SUITABLE", "reason": "Labels and fields support a bounded pilot."}},
+            "statistics": {"rows_checked": 40, "blockers": []},
+            "resource": {"source": "https://huggingface.co/datasets/demo/data.csv"},
+        }
+        workflow = self.workflow(FallbackPlanner())
+        result = workflow.run(
+            [innovative_hypothesis(f"H{index}") for index in range(1, 4)], source_resolver(),
+            lambda _: audit,
+        )
+        saved = read_json(self.root / "plan/innovation_discovery.json")
+        self.assertEqual(result["status"], "READY")
+        self.assertEqual(saved["selection"]["selection_source"], "score_fallback")
+        self.assertEqual(saved["selection"]["selected_idea_id"], "H2")
+        self.assertEqual(saved["selection"]["task_constraint_check"], "passed")
+        self.assertEqual(saved["selection"]["fallback_reason"], "Planner returned invalid Idea ID twice")
 
     def test_manager_supplies_verified_audit_to_pilot_design(self):
         """Manager 在调用 Pilot 设计前复核并传入所选 Idea 的 DA Worker 统计。"""
@@ -406,7 +459,7 @@ class InnovationPlanStageTests(unittest.TestCase):
                             "reason": "The bounded CPU experiment is executable.",
                             "expected_cost": {"wall_minutes": 4.0, "api_cost_usd": 0.1}}
 
-                def select_innovation_idea(self, _ideas, sources, _budget):
+                def select_innovation_idea(self, _ideas, sources, _budget, *, brief=None):
                     source_id = next(item["source_id"] for item in sources["H2"]
                                      if item["status"] == "AVAILABLE")
                     return {"recommended_hypothesis_id": "H2", "reason": "H2 has the best evidence and source.",

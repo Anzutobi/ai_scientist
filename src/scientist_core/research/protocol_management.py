@@ -389,6 +389,9 @@ class ProtocolManagement:
                 and spec.get("seeds") != user_spec["resolved_fields"]["confirmation_seeds"]):
             problems.append(issue("seeds", "Confirmation 随机种子偏离冻结的直接实验规格",
                                   "使用 user_experiment_spec.json 中的 Confirmation 配对种子"))
+        if spec.get("experiment_kind") not in user_spec.get("experiment_stages", ["PILOT", "CONFIRMATION"]):
+            problems.append(issue("experiment_kind", "实验阶段偏离用户锁定的 Pilot/Confirmation 流程",
+                                  "按 user_experiment_spec.json 中列出的实验阶段运行"))
         baseline = user_spec["baseline"]["execution"]
         candidate = user_spec["candidate"]["execution"]
         baseline_core = {key: value for key, value in baseline.items() if key != "standardize"}
@@ -400,6 +403,13 @@ class ProtocolManagement:
                      or not candidate.get("standardize", False))):
             problems.append(issue("method_config", "Baseline 与 Candidate 不满足只增加 StandardScaler 的单因素约束",
                                   "统一 estimator、超参数、距离和投票权重，仅在 Candidate 启用 StandardScaler"))
+        if spec.get("executor_id") and baseline.get("estimator") == "KNeighborsClassifier":
+            frozen_params = user_spec.get("resolved_fields", {}).get("estimator_params", baseline.get("params", {}))
+            for field, value in frozen_params.items():
+                if baseline.get("params", {}).get(field) != value or candidate.get("params", {}).get(field) != value:
+                    problems.append(issue(f"method_config.params.{field}",
+                                          "Baseline/Candidate KNN 参数偏离冻结配置",
+                                          "两组使用规格中登记的同一组 KNN 参数"))
         if spec.get("resource_budget", {}).get("max_evaluator_calls") != 1 + len(user_spec["secondary_metrics"]):
             problems.append(issue("resource_budget.max_evaluator_calls", "评价器调用数必须与冻结指标数量一致",
                                   "将调用数设为主指标和次要指标的总数"))
