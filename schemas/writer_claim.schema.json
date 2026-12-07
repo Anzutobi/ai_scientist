@@ -1,0 +1,21 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.local/ai_scientist/writer_claim.schema.json",
+  "title": "Evidence-bound Writer Claim",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["claim_id", "text", "claim_type", "supports", "evidence", "uncertainty", "section"],
+  "properties": {
+    "claim_id": {"type": "string", "pattern": "^claim-[0-9]{3,6}$"},
+    "text": {"type": "string", "minLength": 8, "maxLength": 1200},
+    "claim_type": {"enum": ["confirmatory", "exploratory", "descriptive", "literature", "negative_result"]},
+    "supports": {"type": "array", "items": {"type": "string"}},
+    "evidence": {"type": "array", "minItems": 1, "items": {
+      "type": "object", "additionalProperties": false, "required": ["kind", "ref"],
+      "properties": {"kind": {"enum": ["analysis", "dossier", "literature", "tree", "protocol", "dataset_audit"]},
+        "ref": {"type": "string", "minLength": 1}}
+    }},
+    "uncertainty": {"type": "string", "minLength": 8},
+    "section": {"type": "string", "minLength": 1}
+  }
+}

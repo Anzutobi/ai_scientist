@@ -1,6 +1,8 @@
 # 00 · 总体架构
 
-本文定义系统的分层、数据流、状态机、门禁与预算。各模块细节见 `01`–`06`，产物字段见 `07-contracts.md`。
+本文定义系统的分层、数据流、状态机、门禁与预算。各模块细节见 `01`–`10`，结构化产物契约见 `schemas/`。
+
+**当前 Research 闭环状态**：知识综合、创新选题筛查、可恢复的单活跃假设 Research Tree、Supervisor 结果核验、确定性 ErrorAnalysis、按需 DA Worker 探索、Manager Dossier/Report 和实验型证据约束 Writer 均有代码路径。跨候选切换与衍生假设先停在 `WAITING_HUMAN`，预算与组件暂停保存研究树检查点。
 
 ---
 
@@ -24,7 +26,7 @@
 
 ```text
 ┌──────────────────────────────────────────────────────────┐
-│ 入口层      CLI:  run / resume / inspect / compare        │
+│ 入口层      CLI: study / run / inspect / resume          │
 ├──────────────────────────────────────────────────────────┤
 │ 编排层      Orchestrator: 状态机 · 门禁 · 回退 · 预算      │
 ├──────────────────────────────────────────────────────────┤
@@ -50,10 +52,10 @@ task.yaml ──► runs/<run_id>/
                  ├── state.json           阶段状态机
                  ├── gates/               每阶段门禁结论
                  ├── literature/          query_plan / queries / candidates / evidence / deep_reads / gap
-                 ├── plan/                evaluation / request / plan(placeholder) / decision
-                 ├── experiment/          env.lock / manifest / raw / logs / artifacts
-                 ├── analysis/            report / issues / stats
-                 ├── paper/               paper / claims / figures
+                 ├── plan/                innovation / candidates / recommendation / plan
+                 ├── H*/runs/*/           frozen spec / protocol / resources / verified cells
+                 ├── analysis/            analysis.json / dossier.json / report.md / supervisor
+                 ├── paper/               writer_input / paper / claims / checklist
                  ├── memory/              scratch（本次便签，不跨 run）
                  └── evolution/           retro / proposals / applied
 
@@ -70,33 +72,32 @@ memory/  ← run 结束后由 MEM 写入
   并在 `state.json` 里记录「因为什么退回」。
 - 每个模块只能写自己的子目录；跨目录写入视为违约（便于权限与审计）。
 - 汇总视图（如 `paper/paper.md`）不得成为唯一事实来源，原始 run 永远优先。
+- 每次实验的确定性 `analysis.json`、结构化 `dossier.json` 和人工入口 `report.md` 引用 Supervisor 核验事实；原始 run 与 Gate 审计仍然保留。
+- 单个假设分支终止不等于结束整项 Research。跨分支切换和派生假设需要用户批准；预算或组件暂停保留同一棵 Research Tree。
 
 ---
 
 ## 4. 阶段状态机
 
 ```text
-CREATED
-  └─► LIT ──fail──┐
-        │         │（重试 ≤ N_LIT，仍失败 → ABORTED）
-        ▼         │
-      PLAN ──fail─┴─► 回 LIT 补证据（最多 1 次）
-        │
-        ▼
-       EXP ──env/code fail──► 重跑（≤ 2 次）──仍失败──► PLAN 修订
-        │
-        │（科学负结果不算失败，继续）
-        ▼
-      DIAG ──data/stat fail──► 重跑受影响的 cell
-        │
-        ▼
-      WRITE ──claim 无证据 / 数字对不上──► 回 DIAG 或 EXP
-        │
-        ▼
-      EVOLVE ──改动未通过回归──► 回滚改动并记录（不阻塞交付）
-        │
-        ▼
-     DONE（归档）
+CREATED → LIT → PLAN
+                  ├─ KNOWLEDGE_SYNTHESIS → EXP/DIAG skip → WRITE → DONE
+                  ├─ INNOVATION_DISCOVERY → IDEA/Novelty/Feasibility/Source
+                  │                       → selected DatasetAudit → Pilot → Confirmation
+                  ├─ DIRECT_EXPERIMENT / REPRODUCTION → PLAN → Protocol Review
+                  └─ DATA_EXPLORATION → explicit human-input gate
+
+每个实验 run
+  ├─ Worker → Supervisor VERIFIED → ErrorAnalysis → optional approved DA Worker exploration
+  │                                           → RunAssessment → ResearchDecision
+  │                                           ├─ continue / revise / additional evidence
+  │                                           ├─ TERMINATE_BRANCH → rerank → user-approved switch
+  │                                           ├─ user-approved derived hypothesis → new branch
+  │                                           └─ STOP_RESEARCH
+  └─ FailureTriage → bounded same-protocol retry / component pause / budget pause / supervision block
+
+reportable tree terminal → hashed WriterInputPackage → Writer → claim/hash/number gates → DONE
+WAITING_HUMAN / BUDGET_PAUSED / COMPONENT_PAUSED → explicit decision or recovery → same Research Tree
 ```
 
 补充：`PLAN` 证据不足且未超过 `max_reading_rounds` 时，编排层会回到 `LIT` 做一轮定向补充，

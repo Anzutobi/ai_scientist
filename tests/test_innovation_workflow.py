@@ -1,6 +1,7 @@
 """覆盖创新 Idea 的限次修订、数据筛选、冻结与恢复路径。"""
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 import json
 import os
@@ -94,7 +95,10 @@ class ScriptedPlanner:
     def select_innovation_idea(self, hypotheses, sources, budget):
         self.selections += 1
         selected = "H2" if "H2" in sources else next(iter(sources))
+        available = [item for item in sources[selected] if item["status"] == "AVAILABLE"]
+        source_id = available[-1]["source_id"]
         return {"recommended_hypothesis_id": selected, "reason": "H2 has the best available evidence and data.",
+                "selected_dataset_source_id": source_id,
                 "risks": ["A broader literature search may reveal more work."], "evidence_refs": []}
 
 
@@ -103,11 +107,18 @@ def source_resolver(no_sources=False):
     def resolve(idea):
         """模拟一个 Idea 的 HEAD 来源验证结果。"""
         available = not no_sources and idea["hypothesis_id"] == "H2"
-        return idea, [{
+        primary = {
             "url": "https://huggingface.co/datasets/demo/data.csv",
-            "file_type": "csv", "status": "AVAILABLE" if available else "UNAVAILABLE",
+            "source_id": hashlib.sha256(b"https://huggingface.co/datasets/demo/data.csv").hexdigest()[:16],
+            "file_type": "csv", "size_bytes": 120, "status": "AVAILABLE" if available else "UNAVAILABLE",
             **({} if available else {"reason": "no public file"}),
-        }]
+        }
+        if not available:
+            return idea, [primary]
+        alternate_url = "https://huggingface.co/datasets/demo/revision-2.csv"
+        return idea, [primary, {**primary, "url": alternate_url,
+                               "source_id": hashlib.sha256(alternate_url.encode("utf-8")).hexdigest()[:16],
+                               "sha256": "e" * 64, "version": "b" * 40}]
     return resolve
 
 
@@ -146,14 +157,19 @@ class InnovationWorkflowTests(unittest.TestCase):
             "resource": {"source": "https://huggingface.co/datasets/demo/data.csv"},
         }
         calls = []
+        selected_url = "https://huggingface.co/datasets/demo/revision-2.csv"
         result = workflow.run(
             [innovative_hypothesis(f"H{index}") for index in range(1, 4)],
             source_resolver(),
-            lambda idea: calls.append(idea["hypothesis_id"]) or audit,
+            lambda idea: calls.append(idea["hypothesis_id"]) or
+                         (audit if idea["generated_plan"]["dataset"]["source"] == selected_url
+                          else self.fail("Planner's exact source ID was not frozen before download")),
         )
         self.assertEqual(result["status"], "READY")
         self.assertEqual([idea["hypothesis_id"] for idea in result["hypotheses"]], ["H1", "H2", "H3"])
         self.assertEqual(result["recommendation"]["recommended_hypothesis_id"], "H2")
+        self.assertEqual(result["hypotheses"][1]["generated_plan"]["dataset"]["source"], selected_url)
+        self.assertEqual(result["hypotheses"][1]["generated_plan"]["dataset"]["sha256"], "e" * 64)
         self.assertEqual(result["hypotheses"][1]["candidate_experiment_id"], GENERATED)
         self.assertEqual(result["hypotheses"][0]["candidate_experiment_id"], "unsupported")
         saved = read_json(self.root / "plan/innovation_discovery.json")
@@ -360,8 +376,10 @@ class InnovationPlanStageTests(unittest.TestCase):
                             "expected_cost": {"wall_minutes": 4.0, "api_cost_usd": 0.1}}
 
                 def select_innovation_idea(self, _ideas, sources, _budget):
+                    source_id = next(item["source_id"] for item in sources["H2"]
+                                     if item["status"] == "AVAILABLE")
                     return {"recommended_hypothesis_id": "H2", "reason": "H2 has the best evidence and source.",
-                            "risks": [], "evidence_refs": []}
+                            "selected_dataset_source_id": source_id, "risks": [], "evidence_refs": []}
 
             class Protocol:
                 def __init__(self, *_args):
@@ -382,6 +400,7 @@ class InnovationPlanStageTests(unittest.TestCase):
 
             dataset_source = {
                 "url": "https://huggingface.co/datasets/demo/data/resolve/" + "a" * 40 + "/data.csv",
+                "source_id": hashlib.sha256(b"https://huggingface.co/datasets/demo/data/resolve/" + b"a" * 40 + b"/data.csv").hexdigest()[:16],
                 "status": "AVAILABLE", "file_type": "csv", "version": "a" * 40,
                 "license": "cc0-1.0", "size_bytes": 120, "sha256": "b" * 64,
             }

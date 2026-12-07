@@ -65,20 +65,24 @@ class ErrorAnalysisService:
         write_json_atomic(analysis_dir / "stats.json", statistics)
         write_jsonl_atomic(analysis_dir / "issues.jsonl", issues)
         write_jsonl_atomic(analysis_dir / "cases.jsonl", cases)
-        write_jsonl_atomic(analysis_dir / "factors.jsonl", _factors(questions, cases))
-        _ensure_confirmations(analysis_dir / "confirmations.md")
-        (analysis_dir / "report.md").write_text(_render_report(verified, statistics, cases, issues), encoding="utf-8")
-
-        output_names = (
-            "analysis_task.json", "stats.json", "issues.jsonl", "cases.jsonl", "factors.jsonl",
-            "confirmations.md", "report.md", *(("verified_samples.jsonl",) if questions else ()),
-        )
-        output_files = {name: sha256_file(analysis_dir / name) for name in output_names}
+        factors = _factors(questions, cases)
+        write_jsonl_atomic(analysis_dir / "factors.jsonl", factors)
         limitations = list(statistics["limitations"])
         if not verified.sample_level_available:
             limitations.append("No eligible sample IDs, targets, and predictions are available; diagnosis uses verified aggregate metrics only.")
         elif len(verified.candidate_samples) < statistics["seed_count"]:
             limitations.append("Sample-level details cover only the seeds with retained verified sidecars.")
+        analysis = _analysis_report(verified, statistics, issues, cases, factors, limitations)
+        validate_artifact("analysis_report", analysis)
+        write_json_atomic(analysis_dir / "analysis.json", analysis)
+        _ensure_confirmations(analysis_dir / "confirmations.md")
+        (analysis_dir / "report.md").write_text(_render_report(verified, statistics, cases, issues), encoding="utf-8")
+
+        output_names = (
+            "analysis_task.json", "analysis.json", "stats.json", "issues.jsonl", "cases.jsonl", "factors.jsonl",
+            "confirmations.md", "report.md", *(("verified_samples.jsonl",) if questions else ()),
+        )
+        output_files = {name: sha256_file(analysis_dir / name) for name in output_names}
         record = {
             "schema_version": 1,
             "task_id": task.task_id,
@@ -99,6 +103,7 @@ class ErrorAnalysisService:
         validate_artifact("analysis_record", record)
         write_json_atomic(analysis_dir / "analysis_record.json", record)
         return record
+
 
     @staticmethod
     def _statistics(verified: AnalysisInput) -> dict:
@@ -374,3 +379,46 @@ def _ensure_confirmations(path: Path) -> None:
         "|---|---|---|---|---|---|\n",
         encoding="utf-8",
     )
+
+
+def _analysis_report(verified: AnalysisInput, statistics: dict, issues: list[dict],
+                     cases: list[dict], factors: list[dict], limitations: list[str]) -> dict:
+    """合并确定性统计与有界证据发现，保留旧产物供当前 Gate 调用。"""
+    findings = []
+    for item in issues:
+        findings.append({
+            "finding_id": item["issue_id"], "category": "analysis_issue", "severity": item["severity"],
+            "description": f"{item['impact']} 下一步 · {item['action']}",
+            "evidence_refs": list(item["evidence"]), "scope": item["root_cause"],
+            "exploratory_only": False,
+        })
+    for item in cases:
+        findings.append({
+            "finding_id": item["case_id"],
+            "category": "error_case" if item["kind"] == "bad" else "correct_case",
+            "severity": "info", "description": item["observation"],
+            "evidence_refs": list(item["evidence"]), "scope": "verified candidate prediction sample",
+            "exploratory_only": True,
+        })
+    for item in factors[:4]:
+        feedback = item.get("feedback", {})
+        findings.append({
+            "finding_id": item["factor_id"], "category": "analysis_factor", "severity": "info",
+            "description": str(feedback.get("action", ""))[:1200],
+            "evidence_refs": [str(feedback.get("target"))] if feedback.get("target") else [],
+            "scope": str(item.get("scope", "diagnostic")), "exploratory_only": True,
+        })
+    return {
+        "schema_version": 1, "analysis_id": f"AN-{verified.run_id}",
+        "research_id": verified.research_id, "hypothesis_id": verified.hypothesis_id,
+        "experiment_id": verified.experiment_id, "run_id": verified.run_id, "status": "COMPLETED",
+        "source": {"verification_status": "VERIFIED", "manifest_sha256": verified.manifest_sha256,
+                   "result_sha256": verified.result_sha256, "protocol_sha256": verified.protocol_sha256},
+        "scope": {"experiment_kind": verified.experiment_kind, "primary_metric": verified.primary_metric,
+                  "seed_count": statistics["seed_count"],
+                  "sample_level_available": verified.sample_level_available},
+        "metric_diagnostics": statistics, "findings": findings[:20],
+        "exploration_candidates": [{**item, "interpretation": "EXPLORATORY_ONLY"}
+                                    for item in statistics["exploration_questions"][:8]],
+        "limitations": limitations,
+    }

@@ -1,0 +1,44 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.local/ai_scientist/experiment_dossier.schema.json",
+  "title": "ExperimentDossier",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "dossier_id", "research_id", "hypothesis_id", "experiment_id",
+    "run_id", "experiment_kind", "outcome_type", "verification", "dataset_audit", "analysis_ref",
+    "run_assessment", "research_decision", "supplementary_analysis", "failure", "limitations", "created_at"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "dossier_id": {"type": "string", "minLength": 8},
+    "research_id": {"type": "string", "minLength": 8},
+    "hypothesis_id": {"type": "string", "pattern": "^H[1-9][0-9]*(?:-R[1-9][0-9]*)*$"},
+    "experiment_id": {"type": "string", "minLength": 8},
+    "run_id": {"type": "string", "minLength": 8},
+    "experiment_kind": {"enum": ["PILOT", "CONFIRMATION"]},
+    "outcome_type": {"enum": ["VERIFIED_RESULT", "EXECUTION_FAILURE", "POLICY_BLOCKED",
+      "ANALYSIS_UNAVAILABLE"]},
+    "verification": {"$ref": "#/definitions/verification"},
+    "experiment_summary": {"type": ["object", "null"]},
+    "dataset_audit": {"type": ["object", "null"]},
+    "analysis_ref": {"type": ["object", "null"]},
+    "run_assessment": {"type": ["object", "null"]},
+    "research_decision": {"type": ["object", "null"]},
+    "supplementary_analysis": {"type": ["object", "null"]},
+    "failure": {"type": ["object", "null"]},
+    "limitations": {"type": "array", "items": {"type": "string"}},
+    "created_at": {"type": "string", "format": "date-time"}
+  },
+  "definitions": {
+    "verification": {
+      "type": "object", "additionalProperties": false,
+      "required": ["status", "manifest_path", "manifest_sha256", "protocol_path", "protocol_sha256"],
+      "properties": {
+        "status": {"enum": ["VERIFIED", "FAILED", "QUARANTINED", "NOT_RUN"]},
+        "manifest_path": {"type": "string"},
+        "manifest_sha256": {"type": ["string", "null"], "pattern": "^[a-f0-9]{64}$"},
+        "protocol_path": {"type": "string"},
+        "protocol_sha256": {"type": ["string", "null"], "pattern": "^[a-f0-9]{64}$"}
+      }
+    }
+  }
+}

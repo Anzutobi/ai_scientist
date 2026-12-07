@@ -40,6 +40,23 @@ def model_response(messages, config):
     plan = plan_fixture()
     if "目录标题" in system:
         response = {"title": "Iris：KNN 标准化"}
+    elif "WriterInputPackage" in system:
+        refs = value["writer_input"]["experiment_dossiers"]
+        body = "\n\n".join(
+            f"## {section}\n"
+            "The verified evidence remains limited to the registered dataset, comparison, protocol, and evaluated seeds."
+            for section in ("Introduction", "Related Work", "Method", "Experimental Setup", "Results",
+                            "Analysis", "Limitations", "Reproducibility", "Appendix")
+        ) + "\n\nThe scoped result supports the registered comparison."
+        response = {
+            "title": "A verified scoped comparison", "abstract": "A concise summary of the verified research outcome.",
+            "body": body,
+            "claims": [{"claim_id": "claim-001", "text": "The verified run supports the registered comparison.",
+                        "claim_type": "confirmatory", "supports": [value["writer_input"]["selected_hypothesis_id"]],
+                        "evidence": [{"kind": "dossier", "ref": refs[-1]["dossier_path"]}],
+                        "uncertainty": "Evidence covers only the registered dataset, protocol, and evaluated seeds.",
+                        "section": "Results"}],
+        }
     elif "研究意图判断模式" in system:
         response = {"mode": "EXPERIMENTAL_VALIDATION", "reason": "比较 Iris 分类的实测准确率。"}
     elif "protocol_review_kind" in value:
@@ -60,6 +77,26 @@ def model_response(messages, config):
             "supporting_evidence_ids": result["evaluation_ids"][:1] if positive else [],
             "contradicting_evidence_ids": [], "limitations": ["Limited to the registered holdout."],
             "reasoning_summary": "The verified paired contrast was compared with the frozen threshold.",
+        }
+    elif "run_assessment" in value and "available_actions" in value:
+        assessment = value["run_assessment"]
+        if value["dossier_context"].get("experiment_kind") == "PILOT":
+            action = "RUN_ADDITIONAL_EVIDENCE"
+        elif assessment["recommended_action"] == "PROMOTE_TO_FEASIBILITY":
+            action = "STOP_RESEARCH"
+        else:
+            action = "TERMINATE_BRANCH"
+        targets = value.get("available_target_hypothesis_ids", [])
+        action = "SWITCH_HYPOTHESIS" if action == "SWITCH_HYPOTHESIS" and targets else (
+            "STOP_RESEARCH" if action == "SWITCH_HYPOTHESIS" else action
+        )
+        response = {
+            "proposed_action": action,
+            "target_hypothesis_id": targets[0] if action == "SWITCH_HYPOTHESIS" else None,
+            "reason": "继续收集独立证据，或由用户确认下一条备选研究路线。",
+            "evidence_refs": assessment["supporting_evidence_ids"] + assessment["contradicting_evidence_ids"],
+            "required_checks": ["BUDGET", "PROTOCOL"],
+            "user_approval_required": action == "SWITCH_HYPOTHESIS",
         }
     elif "previous_experiment" in value:
         kind = value["experiment_kind"]
@@ -120,7 +157,7 @@ class ResearchCliTests(unittest.TestCase):
             self.assertNotIn("background", task)
             self.assertEqual(task["budget"]["max_wall_minutes"], 90)
             state = read_json(run / "state.json")
-            self.assertEqual(state["status"], "DONE", [
+            self.assertEqual(state["status"], "WAITING_HUMAN", [
                 path.read_text(encoding="utf-8") for path in (run / "gates").glob("*.json")
             ])
             self.assertEqual(exit_code, 2)
@@ -128,7 +165,7 @@ class ResearchCliTests(unittest.TestCase):
             self.assertEqual(run.name, state["run_id"] + "_Iris-KNN-标准化")
             self.assertTrue((run / "research/llm_budget.json").is_file())
             tree = read_json(run / "research/tree.json")
-            self.assertEqual(tree["status"], "INCONCLUSIVE")
+            self.assertEqual(tree["status"], "WAITING_HUMAN", tree)
             self.assertEqual({item["hypothesis_id"] for item in tree["hypotheses"]}, {"H1", "H2", "H3"})
             nodes = [node for node in tree["nodes"] if node["node_type"] == "EXPERIMENT"]
             first_hypothesis = [node for node in nodes if node["hypothesis_id"] == "H1"]
@@ -144,6 +181,7 @@ class ResearchCliTests(unittest.TestCase):
             self.assertIn("[H2](H2/假设.md)", report)
             self.assertTrue((run / "H2/假设.md").is_file())
             self.assertIn("尚未启动实验", (run / "H2/假设.md").read_text(encoding="utf-8"))
+            self.assertEqual(tree["pending_decision"]["proposed_action"], "SWITCH_HYPOTHESIS")
             self.assertIn("预先登记的晋升条件", report)
             self.assertIn("no comparable holdout result", report)
             self.assertIn("**推荐 H1**", report)
@@ -158,6 +196,7 @@ class ResearchCliTests(unittest.TestCase):
             self.assertIn("正在运行确认实验", output.getvalue())
             self.assertIn("已通过核验", output.getvalue())
             self.assertFalse((run / "gates/05_write.json").exists())
+            self.assertFalse((run / "paper/writer_input.json").exists())
             pilot, confirmation = [
                 run / "H1" / "runs" / item["run_id"] for item in first_hypothesis
             ]

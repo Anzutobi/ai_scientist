@@ -1,0 +1,29 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.local/ai_scientist/research_decision.schema.json",
+  "title": "Manager-validated ResearchDecision",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "decision_id", "trigger_run_id", "source_hypothesis_id",
+    "proposed_action", "reason", "evidence_refs", "required_checks", "user_approval_required", "status"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "decision_id": {"type": "string", "minLength": 8},
+    "trigger_run_id": {"type": "string", "minLength": 8},
+    "source_hypothesis_id": {"type": "string", "pattern": "^H[1-9][0-9]*(?:-R[1-9][0-9]*)*$"},
+    "proposed_action": {"enum": ["RETRY_SAME_PROTOCOL", "REVISE_EXPERIMENT", "RUN_ADDITIONAL_EVIDENCE",
+      "SWITCH_HYPOTHESIS", "SPAWN_HYPOTHESIS", "TERMINATE_BRANCH", "STOP_RESEARCH", "PAUSE_FOR_HUMAN"]},
+    "target_hypothesis_id": {"type": ["string", "null"], "pattern": "^H[1-9][0-9]*(?:-R[1-9][0-9]*)*$"},
+    "reason": {"type": "string", "minLength": 8, "maxLength": 1200},
+    "evidence_refs": {"type": "array", "items": {"type": "string"}},
+    "required_checks": {"type": "array", "items": {"type": "string"}},
+    "user_approval_required": {"type": "boolean"},
+    "status": {"enum": ["PENDING_VALIDATION", "APPLIED", "WAITING_HUMAN", "REJECTED", "DEFERRED"]},
+    "rejection_reason": {"type": "string"},
+    "trigger_failure": {"type": "object"},
+    "derived_hypothesis": {"type": "object"},
+    "derivation_review": {"type": "object"},
+    "user_choice": {"enum": ["APPROVE_SWITCH", "APPROVE_DERIVED_HYPOTHESIS", "STOP_RESEARCH"]},
+    "applied_at": {"type": "string", "format": "date-time"}
+  }
+}

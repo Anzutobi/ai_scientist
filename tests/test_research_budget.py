@@ -17,7 +17,8 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from scientist_core.capabilities import llm
 from scientist_core.research.budget import (BudgetError, BudgetExhausted, CallRetryExhausted,
-                                            MAX_CALL_RETRIES, ResearchChat)
+                                            MAX_CALL_RETRIES, ResearchChat, effective_task)
+from scientist_core.contracts.loader import now_iso, sha256_file, write_json_atomic
 
 
 def make_run(root: Path, *, no_paid: bool = False, calls: int = 1, max_cost: float = .25):
@@ -47,6 +48,23 @@ class ResearchBudgetTests(unittest.TestCase):
         project_env = patch.object(llm, "_load_project_env")
         project_env.start()
         self.addCleanup(project_env.stop)
+
+    def test_user_budget_amendment_preserves_frozen_task_snapshot(self):
+        """恢复时追加预算只改变运行时额度，不覆盖原始 task.yaml。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            run = make_run(Path(temporary), max_cost=0.25)
+            original = (run / "task.yaml").read_text(encoding="utf-8")
+            write_json_atomic(run / "research/budget_amendments.json", {
+                "schema_version": 1, "task_sha256": sha256_file(run / "task.yaml"),
+                "additional_wall_minutes": 15.0, "additional_cost_usd": 0.5,
+                "additional_experiment_cells": 6,
+                "approved_by": "CLI_USER", "recorded_at": now_iso(),
+            })
+            effective = effective_task(run)
+            self.assertEqual(effective["budget"]["max_wall_minutes"], 75)
+            self.assertEqual(effective["budget"]["max_cost_usd"], 0.75)
+            self.assertEqual(effective["budget"]["max_experiment_cells"], 30)
+            self.assertEqual((run / "task.yaml").read_text(encoding="utf-8"), original)
 
     def test_remote_endpoint_requires_bearer_key_and_https(self):
         """不因默认 API key 留空而回退至意外的明文远程请求。"""

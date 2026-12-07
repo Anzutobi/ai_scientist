@@ -1,4 +1,4 @@
-# AI Scientist（简化骨架）
+# AI Scientist（可恢复科研闭环）
 
 当前实证路线从研究问题和预算出发，经过文献检索、候选假设、预实验及确认实验，交付有核验依据的可行性报告。创新型选题的最近邻工作挑战与有界迭代仍是后续设计，[总体架构与开发实施文档](AI_Scientist_平台现有总体架构与开发实施文档.md)。架构参考 OpenScience 的薄运行时思路。[OpenScience](https://github.com/synthetic-sciences/openscience)
 
@@ -13,6 +13,14 @@ python -m scientist_core study
 终端会先请你描述研究问题，再询问可选背景、时间预算、API 费用上限和结果保存位置。可选项按回车使用默认值。确认后，程序会自动创建本次研究文件夹，保存初始任务协议并检索文献，再由 Planner 路由到知识综合、创新探索、论文复现、直接实验或数据探索。知识问题生成带出处的 `LITERATURE_ONLY` 报告。验证和复现任务沿用现有协议、Pilot 与 Confirmation 流程。创新探索会生成 3–5 条有文献引用的 Idea，对每条执行新颖性检索，最多修订两次，再评估可行性；仅对前三条可行 Idea 探测数据源。Planner 冻结首选方向后，系统先下载并审核数据，Supervisor 批准数据审计且 Planner 判为适用后，才设计 Pilot。若没有合适数据源，实验分支转为基于文献的知识综合，不启动实验。模式和理由保存在 `plan/research_mode.json`，审查进度与来源记录保存在 `plan/innovation_discovery.json` 和 `plan/dataset_sources.json`，恢复时复用。
 
 研究预算按最长运行时间和 API 费用执行，模型调用次数保留在预算账本中供复核。训练单元数仍可在 `configs/feasibility_task.yaml` 中调整。
+
+研究在跨方向切换或派生分支前会停在 `WAITING_HUMAN`。检查 `总览.md` 与 `research/tree.json` 后，用 `study --resume` 和 `--decision approve|stop` 确认。预算不足时，原 `task.yaml` 不变，使用 `--add-minutes`、`--add-cost-usd`、`--add-cells` 追加已确认预算，例如：
+
+```powershell
+python -m scientist_core study --resume "D:\研究结果\<run_id>" --add-minutes 30 --add-cost-usd 0.5 --add-cells 6
+```
+
+Supervisor 完整性/策略阻断不能用普通重试解除。完成人工复核和修复后，可通过 `--decision supervision-reviewed` 明确确认复核，再从保留的研究树继续。
 
 知识综合完成后，可使用 `python -m scientist_core study --from-knowledge "<知识研究目录>"` 提出相关的实测问题。新研究沿用文献证据，从 PLAN 开始，并独立审核实验条件。可同时通过 `--data` 指定新研究的数据文件。
 
@@ -67,7 +75,7 @@ Iris 示例对比 KNN 与随机森林、标准化逻辑回归。Diabetes 示例�
 
 ### 运行目录外的 Python 实验
 
-正式 `study` 入口支持 `python.generated.v1`。输入一个可实证的问题，Planner 会根据证据和预算提出 3–5 个候选假设，并给出相应的公开数据、基线、算法、模型文件和评价规则。可以在背景里补充数据链接、目标列、官方划分或预算约束。系统保存下载记录和哈希，Worker 写出实际训练代码，预实验中每组训练代码失败后，默认根据运行日志最多修复 5 次。单次模型请求对可恢复错误最多重试五次，不可重试的 HTTP 错误会直接记录失败条件；重试耗尽时结束受影响方向。资源预估超出预算也会作为该方向不可行记录。Supervisor 的评价、暂存和提交会生成审计事件，不做自动重放。监督端用留出参考值独立计算指标，评价器、模型代码和评分记录都可以从本次运行的 `总览.md` 追溯。
+正式 `study` 入口支持 `python.generated.v1`。输入一个可实证的问题，Planner 会根据证据和预算提出 3–5 个候选假设，并给出相应的公开数据、基线、算法、模型文件和评价规则。可以在背景里补充数据链接、目标列、官方划分或预算约束。系统保存下载记录和哈希，Worker 写出实际训练代码，预实验中每组训练代码失败后，默认根据运行日志最多修复 5 次。单次模型请求对可恢复错误最多重试五次，不可重试的 HTTP 错误会记录失败类别；候选因不可追加的资源条件受限会标为不可行，task 级时间、费用或实验单元预算耗尽会保留 ResearchTree 检查点并等待明确追加预算。Supervisor 的评价、暂存和提交会生成审计事件，不做自动重放。监督端用留出参考值独立计算指标，评价器、模型代码、Dossier 和评分记录都可以从本次运行的 `总览.md` 追溯。
 
 可直接试跑公开 UCI 数据上的 NumPy 回归。这个示例使用已配置的模型编写代码，上限 1 美元。实际支出由端点单价和用量决定。
 
@@ -105,7 +113,9 @@ python -m scientist_core study --data "D:\我的数据\samples.csv"
 - **Planner** 从带原文位置的文献证据提出候选、设计评估条件，结合本实验的指标方向、基线、可比 benchmark 和已核验数据判断下一步。
 - **Worker** 在内置路线训练登记模型。在通用路线读取冻结的数据和资产，编写基线与候选的完整 Python 训练代码，执行并按日志修复。确认实验复用通过核验的源码、资源和依赖版本。
 - **Supervisor** 负责可信评价、产物核验和审计。确认实验沿用预实验的模型代码，在预留数据上重复验证。
-- **Manager** 筛选可执行候选、分配预算和维护研究树。科学判断默认由 Planner 提供，Manager 通过可替换的决策接口校验核验引用、实验阶段和状态迁移，再执行晋升、切换或终止。
+- **Manager** 筛选可执行候选、分配预算和维护研究树。每个 VERIFIED run 依次产生 RunAssessment 和 ResearchDecision；Manager 校验目标、证据、预算与协议，再执行当前分支续跑或结束。跨方向切换和衍生假设进入 `WAITING_HUMAN` 后才可启动。
+
+单次实验的人工入口是 `H*/runs/<run_id>/analysis/report.md`，系统恢复读取 `dossier.json`，确定性诊断事实位于 `analysis/error_analysis/analysis.json`。底层 Gate 与哈希审计继续保留。全树使用 `研究总览.md`、`research/tree.json` 和本次实验 Dossier。Writer 在可写作终态核对 `paper/writer_input.json` 所列源文件 hash 后写入草稿、claims 和 checklist。
 
 以下各节介绍项目架构与开发接口。
 
@@ -121,58 +131,50 @@ python -m scientist_core study --data "D:\我的数据\samples.csv"
 
 ---
 
-## 2. 六个阶段 + 一个横切记忆
+## 2. 阶段与当前实现边界
 
-| # | 阶段 ID | 模块 | 一句话职责 | 主产物 |
-|---|---|---|---|---|
-| 1 | `LIT` | 查找文献与搜索 | 找到能**改变方案**的证据，而不是搬运摘要 | `literature/evidence.jsonl`、`literature/gap.md` |
-| 2 | `PLAN` | 方案 | 把问题变成**可证伪、可执行、预算内**的实验方案 | `plan/protocol.json`、`plan/plan.md` |
-| 3 | `EXP` | 实验 | 在锁定环境中执行方案，保留**原始**记录 | `experiment/manifest.json`、`experiment/raw/*.jsonl` |
-| 4 | `DIAG` | 误差分析 | 区分「实现错误 / 统计错误 / 科学负结果」并给出可执行反馈 | `analysis/report.md`、`analysis/issues.jsonl` |
-| 5 | `WRITE` | 文章产出与结论 | 让每条 claim 绑定证据，写出**可复核**的报告 | `paper/paper.md`、`paper/claims.jsonl` |
-| 6 | `EVOLVE` | 自迭代 | 复盘本次运行，提出改进并**用回归任务验证**，无效则回滚 | `evolution/retro.md`、`evolution/proposals.jsonl` |
-| — | `MEM` | 记忆（横切） | 把每次运行压缩成可复用条目，供检索/方案/复盘**参考** | `memory/episodic.jsonl`、`memory/lessons.jsonl` |
+| 阶段 | 当前状态 | 主要行为与产物 |
+|---|---|---|
+| `LIT` | 已接入 | OpenAlex/arXiv 文献、深读与证据来源 |
+| `PLAN` | 已接入 | Planner 路由、文献综合、创新 Idea 有界新颖性/可行性筛查、Top-K 来源探测、冻结并审计首选数据，生成唯一可执行分支 |
+| `EXP` | 已接入 | Manager/ResearchTree、ProtocolManagement、Pilot/Confirmation、Supervisor、ErrorAnalysis 和 ResearchDecision |
+| `DIAG` | EXP 内运行 | VERIFIED 后确定性 ErrorAnalysis 和 Planner 批准的受控 DA Worker 补充探索；不是独立 Agent 阶段 |
+| `WRITE` | 已接入 | 哈希约束的 WriterInputPackage、证据约束报告、claims 和 checklist |
+| `EVOLVE` | 占位 | 自进化和回归 A/B 尚未接入 |
+| `MEM` | 占位 | 跨任务记忆读写尚未接入 |
 
-`MEM` 不是第 7 个阶段：它由编排层在一次 run 结束时触发，写入发生在 `EVOLVE` 之后，读取发生在 `LIT / PLAN / EXP / DIAG` 开始前。
-设计见 [docs/08-memory.md](docs/08-memory.md)。
+`MEM` 和 `EVOLVE` 的设计文档保留在仓库中，但当前仍是占位阶段，不能描述为已经接入的执行路径。
 
 所有阶段的可执行方法都在 `skills/`；运行时不再有单独的提示词文件，编排层把
 「阶段契约 + 技能 + 本次输入路径」拼成一次调用，见 [skills/README.md](skills/README.md)。
 
-模块之间**只通过文件契约通信**（见 [docs/07-contracts.md](docs/07-contracts.md)），不共享内存状态。
-这样每个模块可以单独替换、单独评估，也方便在论文里做消融。
+阶段与子服务之间用文件契约持久化检查点；同一 Manager 调用中的服务也可以使用类型化 Python 对象。持久化状态、原始运行和 Supervisor 回执仍通过 Schema 与 hash 复核，具体契约见 [schemas/](schemas/) 和 [docs/07-contracts.md](docs/07-contracts.md)。
 
 ---
 
 ## 3. 一次运行的主线
 
 ```text
-task.yaml
-   │
-   ▼
-[LIT]  检索 → 去重 → 结构化抽取 → 证据分级 → gap
-   │   evidence.jsonl / gap.md
-   ▼
-[PLAN] 假设 + 证伪条件 + 基线 + 变量 + 统计检验 + 预算 → 预注册(plan.sha1)
-   │   protocol.json
-   ▼
-[EXP]  环境锁定 → 数据校验 → 执行矩阵 → 记录 manifest + raw
-   │   raw/*.jsonl / env.lock / manifest.json
-   ▼
-[DIAG] 完整性 → 描述统计 → 假设检验 → 敏感性 → 归因 → 可执行反馈
-   │   issues.jsonl / stats.json
-   ▼
-[WRITE] claim ↔ evidence 绑定 → 草稿 → 自检（数字可回溯、局限必写）
-   │   paper.md / claims.jsonl
-   ▼
-[EVOLVE] 复盘 → 提出改动 → 回归任务 A/B → 采纳或回滚 → 记录
-   │
-   ▼
-[MEM]   写 episodic（1 条）+ lessons（0–3 条）→ 更新索引与审计
+task.yaml → LIT
+             → PLAN intent routing
+                ├─ KNOWLEDGE_SYNTHESIS → literature-only report
+                ├─ INNOVATION_DISCOVERY → Idea → Novelty (≤2 revisions) → Feasibility
+                │                        → Top-3 source probe → freeze exact source
+                │                        → download/audit → Planner suitability → EXP
+                ├─ REPRODUCTION / DIRECT_EXPERIMENT → ordinary evidence-gated PLAN → EXP
+                └─ DATA_EXPLORATION → explicit human-input gate
+
+EXP → reserve approved protocol → Worker → Supervisor VERIFIED
+                               → ErrorAnalysis → optional approved DA Worker exploration
+                               → RunAssessment → ResearchDecision
+                               → Manager validates and applies within budget/protocol
+                               → Pilot / Confirmation / next candidate / human decision
+
+reportable tree terminal → hashed WriterInputPackage → evidence/number/claim gates → DONE
+budget/component/supervision stop → resumable or approval-gated checkpoint
 ```
 
-每次运行落在 `runs/<run_id>/`，阶段状态写在 `state.json`，每个阶段产出 `gates/<stage>.json`。
-门禁失败按固定矩阵回退（见 [docs/00-overview.md](docs/00-overview.md#6-门禁与回退)），不允许「静默重试直到看起来成功」。
+每次研究落在 `runs/<run_id>/`，阶段状态写在 `state.json`，Research Tree 和 Decision 事件写在 `research/tree.json`。每个失败有确定性 FailureTriage 分类。`BUDGET_PAUSED`、`COMPONENT_PAUSED` 保留 VERIFIED 结果，可在补预算或修复组件后恢复同一树；Supervisor policy/quarantine 违规会阻断。跨候选切换、派生研究方向必须用 `--decision approve|stop` 明确确认。门禁和产物路径见 [docs/10-first-workflow.md](docs/10-first-workflow.md) 与 [docs/04-error-analysis.md](docs/04-error-analysis.md)。
 
 ---
 
@@ -234,7 +236,9 @@ ai_scientist/
 
 ## 7. 后续阶段
 
-首轮完整可行性工作流包含 LIT、PLAN 和 EXP。DIAG、Paper Writer、跨任务记忆和自进化属于后续扩展。
+首轮研究闭环现包含 LIT、PLAN、EXP 与基于证据包的 WRITE。DIAG 作为 EXP 内的验证后分析运行。跨任务记忆和自进化仍是后续扩展，不能视为已接通能力。
+
+跨任务提交与推送按当前 Git 分支手动审查。失败分成科学结果、工程/组件、数据质量、预算与 Supervisor 策略边界。`TERMINATE_BRANCH` 会保留研究树并评估剩余候选，跨方向或衍生假设需用户批准。预算恢复可使用 `--resume` 加 `--add-minutes`、`--add-cost-usd` 和 `--add-cells`，追加额会单独 hash 绑定原始任务快照。
 
 ### 开发调试与独立文献检索
 

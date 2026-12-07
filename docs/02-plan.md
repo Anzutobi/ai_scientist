@@ -1,5 +1,7 @@
 # 02 · Plan 模块（PLAN）
 
+> **范围说明**：本文件后半部的 `action.json` / `noop` 和单阶段 PLAN 图描述早期 legacy `run` 路线。研究者常规 `study` 工作流见本节下方当前路径和 `docs/10-first-workflow.md`。
+
 ## 1. 目标与边界
 
 **目标**：把研究问题 + 文献证据，变成一个**可证伪、可执行、预算内**的实验方案，并在执行前冻结。
@@ -11,8 +13,7 @@
 - 不修改 `LIT` 的证据（发现证据不足就退回 `LIT`）；
 - 不做「跑通即成功」的方案——没有证伪条件的方案一律打回。
 
-**当前实现（第 4 步）**：只做证据充分性评估、限轮次的定向阅读请求、风险/工程默认值；
-方案生成本身是 `noop` 占位，不写 `protocol.json` / `plan.sha1`。完整的方案门禁等生成实现后再启用。
+**当前实现**：Research PLAN 由 Planner 依据 LIT 证据生成并校验假设，协议在 EXP 设计阶段交给 ProtocolManagement 审核。创新模式先把 3–5 个候选写入 Idea 工作流，按最近邻检索逐项审查，最多修订两次；排除不可行候选，只对前 3 个探测数据源。Planner 冻结一个 Idea 和一个精确 DatasetSourceCandidate 后，PLAN 正式下载数据，通过 DA Worker 统计、Supervisor ArtifactGate 审核和 Planner 数据适用性确认。只有审核适用时才把该 Idea 标记为可调度并进入 EXP。未获得足够文献或可用数据时回退到知识综合。
 
 ---
 
@@ -32,18 +33,19 @@
 
 ```text
 plan/
-├── evaluation.json              充分性评估（数量/覆盖/质量）
-├── plan.md                      占位方案（当前为 TODO）
-├── action.json                  空动作 noop
-├── decision.json                sufficient / engineering_defaults
-├── reading_request.json         证据不足时提交的定向阅读请求
-├── reading_request.round-N.json 已消费的请求
-└── risks.md                     采用默认值时的风险
+├── research_mode.json           Planner 意图分流
+├── literature_enrichment.json   全文覆盖及缺项
+├── literature_synthesis.json    可追溯的文献综合
+├── hypothesis_pool.jsonl        初始/修订后的假设与候选池
+├── innovation_discovery.json    Idea 新颖性、可行性、来源选择和恢复状态
+├── dataset_sources.json         已探测候选来源与稳定 source_id
+├── recommendation.json         Planner 冻结的正式研究方向
+└── research_plan.v1.json        交给 ExperimentManager 的假设快照
+
+创新数据和审计保存在研究根目录 `resources/`、`analysis/dataset_audit/`。实验 Protocol 仍由 Manager 的 EXP 设计环节生成、审核和绑定，不在 PLAN 冒充已审批协议。
 ```
 
-`protocol.json` / `plan.sha1` 要等方案生成实现后才会出现；当前阶段刻意不伪造预注册。
-
-`protocol.json` 的核心结构：
+通过 ProtocolManagement 审核后，实验 run 保存不可变 `experiment_spec.json`、`runtime_protocol.yaml` 与版本/hash 绑定。其核心字段包括：
 
 ```json
 {
@@ -94,7 +96,7 @@ plan/
 ```text
 LIT 初筛：检索元数据与摘要
         ↓
-PLAN 评估证据充分性（数量 / 关键词覆盖 / high+medium 质量）
+PLAN 检查 LIT 证据/全文覆盖及研究模式
    ├─ 不足：写 reading_request(mode=search, ≤ max_reading_rounds)
    │            ↓
    │       LIT 定向检索 → PLAN 重新评估
@@ -102,8 +104,12 @@ PLAN 评估证据充分性（数量 / 关键词覆盖 / high+medium 质量）
                 ↓
            LIT 深度阅读（方法/基线/实验对比设计/局限）
                 ↓
-           PLAN 形成占位方案（noop）
-   （补充/深读仍不足：标注风险、采用工程默认值；完全无证据才 FAIL）
+           Knowledge synthesis → literature-only WRITE
+           Direct / Reproduction → hypothesis → EXP protocol review
+           Innovation → Idea / novelty / feasibility / Top-K source probe
+                    → freeze Idea + source → download / DatasetAudit
+                    → Planner suitability → hypothesis / EXP
+   （创新证据或可用数据不满足门禁：保留审查结果，转到知识综合）
 ```
 
 **4.1 检索充分 vs 决策就绪**
@@ -141,15 +147,13 @@ experimental_design / useful_methods / limitations`，写入
 - 目标论文失败时，LIT 会继续尝试其他有全文的候选（受尝试次数与轮次限制）；
 - 请求轮次由 `max_deep_read_rounds` 控制，默认 1。
 
-**4.4 方案生成（占位）**
+**4.4 研究流程 PLAN（当前 `study`）**
 
-当前是空动作：写 `plan/plan.md`（TODO）、`action.json`（`noop`）、`decision.json`。
-证据仍不足时额外写 `risks.md`，并在 `decision.json` 标记 `engineering_defaults`。
-完全没有 evidence 时返回 FAIL，编排层会进入 `WAITING_HUMAN`。
+研究 PLAN 使用 `ResearchPlanStage`、`ResearchPlanner` 和现有 Schema 写入 `research_mode.json`、文献综合、假设池和 ResearchPlan。创新模式另用 `InnovationDiscoveryWorkflow` 控制 novelty revisions、feasibility、Top-3 source probe、精确来源冻结与正式 DatasetAudit。实验 protocol 由 EXP 的 Manager/Planner 设计，经 ProtocolManagement 审核后写入 run，不在 PLAN 提前伪造审批状态。非创新已有 `study` 任务恢复会沿用已有 ResearchPlan，不重跑下载或审计。
 
-**4.5 假设、基线、统计（待实现）**
+**4.5 当前实验假设契约**
 
-**4.5.1 假设**
+**4.5.1 HypothesisSpec**
 
 - 每条假设必须写成「在什么条件下、预期什么方向、多大幅度」。
 - 必须给出**证伪条件**（什么结果会让你承认假设错了）。

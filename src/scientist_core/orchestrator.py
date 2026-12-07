@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import math
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -25,8 +26,9 @@ from .contracts.loader import (
 )
 from .research.intent import KNOWLEDGE, MODE_PATH, load_research_mode
 from .research.innovation import WORKFLOW_PATH
+from .research.budget import BUDGET_AMENDMENTS, effective_task
 from .research.knowledge import REPORT_PATH, validate_knowledge_report
-from .stages.base import GateResult, Stage, StageContext, derive_verdict
+from .stages.base import Check, GateResult, Stage, StageContext, derive_verdict
 from .stages.registry import build_registry
 
 STAGES = ("LIT", "PLAN", "EXP", "DIAG", "WRITE", "EVOLVE", "MEM")
@@ -167,7 +169,7 @@ def run(
     """
     run_dir = Path(run_dir)
     state = load_state(run_dir)
-    task = load_task(run_dir / "task.yaml")
+    task = effective_task(run_dir, load_task(run_dir / "task.yaml"))
     registry = registry or build_registry(live=research, research=research)
 
     if state["status"] == "DONE":
@@ -187,10 +189,22 @@ def run(
         steps += 1
 
         if _wall_minutes(state) > float(task["budget"]["max_wall_minutes"]):
-            state["status"] = "ABORTED"
-            append_history(state, state["stage"], "ABORT", detail="budget:wall_minutes")
+            if research:
+                state["status"] = "WAITING_HUMAN"
+                append_history(state, state["stage"], "WAITING_BUDGET", detail="budget:wall_minutes")
+                result = GateResult(checks=[Check("RESEARCH-BUDGET", False, detail=
+                                                  "全局墙钟预算耗尽。追加预算后使用 --resume 与 --add-minutes 恢复。")],
+                                    wait_for_human=True)
+                write_json_atomic(run_dir / "gates" / GATE_FILES[state["stage"]], build_gate(state["stage"], result))
+            else:
+                state["status"] = "ABORTED"
+                append_history(state, state["stage"], "ABORT", detail="budget:wall_minutes")
             save_state(run_dir, state)
-            _emit(on_event, type="abort", reason="budget:wall_minutes")
+            if research:
+                _emit(on_event, type="stage", stage=state["stage"], verdict="FAIL", attempt=1,
+                      max_attempts=1, status=state["status"])
+            else:
+                _emit(on_event, type="abort", reason="budget:wall_minutes")
             break
 
         stage = state["stage"]
@@ -233,7 +247,7 @@ def run(
             )
         else:
             append_history(state, stage, gate["verdict"])
-            research_finished = research and (stage == "WRITE" if knowledge else stage == "EXP")
+            research_finished = research and stage == "WRITE"
             nxt = None if research_finished else NEXT_STAGE[stage]
             if nxt is None:
                 state["stage"] = "DONE"
@@ -298,12 +312,34 @@ def _try_supplement(
     return True
 
 
-def resume(run_dir: Path) -> Dict[str, Any]:
+def resume(run_dir: Path, *, additional_wall_minutes: float = 0,
+           additional_cost_usd: float = 0, additional_experiment_cells: int = 0) -> Dict[str, Any]:
     """人工确认后继续：状态回到 RUNNING，当前阶段重新计数。"""
     run_dir = Path(run_dir)
     state = load_state(run_dir)
     if state["status"] != "WAITING_HUMAN":
         raise OrchestratorError(f"not waiting for human (status={state['status']})")
+    if (type(additional_wall_minutes) not in (int, float) or not math.isfinite(additional_wall_minutes)
+            or additional_wall_minutes < 0 or type(additional_cost_usd) not in (int, float)
+            or not math.isfinite(additional_cost_usd) or additional_cost_usd < 0
+            or type(additional_experiment_cells) is not int or additional_experiment_cells < 0):
+        raise OrchestratorError("墙钟、费用和实验单元预算增量必须是有限的非负数")
+    if additional_wall_minutes or additional_cost_usd or additional_experiment_cells:
+        amendment_path = Path(run_dir) / BUDGET_AMENDMENTS
+        old = read_json(amendment_path) if amendment_path.is_file() else {
+            "schema_version": 1, "task_sha256": sha256_file(Path(run_dir) / "task.yaml"),
+            "additional_wall_minutes": 0.0, "additional_cost_usd": 0.0,
+            "additional_experiment_cells": 0,
+            "approved_by": "CLI_USER",
+        }
+        if old.get("task_sha256") != sha256_file(Path(run_dir) / "task.yaml"):
+            raise OrchestratorError("预算补充记录绑定的任务快照已改变")
+        old["additional_wall_minutes"] += float(additional_wall_minutes)
+        old["additional_cost_usd"] += float(additional_cost_usd)
+        old["additional_experiment_cells"] += additional_experiment_cells
+        old["recorded_at"] = now_iso()
+        validate_artifact("budget_amendment", old, source=BUDGET_AMENDMENTS)
+        write_json_atomic(amendment_path, old)
     stage = state["stage"]
     state["status"] = "RUNNING"
     state["attempts"][stage] = 0
@@ -365,7 +401,32 @@ def validate_artifacts(run_dir: Path) -> Dict[str, int]:
             counts[name] = 1
         else:
             counts[name] = validate_jsonl(path, name)
+    for analysis_path in _run_artifacts(run_dir, "analysis/analysis.json"):
+        validate_artifact("analysis_report", read_json(analysis_path), source=analysis_path.relative_to(run_dir).as_posix())
+        counts["analysis_report"] = counts.get("analysis_report", 0) + 1
+    for dossier_path in _run_artifacts(run_dir, "analysis/dossier.json"):
+        validate_artifact("experiment_dossier", read_json(dossier_path),
+                          source=dossier_path.relative_to(run_dir).as_posix())
+        counts["experiment_dossier"] = counts.get("experiment_dossier", 0) + 1
+    writer_input = run_dir / "paper" / "writer_input.json"
+    if writer_input.is_file():
+        validate_artifact("writer_input", read_json(writer_input), source="paper/writer_input.json")
+        counts["writer_input"] = 1
+    claims = run_dir / "paper" / "claims.jsonl"
+    if claims.is_file():
+        counts["writer_claim"] = validate_jsonl(claims, "writer_claim")
+    amendment = run_dir / BUDGET_AMENDMENTS
+    if amendment.is_file():
+        validate_artifact("budget_amendment", read_json(amendment), source=BUDGET_AMENDMENTS)
+        counts["budget_amendment"] = 1
     return counts
+
+
+def _run_artifacts(run_dir: Path, suffix: str) -> list[Path]:
+    """只查找假设运行布局及旧 experiment/runs 下固定的 Dossier 文件。"""
+    patterns = (f"H*/runs/*/{suffix}", f"experiment/runs/*/{suffix}")
+    return sorted({path for pattern in patterns for path in run_dir.glob(pattern)
+                   if path.is_file() and not path.is_symlink()})
 
 
 def _wall_minutes(state: Mapping[str, Any]) -> float:

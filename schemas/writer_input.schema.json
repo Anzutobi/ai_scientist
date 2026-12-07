@@ -1,0 +1,66 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.local/ai_scientist/writer_input.schema.json",
+  "title": "Hashed WriterInputPackage",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "research_id", "research_question", "research_mode", "research_outcome",
+    "selected_hypothesis_id", "hypothesis_refs", "literature_sources", "experiment_dossiers", "research_tree",
+    "protocol_refs", "dataset_audit_refs", "decision_history_refs", "claim_scope", "limitations", "writing_rules"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "research_id": {"type": "string", "minLength": 8},
+    "research_question": {"type": "string", "minLength": 8},
+    "research_mode": {"type": "string", "minLength": 1},
+    "research_outcome": {"type": "string", "minLength": 1},
+    "selected_hypothesis_id": {"type": ["string", "null"]},
+    "hypothesis_refs": {"type": "array", "items": {"$ref": "#/definitions/file_ref"}},
+    "literature_sources": {"type": "array", "items": {"$ref": "#/definitions/literature_ref"}},
+    "experiment_dossiers": {"type": "array", "items": {"$ref": "#/definitions/dossier_ref"}},
+    "research_tree": {"$ref": "#/definitions/file_ref"},
+    "protocol_refs": {"type": "array", "items": {"$ref": "#/definitions/file_ref"}},
+    "dataset_audit_refs": {"type": "array", "items": {"$ref": "#/definitions/file_ref"}},
+    "decision_history_refs": {"type": "array", "items": {"$ref": "#/definitions/file_ref"}},
+    "claim_scope": {"type": "string", "minLength": 8},
+    "limitations": {"type": "array", "items": {"type": "string"}},
+    "writing_rules": {
+      "type": "object", "additionalProperties": false,
+      "required": ["cite_only_registered_evidence", "numbers_from_verified_dossiers_only",
+        "exploratory_findings_must_be_labeled", "negative_results_must_be_reported"],
+      "properties": {
+        "cite_only_registered_evidence": {"const": true},
+        "numbers_from_verified_dossiers_only": {"const": true},
+        "exploratory_findings_must_be_labeled": {"const": true},
+        "negative_results_must_be_reported": {"const": true}
+      }
+    }
+  },
+  "definitions": {
+    "file_ref": {
+      "type": "object", "additionalProperties": false, "required": ["path", "sha256"],
+      "properties": {"path": {"type": "string", "minLength": 1},
+        "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "status": {"type": "string"}}
+    },
+    "literature_ref": {
+      "type": "object", "additionalProperties": false,
+      "required": ["path", "sha256", "citation_ids"],
+      "properties": {"path": {"type": "string", "minLength": 1},
+        "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "citation_ids": {"type": "array", "items": {"type": "string"}}}
+    },
+    "dossier_ref": {
+      "type": "object", "additionalProperties": false,
+      "required": ["hypothesis_id", "run_id", "experiment_kind", "dossier_path", "dossier_sha256",
+        "report_path", "report_sha256", "analysis_path", "analysis_sha256"],
+      "properties": {
+        "hypothesis_id": {"type": "string"}, "run_id": {"type": "string"},
+        "experiment_kind": {"enum": ["PILOT", "CONFIRMATION"]},
+        "dossier_path": {"type": "string"}, "dossier_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "report_path": {"type": "string"}, "report_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "analysis_path": {"type": ["string", "null"]},
+        "analysis_sha256": {"type": ["string", "null"], "pattern": "^[a-f0-9]{64}$"}
+      }
+    }
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.local/ai_scientist/budget_amendment.schema.json",
+  "title": "User-approved additional research budget",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "task_sha256", "additional_wall_minutes", "additional_cost_usd",
+    "additional_experiment_cells",
+    "approved_by", "recorded_at"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "task_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "additional_wall_minutes": {"type": "number", "minimum": 0},
+    "additional_cost_usd": {"type": "number", "minimum": 0},
+    "additional_experiment_cells": {"type": "integer", "minimum": 0},
+    "approved_by": {"const": "CLI_USER"},
+    "recorded_at": {"type": "string", "format": "date-time"}
+  },
+  "anyOf": [
+    {"properties": {"additional_wall_minutes": {"exclusiveMinimum": 0}}},
+    {"properties": {"additional_cost_usd": {"exclusiveMinimum": 0}}},
+    {"properties": {"additional_experiment_cells": {"minimum": 1}}}
+  ]
+}

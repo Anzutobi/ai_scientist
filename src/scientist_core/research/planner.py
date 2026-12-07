@@ -338,24 +338,36 @@ class ResearchPlanner:
     def select_innovation_idea(
         self, hypotheses: Iterable[Mapping[str, Any]], sources: Mapping[str, Any], budget: Mapping[str, Any],
     ) -> dict:
-        """仅从数据源可用的可行 Idea 中选择正式研究方向。"""
+        """从可行 Idea 与其可访问来源中同时冻结唯一方向和精确文件版本。"""
         eligible = [dict(item) for item in hypotheses if item.get("hypothesis_id") in sources]
         valid_ids = {item["hypothesis_id"] for item in eligible}
         if not eligible:
             raise PlannerError("没有同时通过可行性和数据源检查的创新 Idea")
+        source_ids = {
+            idea_id: {row.get("source_id") for row in sources[idea_id]
+                      if row.get("status") == "AVAILABLE" and isinstance(row.get("source_id"), str)}
+            for idea_id in valid_ids
+        }
+        source_ids = {idea_id: ids for idea_id, ids in source_ids.items() if ids}
+        if not source_ids:
+            raise PlannerError("可行 Idea 缺少带稳定 ID 的可访问数据源")
         result = self._ask(
-            INNOVATION_GUIDANCE + "\n从已通过新颖性初筛与预算可行性审核且数据源可访问的 Idea 中选择一个正式研究方向。"
+            INNOVATION_GUIDANCE + "\n从已通过新颖性初筛与预算可行性审核且数据源可访问的 Idea 中"
+            "同时选定一个 Idea 和它的具体 DatasetSourceCandidate。"
             "根据创新价值、现有证据、数据源授权/版本/容量、方法执行能力和预算比较。"
-            "只返回 selected_idea_id、reason、risks。当前 ACCEPT 只是初筛，不能声称证明了原创性。",
+            "只返回 selected_idea_id、selected_dataset_source_id、reason、risks。"
+            "当前 ACCEPT 只是初筛，不能声称证明了原创性。",
             {"ideas": eligible, "dataset_sources": dict(sources), "budget": dict(budget)},
         )
         selected = result.get("selected_idea_id")
+        source_id = result.get("selected_dataset_source_id")
         reason, risks = result.get("reason"), result.get("risks")
-        if (selected not in valid_ids or not isinstance(reason, str) or len(reason.strip()) < 8
+        if (selected not in source_ids or source_id not in source_ids.get(selected, set())
+                or not isinstance(reason, str) or len(reason.strip()) < 8
                 or not isinstance(risks, list) or not all(isinstance(item, str) for item in risks)):
-            raise PlannerError("最终 Idea 选择不在可行且数据源可用的候选集合中")
+            raise PlannerError("最终 Idea 或精确数据源选择不在可行且可访问的候选集合中")
         return {"recommended_hypothesis_id": selected, "reason": reason.strip(),
-                "risks": risks, "evidence_refs": []}
+                "selected_dataset_source_id": source_id, "risks": risks, "evidence_refs": []}
 
     def assess_innovation_dataset(
         self, brief: ResearchBrief, hypothesis: Mapping[str, Any], audit: Mapping[str, Any], resource: Mapping[str, Any],
@@ -560,6 +572,111 @@ class ResearchPlanner:
         if not cited <= valid_ids:
             raise PlannerError("结果分析引用了不存在的评价记录")
         return payload
+
+    def propose_research_decision(
+        self, assessment: Mapping[str, Any], dossier_context: Mapping[str, Any],
+        remaining_hypotheses: Iterable[Mapping[str, Any]], research_history: Iterable[Mapping[str, Any]],
+        remaining_budget: Mapping[str, Any],
+    ) -> dict:
+        """基于核验评估提出树级动作，跨方向切换和派生假设交给用户批准。"""
+        hypotheses = [dict(item) for item in remaining_hypotheses]
+        history = [dict(item) for item in research_history]
+        available = {"RETRY_SAME_PROTOCOL", "REVISE_EXPERIMENT", "RUN_ADDITIONAL_EVIDENCE",
+                     "SWITCH_HYPOTHESIS", "SPAWN_HYPOTHESIS", "TERMINATE_BRANCH", "STOP_RESEARCH",
+                     "PAUSE_FOR_HUMAN"}
+        allowed_evidence = set(assessment.get("supporting_evidence_ids", []))
+        allowed_evidence.update(assessment.get("contradicting_evidence_ids", []))
+        diagnostics = dossier_context.get("analysis_report") or {}
+        findings = diagnostics.get("findings", []) if isinstance(diagnostics, Mapping) else []
+        finding_ids = {item.get("finding_id") for item in findings if isinstance(item, Mapping)}
+        allowed_refs = allowed_evidence | {f"analysis:{item}" for item in finding_ids if item}
+        available_targets = {item.get("hypothesis_id") for item in hypotheses}
+        result = self._ask(
+            "根据已核验的单次 RunAssessment、ExperimentDossier 摘要、研究历史和剩余预算提出下一步 ResearchDecision。"
+            "当前决策不代表已执行。统计事实以输入为准，引用必须绑定已核验 EvaluationRecord 或 analysis finding。"
+            "切换既有假设或创建衍生假设必须设置 user_approval_required=true。"
+            "TERMINATE_BRANCH 只结束当前假设，STOP_RESEARCH 才结束整个研究。"
+            "只返回 proposed_action、target_hypothesis_id、reason、evidence_refs、required_checks、"
+            "user_approval_required。",
+            {"run_assessment": dict(assessment), "dossier_context": dict(dossier_context),
+             "remaining_hypotheses": hypotheses,
+             "research_history": history,
+             "remaining_budget": dict(remaining_budget),
+             "available_actions": sorted(available), "available_evidence_refs": sorted(allowed_refs),
+             "available_target_hypothesis_ids": sorted(item for item in available_targets if item)},
+        )
+        action, reason, refs, checks = (result.get("proposed_action"), result.get("reason"),
+                                        result.get("evidence_refs"), result.get("required_checks"))
+        target = result.get("target_hypothesis_id")
+        requires_approval = result.get("user_approval_required")
+        if (action not in available or not isinstance(reason, str) or len(reason.strip()) < 8
+                or not isinstance(refs, list) or not all(isinstance(item, str) for item in refs)
+                or not set(refs) <= allowed_refs or not isinstance(checks, list)
+                or not all(isinstance(item, str) for item in checks) or type(requires_approval) is not bool):
+            raise PlannerError("ResearchDecision 缺少合法动作、原因、证据或审核要求")
+        if action == "SWITCH_HYPOTHESIS" and (target not in available_targets or not requires_approval):
+            raise PlannerError("切换假设必须指定真实候选并等待用户批准")
+        if action == "SPAWN_HYPOTHESIS" and (not requires_approval or not refs):
+            raise PlannerError("派生假设必须引用本次发现并等待用户批准")
+        derived = result.get("derived_hypothesis")
+        if action == "SPAWN_HYPOTHESIS":
+            if not isinstance(derived, dict):
+                raise PlannerError("SPAWN_HYPOTHESIS 必须附带完整可证伪假设")
+            source = dossier_context.get("source_hypothesis", {})
+            parent_id = source.get("hypothesis_id")
+            valid_findings = [ref.removeprefix("analysis:") for ref in refs if ref.startswith("analysis:")]
+            if (not isinstance(parent_id, str) or not valid_findings
+                    or derived.get("parent_hypothesis_id") != parent_id
+                    or derived.get("hypothesis_id") not in dossier_context.get("allowed_derived_ids", [])):
+                raise PlannerError("衍生假设必须绑定父假设、合法谱系编号及已核验 finding")
+            derived.update(origin="FAILURE_DERIVED", novelty_status="PENDING", feasibility_status="PENDING",
+                           status="CANDIDATE", derived_from={"run_id": assessment["run_id"],
+                                                             "finding_refs": valid_findings,
+                                                             "decision_id": f"DEC-{assessment['run_id']}"})
+            validate_artifact("hypothesis", derived, source="Planner derived hypothesis")
+        elif derived is not None:
+            raise PlannerError("非 SPAWN_HYPOTHESIS 决策不能附加衍生假设")
+        if action in {"RETRY_SAME_PROTOCOL", "REVISE_EXPERIMENT", "RUN_ADDITIONAL_EVIDENCE"}:
+            if assessment.get("verification_status") != "VERIFIED":
+                raise PlannerError("未核验结果不能建议在原协议下追加实验")
+        decision = {
+            "schema_version": 1, "decision_id": f"DEC-{assessment['run_id']}",
+            "trigger_run_id": assessment["run_id"],
+            "source_hypothesis_id": dossier_context["hypothesis_id"],
+            "proposed_action": action, "target_hypothesis_id": target,
+            "reason": reason.strip(), "evidence_refs": refs, "required_checks": checks,
+            "user_approval_required": requires_approval, "status": "PENDING_VALIDATION",
+        }
+        if derived is not None:
+            decision["derived_hypothesis"] = derived
+        validate_artifact("research_decision", decision)
+        return decision
+
+    def select_next_hypothesis(
+        self, failed_dossier: Mapping[str, Any], remaining_hypotheses: Iterable[Mapping[str, Any]],
+        research_history: Iterable[Mapping[str, Any]], remaining_budget: Mapping[str, Any],
+    ) -> dict:
+        """按最新失败发现重排可行备选，而不是重复使用初始化时的静态顺序。"""
+        candidates = [dict(item) for item in remaining_hypotheses if item.get("status") in {"QUEUED", "PROMISING"}]
+        valid_ids = {item.get("hypothesis_id") for item in candidates}
+        if not candidates:
+            raise PlannerError("没有可供重新排序的备选假设")
+        payload = self._ask(
+            INNOVATION_GUIDANCE + "\n只根据已核验 Dossier、失败分支历史、剩余预算和候选自身证据重新排序。"
+            "返回仍处于 QUEUED/PROMISING 的一个 hypothesis_id、reason 和 evidence_refs。"
+            "不要因当前分支的局部发现声称候选已被验证；目标必须保留真实候选 ID。",
+            {"failed_dossier": dict(failed_dossier), "remaining_hypotheses": candidates,
+             "research_history": [dict(item) for item in research_history],
+             "remaining_budget": dict(remaining_budget), "candidate_ids": sorted(valid_ids)},
+        )
+        target, reason, refs = payload.get("hypothesis_id"), payload.get("reason"), payload.get("evidence_refs")
+        available_refs = set(failed_dossier.get("evidence_refs", []))
+        if (target not in valid_ids or not isinstance(reason, str) or len(reason.strip()) < 8
+                or not isinstance(refs, list) or not all(isinstance(item, str) for item in refs)
+                or not set(refs) <= available_refs | set().union(
+                    *(set(item.get("related_evidence_ids", [])) for item in candidates))):
+            raise PlannerError("备选假设重排必须返回真实候选 ID、理由和可核验引用")
+        return {"hypothesis_id": target, "reason": reason.strip(), "evidence_refs": refs}
 
     def plan_exploratory_analysis(
         self, experiment: Mapping[str, Any], diagnostics: Mapping[str, Any]

@@ -23,7 +23,7 @@ def overview_path(root: Path, state: dict) -> Path:
 
 def hypothesis_directory(root: Path, hypothesis_id: str) -> Path:
     """用稳定的假设编号定位其产物，避免将模型原文作为路径。"""
-    if not re.fullmatch(r"H[1-9][0-9]*", hypothesis_id):
+    if not re.fullmatch(r"H[1-9][0-9]*(?:-R[1-9][0-9]*)*", hypothesis_id):
         raise ValueError("假设编号格式无效")
     return root / hypothesis_id
 
@@ -31,7 +31,7 @@ def hypothesis_directory(root: Path, hypothesis_id: str) -> Path:
 def experiment_directory(root: Path, state: dict, node: dict) -> Path:
     """为执行、恢复和展示提供一致的路径，兼容旧运行。"""
     run_id = node["run_id"]
-    if not re.fullmatch(r"[a-zA-Z0-9_-]+", run_id):
+    if not isinstance(run_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", run_id):
         raise ValueError("实验运行编号格式无效")
     if state.get("output_layout") == GROUPED_LAYOUT:
         return hypothesis_directory(root, node["hypothesis_id"]) / "runs" / run_id

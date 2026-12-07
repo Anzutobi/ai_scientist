@@ -284,9 +284,16 @@ def _experiment(lines: list[str], directory: Path, report: Path, node: dict, hea
         analysis_dir = directory / error_analysis["directory"]
         link = Path(os.path.relpath(analysis_dir, report.parent)).as_posix()
         receipt = Path(os.path.relpath(directory / error_analysis["artifact_receipt"], report.parent)).as_posix()
-        lines.append(f"- ErrorAnalysis · {_label(error_analysis['status'])} · "
-                     f"[统计报告]({link}/report.md)　[机器统计]({link}/stats.json)　"
-                     f"[Supervisor 产物回执]({receipt})")
+        if (directory / "analysis" / "dossier.json").is_file():
+            dossier_link = Path(os.path.relpath(directory / "analysis" / "report.md", report.parent)).as_posix()
+            lines.append(f"- 本次运行 · {_label(node['status'])} · [运行报告]({dossier_link})")
+        else:
+            lines.append(f"- ErrorAnalysis · {_label(error_analysis['status'])} · "
+                         f"[统计报告]({link}/report.md)　[机器统计]({link}/stats.json)　"
+                         f"[Supervisor 产物回执]({receipt})")
+    elif (directory / "analysis" / "dossier.json").is_file():
+        dossier_link = Path(os.path.relpath(directory / "analysis" / "report.md", report.parent)).as_posix()
+        lines.append(f"- 本次运行 · {_label(node['status'])} · [运行报告]({dossier_link})")
     exploration_review = node.get("exploration_review")
     exploration = node.get("exploratory_analysis")
     if exploration and exploration["status"] == "APPROVED":
@@ -323,7 +330,8 @@ def _experiment(lines: list[str], directory: Path, report: Path, node: dict, hea
             dataset_audit = resource_manifest.get("dataset_audit")
             if dataset_audit:
                 if dataset_audit.get("scope") == "research":
-                    audit_dir = directory.parents[2] / dataset_audit["directory"]
+                    audit_root = directory.parents[2] / dataset_audit.get("preflight_root", "")
+                    audit_dir = audit_root / dataset_audit["directory"]
                 else:
                     audit_run = directory.parent / dataset_audit.get("run_id", directory.name)
                     audit_dir = audit_run / dataset_audit["directory"]

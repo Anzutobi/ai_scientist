@@ -1,0 +1,21 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.local/ai_scientist/failure_record.schema.json",
+  "title": "Deterministic FailureRecord",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["category", "code", "retryable", "scientific_result_available", "summary",
+    "evidence_refs", "attempt", "max_attempts"],
+  "properties": {
+    "category": {"enum": ["ENGINEERING_FAILURE", "COMPONENT_FAILURE", "DATA_QUALITY_FAILURE",
+      "POLICY_BLOCKED", "BUDGET_LIMIT", "UNKNOWN"]},
+    "code": {"type": "string", "minLength": 1},
+    "retryable": {"type": "boolean"},
+    "scientific_result_available": {"type": "boolean"},
+    "summary": {"type": "string", "minLength": 1, "maxLength": 1200},
+    "evidence_refs": {"type": "array", "items": {"type": "string"}},
+    "attempt": {"type": "integer", "minimum": 1},
+    "max_attempts": {"type": "integer", "minimum": 1},
+    "supervisor_rule_ids": {"type": "array", "items": {"type": "string"}}
+  }
+}

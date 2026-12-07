@@ -1,5 +1,7 @@
 # 03 · 实验模块（EXP）
 
+> **范围说明**：后文 `experiment/raw`、`plan.sha1` 等平铺产物描述 legacy `run` 执行器。常规 `study` 使用 `research/tree.json`、`H*/runs/<run_id>/`、`experiment_spec.json`、Supervisor Protocol/manifest 和 cell 审计文件。
+
 ## 1. 目标与边界
 
 **目标**：严格按 `protocol.json` 执行实验，产出**可复现、可追溯**的原始记录。
@@ -10,6 +12,8 @@
 - 不替 `DIAG` 下结论；
 - 不做「重跑到结果好看为止」；
 - 不在没有记录的情况下静默降级（换模型、换数据、少跑 seed）。
+
+**科研闭环交接**：每次实验执行前复核已审批的数据快照、ExperimentSpec 与 Protocol 绑定。创新选题已在 PLAN 冻结具体来源并完成 DA Worker/Supervisor/Planner 数据门禁，EXP 复制审核数据与回执到 run resources。Supervisor VERIFIED 后 Manager 生成确定性 AnalysisReport、Dossier 和 `analysis/report.md`，再由 Planner 形成 RunAssessment/ResearchDecision。失败 run 经 FailureTriage 分类，保留 Dossier 后重试或暂停。
 
 ---
 
@@ -120,6 +124,10 @@ experiment/
 ---
 
 ## 6. 统一失败分类（贯穿 EXP 与 DIAG）
+
+状态码由 `analysis/failure_triage.py` 确定性映射为 `ENGINEERING_FAILURE`、`COMPONENT_FAILURE`、`DATA_QUALITY_FAILURE`、`POLICY_BLOCKED`、`BUDGET_LIMIT` 或 `UNKNOWN`。这份最小 FailureRecord 写入 `analysis/dossier.json`，没有 Supervisor VERIFIED 结果时不生成科学诊断。策略/哈希违规和隔离产物进入 `SUPERVISION_BLOCKED`。组件故障或墙钟/费用/实验单元余额不足会进入 `COMPONENT_PAUSED`/`BUDGET_PAUSED`，保留 Research Tree 检查点。恢复预算时使用 `study --resume ... --add-minutes N --add-cost-usd N --add-cells N`，追加记录绑定原始 `task.yaml` SHA-256，任务快照仍保持只读。
+
+Planner 将当前分支判为终止时，Manager 使用最近 Dossier 和 Research History 重排剩余可行候选。切换或创建衍生分支须先写 `pending_decision` 并进入 `WAITING_HUMAN`。只在用户批准后才会激活目标并调度 Worker。`TERMINATE_BRANCH` 结束当前假设，`STOP_RESEARCH` 结束整项研究。
 
 不再使用混合的 `E0–E4`、`S1`、`N1/N2` 编码。每个问题同时记录四项：
 

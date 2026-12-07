@@ -323,7 +323,7 @@ class SupervisorAdapter:
         if deadline <= time.monotonic():
             raise TimeoutError("Planner 数据可行性判断超时")
         if assessment["verdict"] != "SUITABLE":
-            raise ExecutionError("FAILED_CONDITIONS", f"数据集无法支持本次实验 · {assessment['reason']}")
+            raise ExecutionError("DATA_QUALITY_FAILURE", f"数据集无法支持本次实验 · {assessment['reason']}")
 
     def _verify_run(self, research_id: str, spec: dict, directory: Path, deadline: float) -> dict:
         """用同一 Supervisor 核验训练组并汇总回执。"""
@@ -422,8 +422,13 @@ class SupervisorAdapter:
             raise ExecutionError("FAILED_POLICY", "Dataset audit path leaves its run directory")
         if audit.get("scope") == "research":
             research_root = directory.parents[2].resolve()
-            folder = research_root / relative
-            if folder.is_symlink() or not folder.resolve().is_relative_to(research_root):
+            preflight = Path(audit.get("preflight_root", ""))
+            if preflight.is_absolute() or ".." in preflight.parts:
+                raise ExecutionError("FAILED_POLICY", "衍生数据审核根目录离开研究目录")
+            audit_root = research_root / preflight
+            folder = audit_root / relative
+            if (audit_root.is_symlink() or not audit_root.resolve().is_relative_to(research_root)
+                    or folder.is_symlink() or not folder.resolve().is_relative_to(audit_root.resolve())):
                 raise ExecutionError("FAILED_POLICY", "数据审计路径离开研究目录")
         else:
             audit_run_id = audit.get("run_id", directory.name)

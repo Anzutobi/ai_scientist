@@ -3,7 +3,7 @@ from functools import partial
 from pathlib import Path
 
 from ..contracts.loader import ContractError
-from ..research.budget import BudgetError, ResearchChat
+from ..research.budget import BudgetError, ResearchChat, effective_task
 from ..research.execution import ExecutionError, SupervisorAdapter
 from ..research.generated_worker import DEFAULT_WORKER_REPAIRS
 from ..research.intent import INNOVATION, load_research_mode
@@ -27,14 +27,15 @@ class ResearchExperimentStage:
 
     def run(self, ctx: StageContext) -> GateResult:
         """执行已规划的候选，遇到缺配置或契约异常时保留检查点。"""
-        constraints = ctx.task.get("constraints", {})
+        task = effective_task(ctx.run_dir, dict(ctx.task))
+        constraints = task.get("constraints", {})
         try:
             chat = ResearchChat(ctx.run_dir)
-            protocol = ProtocolManagement(ctx.run_dir, dict(ctx.state), dict(ctx.task), chat, chat.config.model)
+            protocol = ProtocolManagement(ctx.run_dir, dict(ctx.state), task, chat, chat.config.model)
             planner = ResearchPlanner(chat)
             mode = load_research_mode(ctx.run_dir)
             manager = ExperimentManager(
-                ctx.run_dir, dict(ctx.state), dict(ctx.task),
+                ctx.run_dir, dict(ctx.state), task,
                 planner, SupervisorAdapter(
                     self.supervisor_root, worker_chat=chat.request,
                     generated_chat=partial(chat.request, max_tokens=2048),
@@ -53,7 +54,20 @@ class ResearchExperimentStage:
             tree = manager.run()
         except (ContractError, BudgetError, PlannerError, ExecutionError, OSError) as exc:
             return GateResult(checks=[Check("RESEARCH-EXP", False, detail=str(exc))])
-        complete = tree["status"] == "FEASIBILITY_COMPLETE"
+        if tree["status"] == "WAITING_HUMAN":
+            decision = tree.get("pending_decision", {})
+            return GateResult(
+                checks=[Check("RESEARCH-DECISION", False, detail=decision.get("reason", "需要用户决定下一研究路线。"))],
+                artifacts=["research/tree.json", overview_path(ctx.run_dir, ctx.state).relative_to(ctx.run_dir).as_posix()],
+                wait_for_human=True,
+            )
+        if tree["status"] in {"BUDGET_EXHAUSTED", "COMPONENT_PAUSED", "SUPERVISION_BLOCKED", "BUDGET_PAUSED"}:
+            return GateResult(
+                checks=[Check("RESEARCH-PAUSED", False, detail=tree.get("termination_reason") or tree["status"])],
+                artifacts=["research/tree.json", overview_path(ctx.run_dir, ctx.state).relative_to(ctx.run_dir).as_posix()],
+                wait_for_human=True,
+            )
+        complete = tree["status"] in {"FEASIBILITY_COMPLETE", "INCONCLUSIVE", "CONDITIONS_LIMITED"}
         return GateResult(
             checks=[Check("RESEARCH-EXP", complete, "warn", tree["status"] + " " + tree["termination_reason"])],
             artifacts=["research/tree.json", overview_path(ctx.run_dir, ctx.state).relative_to(ctx.run_dir).as_posix()],

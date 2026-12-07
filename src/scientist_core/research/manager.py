@@ -2,20 +2,26 @@
 from __future__ import annotations
 
 import json
+import hashlib
 from pathlib import Path
+import time
 from typing import Callable
 
 from ..analysis.error_analysis import ErrorAnalysisService
+from ..analysis.failure_triage import classify_failure
 from ..analysis.research_result_adapter import ResearchResultError
 from ..analysis.service import DataAnalysisError
-from ..contracts.loader import ContractError, now_iso, read_json, sha256_file, validate_artifact, write_json_atomic
+from ..contracts.loader import (ContractError, now_iso, read_json, sha256_file, validate_artifact,
+                                write_json_atomic, write_jsonl_atomic)
 from ..supervisor.analysis_artifact_gate import read_approved_analysis
 from .budget import BudgetError, BudgetExhausted, CallRetryExhausted, remaining_seconds
 from .catalog import experiment_entry
 from .execution import ExecutionError, SupervisorAdapter
+from .dossier import apply_dossier_decision, write_experiment_dossier
 from .dataset_audit import load_innovation_dataset_audit
+from .dataset_sources import discover_sources
 from .intent import INNOVATION, load_research_mode
-from .layout import experiment_directory
+from .layout import experiment_directory, hypothesis_directory
 from .literature_refs import benchmark_rows
 from .models import ResearchBrief
 from .policy import DecisionPolicy, PlannerRecommendationPolicy, TransitionError
@@ -25,7 +31,98 @@ from .protocol_management import (ProtocolChangeRequested, ProtocolManagement, d
 from .report import write_report
 from .resources import GENERATED, generated_entry
 
-TERMINAL = {"FEASIBILITY_COMPLETE", "BUDGET_EXHAUSTED", "CONDITIONS_LIMITED", "INCONCLUSIVE", "PROTOCOL_BLOCKED"}
+TERMINAL = {"FEASIBILITY_COMPLETE", "CONDITIONS_LIMITED", "INCONCLUSIVE", "PROTOCOL_BLOCKED",
+            "SUPERVISION_BLOCKED"}
+PAUSED = {"BUDGET_EXHAUSTED", "BUDGET_PAUSED", "COMPONENT_PAUSED"}
+MAX_DERIVED_HYPOTHESES = 3
+
+
+def apply_user_research_decision(root: Path, choice: str) -> dict:
+    """应用用户对待确认 ResearchDecision 的明确批准或停止选择。"""
+    tree_path = Path(root) / "research" / "tree.json"
+    tree = read_json(tree_path)
+    if tree.get("status") == "SUPERVISION_BLOCKED" and choice == "supervision-reviewed":
+        active = next((item for item in tree["hypotheses"]
+                       if item.get("hypothesis_id") == tree.get("current_hypothesis_id")), None)
+        if active is None or active.get("status") not in {"ACTIVE", "PROMISING"}:
+            raise PlannerError("Supervisor 复核后没有可恢复的当前假设")
+        tree["status"] = "RESEARCHING"
+        tree["termination_reason"] = None
+        tree["updated_at"] = now_iso()
+        tree["events"].append({"at": tree["updated_at"], "event": "SUPERVISION_REVIEW_ACCEPTED",
+                               "id": tree["current_hypothesis_id"]})
+        validate_artifact("research_tree", tree)
+        write_json_atomic(tree_path, tree)
+        return tree
+    decision = tree.get("pending_decision")
+    if (tree.get("status") != "WAITING_HUMAN" or not isinstance(decision, dict)
+            or decision.get("status") != "WAITING_HUMAN" or decision.get("user_approval_required") is not True):
+        raise PlannerError("当前研究树没有等待用户批准的 ResearchDecision")
+    validate_artifact("research_decision", decision, source="research/tree.json pending_decision")
+    if choice not in {"approve", "stop"}:
+        raise ValueError("用户决策只能是 approve 或 stop")
+    if choice == "approve":
+        action = decision.get("proposed_action")
+        if action == "SWITCH_HYPOTHESIS":
+            target = next((item for item in tree["hypotheses"]
+                           if item["hypothesis_id"] == decision.get("target_hypothesis_id")), None)
+            if target is None or target.get("status") not in {"QUEUED", "PROMISING"}:
+                raise PlannerError("待批准的目标假设已不再处于可执行状态")
+            target["status"] = "ACTIVE"
+            tree["current_hypothesis_id"] = target["hypothesis_id"]
+            decision["user_choice"] = "APPROVE_SWITCH"
+        elif action == "SPAWN_HYPOTHESIS":
+            candidate = decision.get("derived_hypothesis")
+            if not isinstance(candidate, dict) or any(
+                item.get("hypothesis_id") == candidate.get("hypothesis_id") for item in tree["hypotheses"]
+            ):
+                raise PlannerError("待批准的衍生假设缺失或已存在")
+            validate_artifact("hypothesis", candidate, source="Approved derived hypothesis")
+            parent = next((item for item in tree["hypotheses"]
+                           if item["hypothesis_id"] == candidate.get("parent_hypothesis_id")), None)
+            if (parent is None or candidate.get("novelty_status") != "ACCEPTED"
+                    or candidate.get("feasibility_status") != "FEASIBLE"
+                    or candidate.get("origin") != "FAILURE_DERIVED"):
+                raise PlannerError("衍生假设的谱系、新颖性或可行性门禁未通过")
+            if (not isinstance(decision.get("derivation_review"), dict)
+                    or decision["derivation_review"].get("selected_dataset_source", {}).get("status") != "AVAILABLE"
+                    or not decision["derivation_review"].get("dataset_selection")):
+                raise PlannerError("衍生假设的精确数据源选择和 DatasetAudit 门禁尚未完成")
+            candidate.update(status="CANDIDATE", novelty_status="ACCEPTED", feasibility_status="FEASIBLE")
+            tree["hypotheses"].append(candidate)
+            tree["current_hypothesis_id"] = None
+            decision["user_choice"] = "APPROVE_DERIVED_HYPOTHESIS"
+            for event_name in ("HYPOTHESIS_NOVELTY_REVIEWED", "HYPOTHESIS_FEASIBILITY_REVIEWED",
+                               "HYPOTHESIS_DERIVED"):
+                tree["events"].append({"at": now_iso(), "event": event_name,
+                                       "id": candidate["hypothesis_id"]})
+        else:
+            raise PlannerError("此待确认动作不能以 approve 执行")
+        decision.update(status="APPLIED", applied_at=now_iso())
+        event = "USER_DECISION_RECORDED"
+        tree["status"] = "RESEARCHING"
+    else:
+        decision.update(status="APPLIED", user_choice="STOP_RESEARCH", applied_at=now_iso())
+        tree["status"] = "INCONCLUSIVE"
+        tree["current_hypothesis_id"] = None
+        tree["termination_reason"] = "用户选择停止待确认的研究路线"
+        event = "USER_DECISION_RECORDED"
+    for node in tree["nodes"]:
+        if node.get("run_id") == decision.get("trigger_run_id") and node.get("research_decision"):
+            node["research_decision"] = decision
+            node["decision_state"] = "APPLIED"
+            state_path = Path(root) / "state.json"
+            if state_path.is_file():
+                state = read_json(state_path)
+                run_directory = experiment_directory(Path(root), state, node)
+                apply_dossier_decision(run_directory, node, decision)
+            break
+    tree.pop("pending_decision", None)
+    tree["updated_at"] = now_iso()
+    tree["events"].append({"at": tree["updated_at"], "event": event, "id": decision["decision_id"]})
+    validate_artifact("research_tree", tree)
+    write_json_atomic(tree_path, tree)
+    return tree
 
 
 class ExperimentManager:
@@ -54,6 +151,16 @@ class ExperimentManager:
         validate_artifact("research_plan", plan)
         tree = read_json(self.path) if self.path.exists() else self._initialize(plan)
         validate_artifact("research_tree", tree)
+        if tree["status"] in PAUSED:
+            tree["budget"]["limits"] = dict(self.budget)
+            if tree["status"] in {"BUDGET_EXHAUSTED", "BUDGET_PAUSED"}:
+                for hypothesis in tree["hypotheses"]:
+                    if (hypothesis.get("status") == "INFEASIBLE_RESOURCE"
+                            and _budget_limited_reason(str(hypothesis.get("failure_reason", "")))):
+                        hypothesis["status"] = "QUEUED"
+                        hypothesis.pop("failure_reason", None)
+            tree["status"] = "RESEARCHING"
+            self._save(tree, "RESEARCH_RESUMED", tree["research_id"])
         try:
             if self.protocol and tree["status"] not in TERMINAL:
                 self.protocol.charter()
@@ -80,22 +187,39 @@ class ExperimentManager:
                     hypothesis.update(status="FAILED_CONDITIONS", failure_reason=str(error))
             self._finish(tree, "CONDITIONS_LIMITED", str(error))
         except BudgetExhausted as error:
-            hypothesis_id = tree.get("current_hypothesis_id")
-            if hypothesis_id:
-                hypothesis = next(item for item in tree["hypotheses"]
-                                  if item["hypothesis_id"] == hypothesis_id)
-                hypothesis.update(status="INFEASIBLE_RESOURCE", failure_reason=f"资源预算耗尽 · {error}")
-                tree["current_hypothesis_id"] = None
-            self._finish(tree, "BUDGET_EXHAUSTED", str(error))
+            tree["status"] = "BUDGET_PAUSED"
+            tree["termination_reason"] = f"资源预算耗尽，保留已完成结果与活动假设 · {error}"
+            self._save(tree, "PAUSED_BUDGET", tree.get("current_hypothesis_id") or tree["research_id"])
         self._write_report(tree)
         return tree
 
     def _advance(self, tree: dict) -> None:
         """推进实验队列，等待中的实验优先从检查点恢复。"""
-        while tree["status"] not in TERMINAL:
+        while tree["status"] not in TERMINAL | PAUSED | {"WAITING_HUMAN"}:
             if not tree["current_hypothesis_id"]:
+                derived = next((item for item in tree["hypotheses"]
+                                if item.get("status") == "CANDIDATE"
+                                and item.get("origin") == "FAILURE_DERIVED"), None)
+                if derived is not None:
+                    self._prepare_derived_candidate(tree, derived)
+                    if derived.get("status") != "QUEUED":
+                        if tree["status"] in PAUSED | {"WAITING_HUMAN"}:
+                            break
+                        self._save(tree, "DERIVED_HYPOTHESIS_BLOCKED", derived["hypothesis_id"])
+                        continue
+                    derived["status"] = "ACTIVE"
+                    tree["current_hypothesis_id"] = derived["hypothesis_id"]
+                    self._save(tree, "HYPOTHESIS_DERIVED_READY", derived["hypothesis_id"])
+                    continue
                 hypothesis = next((h for h in tree["hypotheses"] if h["status"] == "QUEUED"), None)
                 if hypothesis is None:
+                    if self._only_budget_limited(tree):
+                        reasons = [item.get("failure_reason", "") for item in tree["hypotheses"]
+                                   if item.get("failure_reason")]
+                        tree.update(status="BUDGET_PAUSED", current_hypothesis_id=None,
+                                    termination_reason="资源预算暂停 · " + "；".join(reasons))
+                        self._save(tree, "PAUSED_BUDGET", tree["research_id"])
+                        break
                     blocked = any(item["status"] == "BLOCKED_PROTOCOL" for item in tree["hypotheses"])
                     verified = any(item.get("status") == "VERIFIED" for item in tree["nodes"])
                     if blocked and not verified:
@@ -119,18 +243,128 @@ class ExperimentManager:
                 hypothesis["status"] = "ACTIVE"
                 self._save(tree, "HYPOTHESIS_ACTIVATED", hypothesis["hypothesis_id"])
             hypothesis = next(h for h in tree["hypotheses"] if h["hypothesis_id"] == tree["current_hypothesis_id"])
+            if hypothesis.get("status") == "CANDIDATE" and hypothesis.get("origin") == "FAILURE_DERIVED":
+                self._prepare_derived_candidate(tree, hypothesis)
+                if hypothesis.get("status") != "QUEUED":
+                    tree["current_hypothesis_id"] = None
+                    self._save(tree, "DERIVED_HYPOTHESIS_BLOCKED", hypothesis["hypothesis_id"])
+                    continue
             nodes = [n for n in tree["nodes"] if n.get("hypothesis_id") == hypothesis["hypothesis_id"]]
             previous = nodes[-1] if nodes else None
-            if previous and previous["status"] in {"PLANNED", "RUNNING", "VERIFIED"} and not previous.get("assessment"):
+            pending_research_decision = previous and previous.get("decision_state") == "PENDING"
+            if (previous and previous["status"] in {"PLANNED", "RUNNING", "VERIFIED"}
+                    and (not previous.get("assessment") or pending_research_decision)):
                 node = previous
             else:
                 kind = "CONFIRMATION" if hypothesis["status"] == "PROMISING" else "PILOT"
                 node = self._reserve(tree, hypothesis, kind, previous)
                 if node is None:
-                    if tree["status"] in TERMINAL:
+                    if tree["status"] in TERMINAL | PAUSED | {"WAITING_HUMAN"}:
                         break
                     continue
             self._execute(tree, hypothesis, node)
+
+    def _prepare_derived_candidate(self, tree: dict, hypothesis: dict) -> None:
+        """在创建任何 ExperimentSpec 前正式获取、审核衍生假设的数据集。"""
+        review = hypothesis.get("derivation_review", {})
+        selected_source = review.get("selected_dataset_source")
+        if (hypothesis.get("novelty_status") != "ACCEPTED"
+                or hypothesis.get("feasibility_status") != "FEASIBLE"
+                or not isinstance(selected_source, dict) or selected_source.get("status") != "AVAILABLE"
+                or selected_source.get("source_id") is None):
+            hypothesis.update(status="INFEASIBLE_RESOURCE", failure_reason="衍生假设来源或前置门禁未通过")
+            return
+        dataset = hypothesis.get("generated_plan", {}).get("dataset", {})
+        if (dataset.get("source") != selected_source.get("url")
+                or any(dataset.get(field) != selected_source.get(source_field)
+                       for field, source_field in (("revision", "version"), ("license", "license"),
+                                                   ("sha256", "sha256"))
+                       if selected_source.get(source_field) is not None)):
+            hypothesis.update(status="INFEASIBLE_RESOURCE",
+                              failure_reason="衍生假设未绑定用户批准的数据源版本")
+            return
+        parent_id = hypothesis.get("parent_hypothesis_id")
+        parent = next((item for item in tree["hypotheses"] if item.get("hypothesis_id") == parent_id), None)
+        trigger_run = hypothesis.get("derived_from", {}).get("run_id")
+        trigger = next((item for item in tree["nodes"] if item.get("run_id") == trigger_run), None)
+        if parent is None or trigger is None or trigger.get("status") != "VERIFIED":
+            hypothesis.update(status="BLOCKED_PROTOCOL", failure_reason="衍生假设父分支或触发 run 无法核验")
+            return
+        analysis_path = experiment_directory(self.root, self.state, trigger) / "analysis/error_analysis/analysis.json"
+        try:
+            report = read_json(analysis_path)
+            valid_findings = {item["finding_id"] for item in report.get("findings", [])}
+            requested = hypothesis.get("derived_from", {}).get("finding_refs", [])
+            if (report.get("run_id") != trigger_run or not set(requested) <= valid_findings
+                    or report.get("source", {}).get("manifest_sha256") != sha256_file(
+                        experiment_directory(self.root, self.state, trigger) / "manifest.json")):
+                raise ContractError("触发衍生假设的诊断 finding 不再与已核验 run 匹配")
+            if (self.protocol is None or not callable(self.supervisor.analysis_protocol_review)
+                    or not callable(self.supervisor.create_analysis_gateway)):
+                raise ContractError("衍生假设的数据审计所需协议或 Supervisor 服务不可用")
+            from .dataset_audit import prepare_innovation_dataset
+
+            brief = ResearchBrief(self.brief.research_question, self.brief.domain, self.budget,
+                                  self.brief.hard_constraints, self.brief.background,
+                                  self.brief.dataset_format)
+            audit_root = hypothesis_directory(self.root, hypothesis["hypothesis_id"]) / "preflight"
+            audit = prepare_innovation_dataset(
+                audit_root, hypothesis, self.task, self.state, brief, self.planner, self.protocol,
+                self.supervisor.create_analysis_gateway,
+                byte_limit=int(float(self.brief.hard_constraints.get("max_dataset_gb", 1)) * 10**9),
+                offline=bool(self.brief.hard_constraints.get("offline", False)),
+            )
+            if audit["audit"]["feasibility"]["verdict"] != "SUITABLE":
+                hypothesis.update(status="INFEASIBLE_RESOURCE",
+                                  failure_reason="衍生假设数据质量不适用 · " +
+                                  audit["audit"]["feasibility"]["reason"])
+                return
+            manifest_path = audit_root / "resources" / "manifest.json"
+            manifest = read_json(manifest_path)
+            manifest["dataset_audit"]["preflight_root"] = audit_root.relative_to(self.root).as_posix()
+            write_json_atomic(manifest_path, manifest)
+            self.supervisor.preflight_resources = audit_root
+            hypothesis["dataset_audit_ref"] = {
+                "directory": f"{audit_root.relative_to(self.root).as_posix()}/"
+                             f"{audit['audit']['directory']}",
+                "record_sha256": audit["audit"]["record_sha256"],
+                "receipt_sha256": audit["audit"]["artifact_receipt_sha256"],
+                "dataset_sha256": audit["resource"]["sha256"],
+            }
+            hypothesis["status"] = "QUEUED"
+            child_directory = hypothesis_directory(self.root, hypothesis["hypothesis_id"])
+            child_directory.mkdir(parents=True, exist_ok=True)
+            (child_directory / "假设.md").write_text(_render_derived_hypothesis(hypothesis, audit),
+                                                         encoding="utf-8")
+            write_json_atomic(audit_root / "derived_idea.json", {
+                "hypothesis_id": hypothesis["hypothesis_id"],
+                "parent_hypothesis_id": hypothesis["parent_hypothesis_id"],
+                "trigger_run_id": hypothesis["derived_from"]["run_id"],
+                "finding_refs": hypothesis["derived_from"]["finding_refs"],
+                "dataset_source_id": hypothesis["derivation_review"]["selected_dataset_source"]["source_id"],
+                "dataset_audit": audit["audit"],
+            })
+            pool_path = self.root / "plan" / "hypothesis_pool.jsonl"
+            pool = ([json.loads(line) for line in pool_path.read_text(encoding="utf-8").splitlines()
+                     if line.strip()] if pool_path.is_file() else [])
+            if not any(item.get("hypothesis_id") == hypothesis["hypothesis_id"] for item in pool):
+                pool.append({key: value for key, value in hypothesis.items()
+                             if key not in {"node_type", "parent_id", "status", "failure_reason"}})
+                write_jsonl_atomic(pool_path, pool)
+            self._save(tree, "HYPOTHESIS_DATA_AUDIT_APPROVED", hypothesis["hypothesis_id"])
+        except BudgetError as error:
+            tree["status"] = "BUDGET_PAUSED"
+            tree["current_hypothesis_id"] = None
+            tree["termination_reason"] = f"衍生假设筛查预算暂停 · {error}"
+            self._save(tree, "PAUSED_BUDGET", hypothesis["hypothesis_id"])
+        except DataAnalysisError as error:
+            hypothesis.update(status="CANDIDATE", failure_reason=str(error))
+            tree["current_hypothesis_id"] = None
+            tree["status"] = "COMPONENT_PAUSED"
+            tree["termination_reason"] = f"衍生假设数据审核组件暂停 · {error}"
+            self._save(tree, "PAUSED_COMPONENT", hypothesis["hypothesis_id"])
+        except (ContractError, OSError, PlannerError, ValueError) as error:
+            hypothesis.update(status="BLOCKED_PROTOCOL", failure_reason=str(error))
 
     def _initialize(self, plan: dict) -> dict:
         """按证据、成本及可准备的内置或通用资源筛选候选。"""
@@ -197,12 +431,15 @@ class ExperimentManager:
         minimum_cells = 6 if kind == "CONFIRMATION" else 2
         if remaining_seconds(self.state, self.task) < 5:
             self._mark_resource_infeasible(tree, hypothesis, "剩余时间不足以运行下一个配对实验")
-            self._finish(tree, "BUDGET_EXHAUSTED", "剩余时间不足以运行下一个配对实验")
+            tree.update(status="BUDGET_PAUSED", termination_reason="剩余时间不足以运行下一个配对实验")
+            self._save(tree, "PAUSED_BUDGET", hypothesis["hypothesis_id"])
             return None
         if remaining_cells < minimum_cells:
             self._mark_resource_infeasible(
                 tree, hypothesis, f"该阶段至少需要 {minimum_cells} 个实验单元，剩余 {remaining_cells} 个"
             )
+            tree.update(status="BUDGET_PAUSED", termination_reason="实验单元预算不足以预留下一阶段")
+            self._save(tree, "PAUSED_BUDGET", hypothesis["hypothesis_id"])
             return None
         experiment_id = f"EXP{len(tree['nodes']):03d}-{hypothesis['hypothesis_id']}"
         available = {**self.budget, "remaining_experiment_cells": remaining_cells,
@@ -257,10 +494,16 @@ class ExperimentManager:
         mode = load_research_mode(self.root)
         dataset_audit = None
         if kind == "PILOT" and mode and mode["mode"] == INNOVATION:
+            preflight_root = (hypothesis_directory(self.root, hypothesis["hypothesis_id"]) / "preflight"
+                              if hypothesis.get("origin") == "FAILURE_DERIVED" else self.root)
             try:
-                verified_audit = load_innovation_dataset_audit(self.root, hypothesis, require_suitable=True)
+                verified_audit = load_innovation_dataset_audit(
+                    self.root, hypothesis, require_suitable=True, preflight_root=preflight_root,
+                )
             except (DataAnalysisError, OSError, ValueError) as error:
                 raise PlannerError(f"Pilot 设计前无法复核所选 Idea 的数据质量审核 · {error}") from error
+            if hasattr(self.supervisor, "preflight_resources"):
+                self.supervisor.preflight_resources = preflight_root
             dataset_audit = {
                 "statistics": verified_audit["statistics"],
                 "feasibility": verified_audit["audit"]["feasibility"],
@@ -478,6 +721,15 @@ class ExperimentManager:
         )
 
     @staticmethod
+    def _only_budget_limited(tree: dict) -> bool:
+        """区分可随用户追加预算恢复的时间、费用和实验单元不足。"""
+        hypotheses = tree.get("hypotheses", [])
+        if not hypotheses or any(item.get("status") != "INFEASIBLE_RESOURCE" for item in hypotheses):
+            return False
+        reasons = [str(item.get("failure_reason", "")) for item in hypotheses]
+        return all(_budget_limited_reason(reason) for reason in reasons)
+
+    @staticmethod
     def _revision_keys(review: dict) -> list[str]:
         """以协议类型和字段位置区分需要修正的独立问题。"""
         kind = review.get("kind", "experiment")
@@ -666,35 +918,55 @@ class ExperimentManager:
             return
         except CallRetryExhausted as error:
             node.update(status="FAILED_CONDITIONS", error=str(error))
+            node["failure"] = classify_failure("FAILED_CONDITIONS", error, attempt=1,
+                                               max_attempts=self.budget.get("max_retries_per_stage", 2) + 1)
             hypothesis.update(status="FAILED_CONDITIONS", failure_reason=str(error))
             tree["current_hypothesis_id"] = None
+            self._write_run_dossier(directory, node)
+            self._record_dossier_written(tree, node)
             self._save(tree, "CALL_RETRY_EXHAUSTED", node["run_id"])
             return
         except BudgetError as error:
             node.update(status="FAILED_ENGINEERING", error=str(error))
+            node["failure"] = classify_failure("BUDGET_EXHAUSTED", error, attempt=1, max_attempts=1,
+                                               evidence_refs=["research/llm_budget.json"])
+            self._write_run_dossier(directory, node)
+            self._record_dossier_written(tree, node)
             self._save(tree, node["status"], node["run_id"])
             raise
         except (ExecutionError, ContractError, OSError) as error:
             node["status"] = getattr(error, "status", "FAILED_ENGINEERING")
             node["error"] = str(error)
-            if node["status"] == "FAILED_CONDITIONS":
-                hypothesis.update(status="FAILED_CONDITIONS", failure_reason=str(error))
-                tree["current_hypothesis_id"] = None
-                self._save(tree, node["status"], node["run_id"])
-                return
             failures = sum(n.get("hypothesis_id") == hypothesis["hypothesis_id"]
-                           and n.get("status") in {"FAILED_ENGINEERING", "TIMED_OUT"} for n in tree["nodes"])
-            retry_limit = min(5, max(0, int(self.budget.get("max_retries_per_stage", 2))))
-            if node["status"] in {"FAILED_POLICY", "QUARANTINED"} or failures > retry_limit:
-                if node["status"] in {"FAILED_ENGINEERING", "TIMED_OUT"}:
-                    hypothesis.update(
-                        status="FAILED_CONDITIONS",
-                        failure_reason=(f"实验环境或训练条件连续失败 {failures} 次，"
-                                        f"最后条件：{node['error']}"),
-                    )
-                    tree["current_hypothesis_id"] = None
-                else:
-                    self._close_branch(tree, hypothesis)
+                           and bool(n.get("failure")) for n in tree["nodes"])
+            retry_limit = min(5, max(0, int(self.budget.get("max_retries_per_stage", 2)))) + 1
+            rules = []
+            if node["status"] in {"FAILED_POLICY", "QUARANTINED"}:
+                rules = ["SUPERVISOR_POLICY_BLOCK"]
+            node["failure"] = classify_failure(
+                node["status"], error, attempt=max(1, failures + 1), max_attempts=retry_limit,
+                evidence_refs=[f"{node['run_id']}/{node['status']}"], supervisor_rule_ids=rules,
+            )
+            self._write_run_dossier(directory, node)
+            self._record_dossier_written(tree, node)
+            if node["failure"]["category"] == "POLICY_BLOCKED":
+                tree["status"] = "SUPERVISION_BLOCKED"
+                tree["termination_reason"] = str(error)
+                self._save(tree, "SUPERVISION_BLOCKED", node["run_id"])
+                return
+            if node["failure"]["category"] == "COMPONENT_FAILURE" and node.get("result"):
+                node["status"] = "VERIFIED"
+                tree["status"] = "COMPONENT_PAUSED"
+                tree["termination_reason"] = str(error)
+                self._save(tree, "PAUSED_COMPONENT", node["run_id"])
+                return
+            if node["failure"]["retryable"]:
+                node["status"] = "FAILED_RETRYABLE"
+                self._save(tree, "FAILURE_CLASSIFIED", node["run_id"])
+                return
+            hypothesis.update(status="FAILED_CONDITIONS",
+                              failure_reason=f"实验环境或训练条件连续失败 {failures + 1} 次，最后条件：{error}")
+            tree["current_hypothesis_id"] = None
             self._save(tree, node["status"], node["run_id"])
             return
         if result.get("verification_status") != "VERIFIED":
@@ -710,27 +982,35 @@ class ExperimentManager:
             node["result_visibility"] = "OBSERVED"
             self._save(tree, "RESULT_EXPOSED", node["run_id"])
         assessment_path = directory / "assessment.json"
+        diagnostics = None
+        exploration = None
         if assessment_path.is_file():
             assessment = read_json(assessment_path)
             validate_artifact("run_assessment", assessment)
         else:
-            diagnostics, exploration = self._analyze_verified_run(tree, directory, node)
-            assessment = self.planner.analyze_experiment(spec, result, {
-                "hypothesis": hypothesis, "background": self.brief.background,
-                "benchmark_evidence": self._benchmark_evidence(hypothesis),
-                "remaining_wall_seconds": int(remaining_seconds(self.state, self.task)),
-                "remaining_experiment_cells": self.budget.get("max_experiment_cells", 24)
-                - tree["budget"]["cells_used"],
-                "verified_history": [
-                    {"experiment_kind": item["spec"]["experiment_kind"],
-                     "metrics": item["result"]["metrics"], "run_id": item["run_id"]}
-                    for item in tree["nodes"] if item.get("assessment")
-                    and item.get("hypothesis_id") == hypothesis["hypothesis_id"]
-                ][-3:],
-                "error_analysis": diagnostics,
-                "supplementary_exploration": exploration,
-            })
-            validate_artifact("run_assessment", assessment)
+            try:
+                diagnostics, exploration = self._analyze_verified_run(tree, directory, node)
+                assessment = self.planner.analyze_experiment(spec, result, {
+                    "hypothesis": hypothesis, "background": self.brief.background,
+                    "benchmark_evidence": self._benchmark_evidence(hypothesis),
+                    "remaining_wall_seconds": int(remaining_seconds(self.state, self.task)),
+                    "remaining_experiment_cells": self.budget.get("max_experiment_cells", 24)
+                    - tree["budget"]["cells_used"],
+                    "verified_history": [
+                        {"experiment_kind": item["spec"]["experiment_kind"],
+                         "metrics": item["result"]["metrics"], "run_id": item["run_id"]}
+                        for item in tree["nodes"] if item.get("assessment")
+                        and item.get("hypothesis_id") == hypothesis["hypothesis_id"]
+                    ][-3:],
+                    "error_analysis": diagnostics,
+                    "supplementary_exploration": exploration,
+                })
+                validate_artifact("run_assessment", assessment)
+            except (BudgetError, PlannerError, ContractError, ResearchResultError, DataAnalysisError,
+                    OSError, TypeError, ValueError) as error:
+                self._pause_for_component(tree, node, directory, error,
+                                          budget=isinstance(error, BudgetError))
+                return
         if (assessment.get("verification_status") != "VERIFIED"
                 or assessment.get("run_id") != node["run_id"]
                 or assessment.get("experiment_id") != spec["experiment_id"]
@@ -738,20 +1018,152 @@ class ExperimentManager:
                 or not set(assessment["supporting_evidence_ids"] + assessment["contradicting_evidence_ids"])
                 <= set(result["evaluation_ids"])):
             raise ExecutionError("FAILED_POLICY", "科学评估与核验结果不一致")
+        if not assessment_path.is_file():
+            write_json_atomic(assessment_path, assessment)
+        node["assessment"] = assessment
+        completed_additional = sum(
+            item.get("hypothesis_id") == hypothesis["hypothesis_id"]
+            and item.get("spec", {}).get("experiment_kind") == "PILOT"
+            and (item.get("research_decision") or {}).get("proposed_action") == "RUN_ADDITIONAL_EVIDENCE"
+            and (item.get("assessment") or {}).get("recommended_action") != "PROMOTE_TO_FEASIBILITY"
+            and (item.get("research_decision") or {}).get("status") == "APPLIED"
+            for item in tree["nodes"]
+        )
+        if spec["experiment_kind"] == "PILOT" and completed_additional >= 1:
+            self._request_next_branch_decision(tree, node, hypothesis, assessment)
+            return
+        decision = None
+        proposer = getattr(self.planner, "propose_research_decision", None)
+        if callable(proposer):
+            node["decision_state"] = "PENDING"
+            self._save(tree, "RESEARCH_DECISION_PENDING", node["run_id"])
+            try:
+                parent_id = hypothesis["hypothesis_id"]
+                derived_count = sum(item.get("parent_hypothesis_id") == parent_id for item in tree["hypotheses"])
+                existing_ids = {item.get("hypothesis_id") for item in tree["hypotheses"]}
+                allowed_derived_ids = ([f"{parent_id}-R{index}"
+                                        for index in range(1, MAX_DERIVED_HYPOTHESES + 1)
+                                        if f"{parent_id}-R{index}" not in existing_ids]
+                                       if derived_count < MAX_DERIVED_HYPOTHESES else [])
+                decision = proposer(
+                    assessment,
+                    {"hypothesis_id": hypothesis["hypothesis_id"], "experiment_id": spec["experiment_id"],
+                     "experiment_kind": spec["experiment_kind"],
+                     "source_hypothesis": {key: value for key, value in hypothesis.items()
+                                           if key not in {"node_type", "parent_id", "status", "failure_reason"}},
+                     "allowed_derived_ids": allowed_derived_ids,
+                     "analysis_report": (diagnostics or {}).get("analysis_report") if diagnostics else None,
+                     "dossier_outcome": "VERIFIED_RESULT"},
+                    [item for item in tree["hypotheses"] if item["status"] in {"QUEUED", "PROMISING"}],
+                    [{"hypothesis_id": item.get("hypothesis_id"), "run_id": item.get("run_id"),
+                      "status": item.get("status"), "failure_category": (item.get("failure") or {}).get("category")}
+                     for item in tree["nodes"] if item.get("hypothesis_id")],
+                    {"remaining_wall_seconds": int(remaining_seconds(self.state, self.task)),
+                     "remaining_experiment_cells": self.budget.get("max_experiment_cells", 24)
+                     - tree["budget"]["cells_used"],
+                     "remaining_api_usd": self._remaining_api_usd()},
+                )
+                self._save(tree, "RESEARCH_DECISION_PROPOSED", decision["decision_id"])
+            except (BudgetError, PlannerError, ContractError, OSError) as error:
+                self._pause_for_component(tree, node, directory, error, budget=isinstance(error, BudgetError))
+                return
+            completed_additional = sum(
+                item.get("hypothesis_id") == hypothesis["hypothesis_id"]
+                and item.get("spec", {}).get("experiment_kind") == "PILOT"
+                and (item.get("research_decision") or {}).get("proposed_action") == "RUN_ADDITIONAL_EVIDENCE"
+                and (item.get("assessment") or {}).get("recommended_action") != "PROMOTE_TO_FEASIBILITY"
+                and (item.get("research_decision") or {}).get("status") == "APPLIED"
+                for item in tree["nodes"]
+            )
+            reason = self._validate_research_decision(tree, hypothesis, node, spec, assessment, decision)
+            if reason is None and decision["proposed_action"] == "SPAWN_HYPOTHESIS":
+                reason = self._prepare_derived_hypothesis(tree, hypothesis, assessment, decision)
+            if reason:
+                deferred = decision.get("status") == "DEFERRED"
+                iteration_limit = (decision.get("proposed_action") == "RUN_ADDITIONAL_EVIDENCE"
+                                   and reason.startswith("The one additional-evidence iteration limit"))
+                decision.update(status="REJECTED", rejection_reason=reason)
+                node["research_decision"] = decision
+                node["assessment"] = assessment
+                node["decision_state"] = "APPLIED"
+                self._save(tree, "RESEARCH_DECISION_REJECTED", decision["decision_id"])
+                if deferred:
+                    node["failure"] = classify_failure("BUDGET_PAUSED", reason, attempt=1, max_attempts=1,
+                                                        scientific_result_available=True,
+                                                        evidence_refs=[node["run_id"]])
+                    tree["status"] = "BUDGET_PAUSED"
+                    tree["termination_reason"] = reason
+                    self._write_run_dossier(directory, node, assessment=assessment, decision=decision,
+                                            diagnostics=diagnostics)
+                    self._record_dossier_written(tree, node)
+                    self._save(tree, "PAUSED_BUDGET", node["run_id"])
+                    return
+                if iteration_limit:
+                    self._request_next_branch_decision(tree, node, hypothesis, assessment)
+                    return
+                decision = None
+            if decision and decision["user_approval_required"]:
+                decision["status"] = "WAITING_HUMAN"
+                node["decision_state"] = "WAITING_HUMAN"
+                tree["pending_decision"] = decision
+                node["research_decision"] = decision
+                node["assessment"] = assessment
+                self._write_run_dossier(directory, node, assessment=assessment, decision=decision,
+                                        diagnostics=diagnostics)
+                self._record_dossier_written(tree, node)
+                tree["status"] = "WAITING_HUMAN"
+                self._save(tree, "USER_DECISION_REQUESTED", decision["decision_id"])
+                return
+            if decision and decision["proposed_action"] == "STOP_RESEARCH":
+                decision["status"] = "APPLIED"
+                node["research_decision"] = decision
+                node["assessment"] = assessment
+                self._write_run_dossier(directory, node, assessment=assessment, decision=decision,
+                                        diagnostics=diagnostics)
+                self._record_dossier_written(tree, node)
+                supported_confirmation = (spec["experiment_kind"] == "CONFIRMATION"
+                                           and assessment["scientific_status"] == "PRELIMINARY_SUPPORT"
+                                           and bool(assessment["supporting_evidence_ids"]))
+                self._finish(tree, "FEASIBILITY_COMPLETE" if supported_confirmation else "INCONCLUSIVE",
+                             decision["reason"])
+                return
+            if decision:
+                assessment = {**assessment, "recommended_action": _assessment_action(
+                    decision["proposed_action"], spec["experiment_kind"], assessment.get("scientific_status"))}
         try:
             transition = self.decision_policy.decide(spec, assessment)
         except TransitionError as exc:
             raise PlannerError(str(exc)) from exc
-        if not assessment_path.is_file():
-            write_json_atomic(assessment_path, assessment)
-        node["assessment"] = assessment
+        node.pop("failure", None)
+        if decision:
+            decision["status"] = "APPLIED"
+            node["research_decision"] = decision
+        node["decision_state"] = "APPLIED"
         hypothesis["status"] = transition.hypothesis_status
+        self._write_run_dossier(directory, node, assessment=assessment, decision=decision,
+                                diagnostics=diagnostics)
+        self._record_dossier_written(tree, node)
+        if decision and decision["proposed_action"] == "SWITCH_HYPOTHESIS":
+            target = next(item for item in tree["hypotheses"]
+                          if item["hypothesis_id"] == decision["target_hypothesis_id"])
+            hypothesis["status"] = "INCONCLUSIVE"
+            target["status"] = "ACTIVE"
+            tree["current_hypothesis_id"] = target["hypothesis_id"]
         if transition.tree_status:
             self._finish(tree, transition.tree_status, transition.termination_reason or transition.action)
             return
-        if transition.hypothesis_status in {"INCONCLUSIVE", "CONTRADICTED"}:
+        if ((transition.action == "TERMINATE_BRANCH"
+             or transition.hypothesis_status in {"INCONCLUSIVE", "CONTRADICTED"})
+                and not (decision and decision["proposed_action"] == "SWITCH_HYPOTHESIS")):
             tree["current_hypothesis_id"] = None
-        self._save(tree, "ASSESSMENT_APPLIED", node["run_id"])
+        self._save(tree, "RESEARCH_DECISION_APPLIED" if decision else "ASSESSMENT_APPLIED",
+                   decision["decision_id"] if decision else node["run_id"])
+        branch_ended = transition.action in {"TERMINATE_BRANCH", "SWITCH_HYPOTHESIS"}
+        if branch_ended and not (decision and decision["proposed_action"] == "SWITCH_HYPOTHESIS"):
+            if not any(item.get("status") == "QUEUED" for item in tree["hypotheses"]):
+                self._finish(tree, "INCONCLUSIVE", "所有假设分支均已结束，当前证据不足以确认研究假设")
+            else:
+                self._request_next_branch_decision(tree, node, hypothesis, assessment)
 
     def _analyze_verified_run(self, tree: dict, directory: Path, node: dict) -> tuple[dict | None, dict | None]:
         """Get sealed diagnostics, optionally explore one finding, then hand both to Planner."""
@@ -766,7 +1178,7 @@ class ExperimentManager:
                 try:
                     record = self.error_analysis.analyze(directory, node)
                 except (OSError, ResearchResultError) as error:
-                    raise ExecutionError("FAILED_POLICY", f"误差分析无法复核实验产物 · {error}") from error
+                    raise ExecutionError("COMPONENT_PAUSED", f"ErrorAnalysis 暂不可用，保留已核验结果 · {error}") from error
                 receipt = verify(folder)
                 if receipt.get("artifact_state") != "APPROVED":
                     raise ExecutionError("FAILED_POLICY", "ErrorAnalysis 产物未通过 Supervisor ArtifactGate")
@@ -782,6 +1194,7 @@ class ExperimentManager:
             stats = read_json(folder / "stats.json")
             diagnostics = {
                 **stats, "limitations": record["limitations"],
+                "analysis_report": read_json(folder / "analysis.json") if (folder / "analysis.json").is_file() else None,
                 "issues": _diagnostic_rows(folder, receipt, "issues.jsonl"),
                 "cases": _diagnostic_rows(folder, receipt, "cases.jsonl"),
                 "factors": _diagnostic_rows(folder, receipt, "factors.jsonl"),
@@ -789,6 +1202,315 @@ class ExperimentManager:
             return diagnostics, self._maybe_explore(tree, directory, node, diagnostics)
         except ContractError as error:
             raise ExecutionError("FAILED_POLICY", f"分析产物未通过核验 · {error}") from error
+
+    def _validate_research_decision(self, tree: dict, hypothesis: dict, node: dict, spec: dict,
+                                    assessment: dict, decision: dict) -> str | None:
+        """Manager 独立校验 ResearchDecision 的证据、目标、预算和批准边界。"""
+        actions = {"RETRY_SAME_PROTOCOL", "REVISE_EXPERIMENT", "RUN_ADDITIONAL_EVIDENCE",
+                   "SWITCH_HYPOTHESIS", "SPAWN_HYPOTHESIS", "TERMINATE_BRANCH", "STOP_RESEARCH",
+                   "PAUSE_FOR_HUMAN"}
+        if (not isinstance(decision, dict) or decision.get("status") != "PENDING_VALIDATION"
+                or decision.get("trigger_run_id") != node["run_id"]
+                or decision.get("source_hypothesis_id") != hypothesis["hypothesis_id"]
+                or decision.get("proposed_action") not in actions):
+            return "Decision binding or action is invalid"
+        expected = {item for item in assessment["supporting_evidence_ids"] +
+                    assessment["contradicting_evidence_ids"]}
+        diagnostics = node.get("error_analysis", {})
+        diagnosis = experiment_directory(self.root, self.state, node) / "analysis/error_analysis/analysis.json"
+        if diagnosis.is_file():
+            try:
+                report = read_json(diagnosis)
+                expected.update(f"analysis:{item['finding_id']}" for item in report.get("findings", []))
+                run_directory = experiment_directory(self.root, self.state, node)
+                manifest_path = run_directory / "manifest.json"
+                protocol_path = run_directory / "runtime_protocol.yaml"
+                result_hash = hashlib.sha256(json.dumps(
+                    node["result"], ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+                ).encode("utf-8")).hexdigest()
+                binding = report.get("source", {})
+                if (report.get("run_id") != node["run_id"] or not manifest_path.is_file()
+                        or not protocol_path.is_file()
+                        or binding.get("manifest_sha256") != sha256_file(manifest_path)
+                        or binding.get("result_sha256") != result_hash
+                        or binding.get("protocol_sha256") != sha256_file(protocol_path)):
+                    return "Decision analysis reference is not bound to the verified run"
+            except (ContractError, OSError, TypeError):
+                return "Decision analysis report cannot be verified"
+        if not set(decision.get("evidence_refs", [])) <= expected:
+            return "Decision cites evidence outside the verified result and analysis"
+        action = decision["proposed_action"]
+        target = decision.get("target_hypothesis_id")
+        if action == "SWITCH_HYPOTHESIS":
+            candidate = next((item for item in tree["hypotheses"] if item["hypothesis_id"] == target), None)
+            if (candidate is None or candidate["status"] not in {"QUEUED", "PROMISING"}
+                    or candidate["hypothesis_id"] == hypothesis["hypothesis_id"]):
+                return "Switch target must be another queued hypothesis"
+        if action == "SPAWN_HYPOTHESIS":
+            candidate = decision.get("derived_hypothesis")
+            allowed_ids = {f"{hypothesis['hypothesis_id']}-R{index}"
+                           for index in range(1, MAX_DERIVED_HYPOTHESES + 1)}
+            if (not isinstance(candidate, dict) or candidate.get("hypothesis_id") not in allowed_ids
+                    or candidate.get("parent_hypothesis_id") != hypothesis["hypothesis_id"]
+                    or not decision.get("user_approval_required")
+                    or not decision.get("derivation_review")
+                    or candidate.get("novelty_status") != "ACCEPTED"
+                    or candidate.get("feasibility_status") != "FEASIBLE"):
+                return "Derived hypothesis lineage or user-approval binding is invalid"
+            cost = candidate.get("expected_cost", {})
+            if (cost.get("wall_minutes", float("inf")) * 60 > remaining_seconds(self.state, self.task)
+                    or cost.get("api_cost_usd", float("inf")) > self._remaining_api_usd()
+                    or len(decision.get("required_checks", [])) < 4):
+                decision.update(status="DEFERRED", rejection_reason="Derived idea exceeds budget or lacks required gates")
+                return "Derived idea is deferred because its budget or gate record is incomplete"
+        if action == "STOP_RESEARCH" and any(
+            item["status"] == "QUEUED" for item in tree["hypotheses"]
+        ) and not (spec["experiment_kind"] == "CONFIRMATION"
+                   and assessment["scientific_status"] == "PRELIMINARY_SUPPORT"
+                   and assessment.get("supporting_evidence_ids")) and not decision.get("user_approval_required"):
+            return "Stopping while eligible hypotheses remain requires user approval"
+        if action in {"REVISE_EXPERIMENT", "RUN_ADDITIONAL_EVIDENCE"} and spec["experiment_kind"] != "PILOT":
+            return "Additional or revised evidence after Confirmation requires human review"
+        if (action in {"SWITCH_HYPOTHESIS", "SPAWN_HYPOTHESIS", "PAUSE_FOR_HUMAN"}
+                and not decision.get("user_approval_required")):
+            return "This research action must wait for explicit user approval"
+        if action == "RUN_ADDITIONAL_EVIDENCE":
+            completed = sum(
+                item.get("hypothesis_id") == hypothesis["hypothesis_id"]
+                and item.get("spec", {}).get("experiment_kind") == "PILOT"
+                and (item.get("research_decision") or {}).get("proposed_action") == "RUN_ADDITIONAL_EVIDENCE"
+                and (item.get("assessment") or {}).get("recommended_action") != "PROMOTE_TO_FEASIBILITY"
+                and (item.get("research_decision") or {}).get("status") == "APPLIED"
+                for item in tree["nodes"]
+            )
+            if completed >= 1:
+                return "The one additional-evidence iteration limit was reached for this hypothesis"
+            remaining = self.budget.get("max_experiment_cells", 24) - tree["budget"]["cells_used"]
+            needed = len(spec["seeds"]) * 2
+            if remaining < needed:
+                decision["status"] = "DEFERRED"
+                decision["rejection_reason"] = "Additional evidence exceeds remaining cell budget"
+                return "Additional evidence is deferred because the remaining experiment budget is insufficient"
+        return None
+
+    def _request_next_branch_decision(self, tree: dict, node: dict, hypothesis: dict,
+                                     assessment: dict) -> None:
+        """终止单个分支后按最新历史重排候选，并在跨方向执行前等待用户批准。"""
+        hypothesis["status"] = ("CONTRADICTED" if assessment.get("scientific_status") == "CONTRADICTED"
+                                else "INCONCLUSIVE")
+        tree["current_hypothesis_id"] = None
+        remaining = [item for item in tree["hypotheses"] if item.get("status") == "QUEUED"
+                     and not self._hypothesis_resource_limit(item)]
+        if not remaining:
+            self._finish(tree, "INCONCLUSIVE", "当前假设分支已结束，剩余候选暂不可执行")
+            return
+        allowed_refs = [*assessment.get("supporting_evidence_ids", []),
+                        *assessment.get("contradicting_evidence_ids", [])]
+        analysis_path = experiment_directory(self.root, self.state, node) / "analysis/error_analysis/analysis.json"
+        if analysis_path.is_file():
+            try:
+                analysis = read_json(analysis_path)
+                allowed_refs.extend(f"analysis:{item['finding_id']}" for item in analysis.get("findings", []))
+            except (ContractError, OSError):
+                pass
+        dossier = {"run_id": node["run_id"], "hypothesis_id": hypothesis["hypothesis_id"],
+                   "evidence_refs": allowed_refs, "assessment": assessment}
+        selector = getattr(self.planner, "select_next_hypothesis", None)
+        if callable(selector):
+            try:
+                selection = selector(
+                    dossier, remaining,
+                    [{"hypothesis_id": item.get("hypothesis_id"), "run_id": item.get("run_id"),
+                      "status": item.get("status"), "failure_category": (item.get("failure") or {}).get("category")}
+                     for item in tree["nodes"] if item.get("hypothesis_id")],
+                    {"remaining_wall_seconds": int(remaining_seconds(self.state, self.task)),
+                     "remaining_api_usd": self._remaining_api_usd(),
+                     "remaining_experiment_cells": self.budget.get("max_experiment_cells", 24)
+                     - tree["budget"]["cells_used"]},
+                )
+                selected = next((item for item in remaining
+                                 if item["hypothesis_id"] == selection["hypothesis_id"]), None)
+                if selected is None:
+                    raise PlannerError("Planner 重新排序的目标不在 Manager 候选集合中")
+                reason, refs = selection["reason"], selection["evidence_refs"]
+            except (BudgetError, PlannerError) as error:
+                selected = sorted(remaining, key=lambda item: (
+                    -item["feasibility"]["score"], -item["discovery_value"]["score"],
+                    item["expected_cost"]["wall_minutes"], item["hypothesis_id"]))[0]
+                reason = f"Planner 备选重排暂不可用，待用户复核按可行性排序的候选 · {error}"
+                refs = []
+        else:
+            selected = sorted(remaining, key=lambda item: (
+                -item["feasibility"]["score"], -item["discovery_value"]["score"],
+                item["expected_cost"]["wall_minutes"], item["hypothesis_id"]))[0]
+            reason, refs = "当前分支已结束，建议由用户审查下一条预算内备选方向。", []
+        decision = {
+            "schema_version": 1, "decision_id": f"DEC-{node['run_id']}-switch",
+            "trigger_run_id": node["run_id"], "source_hypothesis_id": hypothesis["hypothesis_id"],
+            "proposed_action": "SWITCH_HYPOTHESIS", "target_hypothesis_id": selected["hypothesis_id"],
+            "reason": reason, "evidence_refs": refs,
+            "required_checks": ["BUDGET", "DATA_SOURCE", "PROTOCOL"],
+            "user_approval_required": True, "status": "WAITING_HUMAN",
+        }
+        validate_artifact("research_decision", decision)
+        node.setdefault("decision_history", []).append(node.get("research_decision"))
+        node["research_decision"] = decision
+        node["decision_state"] = "WAITING_HUMAN"
+        tree["pending_decision"] = decision
+        tree["status"] = "WAITING_HUMAN"
+        tree["termination_reason"] = reason
+        self._write_run_dossier(experiment_directory(self.root, self.state, node), node,
+                                assessment=assessment, decision=decision)
+        self._record_dossier_written(tree, node)
+        self._save(tree, "USER_DECISION_REQUESTED", decision["decision_id"])
+
+    def _prepare_derived_hypothesis(self, tree: dict, parent: dict, assessment: dict,
+                                    decision: dict) -> str | None:
+        """在请求用户批准前完成衍生假设的新颖性、可行性及来源门禁。"""
+        candidate = decision.get("derived_hypothesis")
+        if not isinstance(candidate, dict):
+            return "SPAWN_HYPOTHESIS 缺少衍生假设"
+        plan = read_json(self.root / "plan" / "research_plan.v1.json")
+        evidence = []
+        for path in (self.root / "literature" / "evidence.jsonl",
+                     self.root / "literature" / "paper_evidence.jsonl"):
+            if path.is_file():
+                evidence.extend(json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
+                                if line.strip())
+        try:
+            derived = ResearchPlanner._validate_hypothesis(
+                candidate, {row.get("evidence_id") or row.get("paper_id") for row in evidence}, self.brief,
+            )
+            query = " ".join((self.brief.research_question, derived["claim"], derived["mechanism"]))[:180]
+            search, related = self.protocol.search_related_works(query) if self.protocol else (
+                {"status": "UNAVAILABLE", "reason": "ProtocolManagement is unavailable"}, [])
+            if search.get("status") == "UNAVAILABLE":
+                return "衍生假设新颖性检索暂不可用"
+            novelty = self.planner.review_innovation_novelty(
+                self.brief, derived, related, evidence, plan["literature_synthesis"], 1,
+            )
+            reviews = [{"iteration": 1, "query": query, "search_status": search["status"],
+                        "related_works": related[:4], **novelty}]
+            revision_count = 0
+            while novelty["decision"] == "REVISE" and revision_count < 2:
+                derived = self.planner.revise_innovation_idea(
+                    self.brief, derived, novelty, [*related, *evidence],
+                )
+                revision_count += 1
+                query = " ".join((self.brief.research_question, derived["claim"], derived["mechanism"]))[:180]
+                search, related = self.protocol.search_related_works(query)
+                if search.get("status") == "UNAVAILABLE":
+                    return "衍生假设修订后的新颖性检索暂不可用"
+                novelty = self.planner.review_innovation_novelty(
+                    self.brief, derived, related, evidence, plan["literature_synthesis"], revision_count + 1,
+                )
+                reviews.append({"iteration": revision_count + 1, "query": query,
+                                "search_status": search["status"], "related_works": related[:4], **novelty})
+            if novelty["decision"] != "ACCEPT":
+                return "衍生假设在最多两次修订后仍未通过新颖性初筛"
+            feasibility = self.planner.assess_innovation_feasibility(self.brief, derived)
+            if feasibility["decision"] != "FEASIBLE":
+                return "衍生假设未通过资源可行性门禁"
+            derived["feasibility"] = {"score": feasibility["score"], "reason": feasibility["reason"]}
+            derived["expected_cost"] = feasibility["expected_cost"]
+            if len(tree["hypotheses"]) >= 8:
+                return "当前 Research Tree 已达到衍生假设数量上限"
+            if (feasibility["expected_cost"]["wall_minutes"] * 60 > remaining_seconds(self.state, self.task)
+                    or feasibility["expected_cost"]["api_cost_usd"] > self._remaining_api_usd()
+                    or self.budget.get("max_experiment_cells", 24) - tree["budget"]["cells_used"] < 2):
+                return "衍生假设预计时间、费用或 Pilot 实验单元超出当前剩余预算"
+            sources = discover_sources(derived, evidence, plan["literature_synthesis"],
+                                       deadline=time.monotonic() + max(1, remaining_seconds(self.state, self.task)),
+                                       byte_limit=int(float(self.brief.hard_constraints.get("max_dataset_gb", 1))
+                                                      * 10**9))
+            try:
+                selection = self.planner.select_innovation_idea(
+                    [derived], {derived["hypothesis_id"]: sources}, self.brief.budget,
+                )
+            except PlannerError as error:
+                return f"衍生假设的数据源选择未通过 · {error}"
+            if selection["recommended_hypothesis_id"] != derived["hypothesis_id"]:
+                return "衍生 Idea 的来源选择返回了错误假设"
+            selected_source = next((item for item in sources
+                                    if item.get("source_id") == selection["selected_dataset_source_id"]
+                                    and item.get("status") == "AVAILABLE"), None)
+            if selected_source is None:
+                return "衍生假设没有通过来源可访问性和数据容量探测"
+            dataset = derived["generated_plan"]["dataset"]
+            dataset["source"] = selected_source["url"]
+            for key, field in (("version", "revision"), ("license", "license"),
+                               ("sha256", "sha256"), ("size_bytes", "size_bytes")):
+                if selected_source.get(key) is not None:
+                    dataset[field] = selected_source[key]
+                else:
+                    dataset.pop(field, None)
+            if selected_source.get("size_bytes") is not None:
+                dataset["size_bytes"] = selected_source["size_bytes"]
+            else:
+                dataset.pop("size_bytes", None)
+            derived.update(novelty_status="ACCEPTED", feasibility_status="FEASIBLE",
+                           revision_count=revision_count)
+            decision["derived_hypothesis"] = derived
+            decision["derivation_review"] = {
+                "novelty_reviews": reviews, "feasibility": feasibility,
+                "dataset_selection": selection,
+                "selected_dataset_source": selected_source,
+                "required_checks": ["NOVELTY_REVIEW", "FEASIBILITY", "BUDGET", "DATA_SOURCE"],
+            }
+            decision["required_checks"] = list(dict.fromkeys(
+                [*decision.get("required_checks", []), "NOVELTY_REVIEW", "FEASIBILITY", "BUDGET", "DATA_SOURCE"]
+            ))
+            validate_artifact("hypothesis", derived)
+            return None
+        except (BudgetError, ContractError, PlannerError, OSError, TypeError, ValueError) as error:
+            return f"衍生假设前置门禁未能完成 · {error}"
+
+    def _write_run_dossier(self, directory: Path, node: dict, *, assessment: dict | None = None,
+                           decision: dict | None = None, diagnostics: dict | None = None) -> dict:
+        """把当前运行的诊断、失败和决策引用收敛为 Dossier 与唯一报告。"""
+        summary = node.get("error_analysis", {})
+        analysis_path = Path(summary.get("directory", "")) / "analysis.json"
+        absolute_analysis = directory / analysis_path if summary else None
+        analysis_ref = None
+        if absolute_analysis and absolute_analysis.is_file():
+            receipt_path = directory / Path(summary.get("artifact_receipt", ""))
+            receipt = read_json(receipt_path) if receipt_path.is_file() else {}
+            hashes = receipt.get("file_hashes", {})
+            analysis_sha = hashes.get("analysis.json")
+            if analysis_sha and sha256_file(absolute_analysis) == analysis_sha:
+                analysis_ref = {"path": analysis_path.as_posix(),
+                                "sha256": analysis_sha, "status": "COMPLETED"}
+        run_directory = directory if "manifest.json" in node else Path(directory)
+        tree = read_json(self.path) if self.path.is_file() else {}
+        dossier_node = {**node, "research_id": node.get("research_id", tree.get("research_id"))}
+        return write_experiment_dossier(run_directory, dossier_node, analysis_ref=analysis_ref,
+                                        assessment=assessment or node.get("assessment"),
+                                        decision=decision or node.get("research_decision"),
+                                        failure=node.get("failure"))
+
+    @staticmethod
+    def _record_dossier_written(tree: dict, node: dict) -> None:
+        """在研究树记录 Dossier 生成事件，只保存引用而不复制结果正文。"""
+        if not any(item.get("event") == "DOSSIER_WRITTEN" and item.get("id") == node["run_id"]
+                   for item in tree["events"]):
+            tree["events"].append({"at": now_iso(), "event": "DOSSIER_WRITTEN", "id": node["run_id"]})
+
+    def _pause_for_component(self, tree: dict, node: dict, directory: Path, error: BaseException,
+                             *, budget: bool = False) -> None:
+        """保留已核验运行并暂停树，等待分析、Planner 或预算条件恢复。"""
+        failure = classify_failure("BUDGET_EXHAUSTED" if budget else "COMPONENT_PAUSED", error,
+                                   attempt=1, max_attempts=1,
+                                   component=None if budget else "analysis or Planner",
+                                   scientific_result_available=node.get("status") == "VERIFIED",
+                                   evidence_refs=[node["run_id"]])
+        node["failure"] = failure
+        node["status"] = "VERIFIED" if node.get("result") else "COMPONENT_PAUSED"
+        tree["status"] = "BUDGET_PAUSED" if budget else "COMPONENT_PAUSED"
+        tree["termination_reason"] = str(error)
+        self._write_run_dossier(directory, node)
+        self._record_dossier_written(tree, node)
+        self._save(tree, "PAUSED_BUDGET" if budget else "PAUSED_COMPONENT", node["run_id"])
+
 
     def _maybe_explore(self, tree: dict, directory: Path, node: dict, diagnostics: dict) -> dict | None:
         if not diagnostics.get("exploration_questions"):
@@ -861,6 +1583,44 @@ class ExperimentManager:
                 if result != node["result"]:
                     raise ExecutionError("FAILED_POLICY", "研究树中的结果与监督产物不一致")
         write_report(self.root, self.state, tree)
+
+
+def _render_derived_hypothesis(hypothesis: dict, audit: dict) -> str:
+    """生成衍生假设的最小人读摘要，指回结构化 Research Tree 状态。"""
+    return "\n".join([
+        f"# {hypothesis['hypothesis_id']} · 衍生假设", "",
+        f"父假设：{hypothesis['parent_hypothesis_id']}",
+        f"触发运行：{hypothesis['derived_from']['run_id']}",
+        f"观察依据：{', '.join(hypothesis['derived_from']['finding_refs'])}", "",
+        "## 假设", "", hypothesis["claim"], "", "## 机制", "", hypothesis["mechanism"], "",
+        "## 预测与证伪", "", *[f"- 预测：{item}" for item in hypothesis["predictions"]],
+        *[f"- 证伪：{item}" for item in hypothesis["falsification_criteria"]], "",
+        "## 审查状态", "", f"- 新颖性：{hypothesis['novelty_status']}",
+        f"- 可行性：{hypothesis['feasibility_status']}",
+        f"- DatasetAudit：{audit['audit']['feasibility']['verdict']} · {audit['audit']['feasibility']['reason']}",
+        "",
+    ])
+
+
+def _assessment_action(action: str, experiment_kind: str, scientific_status: str) -> str:
+    """映射树级允许动作到既有 RunAssessment 与 DecisionPolicy 兼容动作。"""
+    return {
+        "RETRY_SAME_PROTOCOL": "REPAIR_AND_RETRY",
+        "REVISE_EXPERIMENT": "REVISE_EXPERIMENT",
+        "RUN_ADDITIONAL_EVIDENCE": ("PROMOTE_TO_FEASIBILITY"
+                                     if experiment_kind == "PILOT" and scientific_status == "PRELIMINARY_SUPPORT"
+                                     else "REVISE_EXPERIMENT" if experiment_kind == "PILOT"
+                                     else "TERMINATE_INCONCLUSIVE"),
+        "SWITCH_HYPOTHESIS": "SWITCH_HYPOTHESIS",
+        "TERMINATE_BRANCH": "TERMINATE_INCONCLUSIVE",
+    }[action]
+
+
+def _budget_limited_reason(reason: str) -> bool:
+    """识别墙钟、API、数据容量和训练单元的明确预算边界。"""
+    markers = ("预计耗时", "剩余时间", "预计 API 费用", "剩余 API 预算", "剩余 API 费用",
+               "剩余费用", "数据集容量", "容量上限", "至少需要", "个实验单元，剩余", "超过任务预算")
+    return any(marker in reason for marker in markers)
 
 
 def _diagnostic_rows(folder: Path, receipt: dict, name: str) -> list[dict]:

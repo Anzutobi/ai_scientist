@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from http.client import HTTPException
 import ipaddress
+import hashlib
 import json
 import re
 import socket
@@ -212,7 +213,8 @@ def _hub_sources(dataset: dict, references: list[dict], synthesis: dict, deadlin
 def _probe(candidate: dict, file_type: str, byte_limit: int, deadline: float) -> dict:
     """保留轻量 HEAD 核验及可供调度参考的最小来源元数据。"""
     result = {key: value for key, value in candidate.items() if value is not None}
-    result.update(file_type=file_type, status="UNAVAILABLE")
+    result.update(source_id=hashlib.sha256(candidate["url"].encode("utf-8")).hexdigest()[:16],
+                  file_type=file_type, status="UNAVAILABLE")
     try:
         declared = result.get("size_bytes")
         if type(declared) is int and not 0 < declared <= byte_limit:

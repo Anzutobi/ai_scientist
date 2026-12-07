@@ -2,6 +2,22 @@
 
 本文件是模块之间的「接口规范」。**改字段先改这里**，再改实现。
 
+> 当前执行以 `schemas/*.schema.json`、`research/tree.json`、Pilot/Confirmation run 和 `paper/writer_input.json` 为准。本文下方早期 run/legacy stage 示例用于旧 `run` 入口，不代表 `study` 研究工作流的真实目录布局。
+
+## 当前 Research 闭环主契约
+
+- **输入快照**：`task.yaml` 冻结研究问题和初始预算。恢复时用户追加预算写入 `research/budget_amendments.json`，其中含原始 task SHA-256、CLI 用户确认值和时间，不改写 `task.yaml`。
+- **ResearchMode**：PLAN 依据结构化 Planner 路由进入知识综合、创新发现、复现、直接验证或数据探索。`plan/research_mode.json` 恢复时复用。
+- **InnovationDiscovery**：`plan/innovation_discovery.json` 通过 Schema 校验，合并 3–5 个 IdeaCard、NoveltyReviewRecord 版本、Feasibility、确切 DatasetSourceCandidate ID 和最终选择。每轮 `REVISE` 上限为两次；来源探测只对 Top-3 可行 Idea 进行；未被选中 Idea 不下载。
+- **数据源冻结**：`plan/dataset_sources.json` 记录匿名 HTTPS HEAD 可达性、平台版本、size/hash/license 和稳定来源 ID。`resources/manifest.json` 绑定选中的具体 URL/版本/许可/hash/size。DA Worker 数据统计、ProtocolManagement approval、Supervisor ArtifactGate receipt 和 Planner 适用性状态绑定同一个数据 SHA-256。
+- **Hypothesis / Experiment**：初始假设为 `H1`。派生 ID 使用 `^H[1-9][0-9]*(?:-R[1-9][0-9]*)*$`，且需 `parent_hypothesis_id`、`origin`、`derived_from`、novelty/feasibility 状态和 revision count。派生候选完整通过新颖性、可行性、预算、来源门禁并获用户批准后才追加为 `QUEUED`，父假设不被修改。
+- **AnalysisReport**：`analysis/analysis.json` 在 VERIFIED run 后由确定性 ErrorAnalysis 生成。仅有单一事实、统计、证据位置及限制，不做科学路线决策。当前旧 stats/JSONL 会在 ArtifactGate 迁移兼容期间保留。
+- **ExperimentDossier**：每次运行生成 `analysis/dossier.json` 与唯一人工优先 `analysis/report.md`。Dossier 区分 VERIFIED_RESULT、EXECUTION_FAILURE、POLICY_BLOCKED、ANALYSIS_UNAVAILABLE，并用路径和 SHA-256 引用 manifest、protocol、analysis、Assessment、ResearchDecision 和 DatasetAudit。Supervisor/worker 原始审计仍保留。
+- **FailureRecord**：`analysis/failure_triage.py` 只按状态码/回执分类为工程、组件、数据质量、预算、策略阻断或 UNKNOWN。无 VERIFIED 指标的 run 不会生成科学 Assessment。失败类别写入 Dossier，不复制成大量日志文件。
+- **RunAssessment / ResearchDecision**：RunAssessment 仅解释单个 VERIFIED run。ResearchDecision 单独提议树级动作，Manager 校验 trigger run、候选 ID、已核验 evidence/finding refs、预算、统计次数上限和 user approval，再持久化 proposed/applied/rejected/waiting 状态及 Research Tree event。
+- **Research Tree**：`TERMINATE_BRANCH` 只结束当前假设并重新排序剩余候选；`STOP_RESEARCH` 才结束整项研究。跨候选切换和 `SPAWN_HYPOTHESIS` 先暂停 `WAITING_HUMAN`。预算暂停、组件暂停沿用同一 Research Tree 恢复。
+- **WriterInputPackage**：可写作终态生成 `paper/writer_input.json`，manifest 只列明文献、假设、Dossier、AnalysisReport、协议、DatasetAudit 和决策树的路径/hash。Writer 校验引用 ID、来源 hash、结论数字及 `claims.jsonl`，不改写运行或分析事实。
+
 ---
 
 ## 1. 运行目录
@@ -63,8 +79,7 @@ runs/<run_id>/
 记忆 id `m-####` 在 `memory/` 内全局唯一。
 生成与校验函数见 `src/scientist_core/contracts/ids.py`。
 
-> `protocol.json` / `plan.sha1` 等方案生成实现后再加入；当前 PLAN 只写
-> `evaluation.json`、`reading_request*`、`plan.md`（占位）、`action.json`、`decision.json`、`risks.md`。
+> 上述平铺 `experiment/` 与 `plan.md (noop)` 文件布局是早期骨架/legacy `run` 示例。当前 `study` 路线使用 `plan/research_plan.v1.json`、`research/tree.json` 与 `H*/runs/<run_id>/`。实验方案冻结在 `experiment_spec.json` 和 Supervisor `runtime_protocol.yaml`，不得把早期示例当作当前研究文件事实源。
 
 ---
 
@@ -143,6 +158,15 @@ runs/<run_id>/
 | `schemas/issue.schema.json` | `analysis/issues.jsonl` 每行 | root_cause、retryable、learnable、scientific_outcome、action |
 | `schemas/proposal.schema.json` | `evolution/proposals.jsonl` 每行 | class、target、change、expected_effect、eval、rollback |
 | `schemas/memory.schema.json` | `memory/*.jsonl` 每行 | kind、scope、provenance、outcome、status |
+| `schemas/research_mode.schema.json` | ResearchMode | Knowledge / innovation / reproduction / direct experiment / exploration routing |
+| `schemas/innovation_discovery.schema.json` | Idea workflow | novelty rounds、feasibility、source ID、selection 和 dataset audit state |
+| `schemas/analysis_report.schema.json` | VERIFIED AnalysisReport | source hash binding、metric diagnostics、findings、limits |
+| `schemas/experiment_dossier.schema.json` | Per-run Dossier | result/failure classification、analysis and decision refs |
+| `schemas/failure_record.schema.json` | Deterministic FailureRecord | failure class, code, retry bound, scientific result availability |
+| `schemas/research_decision.schema.json` | ResearchDecision | action, target, evidence refs, user approval and status |
+| `schemas/writer_input.schema.json` | Writer input manifest | source paths and SHA-256 inventory |
+| `schemas/writer_claim.schema.json` | `paper/claims.jsonl` | claim type, evidence refs and uncertainty |
+| `schemas/budget_amendment.schema.json` | user-approved budget addition | frozen task SHA-256, time/API/cell increments |
 
 其余文件（`synthesis.md`、`plan.md`、`report.md`、`paper.md`、`retro.md`）为面向人的 Markdown，
 只约定章节结构，不做机器校验，但门禁会检查必需小节是否存在。

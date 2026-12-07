@@ -1,8 +1,8 @@
 # AI Scientist 平台现有总体架构与开发实施文档
 
-> **文档版本：** V1.1
-> **设计基准日期：** 2026-12-04
-> **代码现状核查：** scientist_first_workflow，截至 c7b809b。创新型选题流程是目标设计，尚未接入运行代码。
+> **文档版本：** V1.2
+> **设计基准日期：** 2026-12-05
+> **代码现状核查：** 本文最初的逐项快照截至 c7b809b。当前已继续实现创新选题、AnalysisReport/Dossier、失败分类、ResearchDecision、可恢复暂停、用户决策和受限 Writer；以本文件末尾“2026-12-05 实现状态增补”及源码/Schema 为准。
 > **目标：** 在现有 `ai_scientist` 文献检索/方案评估平台和 `SupervisorSystem` 运行时监督原型的基础上，逐步建设一个高度自主、优先追求科学发现并保留实证验证能力的 AI Scientist 平台。
 > **设计原则：** 少量 Agent、明确的数据契约、由 Manager 管理研究进展树、由 Planner 负责科学决策、由 Supervisor 控制可信执行。
 
@@ -51,13 +51,52 @@
 
 10. **创新型研究先通过有证据支撑的选题门禁。** IdeaCandidate 的最近邻挑战、暂定新颖性与预算评估完成后，再筛查数据来源。Manager 选定候选后，系统才冻结正式数据并启动实验。
 
+### 0.3 2026-12-05 当前实现状态与权威流程
+
+本文件前面的原始能力盘点和阶段实施清单形成于旧版代码快照。后续已先完成并本地提交创新选题门禁（`651f137`），再按《科研闭环流程开发文档》完成 Dossier/Decision/FailureTriage/Writer 扩展，并通过当前回归测试。本版本文档同步本次已实现代码；`EVOLVE` 和跨任务 `MEM` 仍为占位。最终合并点与推送状态以本次最终 HEAD 及 Git 状态为准。
+
+| 能力 | 当前状态 | 权威实现与产物 |
+|---|---|---|
+| 模式路由与 Innovation Discovery | 已接入 | `research/intent.py`、`research/innovation.py`、`schemas/innovation_discovery.schema.json`；PLAN 3–5 Idea、每项最多两次新颖性修订、Feasibility、Top-3 来源探测、Planner 联合选择 Idea/source、选中后下载审计 |
+| DatasetAudit | 已接入 | 冻结 `resources/manifest.json` → ProtocolManagement review → DA Worker Skill → Supervisor ArtifactGate → Planner 适用性判断；首次生成式 Pilot 前只复核并复用相同数据 hash 和 receipt |
+| AnalysisReport | 已接入并兼容迁移 | `analysis/error_analysis/analysis.json` 经 `analysis_record.json`、ArtifactGate 和审计 seal 验证；现有 stats/JSONL 暂时保留给旧 Gate 和诊断 UI |
+| ExperimentDossier / FailureTriage | 已接入 | `research/dossier.py` 生成每次 run 的 `analysis/dossier.json` 与 `analysis/report.md`；`analysis/failure_triage.py` 分类失败，Policy/Quarantine 不做普通重试 |
+| ResearchDecision | 已接入 | Planner 只提议；Manager 校验证据、目标、预算与上限后写入 Research Tree；`TERMINATE_BRANCH` 保留并重排其他方向，`STOP_RESEARCH` 才终止整项研究 |
+| 人工决策、暂停与恢复 | 已接入 | Switch/Spawn 经 `WAITING_HUMAN`，需要 `--decision approve|stop`；预算用 `--add-minutes`、`--add-cost-usd`、`--add-cells` 明确追加；原 task hash 绑定的 amendment 文件保留追加记录 |
+| H1-R1 派生假设 | 已接入 | 仅由已核验 AnalysisReport finding 派生；经过新颖性挑战（最多两次修订）、可行性、来源精确选择及 DA Worker/Supervisor 数据审计，用户批准后作为新对象加入树。父节点不覆盖 |
+| 实验 Writer | 已接入 | `paper/writer_input.json` hash manifest、`paper/paper.md`、`paper/claims.jsonl`、`paper/checklist.md`；Writer 验证 source hashes、citation IDs、证据链接和实验数字 |
+| 自进化 / 通用跨任务记忆 | 未接入 | `EVOLVE` / `MEM` 仍是占位，不属于本次研究完成路径 |
+
+当前 end-to-end research 路径为：
+
+```text
+task.yaml → LIT → PLAN intent route
+  ├─ knowledge → LITERATURE_ONLY → WRITE → DONE
+  ├─ innovation → Idea/Novelty/Feasibility → Top-3 source probe
+  │              → freeze exact source → download + DA/Supervisor audit
+  │              → Planner suitability → Protocol review → Pilot/Confirmation
+  ├─ reproduction/direct experiment → evidence-gated plan → Protocol review → Pilot/Confirmation
+  └─ exploration request → explicit PLAN human-input gate
+
+each VERIFIED run → AnalysisReport → RunAssessment → ResearchDecision
+  ├─ continue/revise/add evidence within budget
+  ├─ terminate current branch → re-rank remaining candidates
+  ├─ switch/spawn → WAITING_HUMAN → user decision → validate and resume same tree
+  └─ STOP_RESEARCH or all branches exhausted
+
+reportable ResearchTree terminal → WriterInput hashes → claims/number/citation gates → DONE
+budget/component pause → checkpoint resume without rerunning VERIFIED execution
+```
+
+Pilot is a feasibility signal; exploratory findings are not confirmatory evidence. `ACCEPT` is only a provisional nearest-work challenge outcome, not proof of originality. The first version caps additional-evidence iterations and derived hypotheses. When model/API response contracts or evidence are insufficient, the Planner/Manager records a pause or candidate rejection instead of silently widening the action.
+
 ---
 
 # 1. 两个现有项目的能力盘点
 
 ## 1.1 `ai_scientist` 当前实现
 
-截至 2026-12-04 的代码基线，当前平台已经能够：
+原始 2026-12-04 基线已具备以下能力，2026-12-05 又按本文件状态增补扩展：
 
 - 将研究问题转换为检索查询；
 - 使用 OpenAlex 和 arXiv 等来源检索候选论文；
@@ -76,14 +115,14 @@
 | 阶段 | 当前状态 | 当前实际行为 |
 |---|---|---|
 | LIT | 已接入 | 多源检索、候选排序、claim 抽取、证据整理、补查和全文深读 |
-| PLAN | 部分接入 | Planner 意图分类、知识报告或实验假设规划、补查/深读与部分协议审核；没有相似工作挑战和候选点子新颖性迭代。探索分析模式目前暂停等待，未接入分析 Worker |
-| EXP | 已接入研究闭环 | Manager 初始化研究树，按候选进行资源/评价审核，运行登记式或生成式 Worker，支持 Pilot、Confirmation 和 Supervisor 核验；不是创新度审查器 |
-| DIAG | 部分/占位 | 实验结果分析主要在 EXP 的 Manager/Planner 闭环内；独立 DIAG 尚未接入标准误差分析 |
-| WRITE | 部分接入 | 知识综合路线可写知识报告；实验论文草稿和完整 Claim-to-Evidence 写作尚未实现，正式实验研究目前在 EXP 结束 |
+| PLAN | 已接入 | Knowledge/innovation/reproduction/direct/exploratory intent routing；创新 Idea 最多两轮 novelty revision、feasibility gate、Top-3 source probe、冻结确切来源与 DA Worker/Supervisor/Planner dataset audit |
+| EXP | 已接入 | Manager 初始化并恢复 Research Tree，ProtocolManagement 审核，Pilot/Confirmation，Supervisor 可信核验，RunAssessment 与独立 ResearchDecision 应用 |
+| DIAG | 已接入于 EXP | VERIFIED 后生成 `analysis.json`；按需运行经 Planner 批准的补充探索；当前兼容期仍保留 stats/JSONL 供既有 ArtifactGate 复核 |
+| WRITE | 已接入 | 终态写入 hash 绑定 `writer_input.json`，生成 paper/claims/checklist，验证文献引用、证据路径和实验数字 |
 | EVOLVE | 占位 | 自我改进、回归 A/B 和回滚尚未实现 |
 | MEM | 占位 | 跨次研究记忆的读写尚未接入 |
 
-当前没有 NOVELTY_DRIVEN_DISCOVERY 研究模式。实验路线的 HypothesisSpec 有 novelty_gap 和文献引用字段，但这些字段是 Planner 生成的主张，不等于系统已经检索最近邻工作、核验重叠或迭代修订选题。候选规划会较早绑定具体 generated_plan 数据与指标。Manager 检查可执行性和预算，但没有“新颖性先行、数据筛选后置”的门禁。协议审核可以指出研究范围过宽，却不能替代系统化的选题创新过程。当前实验入口适合受控实验可行性验证，不能描述为已经具备完整的创新选题工作流。
+创新选题已有独立 ResearchMode 和持久化 IdeaCard/NoveltyReview/Feasibility/SourceSelection 状态。Planner 的 `ACCEPT` 只表示当前证据下未发现明显重复，并不证明绝对原创。只有 Top-3 可行 Idea 做来源探测；Manager/Planner 冻结一个 Idea 和来源 ID 后才下载并审计数据。跨分支研究决策经用户确认后才执行。
 
 ### 1.1.1 现有 LIT 与 PLAN 组件可复用点
 
@@ -101,9 +140,11 @@
 
 当前深读状态包括 `ok`、`partial`、`unavailable`。后续规划必须尊重这些状态：`partial` 或 `unavailable` 的字段不能被当作已经从全文确认的事实。
 
-## 1.2 `SupervisorSystem` 当前实现
+## 1.2 当前监督运行时与历史外部项目参考
 
-`SupervisorSystem` 当前提供科研实验运行时监督原型，主要组件如下：
+当前 `study` 默认加载仓库内置的 `src/scientist_core/supervisor/`，而不是必须依赖相邻 SupervisorSystem 项目。`SCIENTIST_SUPERVISOR_ROOT` 可选择不同的 Evaluator 登记目录。当前组件包括 ExperimentToolGateway、AnalysisToolGateway、ExperimentArtifactGate、AnalysisArtifactGate、Policy、Evaluator Registry 与 Ledger；实验代码和 DA Worker 操作通过隔离执行器运行。
+
+下表记载的是原始外部 SupervisorSystem 原型的接口来源，适用于 `SCIENTIST_SUPERVISOR_ROOT` 外部 registry 适配参考，不代表当前默认运行代码路径：
 
 | 组件 | 当前位置/名称 | 已有职责 |
 |---|---|---|
@@ -141,19 +182,19 @@
 
 ## 1.3 现有 ai_scientist 阶段与目标架构的映射
 
-现有 `ai_scientist` 已经有 LIT、PLAN、EXP、DIAG、WRITE、EVOLVE、MEM 阶段注册和顶层 Orchestrator。目标架构应在现有编排基础上演进，而不是另建一套与之竞争的总状态机。建议映射如下：
+现有 `ai_scientist` 已经有 LIT、PLAN、EXP、DIAG、WRITE、EVOLVE、MEM 阶段注册和顶层 Orchestrator。当前 `study` 的实际边界如下；不要把注册的 Stub 等同于已实现的自动化能力：
 
 | 现有阶段 | V1 目标职责 | 处理方式 |
 |---|---|---|
 | `LIT` | Paper Retrieval + Paper Enrichment | 保留现有检索和全文深读实现，补齐统一 PaperEvidence 契约 |
-| `PLAN` | ResearchPlan + Hypothesis Pool | 在现有证据充分性评估后，增加研究空白综合、假设生成、Dataset/Baseline/Evaluator 选择和 ExperimentPlan 输出 |
-| `EXP` | Experiment Manager 驱动的研究循环 | 从 Stub 改为真实实验阶段；在 EXP 内部循环管理多个实验 Run，直至当前 Research Task 达到全局终止条件 |
-| `DIAG` | 实验结果诊断能力 | V1 不作为独立 Agent 或必须单独运行的总阶段；将必要的误差分析/结果解释作为 Planner 的 `experiment_assessment` 模式或 EXP 内的按需工具。后续如需统一诊断报告，可保留 DIAG 阶段读取已批准结果 |
-| `WRITE` | Paper Writer | 在 Manager 冻结 Research Tree 后，读取 FinalResearchPackage 生成论文 |
+| `PLAN` | Evidence-grounded Plan / InnovationDiscovery | 知识综合、创新 Idea novelty/feasibility/data gates、direct/reproduction hypothesis；首选数据正式下载并审计后才允许创新 Hypothesis 调度 |
+| `EXP` | Experiment Manager / ResearchDecision | 可恢复 Research Tree，Protocol Review、Pilot/Confirmation、Supervisor、RunAssessment；终止分支会重新评估候选 |
+| `DIAG` | VERIFIED-run diagnostics | 作为 EXP 检查点执行 ErrorAnalysis、获批 DA Worker 探索并创建 Dossier，不由独立 Result Analyst 决定科学路线 |
+| `WRITE` | Evidence-bound Writer | 对 reportable ResearchTree 生成 WriterInputPackage，核验来源 hash、claim/source、数字、负结果和探索性标记 |
 | `EVOLVE` | 跨任务自我改进/回归 | 暂不纳入 V1，避免系统在单次研究中自行改变核心代码或执行策略 |
 | `MEM` | 结构化研究记忆 | V1 先实现 Findings Store / Evidence Store 的必要读写；跨任务通用记忆策略后续扩展 |
 
-顶层 Orchestrator 负责 LIT → PLAN → EXP → WRITE 等阶段级推进；Experiment Manager 负责 EXP 阶段内部的 Hypothesis/Experiment Tree、Run 调度和研究终止。二者的职责不同：**顶层 Orchestrator 管平台阶段，Experiment Manager 管研究进展树。**
+顶层 Orchestrator 负责 LIT → PLAN → EXP → WRITE 阶段推进；ExperimentManager 负责 EXP 内 ResearchTree、Run、Decision 和暂停恢复。Writer 门禁失败保留在 WRITE 检查点；其余 Gate/Schema 继续使用现有 Orchestrator。Orchestrator 将知识综合在 PLAN 后直接路由到 WRITE；实验型研究在 EXP 终态后进入 WRITE；预算/组件暂停先恢复原 ResearchTree。
 
 `DIAG` 不必消失，但它不应再引入独立 Result Analyst Agent。Planner 在实验循环中按需分析结果；最终 DIAG 阶段可以是只读汇总和诊断产物生成，不拥有独立的科学决策权。
 
@@ -277,7 +318,7 @@ Research Planner 是系统唯一的科学决策 Agent。它不仅在研究启动
 | `followup_design` | 实验结果不确定、部分支持或需要机制验证时 | RunAssessment、Research Tree、剩余预算 | FollowupExperimentSpec |
 | `termination_summary` | 研究任务准备终止时 | 全部分支状态、Findings、证据缺口 | ResearchConclusionDraft |
 
-该表中的 Intent Routing、Idea Generation 和 Novelty Challenge 是目标模式，当前 Planner 尚未接入创新选题闭环。
+该表的模式仍是抽象能力描述。当前实际 Planner API 见 `ResearchPlanner`；创新 Idea/Novelty 由现有 Planner + `InnovationDiscoveryWorkflow` 联合实现，不另外增加 Agent。计划真实接口与当前方法名不逐字相同。
 
 ## **完整科研流程**
 
@@ -345,7 +386,7 @@ Manager 判断研究任务满足终止条件。
 
 ### 3.1.2.1 创新型研究的选题发现闭环
 
-本节描述目标设计。Planner 理解到用户希望提出新解法、探索未解决问题或取得新的科学发现时启用该路线。泛知识问答走 Knowledge Synthesis，指定指标或基线的实验走 Experimental Validation。Planner 结合语义、背景和用户期望交付物分流，不因“提升”“效果”“准确率”等单词就触发实验。
+此路线已在 PLAN 中接入有限版本。Planner 路由意图；ResearchPlan 持久化 Idea 状态并依序执行新颖性、最多两轮修订、可行性、Top-3 精确 source probe、Planner 联合选择 Idea/source、下载审计。`ACCEPT` 只表示当前相关工作证据下暂未发现明显重复，不表示证明原创。详细实际契约见本文件 0.3 与 `schemas/innovation_discovery.schema.json`。
 
 ~~~text
 Research Brief
@@ -746,7 +787,7 @@ ResearchPlan 可以随着证据更新生成新版本，但每个版本都必须�
 
 Planner 应区分 Knowledge Synthesis、Exploratory Analysis、Experimental Validation 和 Novelty-Driven Discovery。创新路线先基于检索证据形成暂定新颖性评估和粗略可行性判断，再把通过选题门禁的方向转成实验 HypothesisSpec。
 
-建议引入独立于实验 HypothesisSpec 的 IdeaCandidate 契约。这是目标设计的数据契约，尚未实现：
+创新发现状态当前由 `schemas/innovation_discovery.schema.json` 的有限版本管理，`IdeaCard` 字段和每次 `NoveltyReviewRecord` 均包含在 `plan/innovation_discovery.json`，实验 `HypothesisSpec` 只在首选方向冻结后进入 Manager。旧方案中独立丰富 GapMap/多维近邻解释可作为后续增强，不应误读为当前已有的逐维完整审查：
 
 ~~~json
 {
@@ -1088,6 +1129,8 @@ Worker 提交产物后：
 
 ## 7.5 决策映射
 
+当前 `RunAssessment.recommended_action` 继续兼容现有枚举；每个 VERIFIED run 另有 Schema 化 `ResearchDecision`，前者描述单次结果、后者描述下一棵树动作。完整边界见 0.3 和代码。映射要点：`TERMINATE_INCONCLUSIVE` 在当前 Policy 兼容映射为 `TERMINATE_BRANCH`；`TERMINATE_BRANCH` 不结束 ResearchTree，Manager 重新排序候选并进入 `WAITING_HUMAN`，没有用户确认不得激活；`STOP_RESEARCH` 才结束整项研究。通用新动作集合：
+
 | Planner 建议 | Manager 行为 | 限制 |
 |---|---|---|
 | `REPAIR_AND_RETRY` | 重新排队同一实验的修复 Run | 受重试次数和预算限制；旧 Run 不覆盖 |
@@ -1099,6 +1142,10 @@ Worker 提交产物后：
 | `SWITCH_HYPOTHESIS` | 终止/暂停当前分支并选择候选假设 | 必须先保存当前分支结论和失败原因 |
 | `TERMINATE_BRANCH` | 将当前 Hypothesis 标为终态 | 必须满足证据/预算/可行性规则 |
 | `CONTINUE_SEARCH` | 创建下一轮实验节点 | 必须有明确预期价值和成本 |
+| `SPAWN_HYPOTHESIS` | 从已核验 analysis finding 建立新 H1-R1 分支 | 需要 parent/trigger/finding ID；新颖性 ≤2 次修订、feasibility/budget/exact DatasetSource/DatasetAudit 通过，且用户批准 |
+| `RUN_ADDITIONAL_EVIDENCE` | 对一个 Pilot 增加一次确认性证据 | 单 hypothesis 最多一次，预算够才创建新 Run；耗尽后重新评估候选 |
+| `STOP_RESEARCH` | 结束整个研究 | 完成确认、没有合理方向或经用户明确停止；不是当前分支终止的别名 |
+| `PAUSE_FOR_HUMAN` | 保存决策并等待用户输入 | Dossier/decision 写入树，resume 不重复已 VERIFIED run |
 
 Planner 的输出只是建议。Manager 必须检查状态、资源、重试次数和硬约束，不得执行超预算建议。
 
@@ -1122,7 +1169,7 @@ Planner 的输出只是建议。Manager 必须检查状态、资源、重试次�
 5. 用户取消任务；
 6. 关键资源或权限长期不可获得。
 
-当预算耗尽但证据不足时，Research Task 应标记 `BUDGET_EXHAUSTED` 或 `INCONCLUSIVE`，不能伪装成成功完成。
+当前 task 总时间在 Orchestrator 层等待预算恢复；token/API/cell 余额在 ExperimentManager 内进入 `BUDGET_PAUSED`。初始 task immutable，CLI 附加 budget amendment 绑定原始 task hash。对预算暂不可执行的 candidate，在合适预算条件变化后 Manager 重新评估。没有科学结果时 Writer 不产出负结果结论。
 
 ## 7.7 Manager 伪代码
 
@@ -1404,11 +1451,11 @@ research_runs/<research_id>/
 7. ArtifactGate 对照实际 EvaluationRecord 核验报告；
 8. `APPROVED` 的产物才能提供给 Planner 和 Paper Writer 作为正式证据。
 
-第一版建议规定统一的预测文件格式，暂不依赖尚未接入运行时的 materializer。后续数据格式足够多时，再正式实现 Materializer 执行与版本管理。
+当前实现使用 `ExperimentToolGateway` / `AnalysisToolGateway`、可信 Evaluator、ArtifactGate 与独立 WorkerContainer 承载实验数据/预测访问。此处更早提出的统一 Materializer 是潜在增强设计，不能作为当前所需人工配置的步骤。
 
 ## 9.6 模型函数调用循环
 
-当前 ai_scientist 的 LLM 封装主要生成文本/JSON，尚没有通用函数调用循环。真实 Worker 接入时，宿主必须实现：
+当前 Planner 的科学决策接口采用有预算约束的结构化 JSON API；生成式 Worker 与 da-worker 的工具行为也有明确 action schema，并由 Supervisor Adapter/ToolGateway 执行。平台尚未把所有 Planner/Worker 能力归一成一个支持任意角色的通用函数调用器。需要增加工具时必须扩展对应的受限入口，不直接把任意宿主工具交给模型：
 
 1. 将允许的工具 Schema 提供给模型；
 2. 接收模型返回的函数名、参数和 `tool_call_id`；
@@ -1431,7 +1478,7 @@ research_runs/<research_id>/
 
 ## 9.8 中断恢复
 
-SupervisorSystem 当前没有未结束 Run 的持久化恢复加载能力。接入初期应让单次实验监督流程在同一进程内完成，并将状态写入持久化文件。之后补充：
+研究树和实验级暂停/恢复已持久化在 ai_scientist。内置 Supervisor Ledger 可对已有 analysis artifact audit seal 续写/核验；当前恢复逻辑按 RUNNING/VERIFIED/异常节点进行 Manager 检查。若未来接入另外的外部 Supervisor 子进程，仍要分别实现其未结束工具调用的恢复检查，不能假设 ResearchTree 恢复等于任意外部 runtime 已恢复。继续保留：
 
 - Supervisor Runtime 从 `run_manifest` 和 Protocol Snapshot 恢复；
 - Ledger 追加式续写；
@@ -1792,7 +1839,7 @@ class ResourceManager:
 | 14 | Manager | 更新全部分支和 Findings，评估是否还存在值得执行的假设；检查全局终止条件、预算和剩余研究价值 | Frozen Research Tree、Final Findings Package |
 | 15 | Paper Writer | 读取获批证据、文献和研究树终态，生成论文及 Claim-to-Evidence Map，核对所有定量主张和结论边界 | PaperDraft、WritingAuditResult、Final Report |
 
-本节是目标架构，不代表当前代码已有完整的创新选题流程。当前代码仍由 LIT 后进入 PLAN，再区分知识综合与受控实验。创新发现流程见第 3.1.2.1 节。
+本节保留未来可扩展的 Research Intelligence 目标能力。当前已落地的有限创新流程见第 0.3 节：InnovationDiscoveryWorkflow 负责有限状态与恢复，ResearchPlanner 负责 Idea/review/selection 结构化调用，现有 LIT、DatasetSourceDiscovery、DA Worker、Supervisor 和 ProtocolManagement 被组合复用。当前实现不等于穷尽式新颖性证明。
 
 ### 12.1 主流程 Mermaid
 
@@ -1841,7 +1888,22 @@ flowchart TD
 
 ---
 
-# 13. 状态机与状态转移
+# 13. 抽象状态目标与当前代码映射
+
+本章状态图用于表达平台设计目标，具体可执行状态以 `schemas/research_tree.schema.json`、`research/manager.py` 的状态集合和 Research CLI 当前入口为准。当前 Research Task 顶层由 Orchestrator 管 `RUNNING / WAITING_HUMAN / DONE / ABORTED`；ResearchTree 另管科学候选分支：
+
+| 当前 ResearchTree 状态 | 语义 |
+|---|---|
+| `RESEARCHING` | 仍有可调度的假设或待完成实验 |
+| `FEASIBILITY_COMPLETE` | 按冻结数据/协议完成当前范围内的 Confirmation 目标 |
+| `INCONCLUSIVE` | 分支耗尽或明确停止，证据不足以支持泛化结论 |
+| `CONDITIONS_LIMITED` | 实验能力、数据或不可重试执行条件不足 |
+| `BUDGET_PAUSED` / 兼容 `BUDGET_EXHAUSTED` | 保留候选与 run，可明确追加时间、费用、cell 后恢复 |
+| `COMPONENT_PAUSED` | Analysis/Planner 组件不可用，保留 VERIFIED run 并只补做未完成分析 |
+| `WAITING_HUMAN` | 等待用户选择下一条研究路线 |
+| `PROTOCOL_BLOCKED` / `SUPERVISION_BLOCKED` | 协议或 Supervisor 完整性/策略阻断，不做普通重试 |
+
+Run、Hypothesis 和 ResearchTree 是三层状态。`ExecutionError` 由 FailureTriage 映射，不能把 component/budget/policy failure 伪装成科学 `CONTRADICTED`。以下抽象状态仍可用于扩展目标，不代表已加入当前 Schema。
 
 ## 13.1 Research Task 级状态
 
@@ -2312,7 +2374,9 @@ Claim C1: 方法在 Dataset A 的 few-shot 设置下提升 Accuracy
 
 给定若干研究问题，系统能输出可解释的候选假设和可执行方案；关键数据、Baseline 和指标选择有来源，信息不足时不虚构。
 
-## Phase 2A：实现 Novelty-Driven Discovery 的候选迭代
+## Phase 2A：Novelty-Driven Discovery（已完成第一版）
+
+当前对应 `InnovationDiscoveryWorkflow` 与 `innovation_discovery.schema.json`。IdeaCard/NoveltyReviewRecord 以有限版字段合并到一个可恢复 `plan/innovation_discovery.json`；每个 Idea 最多两轮 revision，只对 Top-3 可行 Idea 做 source probe。多维 novelty overlay 和人工审阅 UI 属于后续增强。
 
 ### 目标
 
@@ -2338,7 +2402,9 @@ Claim C1: 方法在 Dataset A 的 few-shot 设置下提升 Accuracy
 - 不凭模型自评或检索零结果把候选标记为绝对原创；
 - 预算耗尽或全文不可用时不跳过 novelty challenge。
 
-## Phase 2B：选题通过后筛查数据来源，再延后正式下载
+## Phase 2B：选题通过后筛查数据来源，再延后正式下载（已完成第一版）
+
+Planner 最终同时冻结 Idea ID 与带稳定 ID 的 DatasetSourceCandidate，当前按 source URL/hash/revision/license/size 绑定。正式获取后先执行 DA Worker + Supervisor ArtifactGate + Planner suitability。未选 Idea 不产生完整数据快照。
 
 ### 目标
 
@@ -2361,7 +2427,9 @@ Claim C1: 方法在 Dataset A 的 few-shot 设置下提升 Accuracy
 - 只有 Manager 选中候选后才完整获取、版本冻结并进入 Pilot；
 - 访问或许可问题会退回该候选的数据备选项或重新评估方向。
 
-## Phase 3：实现 Research Tree 和 Experiment Manager
+## Phase 3：Research Tree 和 Experiment Manager（已接入基本状态机）
+
+当前使用 `research/tree.json` 的原子快照/事件数组，不使用本节示例中的独立 `research_state.json/events.jsonl` 多文件真相。RunAssessment/ResearchDecision、branch/global stop 分离、budget/component pause 和 CLI resume 已接入。进程并发锁/外部队列和崩溃时双文件事务 WAL 尚未实现，运行假设为单写入者 CLI。
 
 ### 目标
 
@@ -2450,7 +2518,9 @@ Claim C1: 方法在 Dataset A 的 few-shot 设置下提升 Accuracy
 
 真实 LLM Worker 可以在监督约束下完成一个小型任务；违规指标请求和不合规报告被拒绝/隔离；合法任务仍能完成。
 
-## Phase 7：打通自主 Pilot 与研究反馈循环
+## Phase 7：Pilot 与 ResearchDecision 闭环（受控版本已接入）
+
+当前 Run 顺序为 Supervisor VERIFIED → ErrorAnalysis/可选 DA Worker → RunAssessment → ResearchDecision → Manager validation。Pilot 最多一次追加 evidence；确认性实验达到支持标准后可完成，分支终止会重新排序候选，跨方向须用户批准。状态名和动作以当前 Schema/Policy 映射为准，下列阶段原始动作集仅作总体目标设计参考。
 
 ### 目标
 
@@ -2472,7 +2542,9 @@ Claim C1: 方法在 Dataset A 的 few-shot 设置下提升 Accuracy
 
 一个 Research Task 可以自主完成：候选假设选择 → Pilot 设计 → 运行 → 核验 → 结果分析 → 晋升或切换假设。
 
-## Phase 8：完整实验、确认和 Findings Memory
+## Phase 8：Confirmation 与 Dossier（跨任务 Findings Memory 未实现）
+
+AnalysisReport 的权威新文件是 `analysis/error_analysis/analysis.json`。旧 stats/JSONL 暂时保留给现有 ArtifactGate 和恢复代码；Dossier/FailureTriage 写入 `H*/runs/<run_id>/analysis/`。Findings Store 和 MEM 仍未接入。
 
 ### 目标
 
@@ -2494,7 +2566,9 @@ Claim C1: 方法在 Dataset A 的 few-shot 设置下提升 Accuracy
 
 一个研究分支能够达到 `CONFIRMED`、`CONTRADICTED`、`BOUNDARY_DISCOVERED` 或 `INCONCLUSIVE` 等明确终态，所有结论可以追溯到 Run 和 EvaluationRecord。
 
-## Phase 9：Paper Writer
+## Phase 9：Paper Writer（证据约束版已接入）
+
+当前 WriterInputPackage hash-bind 唯一读取清单，并写 Markdown、claims 和 checklist。十项来源/数字/负结果/复现检查由代码生成；任一检查失败保持 WRITE gate 可恢复。期刊模板、图表渲染、人工 claims 审阅 UI 和多轮修订尚未接入。
 
 ### 目标
 
@@ -2599,8 +2673,8 @@ Claim C1: 方法在 Dataset A 的 few-shot 设置下提升 Accuracy
 
 至少准备以下场景：
 
-1. **正常成功场景：** 文献充分 → 假设生成 → Pilot 成功 → Full → Confirmation → Writer。
-2. **假设被反驳场景：** H1 Pilot/确认实验不支持 → 保存负面发现 → 自动切换 H2。
+1. **正常成功场景：** 文献充分 → 假设生成 → Pilot → 有界追加证据 → Confirmation → Dossier/Writer。
+2. **假设被反驳场景：** H1 Pilot/确认实验不支持 → 保存负面发现 → 仅结束 H1 分支 → 用最新证据重排并等待用户确认备选 H2。
 3. **工程失败场景：** Worker 代码报错 → 修复有限重试 → 不把工程失败判为科学反证。
 4. **指标违规场景：** Worker 请求未授权指标 → Supervisor 拒绝 → 记录事件。
 5. **伪造结果场景：** Worker 提交与 EvaluationRecord 不一致的数值 → ArtifactGate 隔离。
@@ -2707,9 +2781,27 @@ Research Planner 提供科学决策，Experiment Manager 管理 Research Tree �
 | Confirmation | 用重复、消融和独立评价对主要结论进行确认的阶段 |
 | Claim-to-Evidence Map | 论文主张与文献/实验数据/评价记录之间的映射 |
 
-# 附录 C：本文所依据的现有项目资料
+# 附录 C：本文所依据的项目资料
 
-1. 用户上传的《AI Scientist 目前工作.md》，记录截至 2026-11-30 的 `ai_scientist` 项目能力、阶段状态、测试与现有实现边界。
-2. 用户上传的《平台功能与接入指南.md》，记录 `SupervisorSystem` 的当前组件、工具调用数据流、能力限制及与 `ai_scientist` 的接入注意事项。
+1. 仓库 `docs/10-first-workflow.md`、README、运行 Schema、research Manager/Planner/Supervisor/Writer 源码与测试。
+2. 本地开发参考《科研闭环流程开发文档.md》，其功能清单按 Phase 状态表标注已经落地、部分实现与后续工作。
 
-本文中的新架构、接口和开发路线属于基于上述现状和本次会话目标形成的目标设计，不是两个项目当前代码已经实现的事实。
+原有 V1.1 各章节保留了系统目标设计和较早阶段的架构论证。它们不是逐行镜像的运行手册；与当前实现冲突时，以文件顶部元信息、0.3 当前实现、Schemas 与代码为准。
+
+---
+
+# 附录 D：2026-12-05 科研闭环实施顺序和状态
+
+| 指南阶段 | 当前状态 | 剩余工作 |
+|---|---|---|
+| ExperimentDossier + AnalysisReport | 第一版完成 | `analysis.json` 已加入原 ArtifactGate hash inventory，旧统计文件暂兼容保留；可在后续版本单独迁移并减少目录入口 |
+| FailureTriage + 分支状态 | 第一版完成 | 统一普通/研究 CLI 的人工界面仍可继续扩展；Evolve/Mem 不在本阶段 |
+| ResearchDecision + Skill | 已接入 | Planner 提议、Manager 校验/应用/拒绝、树事件和 Research History；复杂 decision replay 可继续增强 |
+| H1-R1 派生假设 | 第一版门禁已接入 | 从已核验 finding 派生，最多两次 novelty revision，feasibility/budget/exact source/DA audit/user approval 后加入树；更多假设谱系工具再评估 |
+| 人工选择和预算恢复 | CLI 版已接入 | `--decision approve|stop`；预算追加支持时间、费用和 paired cells；UI 展示属于后续产品工作 |
+| 创新选题衔接 | 已接入 | 与 PLAN 的 `InnovationDiscoveryWorkflow` 复用 novelty/feasibility/source/audit 记录 |
+| Experiment Writer | 证据门禁版已接入 | 当前为有界 Markdown 写作；图表自动化、人工审稿循环和更丰富学术投稿格式继续按需增加 |
+
+执行细节：新增 `analysis_report`、`experiment_dossier`、`failure_record`、`research_decision`、`writer_input`、`writer_claim`、`budget_amendment` 等 Schema。完全验证前保留旧 analysis artifact inventory，避免破坏现有 `AnalysisArtifactGate/read_approved_analysis()` 和恢复任务。`TERMINATE_INCONCLUSIVE` 在 Policy 内兼容映射为当前分支终止；Manager 再排序并等待明确用户批准，不会无声启动其他方向。
+
+预算状态：用户追加值写入 `research/budget_amendments.json`，并用初始 `task.yaml` SHA-256 绑定；effective budget 只在运行时应用，冻结任务文件不改写。已 VERIFIED 的 Worker run 在 component pause 之后通过 `analysis.json`/Assessment 检查点继续，不重跑训练。

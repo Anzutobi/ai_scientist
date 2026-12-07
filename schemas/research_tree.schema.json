@@ -9,12 +9,13 @@
     "schema_version": {"const": 1},
     "research_id": {"type": "string", "minLength": 8},
     "research_question": {"type": "string", "minLength": 8},
-    "status": {"enum": ["PLANNING", "RESEARCHING", "FEASIBILITY_COMPLETE", "CONDITIONS_LIMITED", "INCONCLUSIVE", "WAITING_HUMAN", "BUDGET_EXHAUSTED", "FAILED", "PROTOCOL_BLOCKED"]},
+    "status": {"enum": ["PLANNING", "RESEARCHING", "FEASIBILITY_COMPLETE", "CONDITIONS_LIMITED", "INCONCLUSIVE", "WAITING_HUMAN", "BUDGET_EXHAUSTED", "FAILED", "PROTOCOL_BLOCKED", "BUDGET_PAUSED", "COMPONENT_PAUSED", "SUPERVISION_BLOCKED"]},
     "current_hypothesis_id": {"type": ["string", "null"]},
     "hypotheses": {"type": "array", "items": {"type": "object"}},
     "nodes": {"type": "array", "items": {"type": "object"}},
     "budget": {"type": "object"},
     "events": {"type": "array", "items": {"type": "object"}},
+    "pending_decision": {"type": "object"},
     "termination_reason": {"type": ["string", "null"]},
     "updated_at": {"type": "string", "format": "date-time"}
   }

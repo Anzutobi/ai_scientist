@@ -45,6 +45,13 @@ SCHEMA_FILES = {
     "paper_evidence": "paper_evidence.schema.json",
     "analysis_task": "analysis_task.schema.json",
     "analysis_record": "analysis_record.schema.json",
+    "analysis_report": "analysis_report.schema.json",
+    "experiment_dossier": "experiment_dossier.schema.json",
+    "failure_record": "failure_record.schema.json",
+    "research_decision": "research_decision.schema.json",
+    "writer_input": "writer_input.schema.json",
+    "writer_claim": "writer_claim.schema.json",
+    "budget_amendment": "budget_amendment.schema.json",
 }
 
 

@@ -14,7 +14,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 from ..capabilities import llm
-from ..contracts.loader import load_task, read_json, write_json_atomic
+from ..contracts.loader import ContractError, load_task, read_json, sha256_file, validate_artifact, write_json_atomic
 
 
 class BudgetError(RuntimeError):
@@ -31,6 +31,26 @@ class CallRetryExhausted(BudgetError):
 
 MAX_CALL_RETRIES = 5
 RETRYABLE_HTTP_STATUSES = {408, 425, 429, 500, 502, 503, 504}
+BUDGET_AMENDMENTS = "research/budget_amendments.json"
+
+
+def effective_task(run_dir: Path, task: dict | None = None) -> dict:
+    """在原任务快照不变的前提下应用用户显式确认的追加预算。"""
+    base = task or load_task(Path(run_dir) / "task.yaml")
+    effective = json.loads(json.dumps(base))
+    path = Path(run_dir) / BUDGET_AMENDMENTS
+    if not path.is_file():
+        return effective
+    amendment = read_json(path)
+    validate_artifact("budget_amendment", amendment, source=BUDGET_AMENDMENTS)
+    if amendment.get("task_sha256") != sha256_file(Path(run_dir) / "task.yaml"):
+        raise ContractError("预算补充记录绑定的冻结任务文件已改变")
+    effective["budget"]["max_wall_minutes"] += amendment["additional_wall_minutes"]
+    effective["budget"]["max_cost_usd"] += amendment["additional_cost_usd"]
+    effective["budget"]["max_experiment_cells"] = (
+        effective["budget"].get("max_experiment_cells", 24) + amendment["additional_experiment_cells"]
+    )
+    return effective
 
 
 def remaining_seconds(state: dict, task: dict) -> float:
@@ -46,7 +66,7 @@ class ResearchChat:
     def __init__(self, run_dir: Path) -> None:
         """读取冻结任务和模型设置，校验远程调用费用参数。"""
         self.run_dir = run_dir
-        self.task = load_task(run_dir / "task.yaml")
+        self.task = effective_task(run_dir, load_task(run_dir / "task.yaml"))
         self.config = llm.config_from_env()
         self.path = run_dir / "research" / "llm_budget.json"
         if not llm.is_configured(self.config):

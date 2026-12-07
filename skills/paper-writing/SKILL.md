@@ -15,6 +15,8 @@ description: >-
 
 规范文档：`../../docs/05-writing.md`。
 
+**当前 `study` 路线**：实验型 Writer 通过 `paper/writer_input.json` 取得已 hash 绑定来源，并按 `schemas/writer_claim.schema.json` 写 `paper/claims.jsonl`。本文件较早的独立 legacy 模板字段仅供旧 `WRITE` 示例参考；如与 WriterInput 或 Schema 冲突，以冻结 manifest 和 schema 为准。没有 VERIFIED Research Dossier 时不启动实验 Writer。
+
 ## 何时使用
 
 - 进入 `WRITE` 阶段；
@@ -124,3 +126,7 @@ paper/checklist.md
 
 交付后 `self-iteration` 读取 `checklist.md`、`issues.jsonl` 与 `state.history` 做复盘；
 本技能不得修改 `analysis/`、`experiment/` 下的任何文件。
+
+## Evidence-bound WriterInputPackage
+
+When the experiment workflow supplies `paper/writer_input.json`, treat it as the complete source allowlist. Verify every listed path and SHA-256 before drafting. Cite only registered literature IDs, take every experimental number from verified Dossiers or AnalysisReports, and include negative branches, uncertainty, data audit scope, and decision history. Mark every supplementary exploration finding as exploratory. Do not make novelty claims stronger than the supplied literature review or change experiment results.

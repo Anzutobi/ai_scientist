@@ -38,7 +38,7 @@
         "revision_count": {"type": "integer", "minimum": 0, "maximum": 2},
         "novelty_reviews": {"type": "array", "items": {"$ref": "#/definitions/novelty_review"}},
         "feasibility": {"$ref": "#/definitions/feasibility"},
-        "dataset_sources": {"type": "array", "items": {"type": "object"}},
+        "dataset_sources": {"type": "array", "items": {"$ref": "#/definitions/dataset_source"}},
         "data_sources_found": {"type": "integer", "minimum": 0}
       }
     },
@@ -77,9 +77,24 @@
     },
     "selection": {
       "type": "object", "additionalProperties": false,
-      "required": ["hypothesis_id", "reason", "risks"],
+      "required": ["hypothesis_id", "dataset_source_id", "reason", "risks"],
       "properties": {"hypothesis_id": {"type": "string", "pattern": "^H[1-9][0-9]*$"},
+        "dataset_source_id": {"type": "string", "minLength": 8},
         "reason": {"type": "string", "minLength": 8}, "risks": {"type": "array", "items": {"type": "string"}}}
+    },
+    "dataset_source": {
+      "type": "object", "additionalProperties": true,
+      "required": ["source_id", "url", "file_type", "status"],
+      "properties": {
+        "source_id": {"type": "string", "pattern": "^[a-f0-9]{16}$"},
+        "url": {"type": "string", "minLength": 8},
+        "file_type": {"enum": ["csv", "json", "jsonl"]},
+        "status": {"enum": ["AVAILABLE", "UNAVAILABLE"]},
+        "size_bytes": {"type": ["integer", "null"], "minimum": 1},
+        "version": {"type": ["string", "null"]}, "license": {"type": ["string", "null"]},
+        "sha256": {"type": ["string", "null"], "pattern": "^[a-fA-F0-9]{64}$"},
+        "reason": {"type": "string"}, "paper_ref": {"type": "string"}
+      }
     },
     "dataset_audit": {
       "type": "object", "additionalProperties": false,

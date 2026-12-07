@@ -57,8 +57,7 @@ class PlannerRecommendationPolicy:
                             and assessment.get("contradicting_evidence_ids"))
             status = "CONTRADICTED" if contradicted else "INCONCLUSIVE"
             if action == "TERMINATE_INCONCLUSIVE":
-                reason = ("Planner 根据已核验的反向证据建议结束研究。"
-                          if contradicted else "Planner 根据已核验结果建议结束研究，现有证据不足以确认假设。")
-                return Transition(action, status, "INCONCLUSIVE", reason)
+                # 兼容既有 RunAssessment 名称，但只结束当前假设，允许 Manager 继续候选队列。
+                return Transition("TERMINATE_BRANCH", status)
             return Transition(action, status)
         raise TransitionError(f"action {action!r} is not valid in {stage!r}")

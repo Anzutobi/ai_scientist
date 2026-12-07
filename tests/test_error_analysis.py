@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from scientist_core.analysis.error_analysis import ErrorAnalysisService
 from scientist_core.analysis.research_result_adapter import ResearchResultAdapter, ResearchResultError
-from scientist_core.contracts.loader import read_json, sha256_file, validate_jsonl, write_json_atomic
+from scientist_core.contracts.loader import read_json, sha256_file, validate_artifact, validate_jsonl, write_json_atomic
 
 
 def verified_run(root: Path, seeds: tuple[int, ...] = (42, 43, 44)) -> tuple[Path, dict]:
@@ -106,11 +106,18 @@ class ErrorAnalysisTests(unittest.TestCase):
             record = ErrorAnalysisService().analyze(directory, node)
             analysis = directory / "analysis" / "error_analysis"
             stats = read_json(analysis / "stats.json")
+            report = read_json(analysis / "analysis.json")
             cases = validate_jsonl(analysis / "cases.jsonl", "case")
+            validate_artifact("analysis_report", report)
             self.assertEqual(record["verification_status"], "VERIFIED")
             self.assertEqual(stats["analysis_plan"]["p_adjustment"], "holm")
             self.assertEqual(stats["seed_count"], 3)
             self.assertEqual(cases, 6)
+            self.assertEqual(report["source"]["verification_status"], "VERIFIED")
+            self.assertEqual(len(report["exploration_candidates"]), 1)
+            self.assertTrue(all(item["exploratory_only"] for item in report["findings"]
+                                if item["category"] == "error_case"))
+            self.assertIn("analysis.json", record["output_files"])
             self.assertEqual(validate_jsonl(analysis / "issues.jsonl", "issue"), 0)
             self.assertEqual(validate_jsonl(analysis / "factors.jsonl", "factor"), 1)
             self.assertEqual(stats["exploration_questions"][0]["question_id"], "class-error-difference")

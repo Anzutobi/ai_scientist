@@ -8,7 +8,7 @@
   "properties": {
     "task_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{2,127}$"},
     "research_id": {"type": "string", "minLength": 8},
-    "hypothesis_id": {"type": ["string", "null"], "pattern": "^H[1-9][0-9]*$"},
+    "hypothesis_id": {"type": ["string", "null"], "pattern": "^H[1-9][0-9]*(?:-R[1-9][0-9]*)*$"},
     "analysis_type": {"enum": ["dataset_audit", "error_diagnostic", "exploratory"]},
     "parameters": {"type": "object"},
     "dataset_ref": {"type": ["string", "null"], "minLength": 1}

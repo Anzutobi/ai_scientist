@@ -9,8 +9,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from scientist_core.contracts.loader import now_iso, validate_artifact
-from scientist_core.research.manager import ExperimentManager
+from scientist_core.contracts.loader import now_iso, read_json, sha256_file, validate_artifact, write_json_atomic
+from scientist_core.research.manager import ExperimentManager, apply_user_research_decision
 from scientist_core.research.execution import ExecutionError
 from scientist_core.research.planner import PlannerError
 from tests.test_research_planner import hypothesis
@@ -154,6 +154,7 @@ class ManagerTests(unittest.TestCase):
             "risks": [], "evidence_refs": ["PAPER_A", "PAPER_B"],
         })
         write_json_atomic(self.root / "state.json", manager_state())
+        self.state = read_json(self.root / "state.json")
         self.task = {"budget": {"max_wall_minutes": 10000, "max_cost_usd": 1,
             "max_tool_calls": 1, "max_experiment_cells": 12, "max_retries_per_stage": 1}}
 
@@ -176,27 +177,46 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual([node["spec"]["experiment_kind"] for node in tree["nodes"] if node.get("spec")],
                          ["PILOT", "CONFIRMATION"])
         self.assertEqual(tree["hypotheses"][0]["hypothesis_id"], "H1")
+        runs = [node for node in tree["nodes"] if node.get("spec")]
+        for node in runs:
+            from scientist_core.research.layout import experiment_directory
 
-    def test_resource_budget_marks_direction_infeasible_before_reserving_confirmation(self):
-        """运行资源不足时标记方向条件不可行，不把它写成科学反证。"""
+            folder = experiment_directory(self.root, self.state, node)
+            self.assertTrue((folder / "analysis/dossier.json").is_file())
+            self.assertTrue((folder / "analysis/report.md").is_file())
+
+    def test_experiment_cell_budget_pauses_with_a_resumable_checkpoint(self):
+        """运行单元预算不足时保存检查点而不终结整个候选树。"""
         self.task["budget"]["max_experiment_cells"] = 2
         task = {"budget": self.task["budget"], "constraints": {}}
         manager = ExperimentManager(self.root, manager_state(), task, FakePlanner(), FakeSupervisor())
         tree = manager.run()
-        self.assertEqual(tree["status"], "CONDITIONS_LIMITED")
+        self.assertEqual(tree["status"], "BUDGET_PAUSED")
         self.assertEqual(len([node for node in tree["nodes"] if node.get("spec")]), 1)
         self.assertEqual(tree["hypotheses"][0]["status"], "INFEASIBLE_RESOURCE")
         self.assertIn("至少需要 6 个实验单元", tree["hypotheses"][0]["failure_reason"])
 
-    def test_estimated_cost_over_remaining_budget_is_condition_failure(self):
-        """预算预估超限只终止调度方向，并保留超限原因。"""
+    def test_estimated_cost_over_remaining_budget_pauses_until_budget_increases(self):
+        """API 费用预算不足时保存候选检查点以便明确追加预算后恢复。"""
         self.task["budget"]["max_cost_usd"] = 0.001
         tree = self.manager(FakePlanner(), FakeSupervisor()).run()
-        self.assertEqual(tree["status"], "CONDITIONS_LIMITED")
+        self.assertEqual(tree["status"], "BUDGET_PAUSED")
         self.assertEqual([item["status"] for item in tree["hypotheses"]],
                          ["INFEASIBLE_RESOURCE", "INFEASIBLE_RESOURCE"])
         self.assertIn("剩余 API 预算", tree["termination_reason"])
         self.assertFalse(any(node.get("spec") for node in tree["nodes"]))
+
+    def test_added_budget_resumes_same_tree_without_rebuilding_candidates(self):
+        """追加预算后重新激活预算受限方向并沿同一 Research Tree 执行。"""
+        self.task["budget"]["max_cost_usd"] = 0.001
+        first = self.manager(FakePlanner(), FakeSupervisor()).run()
+        self.assertEqual(first["status"], "BUDGET_PAUSED")
+        self.task["budget"]["max_cost_usd"] = 1.0
+        self.task["budget"]["max_experiment_cells"] += 8
+        resumed = self.manager(FakePlanner(), FakeSupervisor()).run()
+        self.assertEqual(resumed["research_id"], first["research_id"])
+        self.assertEqual(resumed["status"], "FEASIBILITY_COMPLETE")
+        self.assertTrue(any(event["event"] == "RESEARCH_RESUMED" for event in resumed["events"]))
 
     def test_repeated_worker_repair_failure_is_recorded_as_conditions_limited(self):
         """Worker 修复耗尽后结束受影响方向并保存最后执行条件。"""
@@ -227,11 +247,11 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(tree["status"], "FEASIBILITY_COMPLETE")
 
     def test_switch_activates_next_candidate(self):
-        """Planner 结束当前分支时，Manager 激活下一个候选。"""
+        """旧 Planner 的切换建议仅排队待用户审批，不执行未授权备选。"""
         tree = self.manager(ClosingPlanner("SWITCH_HYPOTHESIS"), FakeSupervisor()).run()
-        self.assertEqual(tree["status"], "FEASIBILITY_COMPLETE")
-        self.assertEqual([node["hypothesis_id"] for node in tree["nodes"] if "spec" in node],
-                         ["H1", "H2", "H2"])
+        self.assertEqual(tree["status"], "WAITING_HUMAN")
+        self.assertEqual(tree["pending_decision"]["proposed_action"], "SWITCH_HYPOTHESIS")
+        self.assertEqual([node["hypothesis_id"] for node in tree["nodes"] if "spec" in node], ["H1"])
 
     def test_verified_pilot_can_contradict_a_hypothesis(self):
         """Pilot 反向结果达到 Planner 判定标准时可结束该假设分支。"""
@@ -250,7 +270,8 @@ class ManagerTests(unittest.TestCase):
         tree = self.manager(FalsifyingPlanner(), FakeSupervisor()).run()
         h1 = next(item for item in tree["hypotheses"] if item["hypothesis_id"] == "H1")
         self.assertEqual(h1["status"], "CONTRADICTED")
-        self.assertEqual(tree["status"], "FEASIBILITY_COMPLETE")
+        self.assertEqual(tree["status"], "WAITING_HUMAN")
+        self.assertEqual(tree["pending_decision"]["target_hypothesis_id"], "H2")
         h1_run = next(node for node in tree["nodes"] if node.get("hypothesis_id") == "H1" and node.get("spec"))
         self.assertEqual(h1_run["spec"]["experiment_kind"], "PILOT")
         self.assertEqual(h1_run["assessment"]["scientific_status"], "CONTRADICTED")
@@ -266,18 +287,222 @@ class ManagerTests(unittest.TestCase):
 
         self.task["budget"]["max_retries_per_stage"] = 100
         tree = self.manager(FakePlanner(), FailingSupervisor()).run()
-        failed_runs = [node for node in tree["nodes"] if node.get("status") == "FAILED_ENGINEERING"]
+        failed_runs = [node for node in tree["nodes"] if node.get("failure")]
         h1 = next(item for item in tree["hypotheses"] if item["hypothesis_id"] == "H1")
         self.assertEqual(len(failed_runs), 6)
+        self.assertEqual([node["failure"]["attempt"] for node in failed_runs], [1, 2, 3, 4, 5, 6])
         self.assertEqual(h1["status"], "FAILED_CONDITIONS")
         self.assertIn("最后条件：可执行环境依赖缺失", h1["failure_reason"])
 
-    def test_terminate_ends_the_study(self):
-        """Planner 终止研究时，后续候选保留在队列里。"""
-        tree = self.manager(ClosingPlanner("TERMINATE_INCONCLUSIVE"), FakeSupervisor()).run()
-        self.assertEqual(tree["status"], "INCONCLUSIVE")
+    def test_terminate_ends_current_branch_and_manager_continues_queue(self):
+        """Planner 结束当前假设分支时，备选重排后必须先获用户批准。"""
+        supervisor = FakeSupervisor()
+        tree = self.manager(ClosingPlanner("TERMINATE_INCONCLUSIVE"), supervisor).run()
+        self.assertEqual(tree["status"], "WAITING_HUMAN")
+        self.assertEqual(tree["pending_decision"]["target_hypothesis_id"], "H2")
+        self.assertEqual(tree["hypotheses"][0]["status"], "INCONCLUSIVE")
         self.assertEqual(tree["hypotheses"][1]["status"], "QUEUED")
         self.assertEqual([node["hypothesis_id"] for node in tree["nodes"] if "spec" in node], ["H1"])
+        apply_user_research_decision(self.root, "approve")
+        finished = self.manager(FakePlanner(), supervisor).run()
+        self.assertEqual(finished["status"], "FEASIBILITY_COMPLETE")
+        self.assertTrue(any(node.get("spec", {}).get("hypothesis_id") == "H2" for node in finished["nodes"]))
+
+    def test_user_decision_is_bound_to_pending_switch_and_durable_event(self):
+        """只有目标仍排队时才应用待确认切换，并将用户选择记入树事件。"""
+        from scientist_core.contracts.loader import write_json_atomic
+
+        tree = {
+            "schema_version": 1, "research_id": "research-user-decision",
+            "research_question": "A sufficiently specific research question.",
+            "status": "WAITING_HUMAN", "current_hypothesis_id": None,
+            "hypotheses": [{"hypothesis_id": "H1", "status": "INCONCLUSIVE"},
+                           {"hypothesis_id": "H2", "status": "QUEUED"}],
+            "nodes": [{"node_type": "EXPERIMENT", "run_id": "run-trigger-0001",
+                       "research_decision": {"decision_id": "DEC-run-trigger-0001", "status": "WAITING_HUMAN"}}],
+            "budget": {"cells_used": 2, "limits": {}}, "events": [],
+            "pending_decision": {
+                "schema_version": 1, "decision_id": "DEC-run-trigger-0001",
+                "trigger_run_id": "run-trigger-0001", "source_hypothesis_id": "H1",
+                "proposed_action": "SWITCH_HYPOTHESIS", "target_hypothesis_id": "H2",
+                "reason": "The second candidate remains viable after the first branch ended.",
+                "evidence_refs": [], "required_checks": ["BUDGET", "PROTOCOL"],
+                "user_approval_required": True, "status": "WAITING_HUMAN",
+            },
+        }
+        write_json_atomic(self.root / "research/tree.json", tree)
+        applied = apply_user_research_decision(self.root, "approve")
+        self.assertEqual(applied["status"], "RESEARCHING")
+        self.assertEqual(applied["current_hypothesis_id"], "H2")
+        self.assertNotIn("pending_decision", applied)
+        self.assertEqual(applied["nodes"][0]["research_decision"]["user_choice"], "APPROVE_SWITCH")
+        self.assertEqual(applied["events"][-1]["event"], "USER_DECISION_RECORDED")
+
+    def test_research_planner_switch_waits_user_and_runs_only_approved_target(self):
+        """Planner 提议切换时先暂停，不启动 H2，批准后从 H2 检查点继续。"""
+        class SwitchPlanner(FakePlanner):
+            def propose_research_decision(self, assessment, context, candidates, history, budget):
+                return {
+                    "schema_version": 1, "decision_id": f"DEC-{assessment['run_id']}",
+                    "trigger_run_id": assessment["run_id"], "source_hypothesis_id": "H1",
+                    "proposed_action": "SWITCH_HYPOTHESIS", "target_hypothesis_id": "H2",
+                    "reason": "H2 remains a useful independent candidate after H1 ended.",
+                    "evidence_refs": assessment["supporting_evidence_ids"],
+                    "required_checks": ["BUDGET", "PROTOCOL"],
+                    "user_approval_required": True, "status": "PENDING_VALIDATION",
+                }
+
+        supervisor = FakeSupervisor()
+        manager = self.manager(SwitchPlanner(), supervisor)
+        paused = manager.run()
+        self.assertEqual(paused["status"], "WAITING_HUMAN", paused)
+        self.assertEqual(paused["pending_decision"]["target_hypothesis_id"], "H2")
+        self.assertEqual([node["spec"]["hypothesis_id"] for node in paused["nodes"] if node.get("spec")], ["H1"])
+        apply_user_research_decision(self.root, "approve")
+        resumed = self.manager(FakePlanner(), supervisor).run()
+        self.assertEqual(resumed["status"], "FEASIBILITY_COMPLETE")
+        self.assertTrue(any(node.get("spec", {}).get("hypothesis_id") == "H2" for node in resumed["nodes"]))
+
+    def test_user_approved_derived_hypothesis_is_appended_without_mutating_parent(self):
+        """只有已核验 finding 派生并过前置门禁的子假设在用户批准后加入候选池。"""
+        from scientist_core.contracts.loader import write_json_atomic
+
+        parent = {**self.plan["hypotheses"][0], "status": "INCONCLUSIVE"}
+        child = {**self.plan["hypotheses"][0], "hypothesis_id": "H1-R1", "parent_hypothesis_id": "H1",
+                 "origin": "FAILURE_DERIVED", "novelty_status": "ACCEPTED", "feasibility_status": "FEASIBLE",
+                 "revision_count": 1, "derived_from": {"run_id": "run-trigger-0001",
+                    "finding_refs": ["finding-001"], "decision_id": "DEC-run-trigger-0001"},
+                 "status": "CANDIDATE"}
+        tree = {"schema_version": 1, "research_id": "research-user-decision",
+                "research_question": "A sufficiently specific research question.",
+                "status": "WAITING_HUMAN", "current_hypothesis_id": None,
+                "hypotheses": [parent], "nodes": [{"node_type": "EXPERIMENT", "run_id": "run-trigger-0001",
+                    "research_decision": {"decision_id": "DEC-run-trigger-0001", "status": "WAITING_HUMAN"}}],
+                "budget": {"cells_used": 2, "limits": {}}, "events": [],
+                "pending_decision": {"schema_version": 1, "decision_id": "DEC-run-trigger-0001",
+                    "trigger_run_id": "run-trigger-0001", "source_hypothesis_id": "H1",
+                    "proposed_action": "SPAWN_HYPOTHESIS", "target_hypothesis_id": "H1-R1",
+                    "derived_hypothesis": child,
+                    "derivation_review": {"novelty_reviews": [], "required_checks": ["NOVELTY_REVIEW"],
+                        "dataset_selection": {"selected_dataset_source_id": "source-001"},
+                        "selected_dataset_source": {"source_id": "source-001", "status": "AVAILABLE"}},
+                    "reason": "A verified finding supports a separate falsifiable mechanism.",
+                    "evidence_refs": ["analysis:finding-001"], "required_checks": ["NOVELTY_REVIEW"],
+                    "user_approval_required": True, "status": "WAITING_HUMAN"}}
+        write_json_atomic(self.root / "research/tree.json", tree)
+        applied = apply_user_research_decision(self.root, "approve")
+        self.assertEqual([item["hypothesis_id"] for item in applied["hypotheses"]], ["H1", "H1-R1"])
+        self.assertEqual(applied["hypotheses"][0]["claim"], parent["claim"])
+        self.assertEqual(applied["hypotheses"][1]["status"], "CANDIDATE")
+
+    def test_supervision_block_requires_explicit_reviewer_ack_before_resuming(self):
+        """监督完整性阻断不会被普通 resume 清除，只有复核记录可重新打开树。"""
+        tree = {"schema_version": 1, "research_id": "research-supervision-001",
+                "research_question": "A sufficiently specific research question.",
+                "status": "SUPERVISION_BLOCKED", "current_hypothesis_id": "H1",
+                "hypotheses": [{"hypothesis_id": "H1", "status": "ACTIVE"}], "nodes": [],
+                "budget": {"cells_used": 0, "limits": {}}, "events": [],
+                "termination_reason": "Supervisor rejected a protocol binding."}
+        write_json_atomic(self.root / "research/tree.json", tree)
+        resumed = apply_user_research_decision(self.root, "supervision-reviewed")
+        self.assertEqual(resumed["status"], "RESEARCHING")
+        self.assertEqual(resumed["current_hypothesis_id"], "H1")
+        self.assertEqual(resumed["events"][-1]["event"], "SUPERVISION_REVIEW_ACCEPTED")
+
+    def test_derived_hypothesis_runs_all_prequeue_gates_before_becoming_queued(self):
+        """H1-R1 先核验触发 finding，再完成 novelty/feasibility/source/audit 才排队。"""
+        from types import SimpleNamespace
+        import hashlib
+        import json
+        from unittest.mock import Mock, patch
+        from scientist_core.contracts.loader import write_jsonl_atomic
+        from scientist_core.research.layout import experiment_directory, hypothesis_directory
+        from tests.test_innovation_workflow import innovative_hypothesis
+
+        manager = self.manager(FakePlanner(), FakeSupervisor())
+        manager._save = Mock()
+        manager.planner = SimpleNamespace(
+            review_innovation_novelty=lambda *args: {
+                "decision": "ACCEPT", "similarity_score": 0.1,
+                "comments": "No near-duplicate was observed in the bounded search.",
+                "evidence_refs": ["PAPER_A"],
+            },
+            assess_innovation_feasibility=lambda *args: {
+                "decision": "FEASIBLE", "score": 0.9, "reason": "The bounded CPU pilot is affordable.",
+                "expected_cost": {"wall_minutes": 5.0, "api_cost_usd": 0.1},
+            },
+            select_innovation_idea=lambda ideas, sources, budget: {
+                "recommended_hypothesis_id": "H1-R1", "selected_dataset_source_id": "a" * 16,
+                "reason": "The versioned public file is accessible and fits the declared budget.",
+                "risks": [], "evidence_refs": [],
+            },
+        )
+        manager.protocol = SimpleNamespace(search_related_works=lambda query: ({"status": "FOUND"}, []))
+        manager.supervisor.analysis_protocol_review = lambda *_: True
+        manager.supervisor.create_analysis_gateway = lambda **_: object()
+        manager.state = {**manager.state, "output_layout": "by_hypothesis"}
+
+        parent = {**self.plan["hypotheses"][0], "status": "INCONCLUSIVE"}
+        child = innovative_hypothesis("H1-R1")
+        child.update(parent_hypothesis_id="H1", origin="FAILURE_DERIVED", novelty_status="ACCEPTED",
+                     feasibility_status="FEASIBLE", revision_count=0,
+                     derived_from={"run_id": "trigger-run-001", "finding_refs": ["finding-001"],
+                                   "decision_id": "DEC-trigger-run-001"})
+        child["derivation_review"] = {"selected_dataset_source": {
+            "source_id": "a" * 16, "url": "https://example.org/data.csv", "status": "AVAILABLE",
+            "version": "b" * 40, "license": "cc0-1.0", "sha256": "e" * 64, "size_bytes": 120,
+        }}
+        child["generated_plan"]["dataset"].update(
+            source="https://example.org/data.csv", revision="b" * 40,
+            license="cc0-1.0", sha256="e" * 64, size_bytes=120,
+        )
+        manifest = {"research_id": self.state["run_id"], "status": "VERIFIED", "run_id": "trigger-run-001"}
+        trigger = {"node_type": "EXPERIMENT", "node_id": "EXP001-H1", "hypothesis_id": "H1",
+                   "run_id": "trigger-run-001", "status": "VERIFIED", "spec": {"hypothesis_id": "H1"},
+                   "result": {"verification_status": "VERIFIED", "metrics": {}}}
+        trigger_directory = experiment_directory(self.root, manager.state, trigger)
+        trigger_directory.mkdir(parents=True)
+        write_json_atomic(trigger_directory / "manifest.json", manifest)
+        (trigger_directory / "runtime_protocol.yaml").write_text("protocol: verified\n", encoding="utf-8")
+        finding = {"finding_id": "finding-001", "category": "analysis_issue", "severity": "info",
+                   "description": "A verified limitation is stable across the observed cases.",
+                   "evidence_refs": ["stats.json#/metrics/accuracy"], "scope": "verified", "exploratory_only": False}
+        write_json_atomic(trigger_directory / "analysis/error_analysis/analysis.json", {
+            "run_id": "trigger-run-001", "source": {"verification_status": "VERIFIED",
+                "manifest_sha256": sha256_file(trigger_directory / "manifest.json")},
+            "findings": [finding],
+        })
+        evidence = [{"evidence_id": key, "claim": "Verified source literature."} for key in ("PAPER_A", "PAPER_B")]
+        write_jsonl_atomic(self.root / "literature/evidence.jsonl", evidence)
+        write_json_atomic(self.root / "plan/research_plan.v1.json", self.plan)
+        audit = {"scope": "research", "directory": "analysis/dataset_audit/dataset-audit-H1-R1",
+                 "task_id": "dataset-audit-H1-R1", "record_sha256": "c" * 64,
+                 "artifact_receipt_sha256": "d" * 64, "artifact_state": "APPROVED",
+                 "hypothesis_id": "H1-R1", "feasibility": {"verdict": "SUITABLE",
+                                                                    "reason": "Balanced labels and enough rows."}}
+        source = {"url": "https://huggingface.co/datasets/test/data.csv", "source_id": "a" * 16,
+                  "file_type": "csv", "size_bytes": 120, "version": "b" * 40,
+                  "license": "cc0-1.0", "sha256": "e" * 64, "status": "AVAILABLE"}
+        with patch("scientist_core.research.manager.discover_sources", return_value=[source]) as discover, \
+             patch("scientist_core.research.dataset_audit.prepare_innovation_dataset") as prepare:
+            def approved_audit(audit_root, *_args, **_kwargs):
+                write_json_atomic(audit_root / "resources/manifest.json", {
+                    "files": [{"path": "dataset", "source": source["url"], "sha256": source["sha256"],
+                               "bytes": source["size_bytes"]}], "dataset_audit": audit,
+                })
+                return {"audit": audit, "resource": {"source": source["url"], "sha256": source["sha256"]}}
+            prepare.side_effect = approved_audit
+            tree = {"research_id": self.state["run_id"], "research_question": self.plan["research_question"],
+                    "status": "RESEARCHING", "current_hypothesis_id": "H1", "hypotheses": [parent, child],
+                    "nodes": [trigger], "budget": {"cells_used": 2, "limits": {}}, "events": []}
+            manager._prepare_derived_candidate(tree, child)
+        self.assertEqual(child["status"], "QUEUED", child.get("failure_reason"))
+        self.assertEqual(parent["status"], "INCONCLUSIVE")
+        self.assertEqual(child["generated_plan"]["dataset"]["source"],
+                         child["derivation_review"]["selected_dataset_source"]["url"])
+        self.assertEqual(prepare.call_args.args[0].resolve(),
+                         (hypothesis_directory(self.root, "H1-R1") / "preflight").resolve())
+        self.assertTrue((hypothesis_directory(self.root, "H1-R1") / "假设.md").is_file())
 
     def test_promotion_requires_verified_evidence_reference(self):
         """无支持证据引用时，不接受 Planner 的晋升建议。"""
@@ -302,6 +527,25 @@ class ManagerTests(unittest.TestCase):
         tree = manager.run()
         self.assertEqual(tree["status"], "FEASIBILITY_COMPLETE")
         self.assertEqual(len(supervisor.runs), 2)
+
+    def test_planner_component_failure_pauses_verified_run_and_resumes_without_execution(self):
+        """RunAssessment 组件故障保留 Supervisor 结果，修复后恢复时不重跑训练。"""
+        class UnavailablePlanner(FakePlanner):
+            def analyze_experiment(self, spec, result, context):
+                raise PlannerError("Planner analysis component is unavailable")
+
+        supervisor = FakeSupervisor()
+        paused = self.manager(UnavailablePlanner(), supervisor).run()
+        self.assertEqual(paused["status"], "COMPONENT_PAUSED")
+        verified = next(node for node in paused["nodes"] if node.get("spec"))
+        self.assertEqual(verified["status"], "VERIFIED")
+        self.assertEqual(verified["failure"]["category"], "COMPONENT_FAILURE")
+        calls_before_resume = len(supervisor.runs)
+
+        resumed = self.manager(FakePlanner(), supervisor).run()
+        self.assertEqual(resumed["status"], "FEASIBILITY_COMPLETE")
+        self.assertEqual(len(supervisor.runs), calls_before_resume + 1)
+        self.assertEqual(supervisor.runs.count(verified["spec"]["experiment_id"]), 1)
 
 
 def manager_state() -> dict:

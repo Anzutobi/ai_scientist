@@ -134,9 +134,10 @@ def prepare_innovation_dataset(
     return {"audit": audit, "statistics": stats, "resource": resource}
 
 
-def load_innovation_dataset_audit(root: Path, hypothesis: dict, *, require_suitable: bool = False) -> dict:
+def load_innovation_dataset_audit(root: Path, hypothesis: dict, *, require_suitable: bool = False,
+                                  preflight_root: Path | None = None) -> dict:
     """在 Planner 起草 Pilot 前复核冻结数据、Supervisor 回执及统计哈希。"""
-    root = Path(root).resolve()
+    root = Path(preflight_root).resolve() if preflight_root is not None else Path(root).resolve()
     manifest = read_json(root / "resources" / "manifest.json")
     audit = manifest.get("dataset_audit", {})
     folder = _audit_directory(root, audit)

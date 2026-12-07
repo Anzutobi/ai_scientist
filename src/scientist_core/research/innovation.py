@@ -1,6 +1,7 @@
 """在 PLAN 阶段持久化创新创意审查、排序和数据审核状态。"""
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 from typing import Callable, Iterable, Mapping
@@ -81,6 +82,10 @@ class InnovationDiscoveryWorkflow:
                     hypothesis, candidates = discover_sources(idea["hypothesis"])
                     idea["hypothesis"] = hypothesis
                     self._update_card(idea, hypothesis)
+                    for candidate in candidates:
+                        candidate.setdefault("source_id", hashlib.sha256(
+                            str(candidate.get("url", "")).encode("utf-8")
+                        ).hexdigest()[:16])
                     idea["dataset_sources"] = candidates
                     idea["data_sources_found"] = sum(item.get("status") == "AVAILABLE" for item in candidates)
                     idea["status"] = "DATA_READY" if any(
@@ -188,12 +193,30 @@ class InnovationDiscoveryWorkflow:
         selection = self.planner.select_innovation_idea(
             [idea["hypothesis"] for idea in available], sources, self.brief.budget,
         )
+        selected_source_id = selection["selected_dataset_source_id"]
         for idea in self.workflow["ideas"]:
             if idea["idea_id"] == selection["recommended_hypothesis_id"]:
                 idea["status"] = "SELECTED"
+                selected_source = next((item for item in idea["dataset_sources"]
+                                        if item.get("source_id") == selected_source_id
+                                        and item.get("status") == "AVAILABLE"), None)
+                if selected_source is None:
+                    raise PlannerError("冻结的 DatasetSourceCandidate 不在 Idea 的可用来源中")
+                dataset = idea["hypothesis"]["generated_plan"]["dataset"]
+                dataset["source"] = selected_source["url"]
+                if selected_source.get("size_bytes") is not None:
+                    dataset["size_bytes"] = selected_source["size_bytes"]
+                else:
+                    dataset.pop("size_bytes", None)
+                for key, field in (("version", "revision"), ("license", "license"),
+                                   ("sha256", "sha256")):
+                    if selected_source.get(key) is not None:
+                        dataset[field] = selected_source[key]
+                self._update_card(idea, idea["hypothesis"])
             elif idea["status"] in {"DATA_READY", "FEASIBLE"}:
                 idea["status"] = "UNSELECTED"
         self.workflow["selection"] = {"hypothesis_id": selection["recommended_hypothesis_id"],
+                                      "dataset_source_id": selected_source_id,
                                       "reason": selection["reason"], "risks": selection["risks"]}
         self.workflow["phase"] = "IDEA_SELECTION"
         self._save()

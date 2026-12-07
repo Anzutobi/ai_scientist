@@ -20,9 +20,12 @@ from .research.report import write_report
 
 PROJECT = Path(__file__).resolve().parents[2]
 STAGES = {"LIT": "查找并阅读文献", "PLAN": "整理证据与研究意图",
-          "EXP": "运行并核验实验", "WRITE": "生成知识报告"}
+          "EXP": "运行并核验实验", "DIAG": "汇总实验诊断", "WRITE": "生成研究报告"}
 OUTCOMES = {
     "PROTOCOL_BLOCKED": "当前协议待处理，尚未获得可核验的实验结果。",
+    "BUDGET_PAUSED": "预算已用尽，检查点可在追加预算后恢复。",
+    "COMPONENT_PAUSED": "组件暂时不可用，已保留研究检查点。",
+    "SUPERVISION_BLOCKED": "监督或协议完整性检查阻断了本次研究。",
     "FEASIBILITY_COMPLETE": "完成可行性研究，确认实验结果支持在当前范围内继续。",
     "INCONCLUSIVE": "研究已结束，现有实验不足以得出明确结论。",
     "CONDITIONS_LIMITED": "研究方向受当前资源或执行条件限制，已记录具体条件。",
@@ -31,12 +34,24 @@ OUTCOMES = {
 
 
 def start(existing: Path | None = None, *, data: Path | None = None,
-          from_knowledge: Path | None = None) -> int:
+          from_knowledge: Path | None = None, decision: str | None = None,
+          additional_wall_minutes: float = 0, additional_cost_usd: float = 0,
+          additional_experiment_cells: int = 0) -> int:
     """新建任务，或使用同一入口恢复和查看已有研究。"""
     run_dir = None
     try:
+        if (not math.isfinite(additional_wall_minutes) or additional_wall_minutes < 0
+                or not math.isfinite(additional_cost_usd) or additional_cost_usd < 0
+                or type(additional_experiment_cells) is not int or additional_experiment_cells < 0):
+            raise ContractError("追加的时间、费用和实验单元预算必须是有限的非负数")
+        if not existing and (additional_wall_minutes or additional_cost_usd or additional_experiment_cells):
+            raise ContractError("追加预算仅用于恢复已有研究，请使用 --resume")
+        if decision and (additional_wall_minutes or additional_cost_usd or additional_experiment_cells):
+            raise ContractError("一次恢复操作只能选择路线决策或追加预算")
         if existing and (data or from_knowledge):
             raise ContractError("恢复研究时沿用输入快照。若需选择数据，请新建研究。")
+        if decision and not existing:
+            raise ContractError("--decision 只能与 --resume 一起使用")
         if from_knowledge:
             from_knowledge = from_knowledge.expanduser().resolve()
         run_dir = existing.expanduser().resolve() if existing else _interview(data, from_knowledge=from_knowledge)
@@ -48,8 +63,36 @@ def start(existing: Path | None = None, *, data: Path | None = None,
             state = orchestrator.load_state(run_dir)
             if state.get("workflow") != "research":
                 raise orchestrator.OrchestratorError("请选择由研究入口创建的运行文件夹")
+            tree_path = run_dir / "research" / "tree.json"
+            if tree_path.is_file() and read_json(tree_path).get("status") == "SUPERVISION_BLOCKED":
+                if decision != "supervision-reviewed":
+                    print("Supervisor/Protocol 产物曾触发完整性或策略阻断。请先复核并修复相关文件，然后明确使用 --decision supervision-reviewed。")
+                    print(f'恢复示例  python -m scientist_core study --resume "{run_dir}" --decision supervision-reviewed')
+                    return 2
+                from .research.manager import apply_user_research_decision
+
+                apply_user_research_decision(run_dir, decision)
+            elif decision == "supervision-reviewed":
+                raise ContractError("当前研究没有待复核的 Supervisor 阻断")
+            if tree_path.is_file() and read_json(tree_path).get("status") == "WAITING_HUMAN":
+                if decision is None:
+                    pending = read_json(tree_path).get("pending_decision", {})
+                    if pending:
+                        print(f"研究等待用户决定：{pending.get('reason', '请检查 Research Tree。')}")
+                        if pending.get("proposed_action") == "SWITCH_HYPOTHESIS":
+                            print(f'批准切换：python -m scientist_core study --resume "{run_dir}" --decision approve')
+                        print(f'停止研究：python -m scientist_core study --resume "{run_dir}" --decision stop')
+                        return 2
+                else:
+                    from .research.manager import apply_user_research_decision
+
+                    apply_user_research_decision(run_dir, decision)
+            elif decision is not None:
+                raise ContractError("当前研究没有等待用户确认的 ResearchDecision")
             if state["status"] == "WAITING_HUMAN":
-                orchestrator.resume(run_dir)
+                orchestrator.resume(run_dir, additional_wall_minutes=additional_wall_minutes,
+                                    additional_cost_usd=additional_cost_usd,
+                                    additional_experiment_cells=additional_experiment_cells)
             elif state["status"] in {"DONE", "ABORTED"}:
                 write_report(run_dir, state)
                 return _summarize(run_dir, state)
@@ -207,7 +250,16 @@ def _summarize(run_dir: Path, state: dict) -> int:
             if check["id"] == "RESEARCH-MODEL-BUDGET":
                 print(f"模型设置文件  {PROJECT / '.env'}")
                 print(f"配置示例      {PROJECT / '.env.example'}")
-        print(f'解决上述问题后运行  python -m scientist_core study --resume "{run_dir}"')
+        pending = tree.get("pending_decision")
+        if pending:
+            print(f"等待研究路线决定  {pending['proposed_action']} · {pending['reason']}")
+            if pending["proposed_action"] in {"SWITCH_HYPOTHESIS", "SPAWN_HYPOTHESIS"}:
+                print(f'批准推荐路线  python -m scientist_core study --resume "{run_dir}" --decision approve')
+            print(f'停止研究  python -m scientist_core study --resume "{run_dir}" --decision stop')
+        elif tree.get("status") in {"BUDGET_PAUSED", "BUDGET_EXHAUSTED"}:
+            print(f'增加预算后恢复  python -m scientist_core study --resume "{run_dir}" --add-minutes 30 --add-cost-usd 0.5 --add-cells 6')
+        else:
+            print(f'修复问题后恢复  python -m scientist_core study --resume "{run_dir}"')
     elif state["status"] == "ABORTED":
         print("\n研究达到时间上限，已保存目前的文件。")
     elif (mode := load_research_mode(run_dir)) and mode["mode"] == KNOWLEDGE:
@@ -228,4 +280,6 @@ def _summarize(run_dir: Path, state: dict) -> int:
     print(f"完整文件夹    {run_dir}")
     counts = orchestrator.validate_artifacts(run_dir)
     print(f"已核对 {sum(counts.values())} 条已生成记录的文件格式。")
-    return 0 if state["status"] == "DONE" and outcome in {"FEASIBILITY_COMPLETE", "KNOWLEDGE_READY"} else 2
+    return 0 if state["status"] == "DONE" and outcome in {
+        "FEASIBILITY_COMPLETE", "INCONCLUSIVE", "CONDITIONS_LIMITED", "KNOWLEDGE_READY",
+    } else 2

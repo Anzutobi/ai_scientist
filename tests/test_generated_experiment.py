@@ -124,11 +124,23 @@ class GeneratedExperimentTests(unittest.TestCase):
             def planner_chat(messages):
                 """调用生产 Planner 的协议解析，确定性替换模型判断。"""
                 args = json.loads(messages[-1]["content"])
+                if "run_assessment" in args and "available_actions" in args:
+                    assessment = args["run_assessment"]
+                    return {"proposed_action": "STOP_RESEARCH", "target_hypothesis_id": None,
+                            "reason": "The confirmed, verified comparison answers the bounded question.",
+                            "evidence_refs": assessment["supporting_evidence_ids"], "required_checks": [],
+                            "user_approval_required": False}
                 if "verified_result" in args:
                     result = args["verified_result"]
                     return {"scientific_status": "PRELIMINARY_SUPPORT", "recommended_action": "PROMOTE_TO_FEASIBILITY",
                             "limitations": [], "reasoning_summary": "The generated model improves verified error.",
                             "supporting_evidence_ids": result["evaluation_ids"], "contradicting_evidence_ids": []}
+                if "run_assessment" in args and "available_actions" in args:
+                    assessment = args["run_assessment"]
+                    return {"proposed_action": "STOP_RESEARCH", "target_hypothesis_id": None,
+                            "reason": "The confirmation evidence answers the bounded research question.",
+                            "evidence_refs": assessment["supporting_evidence_ids"],
+                            "required_checks": [], "user_approval_required": False}
                 entry = generated_entry(args["hypothesis"])
                 kind = args["experiment_kind"]
                 return {

@@ -28,6 +28,14 @@ def build_parser() -> argparse.ArgumentParser:
     study_input.add_argument("--resume", type=Path, help="继续或查看已有研究文件夹")
     study_input.add_argument("--from-knowledge", type=Path, help="沿用已完成知识报告的文献建立实证研究")
     study.add_argument("--data", type=Path, help="为新任务选取本机 CSV、JSON 或 JSONL 数据文件")
+    study.add_argument("--decision", choices=("approve", "stop", "supervision-reviewed"),
+                       help="批准备选方向、停止研究，或声明已完成人工 Supervisor/Protocol 复核")
+    study.add_argument("--add-minutes", type=float, default=0,
+                       help="恢复研究前追加墙钟预算分钟数")
+    study.add_argument("--add-cost-usd", type=float, default=0,
+                       help="恢复研究前追加模型费用预算")
+    study.add_argument("--add-cells", type=int, default=0,
+                       help="恢复研究前追加配对实验单元预算")
     study.set_defaults(func=cmd_study)
 
     demo = sub.add_parser("demo", help="运行内置或模型生成的本地训练示例")
@@ -112,7 +120,9 @@ def cmd_study(args: argparse.Namespace) -> int:
     """通过中文访谈启动或恢复研究。"""
     from .study_cli import start
 
-    return start(args.resume, data=args.data, from_knowledge=args.from_knowledge)
+    return start(args.resume, data=args.data, from_knowledge=args.from_knowledge, decision=args.decision,
+                 additional_wall_minutes=args.add_minutes, additional_cost_usd=args.add_cost_usd,
+                 additional_experiment_cells=args.add_cells)
 
 
 def cmd_demo(args: argparse.Namespace) -> int:

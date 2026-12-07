@@ -12,7 +12,29 @@
   ],
   "properties": {
     "generated_plan": {"type": "object"},
-    "hypothesis_id": {"type": "string", "pattern": "^H[1-9][0-9]*$"},
+    "hypothesis_id": {"type": "string", "pattern": "^H[1-9][0-9]*(?:-R[1-9][0-9]*)*$"},
+    "parent_hypothesis_id": {"type": "string", "pattern": "^H[1-9][0-9]*(?:-R[1-9][0-9]*)*$"},
+    "origin": {"enum": ["PLANNER_GENERATED", "FAILURE_DERIVED"]},
+    "derived_from": {
+      "type": "object", "additionalProperties": false,
+      "required": ["run_id", "finding_refs", "decision_id"],
+      "properties": {"run_id": {"type": "string", "minLength": 8},
+        "finding_refs": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+        "decision_id": {"type": "string", "minLength": 8}}
+    },
+    "novelty_status": {"enum": ["PENDING", "ACCEPTED", "REJECTED"]},
+    "feasibility_status": {"enum": ["PENDING", "FEASIBLE", "DEFERRED", "INFEASIBLE"]},
+    "revision_count": {"type": "integer", "minimum": 0, "maximum": 2},
+    "dataset_audit_ref": {
+      "type": "object", "additionalProperties": false,
+      "required": ["directory", "record_sha256", "receipt_sha256", "dataset_sha256"],
+      "properties": {
+        "directory": {"type": "string", "minLength": 1},
+        "record_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "receipt_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "dataset_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+      }
+    },
     "claim": {"type": "string", "minLength": 12},
     "mechanism": {"type": "string", "minLength": 8},
     "novelty_gap": {"type": "string", "minLength": 8},

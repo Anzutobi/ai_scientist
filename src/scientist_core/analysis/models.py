@@ -34,7 +34,8 @@ class AnalysisTaskSpec:
         if not isinstance(self.parameters, dict):
             raise ValueError("parameters must be an object")
         if self.hypothesis_id is not None and (
-            not isinstance(self.hypothesis_id, str) or not re.fullmatch(r"H[1-9][0-9]*", self.hypothesis_id)
+            not isinstance(self.hypothesis_id, str)
+            or not re.fullmatch(r"H[1-9][0-9]*(?:-R[1-9][0-9]*)*", self.hypothesis_id)
         ):
             raise ValueError("hypothesis_id must use the registered H-number format")
         if self.analysis_type in {"dataset_audit", "exploratory"} and not self.dataset_ref:

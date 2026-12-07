@@ -1,4 +1,6 @@
-# AI Scientist V1 功能说明与上手指南
+# AI Scientist 功能说明与上手指南
+
+> **执行范围**：本文开头描述当前 `python -m scientist_core study` 研究路线。较早章节里的扁平 `experiment/` 演示仅作 legacy `run` 调试参考；科研事实与阶段入口以 `schemas/`、README 和本文当前工作流为准。
 
 本文面向首次运行项目的同学，概括当前已接通的研究流程、输入与产物位置，以及不使用 Conda 的安装方式。它描述的是可运行的早期原型，不代表任意领域、任意模型和任意研究问题都已自动化。
 
@@ -165,7 +167,19 @@ runs/
 
 ## 6. 运行状态如何解释
 
-`FEASIBILITY_COMPLETE` 表示当前注册实验在限定数据、基线和划分范围内通过了预实验和确认实验。它不是跨数据集或跨领域的普遍证明。`INCONCLUSIVE` 表示实验完成但证据不足。`BUDGET_EXHAUSTED` 表示任务级时间或费用余额不足。`CONDITIONS_LIMITED` 表示候选超出资源边界或可重试调用耗尽。`PROTOCOL_BLOCKED` 表示协议需要修订或人工审查。`WAITING_HUMAN` 表示阶段门禁失败后需要查看记录再恢复。
+`FEASIBILITY_COMPLETE` 表示当前适用范围内已有可核验的确认性支持。`INCONCLUSIVE` 表示各研究分支结束后证据不足。`CONDITIONS_LIMITED` 表示候选受当前方法/数据执行能力限制。`BUDGET_PAUSED` 保留预算受限候选和原树，可在研究者确认追加时间、费用或实验单元后续跑。`COMPONENT_PAUSED` 保留已经 Supervisor 核验的结果；修复组件后恢复时只重试缺失的诊断或 Planner 判断，不重跑 VERIFIED Worker。`SUPERVISION_BLOCKED` 表示策略、协议或产物 hash 有违规，不能按普通重试继续。`WAITING_HUMAN` 表示等待研究者确认备选切换、派生假设或其他门禁。
+
+恢复示例：
+
+```powershell
+python -m scientist_core study --resume "D:\研究结果\<run_id>" --decision approve
+python -m scientist_core study --resume "D:\研究结果\<run_id>" --decision stop
+python -m scientist_core study --resume "D:\研究结果\<run_id>" --add-minutes 30 --add-cost-usd 0.5 --add-cells 6
+```
+
+`approve` 只确认 Research Tree 中当前待批准的切换/派生决策，Manager 还会重验目标状态、预算和来源。附加预算作为增量与冻结 `task.yaml` hash 一起记录，原任务文件不改写。全局 `WAITING_HUMAN` 后未指定决策时，CLI 展示具体待处理项和可执行入口并保持暂停。
+
+每个实验 run 的确定性 `analysis/analysis.json`、结构化 `analysis/dossier.json` 和人工优先 `analysis/report.md` 构成单次运行审查入口。当前 ArtifactGate 兼容期仍保留 `error_analysis/stats.json` 和若干 JSONL，Gate 与 `read_approved_analysis()` 会共同绑定 hash；这些迁移文件不是另一份科学事实源。整个研究可写作终态会生成 `paper/writer_input.json` 并进入 WRITE。
 
 暂停后先打开总览和 `gates/`，再检查对应的 `literature/`、`plan/` 或 `H*/protocols/` 文件。系统会保留已核验结果和失败原因。任务输入快照固定后不能原位改问题或预算。
 

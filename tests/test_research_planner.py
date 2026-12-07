@@ -111,6 +111,30 @@ class PlannerTests(unittest.TestCase):
         assessment = planner.assess_innovation_feasibility(self.brief(), item)
         self.assertEqual(assessment["decision"], "INFEASIBLE")
 
+    def test_research_decision_requires_verified_refs_and_user_approval_to_switch(self):
+        """ResearchDecision 引用必须已核验，跨假设路线必须交由用户批准。"""
+        assessment = {"run_id": "research-0001-run-01", "verification_status": "VERIFIED",
+                      "supporting_evidence_ids": ["evaluation-001"],
+                      "contradicting_evidence_ids": [], "scientific_status": "INCONCLUSIVE"}
+        payload = {"proposed_action": "SWITCH_HYPOTHESIS", "target_hypothesis_id": "H2",
+                   "reason": "H2 remains viable after this branch loses support.",
+                   "evidence_refs": ["evaluation-001"], "required_checks": ["BUDGET", "PROTOCOL"],
+                   "user_approval_required": True}
+        decision = ResearchPlanner(lambda _: payload).propose_research_decision(
+            assessment, {"hypothesis_id": "H1"}, [{"hypothesis_id": "H2"}], [],
+            {"remaining_wall_seconds": 90},
+        )
+        self.assertEqual(decision["status"], "PENDING_VALIDATION")
+        self.assertEqual(decision["proposed_action"], "SWITCH_HYPOTHESIS")
+        validate_artifact("research_decision", decision)
+
+        bad = {**payload, "user_approval_required": False}
+        with self.assertRaisesRegex(PlannerError, "用户批准"):
+            ResearchPlanner(lambda _: bad).propose_research_decision(
+                assessment, {"hypothesis_id": "H1"}, [{"hypothesis_id": "H2"}], [],
+                {"remaining_wall_seconds": 90},
+            )
+
     def test_pilot_output_is_clamped_and_schema_checked(self):
         """模型不能改变 Manager 传入的假设 ID、预算类型和实验来源。"""
         calls = iter([{
