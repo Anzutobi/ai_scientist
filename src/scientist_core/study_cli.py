@@ -22,7 +22,7 @@ PROJECT = Path(__file__).resolve().parents[2]
 STAGES = {"LIT": "查找并阅读文献", "PLAN": "整理证据与研究意图",
           "EXP": "运行并核验实验", "DIAG": "汇总实验诊断", "WRITE": "生成研究报告"}
 OUTCOMES = {
-    "PROTOCOL_BLOCKED": "当前协议待处理，尚未获得可核验的实验结果。",
+    "PROTOCOL_BLOCKED": "协议受阻，尚未形成可用于最终结论的确认结果。",
     "BUDGET_PAUSED": "预算已用尽，检查点可在追加预算后恢复。",
     "COMPONENT_PAUSED": "组件暂时不可用，已保留研究检查点。",
     "SUPERVISION_BLOCKED": "监督或协议完整性检查阻断了本次研究。",

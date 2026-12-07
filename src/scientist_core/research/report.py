@@ -15,7 +15,7 @@ OUTCOMES = {
     "ABORTED": "达到时间上限", "BLOCKED": "运行受阻", "RESEARCHING": "研究进行中",
     "FEASIBILITY_COMPLETE": "确认实验支持当前范围内的可行性",
     "CONDITIONS_LIMITED": "当前实验或调用条件不足以推进",
-    "PROTOCOL_BLOCKED": "协议待处理，未获得核验结果",
+    "PROTOCOL_BLOCKED": "协议受阻，尚未形成最终确认结论",
     "INCONCLUSIVE": "证据不足以确认", "BUDGET_EXHAUSTED": "实验或调用预算已用尽",
 }
 LABELS = {

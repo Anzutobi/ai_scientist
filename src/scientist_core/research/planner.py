@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
 from ..capabilities import llm
-from ..contracts.loader import ContractError, load_schema, validate_artifact
+from ..contracts.loader import ContractError, load_schema, read_json, validate_artifact
 from .budget import BudgetError
 from .models import ResearchBrief
 from .resources import (GENERATED, GENERATED_CAPABILITY, generated_entry, validate_dataset_source,
@@ -206,6 +206,8 @@ class ResearchPlanner:
         experiment_catalog: Iterable[Mapping[str, Any]],
         *,
         innovative: bool = False,
+        direct_experiment: bool = False,
+        direct_spec: Mapping[str, Any] | None = None,
     ) -> List[Dict[str, Any]]:
         """生成并逐条校验有预测、反证条件和来源的候选假设。"""
         evidence_rows = list(evidence)
@@ -224,9 +226,30 @@ class ResearchPlanner:
             "abstract_evidence": _compact([row for row in evidence_rows if row.get("evidence_id")][:12], 470),
             "paper_enrichment": _compact([row for row in evidence_rows if row.get("paper_id")][:6], 560),
             "experiment_catalog": [] if brief.dataset_format else list(experiment_catalog),
+            "direct_experiment_spec": dict(direct_spec) if direct_spec else None,
         }
         for attempt in range(2):
             system_prompt = HYPOTHESIS_SYSTEM
+            if direct_experiment:
+                system_prompt = (
+                    "你负责把用户明确指定的对照实验写成唯一、等价的可检验假设。"
+                    "只返回一个假设，不新增 K 值、算法、指标或其他实验方向。"
+                    "严格沿用用户明确指定的数据集、baseline、candidate 和指标。"
+                    "将自然语言方法映射到输入登记目录中语义匹配的 method ID。若用户指定 StandardScaler + KNN，"
+                    "选择与未缩放 KNN 仅预处理不同的登记方法，不得更改 n_neighbors、weights 或 distance。"
+                    "不得改变方法配置中的其他因素。未指定的必要细节使用登记默认值。"
+                    "只输出符合 candidate_schema 的 JSON，格式为 {\"hypotheses\":[{...}]}。"
+                )
+                context["direct_experiment_requirements"] = {
+                    "single_hypothesis": True,
+                    "preserve_research_question_scope": True,
+                    "methods_must_come_from_catalog": [item for item in experiment_catalog],
+                    "metrics_supported_by_catalog": sorted({metric for item in experiment_catalog
+                                                            for metric in item.get("metrics", [])}),
+                    "changes_outside_user_requested_comparison": "forbidden",
+                    "omitted_parameters": "use registered defaults shared by both arms",
+                    "user_text": brief.research_question,
+                }
             if innovative:
                 system_prompt += (
                     "本次是创新探索。每个候选都必须使用 python.generated.v1，明确具体机制与可证伪预测，"
@@ -241,7 +264,19 @@ class ResearchPlanner:
                 )
             payload = self._ask(system_prompt, context)
             try:
-                hypotheses = self._validate_hypotheses(payload.get("hypotheses"), valid_ids, brief)
+                hypotheses = self._validate_hypotheses(
+                    payload.get("hypotheses"), valid_ids, brief, minimum=1 if direct_experiment else 3,
+                )
+                if direct_experiment and len(hypotheses) != 1:
+                    raise ContractError("DIRECT_EXPERIMENT 必须只生成一个用户指定假设")
+                if direct_experiment and direct_spec:
+                    hypothesis = hypotheses[0]
+                    hypothesis["dataset_candidates"] = [direct_spec["dataset_ref"]]
+                    hypothesis["baseline_candidates"] = [direct_spec["baseline_method_ref"]]
+                    hypothesis["method_candidates"] = [direct_spec["candidate_method_ref"]]
+                    hypothesis["metric_candidates"] = [direct_spec["primary_metric"],
+                                                         *direct_spec["secondary_metrics"]]
+                    hypothesis["candidate_experiment_id"] = direct_spec["executor_id"]
                 if innovative and any(item["candidate_experiment_id"] != GENERATED for item in hypotheses):
                     raise ContractError("创新 Idea 必须使用经过 Supervisor 隔离的数据审核执行器")
                 return hypotheses
@@ -251,6 +286,43 @@ class ResearchPlanner:
                 context["format_feedback"] = str(exc)[:1500]
         raise PlannerError("未生成候选假设")
 
+    def resolve_direct_experiment(self, brief: ResearchBrief, catalog: Iterable[Mapping[str, Any]]) -> dict:
+        """将用户明确的直接比较映射到登记数据集、方法和指标，不发明额外研究方向。"""
+        entries = list(catalog)
+        result = self._ask(
+            "把用户明确要求解析成一项直接对照实验。只允许选择 experiment_catalog 中的数据集、"
+            "baseline_method_ref、candidate_method_ref 和指标。必须保留用户指定的比较。"
+            "未指定但登记配置已有默认值时使用共享默认值。不要提出其他假设、方法或指标。"
+            "只返回 dataset_ref、executor_id、baseline_method_ref、candidate_method_ref、"
+            "primary_metric、secondary_metrics。",
+            {"user_request": brief.research_question, "background": brief.background,
+             "experiment_catalog": entries,
+             "allowed_fields": ["dataset_ref", "executor_id", "baseline_method_ref",
+                                "candidate_method_ref", "primary_metric", "secondary_metrics"]},
+        )
+        by_executor = {item["executor_id"]: item for item in entries}
+        entry = by_executor.get(result.get("executor_id"))
+        metrics = ([result.get("primary_metric")] + result.get("secondary_metrics", [])
+                   if isinstance(result.get("secondary_metrics", []), list) else [])
+        if (not entry or result.get("dataset_ref") != entry["dataset_ref"]
+                or result.get("baseline_method_ref") != entry["baseline_ref"]
+                or result.get("candidate_method_ref") not in entry["method_refs"]
+                or result.get("candidate_method_ref") == result.get("baseline_method_ref")
+                or not metrics or not set(metrics) <= set(entry["metrics"])
+                or len(set(metrics)) != len(metrics)):
+            raise PlannerError("直接实验规格未能映射到登记的单一数据集、方法和指标")
+        from .catalog import model_config
+
+        baseline = model_config(result["baseline_method_ref"])
+        candidate = model_config(result["candidate_method_ref"])
+        baseline_core = {key: value for key, value in baseline.items() if key != "standardize"}
+        candidate_core = {key: value for key, value in candidate.items() if key != "standardize"}
+        if baseline_core != candidate_core:
+            raise PlannerError("登记对照方法和候选方法存在多个执行配置差异")
+        return {**result, "secondary_metrics": metrics[1:], "baseline_config": baseline,
+                "candidate_config": candidate, "source": {"path": "task.yaml", "field": "question",
+                                                            "text": brief.research_question}}
+
     def generate_innovative_ideas(
         self, brief: ResearchBrief, synthesis: Mapping[str, Any], evidence: Iterable[Mapping[str, Any]],
     ) -> List[Dict[str, Any]]:
@@ -258,9 +330,9 @@ class ResearchPlanner:
         return self.generate_hypotheses(brief, synthesis, evidence, (), innovative=True)
 
     @staticmethod
-    def _validate_hypotheses(hypotheses, valid_ids: set, brief: ResearchBrief) -> List[Dict[str, Any]]:
+    def _validate_hypotheses(hypotheses, valid_ids: set, brief: ResearchBrief, *, minimum: int = 3) -> List[Dict[str, Any]]:
         """验证候选的结构、资源声明与引文归属。"""
-        if not isinstance(hypotheses, list) or not 3 <= len(hypotheses) <= 5:
+        if not isinstance(hypotheses, list) or not minimum <= len(hypotheses) <= 5:
             raise ContractError("新研究需要 3–5 个候选假设")
         normalized = []
         for item in hypotheses:
@@ -532,6 +604,7 @@ class ResearchPlanner:
         benchmark_evidence: Iterable[Mapping[str, Any]] = (),
         protocol_feedback: Mapping[str, Any] | None = None,
         dataset_audit: Mapping[str, Any] | None = None,
+        user_experiment_spec: Mapping[str, Any] | None = None,
     ) -> Dict[str, Any]:
         """为活跃假设设计 Pilot，并将结果校验为 ExperimentSpec。"""
         entries = list(catalog)
@@ -549,6 +622,7 @@ class ResearchPlanner:
             "protocol_feedback": protocol_feedback,
             "benchmark_evidence": _compact(benchmark_evidence, 500),
             "dataset_audit": dict(dataset_audit) if dataset_audit is not None else None,
+            "user_experiment_spec": dict(user_experiment_spec) if user_experiment_spec is not None else None,
         })
         if kind == "CONFIRMATION" and previous is not None:
             payload = {**{key: value for key, value in previous.items() if key != "protocol_binding"},
@@ -561,7 +635,35 @@ class ResearchPlanner:
                 payload["method_ref"] = entry["method_refs"][0]
             self._bind_generated_protocol(payload, entry, kind, previous)
         else:
-            entry = next((item for item in entries if item["executor_id"] == payload.get("executor_id")), {})
+            entry = next((item for item in entries if item["executor_id"] == payload.get("executor_id")),
+                         entries[0] if user_experiment_spec is not None and len(entries) == 1 else {})
+        if user_experiment_spec is not None:
+            if kind == "PILOT":
+                payload.update(
+                    executor_id=entry["executor_id"], dataset_ref=user_experiment_spec["dataset"],
+                    dataset_name=entry["dataset_name"], split_ref=user_experiment_spec["resolved_fields"]["split_ref"],
+                    baseline_ref=user_experiment_spec["baseline"]["method_ref"],
+                    method_ref=user_experiment_spec["candidate"]["method_ref"],
+                    evaluator_ref=entry["evaluator_ref"], task_type=entry["task_type"],
+                    primary_metric=user_experiment_spec["primary_metric"],
+                    secondary_metrics=list(user_experiment_spec["secondary_metrics"]),
+                    seeds=list(user_experiment_spec["resolved_fields"]["pilot_seeds"]),
+                    resource_budget={**payload.get("resource_budget", {}),
+                                     "max_evaluator_calls": 1 + len(user_experiment_spec["secondary_metrics"])},
+                    controls={"same_data_split": True, "paired_seed": True},
+                )
+            else:
+                payload.update(
+                    executor_id=entry["executor_id"], dataset_ref=user_experiment_spec["dataset"],
+                    split_ref=user_experiment_spec["resolved_fields"]["split_ref"],
+                    dataset_name=entry["dataset_name"],
+                    baseline_ref=user_experiment_spec["baseline"]["method_ref"],
+                    method_ref=user_experiment_spec["candidate"]["method_ref"],
+                    evaluator_ref=entry["evaluator_ref"], task_type=entry["task_type"],
+                    primary_metric=user_experiment_spec["primary_metric"],
+                    secondary_metrics=list(user_experiment_spec["secondary_metrics"]),
+                    seeds=list(user_experiment_spec["resolved_fields"]["confirmation_seeds"]),
+                )
         for key in ("task_type", "dataset_name"):
             if key in entry:
                 payload[key] = entry[key]
@@ -635,20 +737,36 @@ class ResearchPlanner:
         """只分析已核验的 run，返回供 Manager 检查的状态建议。"""
         if verified_result.get("verification_status") != "VERIFIED":
             raise PlannerError("Planner cannot assess an unverified experiment")
+        run_dir = research_context.get("run_dir")
+        direct_spec_path = Path(run_dir) / "plan" / "user_experiment_spec.json" if run_dir else None
+        direct_spec = read_json(direct_spec_path) if direct_spec_path and direct_spec_path.is_file() else None
         evidence = {key: verified_result[key] for key in ("run_id", "metrics", "evaluation_ids")}
         evidence["cells"] = [
             {key: cell[key] for key in ("arm", "seed", "metrics", "evaluation_ids")}
             for cell in verified_result.get("cells", [])
         ]
-        payload = self._ask(ASSESSMENT_SYSTEM, {
+        prompt = ASSESSMENT_SYSTEM
+        if direct_spec:
+            prompt += (
+                "\n这是用户锁定的直接实验。不得提出修改对照、候选、数据、指标或假设范围。"
+                "Pilot 只可建议 PROMOTE_TO_FEASIBILITY 或 TERMINATE_INCONCLUSIVE。"
+                "规格外的指标、显著性检验和额外随机划分只能列入 limitations，不得要求为阻断条件。"
+            )
+        payload = self._ask(prompt, {
             "experiment_spec": dict(experiment),
             "verified_result": evidence,
             "research_context": dict(research_context),
+            "user_experiment_spec": direct_spec,
         })
         payload.update(schema_version=1, run_id=verified_result["run_id"],
                        assessment_id=f"{verified_result['run_id']}-assessment",
                        experiment_id=experiment["experiment_id"], verification_status="VERIFIED",
                        metrics=verified_result["metrics"])
+        if payload.get("protocol_change_request") is None:
+            payload.pop("protocol_change_request", None)
+        if direct_spec and payload.get("recommended_action") == "REVISE_EXPERIMENT":
+            payload["recommended_action"] = "TERMINATE_INCONCLUSIVE"
+            payload.pop("protocol_change_request", None)
         if payload["recommended_action"] == "REVISE_EXPERIMENT" and not payload.get("protocol_change_request"):
             raise PlannerError("REVISE_EXPERIMENT 必须明确提供字段、原因和建议值")
         validate_artifact("run_assessment", payload, source="Planner RunAssessment")

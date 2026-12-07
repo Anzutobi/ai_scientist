@@ -42,23 +42,33 @@ def model_response(messages, config):
         response = {"title": "Iris：KNN 标准化"}
     elif "WriterInputPackage" in system:
         refs = value["writer_input"]["experiment_dossiers"]
+        claim_text = "The confirmation run did not support an improvement from StandardScaler on the registered Iris comparison."
         body = "\n\n".join(
-            f"## {section}\n"
-            "The verified evidence remains limited to the registered dataset, comparison, protocol, and evaluated seeds."
+            f"## {section}\n{claim_text} Within the current scope, the evidence covers only the registered dataset, comparison, protocol, and evaluated seeds."
             for section in ("Introduction", "Related Work", "Method", "Experimental Setup", "Results",
                             "Analysis", "Limitations", "Reproducibility", "Appendix")
-        ) + "\n\nThe scoped result supports the registered comparison."
+        )
         response = {
-            "title": "A verified scoped comparison", "abstract": "A concise summary of the verified research outcome.",
+            "title": "A verified scoped comparison",
+            "abstract": claim_text + " The evidence remains limited to the registered scope.",
             "body": body,
-            "claims": [{"claim_id": "claim-001", "text": "The verified run supports the registered comparison.",
-                        "claim_type": "confirmatory", "supports": [value["writer_input"]["selected_hypothesis_id"]],
+            "claims": [{"claim_id": "claim-001", "text": claim_text,
+                        "claim_type": "negative_result", "supports": [value["writer_input"]["selected_hypothesis_id"]],
                         "evidence": [{"kind": "dossier", "ref": refs[-1]["dossier_path"]}],
                         "uncertainty": "Evidence covers only the registered dataset, protocol, and evaluated seeds.",
                         "section": "Results"}],
         }
     elif "研究意图判断模式" in system:
         response = {"mode": "EXPERIMENTAL_VALIDATION", "reason": "比较 Iris 分类的实测准确率。"}
+    elif "allowed_fields" in value:
+        response = {"dataset_ref": "sklearn.iris", "executor_id": "sklearn.iris.v1",
+                    "baseline_method_ref": "classification.knn",
+                    "candidate_method_ref": "classification.scaled_knn",
+                    "primary_metric": "accuracy", "secondary_metrics": ["macro_f1"]}
+    elif "direct_experiment_spec" in value:
+        direct = dict(plan["hypotheses"][0])
+        direct["related_evidence_ids"] = ["ev-001", "doi:10.1000/study-1"]
+        response = {"hypotheses": [direct]}
     elif "protocol_review_kind" in value:
         response = {"verdict": "APPROVED", "reason": "The fixture protocol has a matched holdout and metric.",
                     "issues": [], "evidence_refs": []}
@@ -157,16 +167,16 @@ class ResearchCliTests(unittest.TestCase):
             self.assertNotIn("background", task)
             self.assertEqual(task["budget"]["max_wall_minutes"], 90)
             state = read_json(run / "state.json")
-            self.assertEqual(state["status"], "WAITING_HUMAN", [
+            self.assertEqual(state["status"], "DONE", [
                 path.read_text(encoding="utf-8") for path in (run / "gates").glob("*.json")
             ])
-            self.assertEqual(exit_code, 2)
+            self.assertEqual(exit_code, 0)
             self.assertEqual(state["study_title"], "Iris-KNN-标准化")
             self.assertEqual(run.name, state["run_id"] + "_Iris-KNN-标准化")
             self.assertTrue((run / "research/llm_budget.json").is_file())
             tree = read_json(run / "research/tree.json")
-            self.assertEqual(tree["status"], "WAITING_HUMAN", tree)
-            self.assertEqual({item["hypothesis_id"] for item in tree["hypotheses"]}, {"H1", "H2", "H3"})
+            self.assertEqual(tree["status"], "INCONCLUSIVE", tree)
+            self.assertEqual({item["hypothesis_id"] for item in tree["hypotheses"]}, {"H1"})
             nodes = [node for node in tree["nodes"] if node["node_type"] == "EXPERIMENT"]
             first_hypothesis = [node for node in nodes if node["hypothesis_id"] == "H1"]
             self.assertEqual([node["spec"]["experiment_kind"] for node in first_hypothesis],
@@ -178,10 +188,9 @@ class ResearchCliTests(unittest.TestCase):
             self.assertLessEqual(tree["budget"]["cells_used"], 12)
             report = (run / "总览.md").read_text(encoding="utf-8")
             self.assertIn("[H1](H1/假设.md)", report)
-            self.assertIn("[H2](H2/假设.md)", report)
-            self.assertTrue((run / "H2/假设.md").is_file())
-            self.assertIn("尚未启动实验", (run / "H2/假设.md").read_text(encoding="utf-8"))
-            self.assertEqual(tree["pending_decision"]["proposed_action"], "SWITCH_HYPOTHESIS")
+            self.assertNotIn("[H2](H2/假设.md)", report)
+            self.assertFalse((run / "H2/假设.md").exists())
+            self.assertEqual(first_hypothesis[-1]["research_decision"]["proposed_action"], "TERMINATE_BRANCH")
             self.assertIn("预先登记的晋升条件", report)
             self.assertIn("no comparable holdout result", report)
             self.assertIn("**推荐 H1**", report)
@@ -195,8 +204,13 @@ class ResearchCliTests(unittest.TestCase):
             self.assertIn("正在运行预实验", output.getvalue())
             self.assertIn("正在运行确认实验", output.getvalue())
             self.assertIn("已通过核验", output.getvalue())
-            self.assertFalse((run / "gates/05_write.json").exists())
-            self.assertFalse((run / "paper/writer_input.json").exists())
+            self.assertTrue((run / "gates/05_write.json").is_file())
+            self.assertTrue((run / "paper/writer_input.json").is_file())
+            self.assertTrue((run / "paper/paper.md").is_file(),
+                            read_json(run / "gates/05_write.json"))
+            self.assertTrue((run / "paper/claims.jsonl").is_file())
+            self.assertTrue((run / "paper/checklist.md").is_file())
+            self.assertIn("did not support", (run / "paper/paper.md").read_text(encoding="utf-8"))
             pilot, confirmation = [
                 run / "H1" / "runs" / item["run_id"] for item in first_hypothesis
             ]
@@ -206,6 +220,17 @@ class ResearchCliTests(unittest.TestCase):
                 self.assertIn(f"H1/runs/{directory.name}/worker_implementation.json", report)
             self.assertEqual(read_json(run / "research/protocols/charter-v001.json")["verdict"], "APPROVED")
             self.assertEqual(read_json(run / "H1/protocols/evaluation-v001.json")["verdict"], "APPROVED")
+            frozen_spec = read_json(run / "plan/user_experiment_spec.json")
+            self.assertEqual(frozen_spec["dataset"], "sklearn.iris")
+            self.assertEqual(frozen_spec["primary_metric"], "accuracy")
+            self.assertEqual(frozen_spec["secondary_metrics"], ["macro_f1"])
+            self.assertIn("dataset", frozen_spec["field_sources"])
+            self.assertEqual(frozen_spec["resolved_fields"]["pilot_seeds"], [42])
+            self.assertEqual(frozen_spec["resolved_fields"]["confirmation_seeds"], [42, 43, 44])
+            self.assertEqual(first_hypothesis[0]["spec"]["seeds"], [42])
+            self.assertEqual(first_hypothesis[1]["spec"]["seeds"], [42, 43, 44])
+            self.assertEqual(first_hypothesis[0]["spec"]["split_ref"],
+                             first_hypothesis[1]["spec"]["split_ref"])
             for version, directory in enumerate((pilot, confirmation), 1):
                 manifest = read_json(directory / "manifest.json")
                 binding = manifest["protocol_binding"]

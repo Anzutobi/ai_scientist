@@ -70,6 +70,37 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(result["parent_sha256"], digest(old))
         self.assertEqual(read_json(self.root / "research/protocols/charter-v001.json"), old)
 
+    def test_direct_experiment_blocks_any_non_requested_method_difference(self):
+        """直接实验的登记执行配置只允许 Candidate 增加 StandardScaler。"""
+        user_spec = {
+            "executor_id": "sklearn.iris.v1", "dataset": "sklearn.iris",
+            "baseline": {"method_ref": "classification.knn", "execution": {
+                "estimator": "KNeighborsClassifier", "params": {"n_neighbors": 5, "weights": "uniform"},
+                "standardize": False,
+            }},
+            "candidate": {"method_ref": "classification.scaled_knn", "execution": {
+                "estimator": "KNeighborsClassifier", "params": {"n_neighbors": 5, "weights": "uniform"},
+                "standardize": True,
+            }},
+            "primary_metric": "accuracy", "secondary_metrics": ["macro_f1"],
+            "resolved_fields": {"split_ref": "paired-holdout-v1", "pilot_seeds": [42],
+                                "confirmation_seeds": [42, 43, 44]},
+            "defaults_used": {"seeds": {"pilot": [42], "confirmation": [42, 43, 44]}},
+        }
+        spec = {"executor_id": "sklearn.iris.v1", "dataset_ref": "sklearn.iris",
+                "split_ref": "paired-holdout-v1", "baseline_ref": "classification.knn",
+                "method_ref": "classification.scaled_knn", "primary_metric": "accuracy",
+                "secondary_metrics": ["macro_f1"], "seeds": [42],
+                "resource_budget": {"max_evaluator_calls": 2}, "experiment_kind": "PILOT"}
+        problems = []
+        ProtocolManagement._validate_user_experiment_config(spec, user_spec, problems)
+        self.assertEqual(problems, [])
+
+        user_spec["candidate"]["execution"]["params"]["weights"] = "distance"
+        problems = []
+        ProtocolManagement._validate_user_experiment_config(spec, user_spec, problems)
+        self.assertEqual(problems[0]["field"], "method_config")
+
     def test_analysis_task_is_protocol_reviewed_and_bound_to_dataset_hash(self):
         calls = []
 
@@ -194,6 +225,32 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(report["verdict"], "NEEDS_REVISION")
         self.assertIn("同名计算配方", report["reason"])
         self.assertEqual(report["issues"][0]["field"], "generated_plan.metrics")
+
+    def test_generated_evaluator_registration_is_explained_to_reviewer(self):
+        """通用指标执行器按实验运行登记，协议上下文提供实现和校验凭据。"""
+        config = {
+            "task_type": "classification",
+            "dataset": {"ref": "sklearn.iris", "format": "csv", "target": "target",
+                        "source": "builtin:sklearn.iris"},
+            "metrics": {"macro_f1": {"recipe": "macro_f1", "direction": "maximize"}},
+        }
+        candidate = self.plan["hypotheses"][0]
+        candidate.update(candidate_experiment_id=GENERATED, generated_plan=config,
+                         dataset_candidates=["sklearn.iris"], baseline_candidates=["simple.baseline"],
+                         method_candidates=["simple.candidate"], metric_candidates=["macro_f1"])
+        reviewed = []
+
+        def reviewer(messages):
+            reviewed.append(json.loads(messages[-1]["content"]))
+            return APPROVE
+
+        report = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture").evaluation(
+            candidate, generated_entry(candidate), [], {},
+        )
+        runtime = report["context"]["runtime_evaluator"]
+        self.assertEqual(runtime["evaluator_ref"], "generated.metrics.v1")
+        self.assertEqual(runtime["registration_artifact"], "evaluator_registration.json")
+        self.assertIn("runtime_evaluator", reviewed[-1]["context"])
 
     def test_no_approved_branch_is_distinct_from_scientific_negative(self):
         """全部评价待处理时，没有运行预留也没有科学结论。"""

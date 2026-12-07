@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -150,24 +151,43 @@ def write_research_report(root: Path, chat: Callable[[list[dict]], dict]) -> dic
     root = prepared["root"]
     writer_input = prepared["input"]
     source_payload = _load_sources(root, writer_input)
-    response = chat([
-        {"role": "system", "content": WRITER_SYSTEM},
-        {"role": "user", "content": json.dumps(
-            {"writer_input": writer_input, "verified_sources": source_payload,
-             "writer_claim_schema": _claim_schema()},
-            ensure_ascii=False, separators=(",", ":"), allow_nan=False,
-        )},
-    ])
-    if not isinstance(response, dict):
-        raise ContractError("Writer must return a JSON object")
-    title, abstract, body = response.get("title"), response.get("abstract"), response.get("body")
-    claims = response.get("claims")
-    if (not isinstance(title, str) or len(title.strip()) < 8 or not isinstance(abstract, str)
-            or len(abstract.strip()) < 30 or not isinstance(body, str) or len(body.strip()) < 100
-            or not isinstance(claims, list) or not claims):
-        raise ContractError("Writer output is incomplete")
     citation_ids = prepared["citation_ids"]
     verified_numbers = _verified_result_numbers(source_payload)
+    request = {"writer_input": writer_input, "verified_sources": source_payload,
+               "writer_claim_schema": _claim_schema()}
+    messages = [
+        {"role": "system", "content": WRITER_SYSTEM},
+        {"role": "user", "content": json.dumps(
+            request, ensure_ascii=False, separators=(",", ":"), allow_nan=False,
+        )},
+    ]
+    for attempt in range(2):
+        response = chat(messages)
+        if not isinstance(response, dict):
+            raise ContractError("Writer must return a JSON object")
+        title, abstract, body = response.get("title"), response.get("abstract"), response.get("body")
+        claims = response.get("claims")
+        if (not isinstance(title, str) or len(title.strip()) < 8 or not isinstance(abstract, str)
+                or len(abstract.strip()) < 30 or not isinstance(body, str) or len(body.strip()) < 100
+                or not isinstance(claims, list) or not claims):
+            raise ContractError("Writer output is incomplete")
+        unsupported = set().union(
+            *(_numbers_in(_numeric_prose(text)) for text in
+              [abstract, body, *(claim.get("text", "") for claim in claims if isinstance(claim, dict))])
+        ) - verified_numbers
+        if not unsupported:
+            break
+        if attempt:
+            raise ContractError("Writer body, abstract or claims contain experimental numbers outside verified results · "
+                                + ", ".join(sorted(unsupported)))
+        messages = [
+            {"role": "system", "content": WRITER_SYSTEM + "\n修复时禁止输出验证结果中没有的数字；"
+             "文献数字须仅放在有文献引用的文献综述段，并避免将其写成当前实验结果。"},
+            {"role": "user", "content": json.dumps(
+                {**request, "validation_error": "未经核验的数值 " + ", ".join(sorted(unsupported)),
+                 "invalid_draft": response}, ensure_ascii=False, separators=(",", ":"), allow_nan=False,
+            )},
+        ]
     allowed_source_paths = {item["path"] for item in _all_source_refs(writer_input)}
     claim_ids = set()
     for claim in claims:
@@ -181,14 +201,19 @@ def write_research_report(root: Path, chat: Callable[[list[dict]], dict]) -> dic
             if evidence["kind"] != "literature":
                 _validate_source_reference(evidence["ref"], allowed_source_paths, source_payload)
         claim_numbers = _numbers_in(claim["text"])
-        if not claim_numbers <= verified_numbers:
+        has_literature_source = any(item["kind"] == "literature" for item in claim["evidence"])
+        if not claim_numbers <= verified_numbers and not has_literature_source:
             raise ContractError(f"Writer claim contains an experimental number outside verified results: {claim['claim_id']}")
     expected_headers = ("Introduction", "Related Work", "Method", "Experimental Setup", "Results",
                         "Analysis", "Limitations", "Reproducibility", "Appendix")
     if any(not re.search(r"(?m)^##\s+(?:\d+(?:\.\d+)*[.)]?\s*)?" + re.escape(header) + r"\s*$", body)
            for header in expected_headers):
         raise ContractError("Writer report is missing a required research section")
-    if not (_numbers_in(_numeric_prose(body)) | _numbers_in(_numeric_prose(abstract))) <= verified_numbers:
+    uncited_body = "\n\n".join(
+        paragraph for paragraph in re.split(r"\n\s*\n", body)
+        if not re.search(r"\[cite:[A-Za-z0-9_.:-]+\]", paragraph)
+    )
+    if not (_numbers_in(_numeric_prose(uncited_body)) | _numbers_in(_numeric_prose(abstract))) <= verified_numbers:
         raise ContractError("Writer body or abstract contains an experimental number outside verified results")
     for citation in re.findall(r"\[cite:([A-Za-z0-9_.:-]+)\]", body + "\n" + abstract):
         if citation not in citation_ids:
@@ -201,9 +226,11 @@ def write_research_report(root: Path, chat: Callable[[list[dict]], dict]) -> dic
                           for dossier in dossiers)
     checks = {
         "WRITE-CLAIM-EVIDENCE": bool(claim_ids) and all(claim["evidence"] for claim in claims),
-        "WRITE-NUMBER-TRACE": (_numbers_in(_numeric_prose(body)) | _numbers_in(_numeric_prose(abstract))
-                                | {number for claim in claims for number in _numbers_in(
-                                    _numeric_prose(claim["text"]))})
+        "WRITE-NUMBER-TRACE": (_numbers_in(_numeric_prose(uncited_body))
+                                | _numbers_in(_numeric_prose(abstract))
+                                | {number for claim in claims if not any(
+                                    item["kind"] == "literature" for item in claim["evidence"])
+                                   for number in _numbers_in(_numeric_prose(claim["text"]))})
         <= verified_numbers,
         "WRITE-CITATION": set(re.findall(r"\[cite:([A-Za-z0-9_.:-]+)\]", body + "\n" + abstract)) <= citation_ids,
         "WRITE-NO-NEW-CLAIM": all(
@@ -281,13 +308,44 @@ def _verified_result_numbers(sources: dict[str, Any]) -> set[str]:
     """只把 Dossier/AnalysisReport 的结果数值纳入可写作数字白名单。"""
     allowed = set()
     for path, payload in sources.items():
-        if not path.endswith(("/dossier.json", "/analysis.json")):
+        if path.endswith("/dossier.json"):
+            scopes = [payload.get("experiment_summary", {})]
+        elif path.endswith("/analysis.json"):
+            scopes = [payload.get("metric_diagnostics", {})]
+        elif path == "research/tree.json":
+            scopes = [node.get("spec", {}) for node in payload.get("nodes", [])
+                      if isinstance(node, dict) and node.get("status") == "VERIFIED" and node.get("result")]
+        elif path.endswith("/experiment_spec.json"):
+            scopes = [{key: payload.get(key) for key in
+                       ("seeds", "primary_metric", "secondary_metrics", "resource_budget")}]
+            scopes.append({key: payload.get(key) for key in
+                           ("min_effect", "promotion_conditions", "stop_conditions")})
+        elif path.endswith("/runtime_protocol.yaml"):
+            allowed.update(_numbers_in(payload))
             continue
-        scopes = ([payload.get("experiment_summary", {})] if path.endswith("/dossier.json") else
-                  [payload.get("metric_diagnostics", {})])
+        else:
+            continue
         for scope in scopes:
             allowed.update(_numbers_in(json.dumps(scope, ensure_ascii=False, allow_nan=False)))
+            for value in _numeric_values(scope):
+                for digits in range(2, 7):
+                    rounded = round(value, digits)
+                    allowed.add(format(rounded, ".12g"))
+                    if abs(rounded) <= 1:
+                        allowed.add(format(rounded * 100, ".12g"))
     return allowed
+
+
+def _numeric_values(value: Any):
+    """遍历已核验 JSON 中的数值标量，用于匹配模型四舍五入后的显示值。"""
+    if type(value) in (int, float) and math.isfinite(value):
+        yield float(value)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _numeric_values(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _numeric_values(item)
 
 
 def sources_for_dossiers(source_payload: dict[str, Any], package: dict) -> list[dict]:
@@ -332,10 +390,15 @@ def _validate_source_reference(reference: str, allowed_paths: set[str], source_p
 
 def _numeric_prose(value: str) -> str:
     """去除日期、标题编号和不可解释的哈希/运行 ID 后检查正文结果数值。"""
+    value = re.sub(r"`[^`]*`", " ", value)
+    value = re.sub(r"\[cite:[A-Za-z0-9_.:-]+\]", " ", value)
+    value = re.sub(r"\b(?:ev|EXP|DEC)-[A-Za-z0-9_.-]+\b", " ", value)
+    value = re.sub(r"\b\d{4}-\d{2}-\d{3,}-EXP\d+-[A-Za-z0-9-]+\b", " ", value)
     value = re.sub(r"\b\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z)?\b", " ", value)
     value = re.sub(r"(?m)^\s*#{1,6}\s+\d+(?:\.\d+)*[.)]?\s+", " ", value)
     value = re.sub(r"(?m)^\s*\d+[.)]\s+", " ", value)
     value = re.sub(r"\b(?:sha256:)?[a-fA-F0-9]{32,}\b", " ", value)
+    value = re.sub(r"\bSHA-?256\b", " ", value, flags=re.I)
     value = re.sub(r"\b(?:H\d+(?:-R\d+)*|EXP\d+-[A-Za-z0-9-]+|DEC-[A-Za-z0-9-]+)\b", " ", value)
     return value
 

@@ -221,9 +221,8 @@ class ExperimentManager:
                         self._save(tree, "PAUSED_BUDGET", tree["research_id"])
                         break
                     blocked = any(item["status"] == "BLOCKED_PROTOCOL" for item in tree["hypotheses"])
-                    verified = any(item.get("status") == "VERIFIED" for item in tree["nodes"])
-                    if blocked and not verified:
-                        self._finish(tree, "PROTOCOL_BLOCKED", "未形成可执行的协议，假设未完成检验")
+                    if blocked:
+                        self._finish(tree, "PROTOCOL_BLOCKED", "协议受阻，尚未形成可用于最终结论的确认结果")
                     elif self._only_condition_limited(tree):
                         details = [item.get("failure_reason") for item in tree["hypotheses"]
                                    if item.get("failure_reason")]
@@ -513,6 +512,9 @@ class ExperimentManager:
         while True:
             options = {"previous_assessment": previous and previous.get("assessment"),
                        "benchmark_evidence": evidence, "dataset_audit": dataset_audit}
+            user_spec_path = self.root / "plan" / "user_experiment_spec.json"
+            if user_spec_path.is_file():
+                options["user_experiment_spec"] = read_json(user_spec_path)
             if self.protocol and (feedback or request):
                 options["protocol_feedback"] = feedback or {
                     "change_request": request,
@@ -991,6 +993,7 @@ class ExperimentManager:
             try:
                 diagnostics, exploration = self._analyze_verified_run(tree, directory, node)
                 assessment = self.planner.analyze_experiment(spec, result, {
+                    "run_dir": str(self.root),
                     "hypothesis": hypothesis, "background": self.brief.background,
                     "benchmark_evidence": self._benchmark_evidence(hypothesis),
                     "remaining_wall_seconds": int(remaining_seconds(self.state, self.task)),

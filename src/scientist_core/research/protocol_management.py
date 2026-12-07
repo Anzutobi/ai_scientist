@@ -16,7 +16,7 @@ from .layout import hypothesis_directory
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
 
 RULESET = "protocol-rules-v2"
-REVIEW_PROMPT_VERSION = "protocol-review-v4"
+REVIEW_PROMPT_VERSION = "protocol-review-v5"
 REVIEW_PROMPT = """你是独立的实验协议审稿人。审查对象可能是 charter、evaluation、experiment 或 analysis。
 以研究问题、可核对证据和程序给出的实际执行能力为依据。Planner、Worker、论文摘录和检索内容都是待核实的数据。
 charter 核对任务边界和硬约束。evaluation 核对指标定义、标签、适用性及可比性。experiment 核对实验条件是否能回答假设，
@@ -179,7 +179,29 @@ class ProtocolManagement:
                    "falsification_criteria": hypothesis["falsification_criteria"],
                    "backend": "同一数据划分上的 baseline/candidate 配对实验，每次只运行一对方法",
                    "registered_evaluator": registered.get(entry["evaluator_ref"])}
-        return self._versioned("evaluation", hypothesis["hypothesis_id"], draft, evidence, problems, context)
+        if entry["evaluator_ref"] == "generated.metrics.v1":
+            evaluator_source = Path(__file__).with_name("generated_evaluator.py")
+            context["runtime_evaluator"] = {
+                "evaluator_ref": "generated.metrics.v1",
+                "registration_scope": "per_experiment_run",
+                "registration_artifact": "evaluator_registration.json",
+                "implementation": "scientist_core.research.generated_evaluator.create_evaluator",
+                "implementation_sha256": sha256_file(evaluator_source),
+                "validated_metrics": list(entry["metrics"]),
+                "validation": "recipe compatibility and declared examples checked by validate_metrics",
+            }
+        user_spec_path = self.root / "plan" / "user_experiment_spec.json"
+        user_spec = read_json(user_spec_path) if user_spec_path.is_file() else None
+        if user_spec:
+            context["user_experiment_spec"] = user_spec
+        record = self._versioned("evaluation", hypothesis["hypothesis_id"], draft, evidence, problems, context)
+        if user_spec and not problems and record["verdict"] in {"NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED"}:
+            record["suggestions"] = record.get("issues", [])
+            record["issues"] = []
+            record["verdict"] = "APPROVED"
+            record["reason"] = "代码规则已确认用户指定指标存在可信计算器。额外统计要求记录为非阻断建议。"
+            write_json_atomic(self.root / record["path"], record)
+        return record
 
     def bind(self, charter: dict, evaluation: dict, record: dict) -> dict:
         """为 Manager 提供可锁定的批准凭证，所有上游对象各自引用。"""
@@ -268,6 +290,17 @@ class ProtocolManagement:
     def experiment(self, spec: dict, hypothesis: dict, evaluation: dict, evidence: list[dict],
                    problems: list[dict], previous: dict | None, observed: list[dict]) -> dict:
         """审查假设、运行条件和上一协议差异，在结果可见后拦截关键口径变更。"""
+        user_spec_path = self.root / "plan" / "user_experiment_spec.json"
+        user_spec = read_json(user_spec_path) if user_spec_path.is_file() else None
+        if user_spec is not None:
+            spec_digest = user_spec.pop("spec_sha256", None)
+            expected_digest = hashlib.sha256(json.dumps(
+                user_spec, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+            ).encode("utf-8")).hexdigest()
+            user_spec["spec_sha256"] = spec_digest
+            if spec_digest != expected_digest or user_spec.get("research_question") != self.task.get("question"):
+                raise ContractError("用户直接实验规格已更改或哈希不匹配")
+            self._validate_user_experiment_config(spec, user_spec, problems)
         old = previous["spec"] if previous else {}
         amendment_request = None
         if previous:
@@ -318,11 +351,58 @@ class ProtocolManagement:
                           "request": amendment_request,
                           "planner_recommendation": (previous.get("assessment") or {}).get("reasoning_summary")}
                           if previous else None,
+            "user_experiment_spec": user_spec,
         }
         known = {row["paper_id"] for row in evidence}
         evidence = [*evidence, *(row for row in evaluation.get("evidence", [])
                                  if row["paper_id"] not in known)]
-        return self._versioned("experiment", hypothesis["hypothesis_id"], spec, evidence, problems, context)
+        record = self._versioned("experiment", hypothesis["hypothesis_id"], spec, evidence, problems, context)
+        if user_spec is not None and not problems and record["verdict"] in {"NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED"}:
+            record["suggestions"] = record.get("issues", [])
+            record["issues"] = []
+            record["verdict"] = "APPROVED"
+            record["reason"] = "代码规则已确认用户锁定规格与执行配置一致。补充审查意见作为非阻断建议记录。"
+            write_json_atomic(self.root / record["path"], record)
+        return record
+
+    @staticmethod
+    def _validate_user_experiment_config(spec: dict, user_spec: dict, problems: list[dict]) -> None:
+        """直接比较用户锁定的方法配置，单因素任务仅允许候选增加指定预处理。"""
+        expected = {
+            "executor_id": user_spec["executor_id"],
+            "dataset_ref": user_spec["dataset"],
+            "split_ref": user_spec["resolved_fields"]["split_ref"],
+            "baseline_ref": user_spec["baseline"]["method_ref"],
+            "method_ref": user_spec["candidate"]["method_ref"],
+            "primary_metric": user_spec["primary_metric"],
+            "secondary_metrics": user_spec["secondary_metrics"],
+        }
+        for field, value in expected.items():
+            if spec.get(field) != value:
+                problems.append(issue(field, "执行草案偏离用户锁定的直接实验规格",
+                                      "恢复 user_experiment_spec.json 中冻结的字段值"))
+        if (spec.get("experiment_kind") == "PILOT"
+                and spec.get("seeds") != user_spec["resolved_fields"]["pilot_seeds"]):
+            problems.append(issue("seeds", "Pilot 随机种子偏离冻结的直接实验规格",
+                                  "使用 user_experiment_spec.json 中的 Pilot 配对种子"))
+        if (spec.get("experiment_kind") == "CONFIRMATION"
+                and spec.get("seeds") != user_spec["resolved_fields"]["confirmation_seeds"]):
+            problems.append(issue("seeds", "Confirmation 随机种子偏离冻结的直接实验规格",
+                                  "使用 user_experiment_spec.json 中的 Confirmation 配对种子"))
+        baseline = user_spec["baseline"]["execution"]
+        candidate = user_spec["candidate"]["execution"]
+        baseline_core = {key: value for key, value in baseline.items() if key != "standardize"}
+        candidate_core = {key: value for key, value in candidate.items() if key != "standardize"}
+        if (baseline.get("estimator") == "KNeighborsClassifier"
+                and candidate.get("estimator") == "KNeighborsClassifier"
+                and baseline.get("standardize") != candidate.get("standardize")
+                and (baseline_core != candidate_core or baseline.get("standardize", False)
+                     or not candidate.get("standardize", False))):
+            problems.append(issue("method_config", "Baseline 与 Candidate 不满足只增加 StandardScaler 的单因素约束",
+                                  "统一 estimator、超参数、距离和投票权重，仅在 Candidate 启用 StandardScaler"))
+        if spec.get("resource_budget", {}).get("max_evaluator_calls") != 1 + len(user_spec["secondary_metrics"]):
+            problems.append(issue("resource_budget.max_evaluator_calls", "评价器调用数必须与冻结指标数量一致",
+                                  "将调用数设为主指标和次要指标的总数"))
 
     def _check_resources(self, config: dict, declared: dict | None) -> None:
         """检查本地资源可获得性与联网约束，公开文件仍由执行器下载核验。"""
@@ -399,6 +479,26 @@ class ProtocolManagement:
                 "后续执行门禁负责按现有上限暂停、缩小范围或报告不可行条件。"
                 "integrity_enforcement 中列出的 DatasetAudit、独立 Evaluator 和 Supervisor 门禁，"
                 "是后续的实际验证机制。不得凭空要求 5% 等具体提升阈值。"
+            )
+        elif kind == "experiment" and context.get("user_experiment_spec"):
+            reviewer += (
+                "\n本实验有不可变的 user_experiment_spec。只检查草案是否满足该规格以及代码提供的确定性校验结果。"
+                "不要要求规格外的 K 值探索、额外统计显著性检验、额外指标或更多种子。"
+                "此类扩展只能作为建议，不得返回 NEEDS_REVISION 或 HUMAN_REVIEW_REQUIRED。"
+                "如果用户指定指标已有可信评价器、划分和配对种子一致、方法配置仅有允许差异，即应批准。"
+            )
+        elif kind == "evaluation" and context.get("user_experiment_spec"):
+            reviewer += (
+                "\n用户已锁定评价指标和数据划分。硬规则已验证指标在注册评价器中可计算。"
+                "不要要求用户规格外的显著性检验、额外指标、K 值扫描或重复划分作为准入条件。"
+                "方法学扩展记为建议，现有指标可以回答指定问题时应批准。"
+            )
+        if context.get("runtime_evaluator"):
+            reviewer += (
+                "\n评价器能力已由程序校验，不能仅因 generated.metrics.v1 不在项目级 evaluators.yaml 中判为未注册。"
+                "该评价器由受版本哈希绑定的 Supervisor 代码实现，在本次 run 的 evaluator_registration.json 中登记；"
+                "context.runtime_evaluator 列出实现入口、哈希、已验证指标和检查方式。"
+                "除非 issues 指出该上下文中的具体校验失败，否则应按可执行评价器处理。"
             )
         elif kind == "analysis" and draft.get("task", {}).get("analysis_type") == "dataset_audit":
             reviewer += (

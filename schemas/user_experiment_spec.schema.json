@@ -1,0 +1,32 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "User Experiment Specification",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "mode", "research_question", "source", "hypothesis_id", "dataset",
+    "executor_id", "baseline", "candidate", "primary_metric", "secondary_metrics", "fixed_fields", "field_sources",
+    "resolved_fields", "defaults_used", "spec_sha256"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "mode": {"const": "DIRECT_EXPERIMENT"},
+    "research_question": {"type": "string", "minLength": 8},
+    "source": {"type": "object", "required": ["path", "field", "text"], "additionalProperties": false,
+      "properties": {"path": {"const": "task.yaml"}, "field": {"const": "question"}, "text": {"type": "string"}}},
+    "hypothesis_id": {"type": "string"},
+    "dataset": {"type": "string"},
+    "executor_id": {"type": "string"},
+    "baseline": {"$ref": "#/definitions/method"},
+    "candidate": {"$ref": "#/definitions/method"},
+    "primary_metric": {"type": "string"},
+    "secondary_metrics": {"type": "array", "items": {"type": "string"}},
+    "fixed_fields": {"type": "array", "minItems": 5, "uniqueItems": true, "items": {"type": "string"}},
+    "field_sources": {"type": "object", "minProperties": 1, "additionalProperties": {"type": "object"}},
+    "resolved_fields": {"type": "object"},
+    "defaults_used": {"type": "object"},
+    "spec_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+  },
+  "definitions": {
+    "method": {"type": "object", "required": ["method_ref", "execution"], "additionalProperties": false,
+      "properties": {"method_ref": {"type": "string"}, "execution": {"type": "object"}}}
+  }
+}

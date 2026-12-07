@@ -11,7 +11,7 @@ MODEL_CONFIGS: Dict[str, Dict[str, Any]] = {
                            "params": {"n_neighbors": 5, "weights": "uniform", "n_jobs": 1}},
     "classification.scaled_knn": {"task_type": "classification", "estimator": "KNeighborsClassifier",
                                    "standardize": True,
-                                   "params": {"n_neighbors": 5, "weights": "distance", "n_jobs": 1}},
+                                   "params": {"n_neighbors": 5, "weights": "uniform", "n_jobs": 1}},
     "classification.logistic": {"task_type": "classification", "estimator": "LogisticRegression",
                                  "params": {"C": 1.0, "max_iter": 1000, "random_state": 42}},
     "classification.scaled_logistic": {"task_type": "classification", "estimator": "LogisticRegression",

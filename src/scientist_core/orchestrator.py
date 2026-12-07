@@ -368,6 +368,7 @@ ARTIFACT_SPECS = (
     ("paper_evidence", "literature/paper_evidence.jsonl", "jsonl"),
     ("research_plan", "plan/research_plan.v1.json", "json"),
     ("research_mode", MODE_PATH, "json"),
+    ("user_experiment_spec", "plan/user_experiment_spec.json", "json"),
     ("innovation_discovery", WORKFLOW_PATH, "json"),
     ("knowledge_report", REPORT_PATH, "json"),
     ("hypothesis", "plan/hypothesis_pool.jsonl", "jsonl"),

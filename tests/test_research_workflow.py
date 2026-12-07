@@ -40,8 +40,33 @@ class StubPlanner:
     def synthesize_literature(self, brief, evidence, enrichments):
         return self.value["literature_synthesis"]
 
-    def generate_hypotheses(self, brief, synthesis, evidence, catalog):
-        return self.value["hypotheses"]
+    def resolve_direct_experiment(self, brief, catalog):
+        """为用户明确的 Iris 标准化比较返回登记方法、指标和默认配置。"""
+        from scientist_core.research.catalog import model_config
+
+        entry = next(item for item in catalog if item["dataset_ref"] == "sklearn.iris")
+        baseline_ref, candidate_ref = "knn.raw", "knn.standardized"
+        return {
+            "dataset_ref": entry["dataset_ref"], "executor_id": "iris_knn",
+            "baseline_method_ref": baseline_ref, "candidate_method_ref": candidate_ref,
+            "primary_metric": "accuracy", "secondary_metrics": ["macro_f1"],
+            "baseline_config": model_config(baseline_ref), "candidate_config": model_config(candidate_ref),
+            "source": {"path": "task.yaml", "field": "question", "text": brief.research_question},
+        }
+
+    def generate_hypotheses(self, brief, synthesis, evidence, catalog, *, direct_experiment=False,
+                            direct_spec=None):
+        if not direct_experiment:
+            return self.value["hypotheses"]
+        hypothesis = dict(self.value["hypotheses"][0])
+        hypothesis.update(
+            dataset_candidates=[direct_spec["dataset_ref"]],
+            baseline_candidates=[direct_spec["baseline_method_ref"]],
+            method_candidates=[direct_spec["candidate_method_ref"]],
+            metric_candidates=[direct_spec["primary_metric"], *direct_spec["secondary_metrics"]],
+            candidate_experiment_id=direct_spec["executor_id"],
+        )
+        return [hypothesis]
 
     def recommend_hypothesis(self, hypotheses, synthesis, budget):
         return {"recommended_hypothesis_id": "H1",

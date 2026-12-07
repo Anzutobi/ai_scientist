@@ -1,6 +1,8 @@
 """ResearchPlan 阶段，缺少全文证据时先请求深读。"""
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 import os
 import re
@@ -19,7 +21,8 @@ from ..research.dataset_audit import load_innovation_dataset_audit, prepare_inno
 from ..research.execution import ExecutionError, SupervisorAdapter
 from ..research.innovation import InnovationDiscoveryWorkflow, WORKFLOW_PATH
 from ..research.resources import GENERATED
-from ..research.intent import (DATA_EXPLORATION, EXPLORATORY, INNOVATION, KNOWLEDGE, MODE_PATH,
+from ..research.intent import (DATA_EXPLORATION, DIRECT_EXPERIMENT, EXPERIMENTAL, EXPLORATORY,
+                               INNOVATION, KNOWLEDGE, MODE_PATH,
                                select_research_mode)
 from ..research.knowledge import REPORT_PATH, save_knowledge_report
 from ..research.models import ResearchBrief
@@ -164,7 +167,16 @@ class ResearchPlanStage:
                     raise PlannerError("创新研究缺少研究 Charter 和数据审核协议管理器")
                 return _innovation_plan(ctx, plan_dir, brief, planner, protocol, self.supervisor_root,
                                         evidence, enrichments, synthesis, hypotheses)
-            hypotheses = _load_hypotheses(planner, brief, synthesis, [*evidence, *enrichments], plan_dir)
+            direct_experiment = decision["mode"] in {DIRECT_EXPERIMENT, EXPERIMENTAL}
+            direct_spec = (_load_direct_experiment_spec(plan_dir, task=ctx.task)
+                           if direct_experiment and (plan_dir / "user_experiment_spec.json").is_file()
+                           else planner.resolve_direct_experiment(brief, CATALOG) if direct_experiment else None)
+            hypotheses = _load_hypotheses(
+                planner, brief, synthesis, [*evidence, *enrichments], plan_dir,
+                direct_experiment=direct_experiment, direct_spec=direct_spec,
+            )
+            if direct_experiment:
+                _write_user_experiment_spec(plan_dir, ctx.task, hypotheses[0], direct_spec)
             sources = {}
             if ctx.state.get("workflow") == "research":
                 hypotheses, sources = _verify_public_sources(ctx, hypotheses, [*evidence, *enrichments], synthesis)
@@ -176,9 +188,13 @@ class ResearchPlanStage:
             validate_artifact("research_plan", plan)
             recommendation_path = plan_dir / "recommendation.json"
             recommendation = (read_json(recommendation_path) if recommendation_path.exists()
-                              else planner.recommend_hypothesis(
+                              else ({"recommended_hypothesis_id": hypotheses[0]["hypothesis_id"],
+                                     "reason": "直接实验按用户锁定的单一比较执行，不在 PLAN 阶段改换研究目标。",
+                                     "risks": [], "evidence_refs": []}
+                                    if direct_experiment else planner.recommend_hypothesis(
                                   hypotheses, synthesis, brief.budget,
                                   **({"dataset_sources": sources} if sources else {})))
+                              )
             _validate_recommendation(recommendation, hypotheses, synthesis)
             if not recommendation_path.exists():
                 write_json_atomic(recommendation_path, recommendation)
@@ -457,13 +473,18 @@ def _load_synthesis(planner, brief, evidence, enrichments, plan_dir):
     return result
 
 
-def _load_hypotheses(planner, brief, synthesis, evidence, plan_dir):
+def _load_hypotheses(planner, brief, synthesis, evidence, plan_dir, *, direct_experiment=False,
+                     direct_spec=None):
     """核对候选 ID 与所有引用，再保存假设池。"""
     path = plan_dir / "hypothesis_pool.jsonl"
     if path.exists():
         hypotheses = _read_jsonl(path)
     else:
-        hypotheses = planner.generate_hypotheses(brief, synthesis, evidence, CATALOG)
+        hypotheses = planner.generate_hypotheses(brief, synthesis, evidence, CATALOG,
+                                                 direct_experiment=direct_experiment,
+                                                 direct_spec=direct_spec)
+    if direct_experiment and len(hypotheses) != 1:
+        raise PlannerError("DIRECT_EXPERIMENT 计划必须保持单一用户假设")
     valid_ids = {row.get("evidence_id") or row.get("paper_id") for row in evidence}
     for item in hypotheses:
         validate_artifact("hypothesis", item)
@@ -474,6 +495,71 @@ def _load_hypotheses(planner, brief, synthesis, evidence, plan_dir):
     if not path.exists():
         write_jsonl_atomic(path, hypotheses)
     return hypotheses
+
+
+def _write_user_experiment_spec(plan_dir, task, hypothesis, resolved):
+    """冻结直接实验的用户要求、登记执行配置、默认补全值和原文来源。"""
+    baseline_ref = resolved["baseline_method_ref"]
+    candidate_ref = resolved["candidate_method_ref"]
+    baseline = resolved["baseline_config"]
+    candidate = resolved["candidate_config"]
+    spec = {
+        "schema_version": 1,
+        "mode": "DIRECT_EXPERIMENT",
+        "research_question": task["question"],
+        "source": resolved["source"],
+        "hypothesis_id": hypothesis["hypothesis_id"],
+        "dataset": resolved["dataset_ref"],
+        "baseline": {"method_ref": baseline_ref, "execution": baseline},
+        "candidate": {"method_ref": candidate_ref, "execution": candidate},
+        "primary_metric": resolved["primary_metric"],
+        "secondary_metrics": resolved["secondary_metrics"],
+        "executor_id": resolved["executor_id"],
+        "fixed_fields": ["dataset", "baseline", "candidate", "primary_metric", "secondary_metrics"],
+        "resolved_fields": {
+            "split_ref": "paired-holdout-v1",
+            "pilot_seeds": [42],
+            "confirmation_seeds": [42, 43, 44],
+        },
+        "defaults_used": {
+            "split_ref": "paired-holdout-v1",
+            "seeds": {"pilot": [42], "confirmation": [42, 43, 44]},
+            "baseline_execution": baseline,
+            "candidate_execution": candidate,
+        },
+        "field_sources": {
+            "dataset": resolved["source"],
+            "baseline": resolved["source"],
+            "candidate": resolved["source"],
+            "primary_metric": resolved["source"],
+            "secondary_metrics": resolved["source"],
+            "split_ref": {"source": "registered_default", "value": "paired-holdout-v1"},
+            "pilot_seeds": {"source": "registered_default", "value": [42]},
+            "confirmation_seeds": {"source": "registered_default", "value": [42, 43, 44]},
+            "baseline.execution": {"source": "method_registry", "method_ref": baseline_ref},
+            "candidate.execution": {"source": "method_registry", "method_ref": candidate_ref},
+        },
+    }
+    spec["spec_sha256"] = hashlib.sha256(json.dumps(
+        spec, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+    validate_artifact("user_experiment_spec", spec, source="PLAN user experiment specification")
+    write_json_atomic(plan_dir / "user_experiment_spec.json", spec)
+
+
+def _load_direct_experiment_spec(plan_dir, *, task):
+    """恢复已冻结规格，并校验原任务文本与规范化哈希。"""
+    path = plan_dir / "user_experiment_spec.json"
+    spec = read_json(path)
+    digest = spec.pop("spec_sha256", None)
+    actual = hashlib.sha256(json.dumps(
+        spec, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+    spec["spec_sha256"] = digest
+    if digest != actual or spec.get("research_question") != task.get("question"):
+        raise ContractError("直接实验规格哈希或来源问题文本不一致")
+    validate_artifact("user_experiment_spec", spec, source=str(path))
+    return spec
 
 
 def _validate_recommendation(recommendation, hypotheses, synthesis):

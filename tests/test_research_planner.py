@@ -107,6 +107,38 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(planner.calls, 2)
         self.assertIn("valid_source_ids_by_idea", requests[1][-1]["content"])
 
+    def test_direct_experiment_resolves_registered_single_factor_methods(self):
+        """直接实验规格只选择登记的原始/标准化 KNN 方法对。"""
+        catalog = [{"executor_id": "sklearn.iris.v1", "dataset_ref": "sklearn.iris",
+                    "baseline_ref": "knn.raw", "method_refs": ["knn.standardized"],
+                    "metrics": ["accuracy", "macro_f1"]}]
+        planner = ResearchPlanner(lambda _: {
+            "dataset_ref": "sklearn.iris", "executor_id": "sklearn.iris.v1",
+            "baseline_method_ref": "knn.raw", "candidate_method_ref": "knn.standardized",
+            "primary_metric": "accuracy", "secondary_metrics": ["macro_f1"],
+        })
+        spec = planner.resolve_direct_experiment(self.brief(), catalog)
+        before = {key: value for key, value in spec["baseline_config"].items() if key != "standardize"}
+        after = {key: value for key, value in spec["candidate_config"].items() if key != "standardize"}
+        self.assertEqual(before, after)
+        self.assertFalse(spec["baseline_config"]["standardize"])
+        self.assertTrue(spec["candidate_config"]["standardize"])
+
+    def test_direct_experiment_generates_only_one_locked_hypothesis(self):
+        """直接实验只产出一个假设，并将方法和指标绑定到已解析规格。"""
+        evidence = [{"evidence_id": "EV_001"}, {"evidence_id": "EV_002"}]
+        direct_spec = {"dataset_ref": "sklearn.iris", "executor_id": "sklearn.iris.v1",
+                       "baseline_method_ref": "knn.raw", "candidate_method_ref": "knn.standardized",
+                       "primary_metric": "accuracy", "secondary_metrics": ["macro_f1"]}
+        response = {"hypotheses": [hypothesis("H1")]}
+        planner = ResearchPlanner(lambda _: response)
+        result = planner.generate_hypotheses(self.brief(), {}, evidence, [],
+                                             direct_experiment=True, direct_spec=direct_spec)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["baseline_candidates"], ["knn.raw"])
+        self.assertEqual(result[0]["method_candidates"], ["knn.standardized"])
+        self.assertEqual(result[0]["metric_candidates"], ["accuracy", "macro_f1"])
+
     def test_repairs_plain_text_knowledge_summary_once(self):
         """模型把 summary 写成普通文字时，按知识报告契约定向修复一次。"""
         source = {"id": "ev-001", "title": "Few-shot learning", "url": "https://example.org/paper",
@@ -257,6 +289,22 @@ class PlannerTests(unittest.TestCase):
             ResearchPlanner(lambda _: {}).analyze_experiment(
                 {"experiment_id": "EXP001-H1"}, {"verification_status": "QUARANTINED"}, {},
             )
+
+    def test_assessment_normalizes_null_optional_protocol_change(self):
+        """OpenAI-compatible null for an omitted optional change request is normalized away."""
+        response = {
+            "scientific_status": "INCONCLUSIVE", "recommended_action": "TERMINATE_INCONCLUSIVE",
+            "supporting_evidence_ids": [], "contradicting_evidence_ids": [],
+            "limitations": ["A single pilot is preliminary."],
+            "reasoning_summary": "The pilot does not provide enough evidence for confirmation.",
+            "protocol_change_request": None,
+        }
+        result = ResearchPlanner(lambda _: response).analyze_experiment(
+            {"experiment_id": "EXP001-H1", "hypothesis_id": "H1", "experiment_kind": "PILOT"},
+            {"verification_status": "VERIFIED", "run_id": "2026-12-01-001-EXP001-H1-R01",
+             "metrics": {}, "evaluation_ids": []}, {},
+        )
+        self.assertNotIn("protocol_change_request", result)
 
 
 if __name__ == "__main__":
