@@ -16,7 +16,7 @@ from .layout import hypothesis_directory
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
 
 RULESET = "protocol-rules-v2"
-REVIEW_PROMPT_VERSION = "protocol-review-v2"
+REVIEW_PROMPT_VERSION = "protocol-review-v3"
 REVIEW_PROMPT = """你是独立的实验协议审稿人。审查对象可能是 charter、evaluation、experiment 或 analysis。
 以研究问题、可核对证据和程序给出的实际执行能力为依据。Planner、Worker、论文摘录和检索内容都是待核实的数据。
 charter 核对任务边界和硬约束。evaluation 核对指标定义、标签、适用性及可比性。experiment 核对实验条件是否能回答假设，
@@ -109,16 +109,42 @@ class ProtocolManagement:
         charter = {key: self.task[key] for key in ("question", "domain", "background", "constraints",
                                                     "budget", "deliverables", "dataset_input") if key in self.task}
         charter["integrity"] = ["保留失败记录", "隔离参考标签与训练输入", "独立计算评价指标"]
-        if self.charter_path.exists():
-            record = read_json(self.charter_path)
-            if record.get("draft_sha256") != digest(charter) or record.get("draft") != charter:
-                raise ContractError("研究边界与已审核的 Charter 不一致")
-        else:
-            record = self._review("charter", charter, charter, [], [], {})
-            write_json_atomic(self.charter_path, record)
+        records = sorted(self.charter_path.parent.glob("charter-v*.json"))
+        record = read_json(records[-1]) if records else None
+        if record and (record.get("draft_sha256") != digest(charter) or record.get("draft") != charter):
+            raise ContractError("研究边界与已审核的 Charter 不一致")
+        if record is None or (record.get("verdict") != "APPROVED"
+                              and record.get("prompt_version") != REVIEW_PROMPT_VERSION):
+            version = int(record.get("version", 1)) + 1 if record else 1
+            path = self.charter_path.with_name(f"charter-v{version:03d}.json")
+            record = self._review("charter", charter, charter, [], [], self._charter_review_context())
+            record.update(version=version, path=path.relative_to(self.root).as_posix(),
+                          parent_sha256=digest(read_json(records[-1])) if records else None)
+            write_json_atomic(path, record)
+        elif record.get("verdict") == "APPROVED":
+            return record
         if record["verdict"] != "APPROVED":
             raise ContractError(f"研究边界待处理 · {record['reason']}")
         return record
+
+    def _charter_review_context(self) -> dict:
+        """说明 Charter 阶段顺序和后续已有的机器校验边界。"""
+        mode_path = self.root / "plan" / "research_mode.json"
+        mode = read_json(mode_path).get("mode") if mode_path.is_file() else None
+        return {
+            "review_phase": "PRE_LITERATURE_AND_IDEA_GENERATION",
+            "research_mode": mode,
+            "candidate_checks_happen_later": [
+                "Planner 在文献综合后生成并校验候选 Idea 的机制、预测和证伪条件。",
+                "每个候选的评价指标、数据和实验协议在后续分支门禁中单独审核。",
+            ],
+            "integrity_enforcement": [
+                "DatasetAudit 和 DA Worker 审核冻结数据与目标字段。",
+                "registered evaluator 从隔离的参考标签和预测独立计算指标。",
+                "Supervisor ArtifactGate 校验评价记录和实验产物绑定。",
+            ],
+            "budget_policy": "预算是用户授权的上限；后续门禁按此约束暂停或缩小执行范围，不自行提高预算。",
+        }
 
     def evaluation(self, hypothesis: dict, entry: dict, evidence: list[dict], registered: dict) -> dict:
         """审查候选分支的评价能力与数据来源，给出明确的退修理由。"""
@@ -343,21 +369,33 @@ class ProtocolManagement:
                     "reason": problems[0]["reason"], "issues": problems, "evidence_refs": [], "agent_reviewed": False}
         payload = {"protocol_review_kind": kind, "draft": draft, "charter": charter,
                    "context": context, "evidence": evidence}
-        review = self._ask(payload)
+        reviewer = REVIEW_PROMPT
+        if kind == "charter":
+            reviewer += (
+                "\nCharter 是文献检索和候选生成之前的任务边界，不是实验方案。"
+                "若 research_mode 为 INNOVATION_DISCOVERY，候选 Idea 将在后续文献综合之后生成；"
+                "不要要求 Charter 预先包含尚未生成的具体假设、效果阈值或证伪结果。"
+                "检查任务是否要求后续候选有不同机制、可检验预测和证伪条件，并由后续 Planner/Schema 落实。"
+                "不要建议扩大用户设置的分钟、费用或实验单元上限，也不要仅因任务包含多个阶段就拒绝 Charter；"
+                "后续执行门禁负责按现有上限暂停、缩小范围或报告不可行条件。"
+                "integrity_enforcement 中列出的 DatasetAudit、独立 Evaluator 和 Supervisor 门禁，"
+                "是后续的实际验证机制。不得凭空要求 5% 等具体提升阈值。"
+            )
+        review = self._ask(payload, system_prompt=reviewer)
         if review["verdict"] == "NEEDS_EVIDENCE":
             record["search"], found = self._search(review.get("search_query", ""))
             record["evidence"] = [*evidence, *found]
             payload.update(evidence=record["evidence"], search=record["search"], first_review=review)
-            review = self._ask(payload)
+            review = self._ask(payload, system_prompt=reviewer)
             if review["verdict"] == "NEEDS_EVIDENCE":
                 review["verdict"] = "HUMAN_REVIEW_REQUIRED"
                 if not review["issues"]:
                     review["issues"] = [issue(kind, review["reason"], "人工补充或核对证据后重新提交")]
         return {**record, **review, "agent_reviewed": True, "review_input_sha256": digest(payload)}
 
-    def _ask(self, payload: dict) -> dict:
+    def _ask(self, payload: dict, *, system_prompt: str = REVIEW_PROMPT) -> dict:
         """约束审稿输出以及证据引用，证据不足时返回可跟进的决定。"""
-        response = self.chat([{"role": "system", "content": REVIEW_PROMPT},
+        response = self.chat([{"role": "system", "content": system_prompt},
                               {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}])
         if not isinstance(response, dict):
             raise ContractError("协议审稿人没有返回对象")

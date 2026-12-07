@@ -5,13 +5,14 @@ from datetime import datetime, timezone
 import sys
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from scientist_core.contracts.loader import ContractError, validate_artifact
 from scientist_core.research.models import ResearchBrief
-from scientist_core.research.planner import PlannerError, ResearchPlanner
+from scientist_core.research.planner import PlannerError, ResearchPlanner, _normalize_import_packages
 
 
 def hypothesis(identifier: str = "H1") -> dict:
@@ -44,6 +45,22 @@ class PlannerTests(unittest.TestCase):
         return ResearchBrief("Does scaling improve classifier accuracy?", "machine-learning",
                              {"max_wall_minutes": 20}, {})
 
+    def test_distribution_name_is_normalized_to_python_import_name(self):
+        """把模型常写的 scikit-learn 发行名转换为 Worker 可验证的 sklearn 导入名。"""
+        self.assertEqual(_normalize_import_packages(["scikit-learn", "numpy", "sklearn"]),
+                         ["sklearn", "numpy"])
+
+    def test_idea_revision_preserves_controller_owned_hypothesis_id(self):
+        """修订稿即使重写了对象 ID，Planner 仍保留编排器分配的稳定身份。"""
+        original = {"hypothesis_id": "H2", "related_evidence_ids": ["EV_001"]}
+        revised = {"hypothesis_id": "H4", "claim": "A revised testable mechanism."}
+        planner = ResearchPlanner(lambda _: revised)
+        with patch.object(ResearchPlanner, "_validate_hypothesis", side_effect=lambda item, *_: item):
+            result = planner.revise_innovation_idea(
+                self.brief(), original, {"comments": "Revise the mechanism."}, [],
+            )
+        self.assertEqual(result["hypothesis_id"], "H2")
+
     def test_repairs_plain_text_knowledge_summary_once(self):
         """模型把 summary 写成普通文字时，按知识报告契约定向修复一次。"""
         source = {"id": "ev-001", "title": "Few-shot learning", "url": "https://example.org/paper",
@@ -67,14 +84,18 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(planner.calls, 2)
         self.assertIn("validation_error", messages[1][1]["content"])
 
-    def test_rejects_hypothesis_with_unknown_paper(self):
-        """不接受模型引用到 LIT 没有返回的文献 ID。"""
+    def test_repairs_hypothesis_with_unknown_paper_once(self):
+        """候选引用无效文献 ID 时要求模型按反馈修复，并校验重试结果。"""
         calls = iter([
             {"summary": "Studies compare preprocessing.", "research_gaps": [],
              "existing_methods": ["KNN"], "existing_baselines": ["raw KNN"],
              "datasets": ["Iris"], "metrics": ["accuracy"], "conflicts": [],
              "unknowns": [], "evidence_refs": ["EV_001"]},
             {"hypotheses": [hypothesis(f"H{n}") for n in range(1, 4)]},
+            {"hypotheses": [
+                {**hypothesis(f"H{n}"), "related_evidence_ids": ["EV_001"]}
+                for n in range(1, 4)
+            ]},
         ])
         planner = ResearchPlanner(lambda _: next(calls))
         synthesis = planner.synthesize_literature(
@@ -82,12 +103,13 @@ class PlannerTests(unittest.TestCase):
             [{"evidence_id": "EV_001", "claim": "The test evidence improves accuracy."}],
             [],
         )
-        with self.assertRaisesRegex(PlannerError, "unknown evidence ID"):
-            planner.generate_hypotheses(
-                self.brief(), synthesis,
-                [{"evidence_id": "EV_001", "claim": "The test evidence improves accuracy."}],
-                [{"executor_id": "iris_knn"}],
-            )
+        result = planner.generate_hypotheses(
+            self.brief(), synthesis,
+            [{"evidence_id": "EV_001", "claim": "The test evidence improves accuracy."}],
+            [{"executor_id": "iris_knn"}],
+        )
+        self.assertEqual(len(result), 3)
+        self.assertEqual(planner.calls, 3)
 
     def test_hypothesis_count_is_repaired_to_supported_range(self):
         """对过少或过多的候选请求修复，并接受上下界。"""

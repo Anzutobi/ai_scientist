@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import json
+import http.client
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -22,6 +24,7 @@ from scientist_core.capabilities.search import (  # noqa: E402
     parse_openalex,
     paper_key,
     save_search,
+    search_openalex,
 )
 from scientist_core.contracts.loader import load_task, now_iso, validate_jsonl  # noqa: E402
 from scientist_core.stages.base import StageContext  # noqa: E402
@@ -94,6 +97,13 @@ def paper(title: str, doi: str | None, url: str, abstract: str, source: str = "o
 
 
 class ParseTest(unittest.TestCase):
+    def test_remote_disconnect_is_recordable_search_error(self) -> None:
+        """文献服务关闭连接时，将底层异常转换为可记录的 SearchError。"""
+        with patch("scientist_core.capabilities.search.urlopen",
+                   side_effect=http.client.RemoteDisconnected("Remote end closed connection")):
+            with self.assertRaisesRegex(SearchError, "network error.*Remote end closed connection"):
+                search_openalex("few-shot medicine", 5)
+
     def test_parse_openalex(self) -> None:
         papers = parse_openalex(OPENALEX_PAYLOAD)
         self.assertEqual(len(papers), 1)

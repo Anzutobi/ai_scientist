@@ -37,7 +37,7 @@
     "license": {"type": "string"}, "sha256": {"$ref": "#/definitions/hash"}
    }
   }},
-  "packages": {"type": "array", "maxItems": 20, "uniqueItems": true, "items": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,79}$"}},
+  "packages": {"type": "array", "maxItems": 20, "uniqueItems": true, "items": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,79}$"}},
   "metrics": {"type": "object", "minProperties": 1, "maxProperties": 5,
    "propertyNames": {"pattern": "^[a-z][a-z0-9_]{0,35}$"},
    "additionalProperties": {

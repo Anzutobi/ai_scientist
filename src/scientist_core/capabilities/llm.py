@@ -226,6 +226,8 @@ def _post_json(url: str, payload: Dict[str, Any], cfg: LLMConfig, timeout: float
         raise LLMError(f"network error for {url}: {exc.reason}") from exc
     except TimeoutError as exc:
         raise LLMError(f"timeout for {url}") from exc
+    except OSError as exc:
+        raise LLMError(f"network error for {url}: {exc}") from exc
 
     try:
         data = json.loads(body)

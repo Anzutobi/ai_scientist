@@ -34,7 +34,7 @@ dataset.source 可用支持平台的公开直达 HTTPS 文件、builtin:<登记�
 内置数据由加载器生成 CSV，使用 format=csv、target=target，输入列由系统命名，可省略 features。
 input:dataset 仅在 task_dataset_input 存在时使用，沿用其 format，目标列由用户背景或已知数据结构确定。
 本地 legacy 引用 local:相对路径须来自用户背景的明确声明。公开镜像须对应同一版本。不将目标别名或泄漏标签的列列为 features。
-assets 每项含 name、source，可选 revision、sha256、license；使用明确文件链接提供权重、tokenizer 等。packages 为依赖导入名列表。
+assets 每项含 name、source，可选 revision、sha256、license；使用明确文件链接提供权重、tokenizer 等。packages 为 Python 导入名列表，例如发行包 scikit-learn 的导入名是 sklearn。
 metrics 为指标名到定义的映射，定义含 recipe、direction。recipe 允许 accuracy、macro_f1、balanced_accuracy、mae、rmse、exact_match、mean_formula、ari、nmi、silhouette。
 mean_formula 仅用于回归，对每对数值用 pred、target、算术和 abs/min/max，随后取均值，须提交至少两组 targets/predictions/expected 校验。structured 仅支持 exact_match。聚类需要一致的数值特征。ARI/NMI 使用外部参考标签，silhouette 使用留出特征，方向均为 maximize。
 clustering 可设置 feature_scaling（none 或 standardize_train，默认 none）与 distance（euclidean 或 manhattan，默认 euclidean）。
@@ -85,8 +85,10 @@ def generated_entry(hypothesis: dict) -> dict:
         raise ValueError("通用实验缺少对照方法")
     baseline = hypothesis["baseline_candidates"][0]
     methods = [name for name in hypothesis["method_candidates"] if name != baseline]
-    if dataset["ref"] not in hypothesis["dataset_candidates"] or not methods:
-        raise ValueError("通用实验需要已引用的数据及不同于基线的候选方法")
+    if dataset["ref"] not in hypothesis["dataset_candidates"]:
+        raise ValueError(f"数据契约 ref={dataset['ref']} 必须与 dataset_candidates 中一项完全一致")
+    if not methods:
+        raise ValueError("method_candidates 必须包含至少一个与 baseline_candidates[0] 不同的方法")
     return {
         "executor_id": GENERATED, "backend_id": ExecutionBackend.GENERATED_PYTHON.value,
         "dataset_ref": dataset["ref"], "dataset_name": dataset["ref"],

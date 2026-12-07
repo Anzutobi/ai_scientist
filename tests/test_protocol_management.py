@@ -44,6 +44,32 @@ class ProtocolTests(unittest.TestCase):
         protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
         return ExperimentManager(self.root, self.state, self.task, planner, self.supervisor, protocol=protocol)
 
+    def test_outdated_charter_review_is_versioned_with_idea_phase_context(self):
+        """新审查规则复核旧版 Charter，并说明创新候选在后续阶段生成。"""
+        draft = {key: self.task[key] for key in ("question", "domain", "background", "constraints",
+                                                  "budget", "deliverables", "dataset_input") if key in self.task}
+        draft["integrity"] = ["保留失败记录", "隔离参考标签与训练输入", "独立计算评价指标"]
+        write_json_atomic(self.root / "plan/research_mode.json", {"mode": "INNOVATION_DISCOVERY"})
+        old = {"kind": "charter", "version": 1, "draft": draft, "draft_sha256": digest(draft),
+               "prompt_version": "protocol-review-v2", "ruleset": "protocol-rules-v2",
+               "verdict": "NEEDS_REVISION", "reason": "旧审查要求预先给出假设。", "issues": []}
+        write_json_atomic(self.root / "research/protocols/charter-v001.json", old)
+
+        def reviewer(messages):
+            """核对修订后的 Charter 提示及程序验证上下文。"""
+            self.assertIn("不要要求 Charter 预先包含", messages[0]["content"])
+            request = json.loads(messages[-1]["content"])
+            self.assertEqual(request["context"]["research_mode"], "INNOVATION_DISCOVERY")
+            self.assertIn("registered evaluator", " ".join(request["context"]["integrity_enforcement"]))
+            return APPROVE
+
+        result = ProtocolManagement(self.root, self.state, self.task, reviewer,
+                                    "review-fixture").charter()
+
+        self.assertEqual(result["path"], "research/protocols/charter-v002.json")
+        self.assertEqual(result["parent_sha256"], digest(old))
+        self.assertEqual(read_json(self.root / "research/protocols/charter-v001.json"), old)
+
     def test_analysis_task_is_protocol_reviewed_and_bound_to_dataset_hash(self):
         calls = []
 

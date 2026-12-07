@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+from importlib.metadata import packages_distributions
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
@@ -58,9 +60,9 @@ feasibility、performance_value、discovery_value 各含 0–1 的 score 和理�
 不得添加 schema 未知字段，不要给未发现的模型或数据编造链接。
 candidate_experiment_id 可以使用登记目录、python.generated.v1 或 unsupported。related_evidence_ids 只能引用输入证据 ID。
 登记 sklearn 后端用于受控表格分类或回归。需要自定义实现或聚类时使用 python.generated.v1，
-提供 generated_plan；baseline_candidates 和 method_candidates 使用独立于执行后端的科学方法标识。
+提供 generated_plan；packages 填 Python 导入名，例如 scikit-learn 的导入名为 sklearn。baseline_candidates 和 method_candidates 使用独立于执行后端的科学方法标识。
 若提供了 task_dataset_input，可执行实验必须使用它。否则使用公开文件直链、discover:public 或可用的内置数据。
-例如 sklearn.digits 的 dataset 可写 {"ref":"sklearn.digits","source":"builtin:sklearn.digits","format":"csv","target":"target"}。
+例如 sklearn.digits 的 dataset 可写 {"ref":"sklearn.digits","source":"builtin:sklearn.digits","format":"csv","target":"target"}，并且 dataset_candidates 必须包含完全相同的 "sklearn.digits"。baseline_candidates[0] 与 method_candidates 中至少一项必须是不同方法标识，二者都须是 worker 已知能力中可实现的不同机制，不可重复填写同一方法。
 如果已有证据不足，明确把缺项写入 novelty_gap 和 confounders，不要把未知内容写成事实。
 只返回 JSON 对象，格式为 {"hypotheses": [...]}。
 """
@@ -229,6 +231,13 @@ class ResearchPlanner:
                 system_prompt += (
                     "本次是创新探索。每个候选都必须使用 python.generated.v1，明确具体机制与可证伪预测，"
                     "dataset 可使用 discover:public、公开直链或内置数据。不得把重新比较已知方法包装成创新。"
+                    "dataset.ref 必须逐字出现在同一候选的 dataset_candidates 中。baseline_candidates[0] "
+                    "必须与 method_candidates 至少一个条目不同，并且对照和候选都要写明可执行的方法机制。"
+                )
+            if attempt:
+                system_prompt += (
+                    "上一轮候选未通过校验。严格按输入 format_feedback 修改所有候选后重新返回完整 JSON，"
+                    "不要保留导致校验失败的数据引用或重复的基线/候选方法。"
                 )
             payload = self._ask(system_prompt, context)
             try:
@@ -236,7 +245,7 @@ class ResearchPlanner:
                 if innovative and any(item["candidate_experiment_id"] != GENERATED for item in hypotheses):
                     raise ContractError("创新 Idea 必须使用经过 Supervisor 隔离的数据审核执行器")
                 return hypotheses
-            except (ContractError, KeyError, TypeError, ValueError) as exc:
+            except (ContractError, PlannerError, KeyError, TypeError, ValueError) as exc:
                 if attempt:
                     raise PlannerError(f"候选假设未通过结构校验 · {exc}") from exc
                 context["format_feedback"] = str(exc)[:1500]
@@ -269,6 +278,7 @@ class ResearchPlanner:
         executor = hypothesis["candidate_experiment_id"]
         if executor == GENERATED:
             config = hypothesis.get("generated_plan")
+            config["packages"] = _normalize_import_packages(config.get("packages", []))
             validate_artifact("generated_plan", config, source="Planner resources")
             validate_dataset_source(config["dataset"], brief.dataset_format, pending=True)
             validate_local_sources(config, brief.background)
@@ -329,8 +339,7 @@ class ResearchPlanner:
              "novelty_review": dict(review), "related_works": _compact(list(references)[:6], 900),
              "budget": dict(brief.budget)},
         )
-        if result.get("hypothesis_id") != hypothesis.get("hypothesis_id"):
-            raise PlannerError("Idea 修订不得更改稳定的 hypothesis_id")
+        result["hypothesis_id"] = hypothesis["hypothesis_id"]
         return self._validate_hypothesis(result, valid_ids, brief)
 
     def assess_innovation_feasibility(self, brief: ResearchBrief, hypothesis: Mapping[str, Any]) -> dict:
@@ -794,6 +803,22 @@ def _knowledge_synthesis_issue(payload: Mapping[str, Any], brief: ResearchBrief,
     except ContractError as exc:
         return str(exc)
     return None
+
+
+def _normalize_import_packages(packages: list[str]) -> list[str]:
+    """把模型给出的发行包名映射到 Worker 实际执行的 Python 导入名。"""
+    modules_by_distribution = {
+        distribution.lower().replace("_", "-"): module
+        for module, names in packages_distributions().items()
+        for distribution in names
+    }
+    normalized = []
+    for package in packages:
+        module = modules_by_distribution.get(package.lower().replace("_", "-"), package)
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", module):
+            raise ContractError(f"依赖 {package} 没有可用的 Python 导入名")
+        normalized.append(module)
+    return list(dict.fromkeys(normalized))
 
 
 def _string_list(value: Any) -> List[str]:

@@ -105,6 +105,14 @@ def start(existing: Path | None = None, *, data: Path | None = None,
         return 130
     except (ContractError, orchestrator.OrchestratorError, OSError, ValueError) as exc:
         print(f"\n无法继续研究。{exc}", file=sys.stderr)
+        if run_dir:
+            try:
+                state = orchestrator.load_state(run_dir)
+            except (ContractError, orchestrator.OrchestratorError, OSError, ValueError):
+                state = None
+            if state and state["status"] == "RUNNING":
+                print("检查点已保留。修复或恢复网络后继续研究")
+                print(f'python -m scientist_core study --resume "{run_dir}"')
         return 2
 
 

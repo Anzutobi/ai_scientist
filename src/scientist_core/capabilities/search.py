@@ -491,6 +491,8 @@ def _get_text(url: str, timeout: float, accept: str = "*/*") -> str:
         raise SearchError(f"network error for {url}: {exc.reason}") from exc
     except TimeoutError as exc:
         raise SearchError(f"timeout for {url}") from exc
+    except OSError as exc:
+        raise SearchError(f"network error for {url}: {exc}") from exc
 
 
 def _text(element: ET.Element, tag: str) -> str:
