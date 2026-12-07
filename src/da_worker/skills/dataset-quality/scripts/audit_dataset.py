@@ -21,10 +21,12 @@ def records(path, spec):
     with path.open(encoding="utf-8-sig", newline="") as handle:
         if spec["format"] == "csv":
             reader = csv.DictReader(handle, delimiter=spec.get("delimiter", ","), strict=True)
-            fields = reader.fieldnames
+            fields = [name for name in (reader.fieldnames or []) if name and name.strip()]
+            reader.fieldnames = fields
             if not fields or not all(fields) or len(set(fields)) != len(fields):
                 raise ValueError("CSV 表头为空或存在重复列")
-            yield reader
+            yield ({name: value for name, value in row.items() if name in fields}
+                   for row in reader)
         elif spec["format"] == "jsonl":
             yield (json.loads(line) for line in handle if line.strip())
         else:
@@ -85,9 +87,7 @@ def audit(path, spec):
                     truncated = True
                     break
                 rows += 1
-                if not isinstance(row, dict) or None in row or (
-                    spec["format"] == "csv" and any(value is None for value in row.values())
-                ):
+                if not isinstance(row, dict) or None in row:
                     problems.add("数据包含非对象记录或 CSV 列数错误")
                     continue
                 if spec["format"] == "csv":
@@ -103,7 +103,10 @@ def audit(path, spec):
                         labels[json.dumps(label, sort_keys=True, ensure_ascii=False)] += 1
                         if task_type == "regression" and not numerical(label):
                             problems.add("回归目标含非有限数值")
-                used = set(features) if features is not None else row.keys() - {target}
+                used = set(features) if features is not None else {
+                    name for name, value in row.items()
+                    if name != target and not _identifier_column(name) and not missing(value)
+                }
                 checked_features.update(used)
                 if not used or not used <= row.keys():
                     problems.add("数据缺少协议指定的输入特征")
@@ -155,6 +158,12 @@ def audit(path, spec):
         "possible_target_leakage": [name[:100] for name in leaks[:COLUMN_SUMMARY_LIMIT]],
         "blockers": sorted(problems),
     }
+
+
+def _identifier_column(name):
+    """Exclude conventional record identifiers from inferred model features."""
+    normalized = "".join(char for char in name.casefold() if char.isalnum())
+    return normalized in {"id", "index", "rowid", "recordid", "sampleid", "patientid"}
 
 
 def main():

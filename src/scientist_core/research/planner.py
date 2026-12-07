@@ -328,19 +328,41 @@ class ResearchPlanner:
         references: Iterable[Mapping[str, Any]],
     ) -> dict:
         """依据相近工作的局限修订 Idea，并复核完整假设与实验契约。"""
-        # Idea 引文仅能引用写入 LIT 快照的证据。新检索结果保存在 NoveltyReviewRecord。
-        valid_ids = set(hypothesis.get("related_evidence_ids", []))
-        result = self._ask(
+        reference_rows = list(references)
+        valid_ids = {
+            str(row.get("evidence_id") or row.get("paper_id"))
+            for row in reference_rows
+            if row.get("evidence_id") or (row.get("paper_id") and
+                                           not str(row["paper_id"]).startswith("review-"))
+        }
+        context = {"research_question": brief.research_question,
+                   "hypothesis_schema": load_schema("hypothesis"),
+                   "generated_plan_schema": load_schema("generated_plan"),
+                   "hypothesis": dict(hypothesis), "novelty_review": dict(review),
+                   "related_works": _compact(reference_rows[:6], 900),
+                   "valid_literature_evidence_ids": sorted(valid_ids),
+                   "budget": dict(brief.budget)}
+        prompt = (
             INNOVATION_GUIDANCE + "\n根据相近工作及审查意见修订该创新创意。保留假设编号，针对具体局限形成可证伪差异，"
-            "不得只替换模型、数据集或参数名称。返回完整且符合附带 hypothesis schema 的对象，"
-            "只可引用输入证据 ID，并沿用系统可执行的数据契约。",
-            {"research_question": brief.research_question, "hypothesis_schema": load_schema("hypothesis"),
-             "generated_plan_schema": load_schema("generated_plan"), "hypothesis": dict(hypothesis),
-             "novelty_review": dict(review), "related_works": _compact(list(references)[:6], 900),
-             "budget": dict(brief.budget)},
+            "不得只替换模型、数据集或参数名称。返回完整且符合附带 hypothesis schema 的对象。"
+            "related_evidence_ids 只能使用 valid_literature_evidence_ids 中的 ID。"
+            "related_works 中以 review- 开头的检索结果只供新颖性审查，不得作为文献引用。"
+            "沿用系统可执行的数据契约。"
         )
+        result = self._ask(prompt, context)
         result["hypothesis_id"] = hypothesis["hypothesis_id"]
-        return self._validate_hypothesis(result, valid_ids, brief)
+        try:
+            return self._validate_hypothesis(result, valid_ids, brief)
+        except PlannerError as exc:
+            context["validation_error"] = str(exc)
+            context["invalid_revision"] = result
+            repaired = self._ask(
+                "修复 Idea 修订稿的校验错误，只返回完整假设 JSON。保留输入中的 hypothesis_id，"
+                "related_evidence_ids 只能来自 valid_literature_evidence_ids。",
+                context,
+            )
+            repaired["hypothesis_id"] = hypothesis["hypothesis_id"]
+            return self._validate_hypothesis(repaired, valid_ids, brief)
 
     def assess_innovation_feasibility(self, brief: ResearchBrief, hypothesis: Mapping[str, Any]) -> dict:
         """在检索数据源前审核 Idea 的技术成本、预算及初步可行性。"""
@@ -381,21 +403,54 @@ class ResearchPlanner:
         source_ids = {idea_id: ids for idea_id, ids in source_ids.items() if ids}
         if not source_ids:
             raise PlannerError("可行 Idea 缺少带稳定 ID 的可访问数据源")
-        result = self._ask(
+        prompt = (
             INNOVATION_GUIDANCE + "\n从已通过新颖性初筛与预算可行性审核且数据源可访问的 Idea 中"
             "同时选定一个 Idea 和它的具体 DatasetSourceCandidate。"
             "根据创新价值、现有证据、数据源授权/版本/容量、方法执行能力和预算比较。"
             "只返回 selected_idea_id、selected_dataset_source_id、reason、risks。"
-            "当前 ACCEPT 只是初筛，不能声称证明了原创性。",
-            {"ideas": eligible, "dataset_sources": dict(sources), "budget": dict(budget)},
+            "selected_idea_id 和 selected_dataset_source_id 必须逐字来自输入候选。"
+            "当前 ACCEPT 只是初筛，不能声称证明了原创性。"
         )
-        selected = result.get("selected_idea_id")
-        source_id = result.get("selected_dataset_source_id")
-        reason, risks = result.get("reason"), result.get("risks")
-        if (selected not in source_ids or source_id not in source_ids.get(selected, set())
-                or not isinstance(reason, str) or len(reason.strip()) < 8
-                or not isinstance(risks, list) or not all(isinstance(item, str) for item in risks)):
-            raise PlannerError("最终 Idea 或精确数据源选择不在可行且可访问的候选集合中")
+        context = {"ideas": eligible, "dataset_sources": dict(sources), "budget": dict(budget),
+                   "valid_source_ids_by_idea": {key: sorted(value) for key, value in source_ids.items()}}
+
+        def parse_selection(result: dict) -> tuple[str | None, str | None, str | None, list | None]:
+            selected = result.get("selected_idea_id")
+            source_id = result.get("selected_dataset_source_id")
+            reason, risks = result.get("reason"), result.get("risks")
+            if (selected not in source_ids or source_id not in source_ids.get(selected, set())
+                    or not isinstance(reason, str) or len(reason.strip()) < 8
+                    or not isinstance(risks, list) or not all(isinstance(item, str) for item in risks)):
+                return None, None, None, None
+            return selected, source_id, reason.strip(), risks
+
+        result = self._ask(prompt, context)
+        selected, source_id, reason, risks = parse_selection(result)
+        if selected is None:
+            result = self._ask(
+                "修复最终 Idea 选择。selected_idea_id 必须严格取自 valid_source_ids_by_idea 的键，"
+                "selected_dataset_source_id 必须来自该 Idea 对应的 ID 列表。只返回完整 JSON 对象。",
+                {**context, "validation_error": "选择的 Idea 或来源 ID 不在可行候选白名单中",
+                 "invalid_selection": result},
+            )
+            selected, source_id, reason, risks = parse_selection(result)
+        if selected is None:
+            ranked = sorted(
+                eligible,
+                key=lambda item: (
+                    float(item.get("discovery_value", {}).get("score", 0)),
+                    float(item.get("feasibility", {}).get("score", 0)),
+                    float(item.get("performance_value", {}).get("score", 0)),
+                    str(item.get("hypothesis_id", "")),
+                ),
+                reverse=True,
+            )
+            selected_idea = ranked[0]
+            selected = selected_idea["hypothesis_id"]
+            source_id = sorted(source_ids[selected])[0]
+            reason = ("Planner 两次未返回有效候选 ID，按已记录的 discovery、feasibility、performance 分数"
+                      "排序，并冻结该 Idea 的首个可用版本化数据源。")
+            risks = ["选题排序使用程序化分数兜底，建议在报告中注明。"]
         return {"recommended_hypothesis_id": selected, "reason": reason.strip(),
                 "selected_dataset_source_id": source_id, "risks": risks, "evidence_refs": []}
 

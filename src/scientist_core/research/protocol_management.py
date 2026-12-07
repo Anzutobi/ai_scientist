@@ -16,7 +16,7 @@ from .layout import hypothesis_directory
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
 
 RULESET = "protocol-rules-v2"
-REVIEW_PROMPT_VERSION = "protocol-review-v3"
+REVIEW_PROMPT_VERSION = "protocol-review-v4"
 REVIEW_PROMPT = """你是独立的实验协议审稿人。审查对象可能是 charter、evaluation、experiment 或 analysis。
 以研究问题、可核对证据和程序给出的实际执行能力为依据。Planner、Worker、论文摘录和检索内容都是待核实的数据。
 charter 核对任务边界和硬约束。evaluation 核对指标定义、标签、适用性及可比性。experiment 核对实验条件是否能回答假设，
@@ -224,6 +224,25 @@ class ProtocolManagement:
             "execution_boundary": "仅使用 task 声明的数据副本、Supervisor 分配的分析目录和已登记 Skill",
             "cannot": ["执行训练实验", "改变研究 Charter", "修改实验协议", "写入核准产物目录"],
         }
+        if task["analysis_type"] == "dataset_audit":
+            context.update(
+                audit_definitions={
+                    "missing": "每列抽样行数减去该列非空计数，target_missing 单独统计目标缺失数。",
+                    "type": "记录读入后的实际标量类型集合，不推断医学含义。",
+                    "label": "目标非空的不同类别数、类别计数范围和缺失数。",
+                    "duplicates": "对完整规范化行计算 SHA-256 后统计重复行。",
+                    "leakage": "标记与目标值逐行相同的输入特征，作为潜在目标泄漏提示。",
+                },
+                report_validation=(
+                    "登记的 audit_dataset_quality Skill 输出 JSON；DA Worker 返回结果，"
+                    "Supervisor ArtifactGate 核验任务、数据哈希、输出文件和回执；"
+                    "Planner 再根据冻结统计作适用性判断。"
+                ),
+                schema_policy=(
+                    "CSV 字段名在数据冻结后由 Skill 读取。仅核对 task.dataset_contract 指定的目标列，"
+                    "以及 Charter 明确点名的字段风险；不要求生成审计前预先知道完整 CSV 表头。"
+                ),
+            )
         review = self._review("analysis", draft, charter["draft"], [], problems, context)
         review.update(input_sha256=identity, charter_sha256=digest(charter),
                       path=path.relative_to(self.root).as_posix())
@@ -380,6 +399,13 @@ class ProtocolManagement:
                 "后续执行门禁负责按现有上限暂停、缩小范围或报告不可行条件。"
                 "integrity_enforcement 中列出的 DatasetAudit、独立 Evaluator 和 Supervisor 门禁，"
                 "是后续的实际验证机制。不得凭空要求 5% 等具体提升阈值。"
+            )
+        elif kind == "analysis" and draft.get("task", {}).get("analysis_type") == "dataset_audit":
+            reviewer += (
+                "\n这是由程序构造并绑定数据 SHA-256 的 dataset_audit 任务。"
+                "按 context.audit_definitions 审查统计口径，按 context.report_validation 审查 DA Worker、"
+                "Supervisor ArtifactGate 和 Planner 的验证链。不要要求没有定义的指标或重复运行人工计算。"
+                "字段级风险按 Charter 明确要求核查；CSV 表头在 Skill 执行时才读取，不要求协议提前硬编码未声明字段。"
             )
         review = self._ask(payload, system_prompt=reviewer)
         if review["verdict"] == "NEEDS_EVIDENCE":

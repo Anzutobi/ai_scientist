@@ -317,8 +317,11 @@ def load_rows(directory: Path, config: dict) -> tuple[list[dict], list | None, d
     dataset = config["dataset"]
     with (directory / "resources/dataset").open(encoding="utf-8-sig", newline="") as handle:
         if dataset["format"] == "csv":
-            rows = [{key: _scalar(value) for key, value in row.items() if isinstance(key, str) and value is not None}
-                    for row in csv.DictReader(handle, delimiter=dataset.get("delimiter", ","))]
+            reader = csv.DictReader(handle, delimiter=dataset.get("delimiter", ","))
+            fields = [name for name in (reader.fieldnames or []) if name and name.strip()]
+            reader.fieldnames = fields
+            rows = [{key: _scalar(value) for key, value in row.items()
+                     if key in fields and value is not None} for row in reader]
         elif dataset["format"] == "jsonl":
             rows = [json.loads(line) for line in handle if line.strip()]
         else:
@@ -336,7 +339,13 @@ def load_rows(directory: Path, config: dict) -> tuple[list[dict], list | None, d
     names = dataset.get("features")
     if names and (target in names or any(not set(names) <= row.keys() for row in rows)):
         raise ValueError("数据缺少指定特征列，或特征包含目标字段")
-    features = [{key: value for key, value in row.items() if key != target and (not names or key in names)}
+    if names is None:
+        excluded = {key for key in rows[0]
+                    if _identifier_column(key) or all(row.get(key) in (None, "") for row in rows)}
+    else:
+        excluded = set()
+    features = [{key: value for key, value in row.items()
+                 if key != target and key not in excluded and (not names or key in names)}
                 for row in rows]
     if any(not row for row in features):
         raise ValueError("数据记录缺少输入特征")
@@ -363,6 +372,12 @@ def load_rows(directory: Path, config: dict) -> tuple[list[dict], list | None, d
     json.dumps(features, allow_nan=False)
     json.dumps(targets, allow_nan=False)
     return features, targets, labels
+
+
+def _identifier_column(name: str) -> bool:
+    """识别常见记录编号列，避免在未显式声明时作为模型特征。"""
+    normalized = "".join(char for char in name.casefold() if char.isalnum())
+    return normalized in {"id", "index", "rowid", "recordid", "sampleid", "patientid"}
 
 
 def split_rows(targets, kind: str, seed: int, classification: bool, *, min_evaluation_rows: int = 1) -> tuple[list[int], list[int]]:

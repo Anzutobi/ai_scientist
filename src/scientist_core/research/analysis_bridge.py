@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from base64 import b64decode
 import json
+import os
 from pathlib import Path, PureWindowsPath
 import re
 import shutil
@@ -90,9 +91,12 @@ def _run_local_analysis(artifact_dir: Path, mounts: list[tuple[Path, str]], stdi
     stdin = stdin_path.open("rb") if stdin_path else None
     try:
         with log_path.open("wb") as log:
+            environment = os.environ.copy()
+            environment["SCIENTIST_ANALYSIS_WORKSPACE"] = str(workspace)
             process = subprocess.run(command, cwd=workspace, stdin=stdin or subprocess.DEVNULL,
                                      stdout=log, stderr=subprocess.STDOUT,
-                                     timeout=max(0.1, deadline - time.monotonic()), check=False)
+                                     timeout=max(0.1, deadline - time.monotonic()), check=False,
+                                     env=environment)
     finally:
         if stdin is not None:
             stdin.close()

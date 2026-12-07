@@ -1,6 +1,7 @@
 """In-container entry point. Export bounded regular files before tmpfs disappears."""
 from base64 import b64encode
 import json
+import os
 from pathlib import Path
 import stat
 import subprocess
@@ -13,12 +14,14 @@ MAX_FILES = 512
 
 def main() -> int:
     source, limit = sys.argv[1], int(sys.argv[2])
-    workspace = Path("/tmp/analysis")
-    workspace.mkdir()
-    (workspace / "data").symlink_to("/analysis-data")
-    (workspace / "previous_output").symlink_to("/analysis-previous")
+    workspace = Path(os.environ.get("SCIENTIST_ANALYSIS_WORKSPACE", "/tmp/analysis"))
+    workspace.mkdir(parents=True, exist_ok=True)
+    if not (workspace / "data").exists():
+        (workspace / "data").symlink_to("/analysis-data")
+    if not (workspace / "previous_output").exists():
+        (workspace / "previous_output").symlink_to("/analysis-previous")
     output = workspace / "output"
-    output.mkdir()
+    output.mkdir(exist_ok=True)
     process = subprocess.run([sys.executable, "-I", "-X", "utf8", source],
                              cwd=workspace, stdout=sys.stderr)
     if process.returncode:

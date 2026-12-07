@@ -61,6 +61,52 @@ class PlannerTests(unittest.TestCase):
             )
         self.assertEqual(result["hypothesis_id"], "H2")
 
+    def test_idea_revision_can_cite_any_valid_literature_record(self):
+        """修订 Idea 可引用 LIT 快照中原候选未引用的合法文献。"""
+        revised = {**hypothesis("H2"), "related_evidence_ids": ["EV_003"]}
+        planner = ResearchPlanner(lambda _: revised)
+        result = planner.revise_innovation_idea(
+            self.brief(), hypothesis("H2"), {"comments": "Clarify the distinct mechanism."},
+            [{"evidence_id": "EV_001"}, {"evidence_id": "EV_003"},
+             {"paper_id": "review-new-1"}],
+        )
+        self.assertEqual(result["related_evidence_ids"], ["EV_003"])
+
+    def test_idea_revision_repairs_citation_outside_literature_allowlist(self):
+        """修订稿使用白名单外 ID 时定向重试并继续验证。"""
+        invalid = {**hypothesis("H2"), "related_evidence_ids": ["review-new-1"]}
+        valid = {**hypothesis("H2"), "related_evidence_ids": ["EV_003"]}
+        requests = []
+        responses = iter([invalid, valid])
+        planner = ResearchPlanner(lambda messages: requests.append(messages) or next(responses))
+        result = planner.revise_innovation_idea(
+            self.brief(), hypothesis("H2"), {"comments": "Clarify the distinct mechanism."},
+            [{"evidence_id": "EV_003"}, {"paper_id": "review-new-1"}],
+        )
+        self.assertEqual(result["related_evidence_ids"], ["EV_003"])
+        self.assertEqual(planner.calls, 2)
+        self.assertIn("valid_literature_evidence_ids", requests[1][-1]["content"])
+
+    def test_innovation_selection_repairs_ids_outside_available_candidates(self):
+        """最终选题只接受可行 Idea 与其来源 ID，模型选错时给一次白名单修复。"""
+        calls = iter([
+            {"selected_idea_id": "H9", "selected_dataset_source_id": "wrong",
+             "reason": "An unsupported selection.", "risks": []},
+            {"selected_idea_id": "H2", "selected_dataset_source_id": "source-2",
+             "reason": "The method is feasible and the source is versioned.", "risks": ["Small sample"]},
+        ])
+        requests = []
+        planner = ResearchPlanner(lambda messages: requests.append(messages) or next(calls))
+        result = planner.select_innovation_idea(
+            [{"hypothesis_id": "H2"}],
+            {"H2": [{"status": "AVAILABLE", "source_id": "source-2"}]},
+            {"max_wall_minutes": 90},
+        )
+        self.assertEqual(result["recommended_hypothesis_id"], "H2")
+        self.assertEqual(result["selected_dataset_source_id"], "source-2")
+        self.assertEqual(planner.calls, 2)
+        self.assertIn("valid_source_ids_by_idea", requests[1][-1]["content"])
+
     def test_repairs_plain_text_knowledge_summary_once(self):
         """模型把 summary 写成普通文字时，按知识报告契约定向修复一次。"""
         source = {"id": "ev-001", "title": "Few-shot learning", "url": "https://example.org/paper",
