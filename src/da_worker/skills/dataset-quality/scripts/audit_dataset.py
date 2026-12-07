@@ -49,6 +49,25 @@ def numerical(value):
         return False
 
 
+def resolve_columns(requested, available):
+    """Resolve declared feature names exactly or through unambiguous separator normalization."""
+    normalized = {}
+    for name in available:
+        key = "".join(char for char in name.casefold() if char.isalnum())
+        normalized.setdefault(key, []).append(name)
+    resolved = set()
+    for name in requested:
+        if name in available:
+            resolved.add(name)
+            continue
+        key = "".join(char for char in name.casefold() if char.isalnum())
+        matches = normalized.get(key, [])
+        if len(matches) != 1:
+            return None
+        resolved.add(matches[0])
+    return resolved
+
+
 def csv_scalar(value):
     """用训练采用的标量规则解析 CSV 样本和分类标签。"""
     if isinstance(value, str):
@@ -103,13 +122,14 @@ def audit(path, spec):
                         labels[json.dumps(label, sort_keys=True, ensure_ascii=False)] += 1
                         if task_type == "regression" and not numerical(label):
                             problems.add("回归目标含非有限数值")
-                used = set(features) if features is not None else {
+                used = (resolve_columns(features, row.keys()) if features is not None else {
                     name for name, value in row.items()
                     if name != target and not _identifier_column(name) and not missing(value)
-                }
-                checked_features.update(used)
+                })
                 if not used or not used <= row.keys():
                     problems.add("数据缺少协议指定的输入特征")
+                    used = set()
+                checked_features.update(used)
                 if task_type == "clustering":
                     if first_features is None:
                         first_features = used

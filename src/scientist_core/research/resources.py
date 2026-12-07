@@ -337,7 +337,8 @@ def load_rows(directory: Path, config: dict) -> tuple[list[dict], list | None, d
         indexes = sorted(random.Random(2026).sample(range(len(rows)), dataset["max_rows"]))
         rows = [rows[index] for index in indexes]
     names = dataset.get("features")
-    if names and (target in names or any(not set(names) <= row.keys() for row in rows)):
+    resolved_names = _resolve_columns(names, rows[0].keys()) if names else None
+    if names and (target in names or resolved_names is None):
         raise ValueError("数据缺少指定特征列，或特征包含目标字段")
     if names is None:
         excluded = {key for key in rows[0]
@@ -345,7 +346,7 @@ def load_rows(directory: Path, config: dict) -> tuple[list[dict], list | None, d
     else:
         excluded = set()
     features = [{key: value for key, value in row.items()
-                 if key != target and key not in excluded and (not names or key in names)}
+                 if key != target and key not in excluded and (not names or key in resolved_names)}
                 for row in rows]
     if any(not row for row in features):
         raise ValueError("数据记录缺少输入特征")
@@ -378,6 +379,25 @@ def _identifier_column(name: str) -> bool:
     """识别常见记录编号列，避免在未显式声明时作为模型特征。"""
     normalized = "".join(char for char in name.casefold() if char.isalnum())
     return normalized in {"id", "index", "rowid", "recordid", "sampleid", "patientid"}
+
+
+def _resolve_columns(requested: list[str], available) -> set[str] | None:
+    """解析数据列声明，允许唯一的大小写与标点分隔符差异。"""
+    normalized = {}
+    for name in available:
+        key = "".join(char for char in name.casefold() if char.isalnum())
+        normalized.setdefault(key, []).append(name)
+    resolved = set()
+    for name in requested:
+        if name in available:
+            resolved.add(name)
+            continue
+        key = "".join(char for char in name.casefold() if char.isalnum())
+        matches = normalized.get(key, [])
+        if len(matches) != 1:
+            return None
+        resolved.add(matches[0])
+    return resolved
 
 
 def split_rows(targets, kind: str, seed: int, classification: bool, *, min_evaluation_rows: int = 1) -> tuple[list[int], list[int]]:

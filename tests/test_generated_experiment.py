@@ -51,6 +51,27 @@ class BuiltinDatasetTests(unittest.TestCase):
             self.assertEqual(set(targets), {0, 1, 2})
             self.assertEqual(manifest["files"][0]["source"], "builtin:sklearn.iris")
 
+    def test_declared_feature_names_resolve_separator_variants(self):
+        """CSV 列名中的空格和下划线差异按唯一规范化名称解析。"""
+        config = {
+            "task_type": "classification",
+            "dataset": {"ref": "test.csv", "source": "local:data.csv", "format": "csv",
+                        "target": "diagnosis", "features": ["concave_points_mean"]},
+            "metrics": {"macro_f1": {"recipe": "macro_f1", "direction": "maximize"}},
+        }
+        with TemporaryDirectory(prefix="science-fields-") as temporary:
+            root = Path(temporary)
+            (root / "resources").mkdir()
+            (root / "resources/dataset").write_text(
+                "concave points_mean,diagnosis\n" + "".join(
+                    f"{index / 10},{'M' if index % 2 else 'B'}\n" for index in range(1, 13)
+                ), encoding="utf-8",
+            )
+            features, targets, _ = load_rows(root, config)
+        self.assertEqual(features[0], {"concave points_mean": 0.1})
+        self.assertEqual(len(features), 12)
+        self.assertEqual(len(set(targets)), 2)
+
 
 class GeneratedExperimentTests(unittest.TestCase):
     """通过正常 Manager 与真实 Supervisor 验证目录外实验。"""

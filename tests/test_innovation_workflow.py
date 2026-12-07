@@ -265,6 +265,37 @@ class LocalAnalysisGateway:
         return receipt
 
 
+class DatasetAuditFieldTests(unittest.TestCase):
+    """验证声明特征名称与 CSV 表头的无歧义分隔符映射。"""
+
+    def test_dataset_audit_resolves_underscores_to_csv_spaces(self):
+        with TemporaryDirectory(prefix="audit-fields-") as temporary:
+            root = Path(temporary)
+            data_dir = root / "data"
+            data_dir.mkdir()
+            dataset = data_dir / "dataset"
+            dataset.write_text(
+                "id,diagnosis,concave points_mean,empty column\n"
+                "1,M,0.1,\n2,B,0.2,\n3,M,0.3,\n4,B,0.4,\n"
+                "5,M,0.5,\n6,B,0.6,\n7,M,0.7,\n8,B,0.8,\n"
+                "9,M,0.9,\n10,B,1.0,\n11,M,1.1,\n12,B,1.2,\n",
+                encoding="utf-8",
+            )
+            script = (Path(__file__).resolve().parents[1] /
+                      "src/da_worker/skills/dataset-quality/scripts/audit_dataset.py")
+            result = subprocess.run(
+                [sys.executable, str(script)], cwd=root, text=True, encoding="utf-8",
+                input=json.dumps({"arguments": {
+                    "format": "csv", "target": "diagnosis", "task_type": "classification",
+                    "features": ["concave_points_mean"], "path": "data/dataset",
+                }}), capture_output=True, check=True, timeout=10,
+            )
+            stats = json.loads(result.stdout)
+        self.assertEqual(stats["rows_checked"], 12)
+        self.assertNotIn("数据缺少协议指定的输入特征", stats["blockers"])
+        self.assertEqual(stats["possible_target_leakage"], [])
+
+
 class DatasetReadinessPlanner:
     """以确定性 Planner 裁定测试数据是否适合 Pilot。"""
 
