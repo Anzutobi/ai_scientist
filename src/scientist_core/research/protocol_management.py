@@ -8,7 +8,9 @@ from pathlib import Path
 import re
 from typing import Callable
 
-from ..capabilities.search import SearchError, search_all, search_crossref
+from ..capabilities.deep_read import deep_read
+from ..capabilities.paper_enrichment import build_paper_evidence
+from ..capabilities.search import Paper, SearchError, search_all, search_crossref
 from ..contracts.loader import ContractError, now_iso, read_json, sha256_file, validate_artifact, write_json_atomic
 from .budget import remaining_seconds
 from .generated_evaluator import validate_metrics
@@ -562,21 +564,57 @@ class ProtocolManagement:
         result = search_all(query, limit_per_source=2, timeout=min(6, remaining / 4), translate=False)
         sources, errors = list(result.sources), dict(result.errors)
         papers = result.papers
+        crossref_succeeded = False
         remaining = remaining_seconds(self.state, self.task)
         if not papers and remaining >= 2:
             sources.append("crossref")
             try:
                 papers = search_crossref(query, 4, min(6, remaining / 2))
+                crossref_succeeded = True
             except SearchError as exc:
                 errors["crossref"] = str(exc)
         search_id = hashlib.sha256(query.encode("utf-8")).hexdigest()[:8]
         found = [{"paper_id": f"review-{search_id}-{index}", "title": item.title, "source_url": item.url,
                   "doi": item.doi, "source": item.source, "year": item.year,
-                  "abstract": (item.abstract or "")[:900]}
+                  "venue": item.venue, "publication_type": item.publication_type,
+                  "html_url": item.html_url, "pdf_url": item.pdf_url,
+                  "abstract": (item.abstract or "")[:1800]}
                  for index, item in enumerate(papers[:4], 1)]
+        successful_sources = [source for source in result.sources if source not in errors]
+        if crossref_succeeded:
+            successful_sources.append("crossref")
+        status = "FOUND" if found else "NO_RESULTS" if successful_sources else "UNAVAILABLE"
         return {"query": query, "sources": sources, "retrieved_at": now_iso(),
-                "status": "FOUND" if found else "NO_RESULTS", "errors": errors}, found
+                "status": status, "errors": errors}, found
 
     def search_related_works(self, query: str) -> tuple[dict, list[dict]]:
         """为创新创意复用 OpenAlex、arXiv 和 Crossref 的限量学术检索。"""
         return self._search(query)
+
+    def deep_read_related_works(self, papers: list[dict], *, limit: int = 2) -> list[dict]:
+        """按新颖性证据缺口深读最相关论文，并只返回全文原句核验后的字段证据。"""
+        results = []
+        for paper in papers[:max(0, min(limit, 2))]:
+            remaining = remaining_seconds(self.state, self.task)
+            if remaining < 5:
+                break
+            source_url = paper.get("source_url") or paper.get("url") or ""
+            record = deep_read(
+                Paper(
+                    title=str(paper.get("title") or "Untitled"), authors=tuple(paper.get("authors") or ()),
+                    year=paper.get("year"), doi=paper.get("doi"), url=source_url,
+                    abstract=str(paper.get("abstract") or ""), venue=paper.get("venue"),
+                    source=str(paper.get("source") or "related-work"),
+                    html_url=paper.get("html_url"), pdf_url=paper.get("pdf_url"),
+                ),
+                chat=self.chat, use_llm=True, timeout=min(30, remaining / 4),
+            )
+            enriched = build_paper_evidence(record)
+            results.append({**paper, "deep_read_status": record.status,
+                            "deep_read_provider": record.provider,
+                            "deep_read_url": record.fulltext_url,
+                            "deep_read_error": record.error,
+                            "full_text_sections": record.sections,
+                            "full_text_fields": enriched["fields"],
+                            "full_text_unknown_fields": enriched["unknown_fields"]})
+        return results

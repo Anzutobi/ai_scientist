@@ -54,6 +54,15 @@ class StubPlanner:
             "source": {"path": "task.yaml", "field": "question", "text": brief.research_question},
         }
 
+    def frame_innovation_question(self, brief, synthesis, evidence):
+        """为兼容 PLAN 测试替身提供带有现有文献来源的研究框架。"""
+        refs = list(synthesis.get("evidence_refs", []))
+        return {"schema_version": 1, "research_question": brief.research_question,
+                "target_setting": brief.domain, "target_phenomenon": brief.research_question,
+                "candidate_gaps": [{"gap": "The documented mechanism has an unresolved limitation.",
+                                    "evidence_refs": refs}],
+                "unknowns": [], "evidence_refs": refs}
+
     def generate_hypotheses(self, brief, synthesis, evidence, catalog, *, direct_experiment=False,
                             direct_spec=None):
         if not direct_experiment:

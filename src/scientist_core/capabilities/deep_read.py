@@ -33,7 +33,7 @@ USEFUL_SECTIONS = ("method", "approach", "experimental", "experiment", "evaluati
 
 SYSTEM_PROMPT = """You read method and experiment sections of a paper.
 Return JSON only:
-{"methods": [], "baselines": [], "datasets": [], "metrics": [],
+{"methods": [], "baselines": [], "datasets": [], "metrics": [], "reported_results": [],
  "experimental_design": [], "useful_methods": [], "limitations": [],
  "field_evidence": [{"field": "baselines", "value": "...", "quote": "exact text from the paper"}]}
 
@@ -74,6 +74,7 @@ class DeepReadResult:
     baselines: List[str] = field(default_factory=list)
     datasets: List[str] = field(default_factory=list)
     metrics: List[str] = field(default_factory=list)
+    reported_results: List[str] = field(default_factory=list)
     experimental_design: List[str] = field(default_factory=list)
     useful_methods: List[str] = field(default_factory=list)
     limitations: List[str] = field(default_factory=list)
@@ -93,6 +94,7 @@ class DeepReadResult:
             "baselines": list(self.baselines),
             "datasets": list(self.datasets),
             "metrics": list(self.metrics),
+            "reported_results": list(self.reported_results),
             "experimental_design": list(self.experimental_design),
             "useful_methods": list(self.useful_methods),
             "limitations": list(self.limitations),
@@ -109,6 +111,7 @@ class DeepReadResult:
             ("Baselines", self.baselines),
             ("Datasets", self.datasets),
             ("Metrics", self.metrics),
+            ("Reported results", self.reported_results),
             ("Experimental design", self.experimental_design),
             ("Useful methods", self.useful_methods),
             ("Limitations", self.limitations),
@@ -278,6 +281,7 @@ def _from_payload(
         baselines=items("baselines"),
         datasets=items("datasets"),
         metrics=items("metrics"),
+        reported_results=items("reported_results"),
         experimental_design=experimental_design,
         useful_methods=items("useful_methods"),
         limitations=items("limitations"),
@@ -353,6 +357,8 @@ def _urls(paper: Paper) -> List[tuple[str, str]]:
     urls: List[tuple[str, str]] = []
     if paper.html_url:
         urls.append((paper.html_url, "html"))
+    if paper.url and paper.url.startswith(("https://", "http://")) and not paper.url.lower().endswith(".pdf"):
+        urls.append((paper.url, "html"))
     arxiv_id = _arxiv_id(paper.url) or _arxiv_id(paper.pdf_url or "")
     if arxiv_id:
         urls.append((f"https://arxiv.org/html/{arxiv_id}", "html"))

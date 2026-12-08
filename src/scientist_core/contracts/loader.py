@@ -36,6 +36,7 @@ SCHEMA_FILES = {
     "research_plan": "research_plan.schema.json",
     "research_mode": "research_mode.schema.json",
     "user_experiment_spec": "user_experiment_spec.schema.json",
+    "innovation_frame": "innovation_frame.schema.json",
     "innovation_discovery": "innovation_discovery.schema.json",
     "knowledge_report": "knowledge_report.schema.json",
     "hypothesis": "hypothesis.schema.json",

@@ -160,13 +160,17 @@ class ResearchPlanStage:
                         ctx, plan_dir, brief, evidence, enrichments,
                         "没有可核验的 LIT 文献证据，无法审查创新空间",
                     )
+                innovation_frame = _load_innovation_frame(
+                    planner, brief, synthesis, [*evidence, *enrichments], plan_dir,
+                )
                 hypotheses = _load_innovative_ideas(
                     planner, brief, synthesis, [*evidence, *enrichments], plan_dir,
+                    innovation_frame=innovation_frame,
                 )
                 if protocol is None:
                     raise PlannerError("创新研究缺少研究 Charter 和数据审核协议管理器")
                 return _innovation_plan(ctx, plan_dir, brief, planner, protocol, self.supervisor_root,
-                                        evidence, enrichments, synthesis, hypotheses)
+                                        evidence, enrichments, synthesis, hypotheses, innovation_frame)
             direct_experiment = decision["mode"] in {DIRECT_EXPERIMENT, EXPERIMENTAL}
             direct_spec = (_load_direct_experiment_spec(plan_dir, task=ctx.task)
                            if direct_experiment and (plan_dir / "user_experiment_spec.json").is_file()
@@ -267,15 +271,52 @@ def _knowledge_report(ctx, brief, evidence, enrichments):
     )
 
 
-def _load_innovative_ideas(planner, brief, synthesis, evidence, plan_dir):
+def _load_innovation_frame(planner, brief, synthesis, evidence, plan_dir):
+    """恢复或在 Idea 生成前构造有证据出处的研究问题框架。"""
+    path = plan_dir / "innovation_frame.json"
+    if path.is_file():
+        frame = read_json(path)
+        validate_artifact("innovation_frame", frame, source=str(path))
+        return frame
+    frame_builder = getattr(planner, "frame_innovation_question", None)
+    if callable(frame_builder):
+        frame = frame_builder(brief, synthesis, evidence)
+    else:
+        refs = list(synthesis.get("evidence_refs", []))
+        gaps = synthesis.get("research_gaps", [])
+        frame = {
+            "schema_version": 1, "research_question": brief.research_question,
+            "target_setting": brief.background or brief.domain,
+            "target_phenomenon": brief.research_question,
+            "candidate_gaps": [{"gap": gap, "evidence_refs": refs} for gap in gaps[:5]
+                               if isinstance(gap, str) and len(gap.strip()) >= 8]
+                              or [{"gap": synthesis["summary"], "evidence_refs": refs}],
+            "unknowns": list(synthesis.get("unknowns", [])), "evidence_refs": refs,
+        }
+    valid_ids = {row.get("evidence_id") or row.get("paper_id") for row in evidence}
+    if (not frame.get("evidence_refs") or not set(frame["evidence_refs"]) <= valid_ids
+            or any(not gap.get("evidence_refs") or not set(gap["evidence_refs"]) <= valid_ids
+                   for gap in frame["candidate_gaps"])):
+        raise PlannerError("创新研究框架缺少可核验文献出处")
+    validate_artifact("innovation_frame", frame, source="PLAN innovation frame")
+    write_json_atomic(path, frame)
+    return frame
+
+
+def _load_innovative_ideas(planner, brief, synthesis, evidence, plan_dir, *, innovation_frame=None):
     """加载或生成创新 Idea，并验证每项都能进入受控通用执行器。"""
     path = plan_dir / "hypothesis_pool.jsonl"
     hypotheses = (_read_jsonl(path) if path.exists()
-                  else planner.generate_innovative_ideas(brief, synthesis, evidence))
+                  else planner.generate_innovative_ideas(brief, synthesis, evidence,
+                                                         innovation_frame=innovation_frame))
     if not 3 <= len(hypotheses) <= 5:
         raise PlannerError("创新探索需要 3–5 条候选 Idea")
     valid_ids = {row.get("evidence_id") or row.get("paper_id") for row in evidence}
     for idea in hypotheses:
+        idea.setdefault("research_question", (innovation_frame or {}).get(
+            "research_question", brief.research_question,
+        ))
+        idea.setdefault("target_phenomenon", idea["claim"])
         validate_artifact("hypothesis", idea)
         if idea["candidate_experiment_id"] != GENERATED or not set(idea["related_evidence_ids"]) <= valid_ids:
             raise PlannerError(f"{idea.get('hypothesis_id')} 缺少创新执行能力或有效文献引文")
@@ -287,7 +328,7 @@ def _load_innovative_ideas(planner, brief, synthesis, evidence, plan_dir):
 
 
 def _innovation_plan(ctx, plan_dir, brief, planner, protocol, supervisor_root, evidence, enrichments,
-                     synthesis, hypotheses):
+                     synthesis, hypotheses, innovation_frame=None):
     """按创新状态机完成新颖性、数据来源、质量审计后才交给 EXP 设计 Pilot。"""
     constraints = ctx.task.get("constraints", {})
     byte_limit = int(float(constraints.get("max_dataset_gb", 1)) * 10**9)
@@ -298,7 +339,7 @@ def _innovation_plan(ctx, plan_dir, brief, planner, protocol, supervisor_root, e
         )
         workflow = InnovationDiscoveryWorkflow(
             ctx.run_dir, dict(ctx.state), dict(ctx.task), brief, planner, protocol,
-            evidence, enrichments, synthesis,
+            evidence, enrichments, synthesis, innovation_frame=innovation_frame,
         )
         result = workflow.run(
             hypotheses,
@@ -317,7 +358,8 @@ def _innovation_plan(ctx, plan_dir, brief, planner, protocol, supervisor_root, e
     if result["status"] == "NEEDS_HUMAN":
         return GateResult(
             checks=[Check("INNOVATION-NOVELTY-SEARCH", False, detail=result["reason"])],
-            artifacts=[MODE_PATH, WORKFLOW_PATH, "plan/hypothesis_pool.jsonl"], wait_for_human=True,
+            artifacts=[MODE_PATH, "plan/innovation_frame.json", WORKFLOW_PATH,
+                       "plan/hypothesis_pool.jsonl"], wait_for_human=True,
         )
     if result["status"] == "KNOWLEDGE_FALLBACK":
         return _innovation_knowledge_fallback(ctx, plan_dir, brief, evidence, enrichments, result["reason"])
@@ -343,7 +385,8 @@ def _innovation_plan(ctx, plan_dir, brief, planner, protocol, supervisor_root, e
                     {"methods", "baselines", "datasets", "metrics"} &
                     set(enrichment_summary(enrichments)["missing_fields"])), "warn")],
         artifacts=[MODE_PATH, "plan/literature_enrichment.json", "plan/literature_synthesis.json",
-                   "plan/innovation_discovery.json", "plan/innovation.md", "plan/dataset_sources.json",
+                   "plan/innovation_frame.json", "plan/innovation_discovery.json", "plan/innovation.md",
+                   "plan/dataset_sources.json",
                    "plan/research_plan.v1.json", "plan/recommendation.json", "plan/hypothesis_pool.jsonl",
                    "plan/hypotheses.md", "resources/manifest.json", audit["directory"]],
     )
@@ -436,21 +479,44 @@ def _completed_innovation_plan(ctx, plan_dir):
 
 def _write_innovation_markdown(path: Path, workflow: dict) -> None:
     """生成 Idea 状态、修订次数、可行性和最终选题的简短审查摘要。"""
-    lines = ["# 创新 Idea 筛查", "", "| Idea | 新颖性审查 | 修订 | 可行性 | 数据源 | 状态 |",
-             "|---|---:|---:|---:|---:|---|"]
+    lines = ["# 创新 Idea 筛查", "", "| Idea | 当前研究问题 | 新颖性审查 | 修订 | 可行性 | 数据源 | 状态 |",
+             "|---|---|---:|---:|---:|---:|---|"]
     for idea in workflow["ideas"]:
         feasibility = idea.get("feasibility")
         score = f"{feasibility['score']:.2f}" if feasibility else "—"
         source_count = sum(item.get("status") == "AVAILABLE" for item in idea["dataset_sources"])
-        lines.append(f"| {idea['idea_id']} | {len(idea['novelty_reviews'])} 轮 | "
+        question = str(idea["hypothesis"].get("research_question", "未记录"))
+        question = question.replace("|", "\\|").replace("\n", " ")
+        lines.append(f"| {idea['idea_id']} | {question} | {len(idea['novelty_reviews'])} 轮 | "
                      f"{idea['revision_count']} | {score} | {source_count} 可用 | {idea['status']} |")
     for idea in workflow["ideas"]:
         for review in idea["novelty_reviews"]:
             lines.extend(["", f"## {idea['idea_id']} · 第 {review['iteration']} 轮", "",
-                          f"- 检索：{review['query']}", f"- 裁定：{review['decision']} · "
+                          f"- 检索：{'；'.join(review.get('queries', [review['query']]))}",
+                          f"- 证据充分性：{review.get('evidence_status', '未记录')}",
+                          f"- 裁定：{review['decision']} · "
                           f"相似度 {review['similarity_score']:.2f}",
                           f"- 理由：{review['comments']}",
                           f"- 证据：{', '.join(review['evidence_refs']) or '未找到直接引用'}"])
+            for field, values in review.get("revision_diff", {}).items():
+                before, after = values.get("before"), values.get("after")
+                before_text = "；".join(before) if isinstance(before, list) else str(before or "未记录")
+                after_text = "；".join(after) if isinstance(after, list) else str(after or "未记录")
+                lines.append(f"- 修订对比（{field}）：{before_text} → {after_text}")
+            comparison = review.get("comparison") or {}
+            if comparison:
+                lines.extend([f"- 最近工作：{', '.join(comparison.get('closest_work', [])) or '未发现直接近邻'}",
+                              f"- 机制重叠：{comparison.get('mechanism_overlap', '未说明')}",
+                              f"- 已有工作解决的问题：{comparison.get('problem_solved', '未说明')}",
+                              f"- 研究空白：{comparison.get('research_gap', '未说明')}",
+                              f"- 差异仅为组件组合：{comparison.get('difference_is_only_combination', '未判定')}",
+                              f"- 可区分实验：{comparison.get('distinguishing_experiment', '未说明')}"])
+            for paper in review.get("paper_assessments", []):
+                lines.append(f"- 逐篇评估：{paper.get('paper_id')} · {paper.get('title') or '无题名'} · "
+                             f"{paper.get('relevance')} · 全文 {paper.get('deep_read_status', '无需或未执行')} · "
+                             f"机制 {((paper.get('core_mechanism') or {}).get('value') or '未知')} · "
+                             f"设定 {((paper.get('task_setting') or {}).get('value') or '未知')} · "
+                             f"贡献 {((paper.get('contribution') or {}).get('value') or '未知')}")
     if workflow.get("selection"):
         lines.extend(["", "## 首选方向", "", workflow["selection"]["hypothesis_id"], "",
                       workflow["selection"]["reason"]])

@@ -62,6 +62,68 @@ class PlannerTests(unittest.TestCase):
             )
         self.assertEqual(result["hypothesis_id"], "H2")
 
+    def test_idea_revision_preserves_and_can_refine_research_question(self):
+        """修订稿可重构具体研究问题，遗漏时保留原问题供流程比较。"""
+        original = {**hypothesis("H2"),
+                    "research_question": "Does pseudo-labeling improve minority recall?"}
+        revised = {**original,
+                   "research_question": "Does minority pseudo-label reliability vary across training folds?"}
+        result = ResearchPlanner(lambda _: revised).revise_innovation_idea(
+            self.brief(), original, {"comments": "Focus on reliability across training subsets."},
+            [{"evidence_id": "EV_001"}, {"evidence_id": "EV_002"}],
+        )
+        self.assertEqual(result["research_question"], revised["research_question"])
+
+        preserved = ResearchPlanner(lambda _: {key: value for key, value in revised.items()
+                                                if key != "research_question"}).revise_innovation_idea(
+            self.brief(), original, {"comments": "Clarify the method."},
+            [{"evidence_id": "EV_001"}, {"evidence_id": "EV_002"}],
+        )
+        self.assertEqual(preserved["research_question"], original["research_question"])
+
+    def test_pseudo_labeling_cannot_train_on_held_out_samples(self):
+        """拒绝把测试样本用于伪标签训练，同时允许明确排除测试折的安全描述。"""
+        from tests.test_innovation_workflow import innovative_hypothesis
+
+        candidate = innovative_hypothesis("H2")
+        candidate["related_evidence_ids"] = ["EV_001", "EV_002"]
+        candidate["mechanism"] = (
+            "Iteratively add unlabeled or held-out samples with high-confidence pseudo-labels "
+            "to the training set."
+        )
+        with self.assertRaisesRegex(PlannerError, "数据泄漏"):
+            ResearchPlanner._validate_hypothesis(candidate, {"EV_001", "EV_002"}, self.brief())
+
+        candidate["mechanism"] = (
+            "Within each training fold, create an unlabeled pool from training samples. "
+            "Never pseudo-label held-out evaluation samples or add them to training."
+        )
+        validated = ResearchPlanner._validate_hypothesis(
+            candidate, {"EV_001", "EV_002"}, self.brief(),
+        )
+        self.assertIn("held-out evaluation samples", validated["mechanism"])
+
+    def test_user_requested_transductive_setting_can_use_evaluation_inputs(self):
+        """用户明确要求传导式设定时，边界检查保留该研究设计。"""
+        from tests.test_innovation_workflow import innovative_hypothesis
+
+        candidate = innovative_hypothesis("H2")
+        candidate["related_evidence_ids"] = ["EV_001", "EV_002"]
+        candidate["mechanism"] = "Pseudo-label unlabeled test inputs in the explicitly transductive protocol."
+        brief = ResearchBrief(
+            "Evaluate an explicitly requested transductive learning protocol.", "machine-learning",
+            {"max_wall_minutes": 20}, {},
+        )
+        validated = ResearchPlanner._validate_hypothesis(candidate, {"EV_001", "EV_002"}, brief)
+        self.assertEqual(validated["mechanism"], candidate["mechanism"])
+
+        negated_brief = ResearchBrief(
+            "Do not use a transductive learning protocol.", "machine-learning",
+            {"max_wall_minutes": 20}, {},
+        )
+        with self.assertRaisesRegex(PlannerError, "数据泄漏"):
+            ResearchPlanner._validate_hypothesis(candidate, {"EV_001", "EV_002"}, negated_brief)
+
     def test_idea_revision_can_cite_any_valid_literature_record(self):
         """修订 Idea 可引用 LIT 快照中原候选未引用的合法文献。"""
         revised = {**hypothesis("H2"), "related_evidence_ids": ["EV_003"]}
@@ -339,6 +401,127 @@ class PlannerTests(unittest.TestCase):
         })
         assessment = planner.assess_innovation_feasibility(self.brief(), item)
         self.assertEqual(assessment["decision"], "INFEASIBLE")
+
+    def test_innovation_frame_requires_evidence_bound_gaps(self):
+        """Idea 生成前的研究问题框架必须把候选 Gap 绑定输入文献。"""
+        response = {"research_question": "How does uncertainty affect minority learning?",
+                    "target_setting": "Small-sample medical tabular classification.",
+                    "target_phenomenon": "Minority recall and generalization stability.",
+                    "candidate_gaps": [{"gap": "Minority pseudo-label reliability is unclear.",
+                                        "evidence_refs": ["EV_001"]}],
+                    "unknowns": ["No direct comparative benchmark was retrieved."],
+                    "evidence_refs": ["EV_001"]}
+        frame = ResearchPlanner(lambda _: response).frame_innovation_question(
+            self.brief(), {"summary": "Evidence summary."}, [{"evidence_id": "EV_001"}],
+        )
+        self.assertEqual(frame["candidate_gaps"][0]["evidence_refs"], ["EV_001"])
+        invalid = {**response, "candidate_gaps": [{"gap": "Unsupported claimed gap.",
+                                                    "evidence_refs": ["UNKNOWN"]}]}
+        with self.assertRaisesRegex(PlannerError, "不存在"):
+            ResearchPlanner(lambda _: invalid).frame_innovation_question(
+                self.brief(), {}, [{"evidence_id": "EV_001"}],
+            )
+
+    def test_innovative_ideas_inherit_the_focused_frame_question(self):
+        """创新候选逐条保留研究框架中的具体研究问题，供修订和新检索使用。"""
+        from tests.test_innovation_workflow import innovative_hypothesis
+
+        focused_question = "Does minority-feature stability across training subsets predict recall?"
+        frame = {"research_question": focused_question, "target_setting": "Small medical tables.",
+                 "target_phenomenon": "Minority-feature stability.",
+                 "candidate_gaps": [{"gap": "The relation is not measured.",
+                                     "evidence_refs": ["EV_001"]}],
+                 "unknowns": [], "evidence_refs": ["EV_001"]}
+        payload = {"hypotheses": [innovative_hypothesis(f"H{index}") for index in range(1, 4)]}
+        ideas = ResearchPlanner(lambda _: payload).generate_innovative_ideas(
+            self.brief(), {"summary": "Evidence summary."},
+            [{"evidence_id": "EV_001"}, {"evidence_id": "EV_002"}],
+            innovation_frame=frame,
+        )
+        self.assertEqual([item["research_question"] for item in ideas], [focused_question] * 3)
+
+    def test_novelty_queries_are_multiple_short_and_distinct(self):
+        """定向新颖性检索分别覆盖机制、任务和近邻方法，避免长句截断。"""
+        queries = ["uncertainty-aware pseudo-label selection", "minority recall small medical tables",
+                   "class-balanced self-training closest methods"]
+        result = ResearchPlanner(lambda _: {"queries": queries}).plan_innovation_search_queries(
+            self.brief(), hypothesis(),
+        )
+        self.assertEqual(result, queries)
+
+    def test_paper_assessment_discards_quotes_not_found_in_abstract(self):
+        """逐篇相关性输出只保留可以在来源摘要中逐字验证的领域字段。"""
+        paper = {"paper_id": "P1", "title": "A nearby method", "abstract":
+                 "The method uses calibrated confidence for tabular classification."}
+        response = {"paper_assessments": [{
+            "paper_id": "P1", "relevance": "HIGH", "reason": "It uses a nearby mechanism.",
+            "core_mechanism": {"value": "Calibrated confidence", "quote": "uses calibrated confidence",
+                               "source": "abstract", "quote_verified": True},
+            "task_setting": {"value": "Tabular classification", "quote": "tabular classification",
+                             "source": "abstract", "quote_verified": True},
+            "contribution": {"value": "Improves minority recall", "quote": "improves minority recall",
+                             "source": "abstract", "quote_verified": True},
+            "limitations": None, "full_text_needed": True,
+        }]}
+        assessment = ResearchPlanner(lambda _: response).assess_innovation_evidence(
+            self.brief(), hypothesis(), [paper],
+        )[0]
+        self.assertEqual(assessment["core_mechanism"]["value"], "Calibrated confidence")
+        self.assertIsNone(assessment["contribution"])
+        self.assertTrue(assessment["full_text_needed"])
+
+    def test_empty_evidence_cannot_be_rejected_and_rejection_needs_direct_coverage(self):
+        """空证据或未核验的相似主题不得支撑 REJECT。"""
+        comparison = {"closest_work": ["P1"], "mechanism_overlap": "The mechanism is shared.",
+                      "problem_solved": "The prior work addresses the same task.",
+                      "research_gap": "No meaningful gap remains.", "difference_is_only_combination": True,
+                      "no_meaningful_gap": True,
+                      "distinguishing_experiment": "A comparison cannot distinguish the claims.",
+                      "reasoning": "The core mechanism and target setting are directly covered."}
+        response = {"decision": "REJECT", "similarity_score": 0.95,
+                    "comments": "The core mechanism is covered by a cited work.",
+                    "evidence_refs": [], "comparison": comparison}
+        insufficient = ResearchPlanner(lambda _: response).review_innovation_novelty(
+            self.brief(), hypothesis(), [], [{"evidence_id": "EV_001"}], {}, 1,
+            evidence_status="INSUFFICIENT",
+        )
+        self.assertEqual(insufficient["decision"], "INSUFFICIENT_EVIDENCE")
+
+        reference = {"paper_id": "P1", "title": "Prior mechanism"}
+        weak_assessment = {"paper_id": "P1", "relevance": "MEDIUM",
+                           "core_mechanism": {"quote_verified": True},
+                           "task_setting": {"quote_verified": True}}
+        weak = ResearchPlanner(lambda _: {**response, "evidence_refs": ["P1"]}).review_innovation_novelty(
+            self.brief(), hypothesis(), [reference], [], {}, 1,
+            paper_assessments=[weak_assessment], evidence_status="SUFFICIENT",
+        )
+        self.assertEqual(weak["decision"], "INSUFFICIENT_EVIDENCE")
+
+        direct = {**weak_assessment, "relevance": "HIGH"}
+        accepted_rejection = ResearchPlanner(lambda _: {**response, "evidence_refs": ["P1"]}).review_innovation_novelty(
+            self.brief(), hypothesis(), [reference], [], {}, 1,
+            paper_assessments=[direct], evidence_status="SUFFICIENT",
+        )
+        self.assertEqual(accepted_rejection["decision"], "REJECT")
+
+        partial_overlap = {**response, "evidence_refs": ["P1"], "comparison": {
+            **comparison, "no_meaningful_gap": False, "difference_is_only_combination": False,
+        }}
+        preserved_gap = ResearchPlanner(lambda _: partial_overlap).review_innovation_novelty(
+            self.brief(), hypothesis(), [reference], [], {}, 1,
+            paper_assessments=[direct], evidence_status="SUFFICIENT",
+        )
+        self.assertEqual(preserved_gap["decision"], "INSUFFICIENT_EVIDENCE")
+
+        malformed_pass = ResearchPlanner(lambda _: {
+            "decision": "PASS", "similarity_score": 0.2,
+            "comments": "There may be a distinct contribution.", "evidence_refs": [],
+            "comparison": None,
+        }).review_innovation_novelty(
+            self.brief(), hypothesis(), [reference], [], {}, 1,
+            paper_assessments=[direct], evidence_status="SUFFICIENT",
+        )
+        self.assertEqual(malformed_pass["decision"], "INSUFFICIENT_EVIDENCE")
 
     def test_research_decision_requires_verified_refs_and_user_approval_to_switch(self):
         """ResearchDecision 引用必须已核验，跨假设路线必须交由用户批准。"""

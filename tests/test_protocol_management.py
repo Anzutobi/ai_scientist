@@ -5,7 +5,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from scientist_core.capabilities.search import Paper, SearchReport
+from scientist_core.capabilities.search import Paper, SearchError, SearchReport
 from scientist_core.contracts.loader import ContractError, now_iso, read_json, write_json_atomic
 from scientist_core.research.budget import CallRetryExhausted
 from scientist_core.research.generated_worker import train
@@ -253,6 +253,67 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(runtime["evaluator_ref"], "generated.metrics.v1")
         self.assertEqual(runtime["registration_artifact"], "evaluator_registration.json")
         self.assertIn("runtime_evaluator", reviewed[-1]["context"])
+
+    def test_novelty_full_text_reader_returns_quote_verified_paper_fields(self):
+        """新颖性流程可读取高相关论文全文，并通过全文引句返回机制证据。"""
+        from types import SimpleNamespace
+
+        protocol = ProtocolManagement(self.root, self.state, self.task, lambda _: APPROVE, "review-fixture")
+        record = SimpleNamespace(
+            paper_key="doi:10.1000/example", title="Related method", url="https://example.org/paper",
+            status="ok", provider="llm", methods=["Uncertainty-weighted sample selection"],
+            baselines=["Empirical risk minimization"], datasets=["Medical tabular dataset"],
+            metrics=["Balanced accuracy"],
+            experimental_design=["Compared methods across stratified validation folds"],
+            useful_methods=[], limitations=["Only one cohort was evaluated"],
+            sections=[{"name": "Method", "text": "Method details."}], error=None,
+            field_evidence=[
+                {"field": "methods", "value": "Uncertainty-weighted sample selection",
+                 "quote": "We select minority samples using predictive uncertainty.",
+                 "locator": "section:Method"},
+                {"field": "datasets", "value": "Medical tabular dataset",
+                 "quote": "We evaluate a medical tabular dataset.", "locator": "section:Experiments"},
+            ], fulltext_url="https://example.org/fulltext",
+        )
+        with patch("scientist_core.research.protocol_management.deep_read", return_value=record) as reader:
+            rows = protocol.deep_read_related_works([{
+                "paper_id": "review-paper-1", "title": "Related method", "year": 2024,
+                "source_url": "https://example.org/paper", "abstract": "Short abstract.",
+                "html_url": "https://example.org/fulltext", "source": "openalex",
+            }])
+        reader.assert_called_once()
+        self.assertEqual(rows[0]["deep_read_status"], "ok")
+        self.assertEqual(rows[0]["paper_id"], "review-paper-1")
+        method = rows[0]["full_text_fields"]["methods"][0]
+        self.assertEqual(method["quote"], "We select minority samples using predictive uncertainty.")
+        self.assertEqual(method["evidence_level"], "FULLTEXT_QUOTED")
+
+    def test_related_work_search_distinguishes_empty_results_from_unavailable_sources(self):
+        """所有来源报错时标记不可用，至少一个成功响应空结果时才记录无命中。"""
+        from types import SimpleNamespace
+
+        protocol = ProtocolManagement(self.root, self.state, self.task, lambda _: APPROVE, "review-fixture")
+        unavailable = SimpleNamespace(
+            sources=("openalex", "arxiv"), errors={"openalex": "timeout", "arxiv": "connection reset"},
+            papers=[],
+        )
+        with patch("scientist_core.research.protocol_management.search_all", return_value=unavailable), \
+             patch("scientist_core.research.protocol_management.search_crossref",
+                   side_effect=SearchError("crossref timeout")), \
+             patch("scientist_core.research.protocol_management.remaining_seconds", side_effect=[30, 20]):
+            status, papers = protocol.search_related_works("minority stability selection")
+        self.assertEqual(status["status"], "UNAVAILABLE")
+        self.assertFalse(papers)
+
+        empty_result = SimpleNamespace(
+            sources=("openalex", "arxiv"), errors={"arxiv": "connection reset"}, papers=[],
+        )
+        with patch("scientist_core.research.protocol_management.search_all", return_value=empty_result), \
+             patch("scientist_core.research.protocol_management.search_crossref", return_value=[]), \
+             patch("scientist_core.research.protocol_management.remaining_seconds", side_effect=[30, 20]):
+            status, papers = protocol.search_related_works("minority stability selection")
+        self.assertEqual(status["status"], "NO_RESULTS")
+        self.assertFalse(papers)
 
     def test_no_approved_branch_is_distinct_from_scientific_negative(self):
         """全部评价待处理时，没有运行预留也没有科学结论。"""

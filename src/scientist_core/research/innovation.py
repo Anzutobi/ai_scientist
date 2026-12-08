@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Callable, Iterable, Mapping
 
@@ -21,7 +22,8 @@ class InnovationDiscoveryWorkflow:
 
     def __init__(self, root: Path, state: Mapping, task: Mapping, brief: ResearchBrief,
                  planner: ResearchPlanner, protocol: ProtocolManagement,
-                 evidence: Iterable[Mapping], enrichment: Iterable[Mapping], synthesis: Mapping) -> None:
+                 evidence: Iterable[Mapping], enrichment: Iterable[Mapping], synthesis: Mapping,
+                 *, innovation_frame: Mapping | None = None) -> None:
         """绑定不可变任务证据和 PLAN 运行时服务。"""
         self.root = Path(root)
         self.path = self.root / WORKFLOW_PATH
@@ -30,19 +32,36 @@ class InnovationDiscoveryWorkflow:
         evidence_rows, enrichment_rows = list(evidence), list(enrichment)
         self.evidence, self.enrichment = [*evidence_rows, *enrichment_rows], enrichment_rows
         self.synthesis = dict(synthesis)
+        self.innovation_frame = dict(innovation_frame or {})
         self.source_sha256 = digest({"research_id": state["run_id"], "task": self.task,
                                      "question": brief.research_question,
                                      "evidence": self.evidence, "paper_evidence": self.enrichment,
-                                     "synthesis": self.synthesis})
+                                     "synthesis": self.synthesis, "innovation_frame": self.innovation_frame})
+        legacy_source_sha256 = digest({"research_id": state["run_id"], "task": self.task,
+                                       "question": brief.research_question,
+                                       "evidence": self.evidence, "paper_evidence": self.enrichment,
+                                       "synthesis": self.synthesis})
         if self.path.is_file():
             self.workflow = read_json(self.path)
             validate_artifact("innovation_discovery", self.workflow, source=WORKFLOW_PATH)
-            if self.workflow["source_sha256"] != self.source_sha256:
+            if self.workflow["source_sha256"] == legacy_source_sha256:
+                self.workflow["source_sha256"] = self.source_sha256
+                self._save()
+            elif self.workflow["source_sha256"] != self.source_sha256:
                 raise PlannerError("创新工作流绑定的文献证据已改变，请为更新后的证据创建新研究任务")
         else:
             self.workflow = {"schema_version": 1, "research_id": state["run_id"],
                              "source_sha256": self.source_sha256, "phase": "IDEA_GENERATION",
                              "ideas": [self._idea(item) for item in []]}
+        question = str(self.innovation_frame.get("research_question") or brief.research_question).strip()
+        migrated = False
+        for idea in self.workflow["ideas"]:
+            hypothesis = idea["hypothesis"]
+            if not isinstance(hypothesis.get("research_question"), str) or not hypothesis["research_question"].strip():
+                hypothesis["research_question"] = question
+                migrated = True
+        if migrated:
+            self._save()
 
     def run(self, hypotheses: list[dict], discover_sources: Callable[[dict], tuple[dict, list[dict]]],
             audit_dataset: Callable[[dict], dict]) -> dict:
@@ -59,13 +78,13 @@ class InnovationDiscoveryWorkflow:
         needs_human = self._review_ideas()
         if needs_human:
             return {"status": "NEEDS_HUMAN", "reason": needs_human}
-        eligible_states = {"NOVELTY_ACCEPTED", "FEASIBLE", "DATA_READY", "SOURCE_SEARCHED",
+        eligible_states = {"NOVELTY_ACCEPTED", "PASS", "PROVISIONAL_PASS", "FEASIBLE", "DATA_READY", "SOURCE_SEARCHED",
                            "SELECTED", "UNSELECTED"}
         if not any(idea["status"] in eligible_states for idea in self.workflow["ideas"]):
             return self._fallback("没有创意通过当前证据下的新颖性初筛")
 
         self._assess_feasibility([idea for idea in self.workflow["ideas"]
-                                  if idea["status"] == "NOVELTY_ACCEPTED"])
+                                  if idea["status"] in {"NOVELTY_ACCEPTED", "PASS", "PROVISIONAL_PASS"}])
         source_candidates = {"FEASIBLE", "DATA_READY", "SOURCE_SEARCHED"}
         if (not any(idea["status"] in source_candidates for idea in self.workflow["ideas"])
                 and not self.workflow.get("selection")):
@@ -124,7 +143,7 @@ class InnovationDiscoveryWorkflow:
         return self._ready_plan(selected)
 
     def _review_ideas(self) -> str | None:
-        """对每个 Idea 执行有界学术检索和最多两次 Planner 修订。"""
+        """逐篇筛查证据、必要时深读，并仅为实质修订消耗最多两次额度。"""
         if any(idea["status"] in {"GENERATED", "REVISING"} for idea in self.workflow["ideas"]):
             self.workflow["phase"] = "NOVELTY_REVIEW"
             self._save()
@@ -132,43 +151,134 @@ class InnovationDiscoveryWorkflow:
             while idea["status"] in {"GENERATED", "REVISING"}:
                 hypothesis = idea["hypothesis"]
                 iteration = len(idea["novelty_reviews"]) + 1
-                query = _novelty_query(self.brief, hypothesis)
-                search, references = self.protocol.search_related_works(query)
-                if search["status"] == "UNAVAILABLE":
+                supplementary = any(item.get("supplementary_search") for item in idea["novelty_reviews"])
+                screening = self._screen_idea_novelty(hypothesis, iteration, supplementary=supplementary)
+                if screening["search_status"] == "UNAVAILABLE":
                     self.workflow["phase"] = "NEEDS_HUMAN"
                     self._save()
-                    return "针对性新颖性检索暂不可用 · " + str(search.get("reason", "未知原因"))
-                review = self.planner.review_innovation_novelty(
-                    self.brief, hypothesis, references, self.evidence, self.synthesis, iteration,
-                )
-                record = {"iteration": iteration, "query": query, "search_status": search["status"],
-                          "related_works": references[:4], **review}
-                idea["novelty_score"] = max(0.0, min(1.0, 1.0 - review["similarity_score"]))
+                    return "针对性新颖性检索源不可用，无法据此判定创新性 · " + screening["comments"]
+                record = {"iteration": iteration, **screening}
+                idea["novelty_score"] = (max(0.0, min(1.0, 1.0 - screening["similarity_score"]))
+                                         if screening["evidence_status"] == "SUFFICIENT" else None)
                 known_works = {work.get("paper_id") for work in idea["related_works"]}
-                idea["related_works"].extend(work for work in references[:4]
+                idea["related_works"].extend(work for work in screening["related_works"]
                                              if work.get("paper_id") not in known_works)
-                if review["decision"] == "REVISE":
+                decision = screening["decision"]
+                if decision == "INSUFFICIENT_EVIDENCE":
+                    prior_supplement = any(item.get("supplementary_search")
+                                           for item in idea["novelty_reviews"])
+                    if not prior_supplement and screening["search_status"] != "UNAVAILABLE":
+                        record["supplementary_search"] = True
+                        idea["novelty_reviews"].append(record)
+                        idea["status"] = "GENERATED"
+                        self._save()
+                        continue
+                    relevant = [item for item in screening["paper_assessments"]
+                                if item.get("relevance") in {"HIGH", "MEDIUM"}]
+                    unresolved_relevant = [item for item in relevant if not all(item.get(field) for field in
+                                          ("core_mechanism", "task_setting", "contribution"))]
+                    if not relevant and screening["search_status"] in {"FOUND", "NO_RESULTS"}:
+                        # Repeated targeted searches found no direct coverage. Keep the uncertainty explicit.
+                        record["decision"] = "PROVISIONAL_PASS"
+                        record["comments"] += (
+                            " 两轮互补检索仍未发现高/中相关的直接机制覆盖；这不是原创性证明，"
+                            "仅允许进入有界可行性评估。"
+                        )
+                        idea["status"] = "PROVISIONAL_PASS"
+                    elif relevant and not unresolved_relevant:
+                        retry = int(idea.get("evidence_research_retries", 0))
+                        if retry >= 2:
+                            idea["novelty_reviews"].append(record)
+                            idea["status"] = "INSUFFICIENT_EVIDENCE"
+                            self._save()
+                            break
+                        refreshed = self.planner.revise_innovation_idea(
+                            self.brief, hypothesis, screening,
+                            [*screening["related_works"], *self.evidence],
+                        )
+                        changed = _substantive_revision_fields(hypothesis, refreshed)
+                        if not changed:
+                            idea["evidence_research_retries"] = retry + 1
+                            record["decision"] = "INSUFFICIENT_EVIDENCE"
+                            record["comments"] += " 当前 Idea 未作出新的实质差异；继续补充更窄的领域对照查询。"
+                            record["supplementary_search"] = True
+                            idea["novelty_reviews"].append(record)
+                            self._save()
+                            continue
+                        idea["hypothesis"] = refreshed
+                        self._update_card(idea, refreshed)
+                        idea["evidence_research_retries"] = retry + 1
+                        record["decision"] = "INSUFFICIENT_EVIDENCE"
+                        record["changed_elements"] = changed
+                        record["revision_diff"] = _revision_diff(hypothesis, refreshed, changed)
+                        record["comments"] += " 仅作为 evidence-directed 查询改写，未计入两次 Idea 实质修订上限。"
+                        record["supplementary_search"] = True
+                        idea["novelty_reviews"].append(record)
+                        self._save()
+                        continue
+                    else:
+                        idea["novelty_reviews"].append(record)
+                        idea["status"] = "INSUFFICIENT_EVIDENCE"
+                        self._save()
+                        break
+                elif decision == "REVISE":
                     if idea["revision_count"] >= MAX_IDEA_REVISIONS:
-                        record["decision"] = "REJECT"
-                        record["comments"] += " 已达到最多两次修订上限。"
-                        idea["status"] = "NOVELTY_REJECTED"
+                        record["decision"] = "INSUFFICIENT_EVIDENCE"
+                        record["comments"] += " 已达到最多两次实质修订上限，但审查意见仍要求修订，不能据此作出科学性拒绝。"
+                        idea["novelty_reviews"].append(record)
+                        idea["status"] = "INSUFFICIENT_EVIDENCE"
+                        self._save()
+                        break
                     else:
                         revised = self.planner.revise_innovation_idea(
-                            self.brief, hypothesis, review, [*references, *self.evidence],
+                            self.brief, hypothesis, screening, [*screening["related_works"], *self.evidence],
                         )
-                        record["revision_reason"] = review["comments"]
+                        changed = _substantive_revision_fields(hypothesis, revised)
+                        record["revision_reason"] = screening["comments"]
+                        record["changed_elements"] = changed
+                        if not changed:
+                            record["decision"] = "INSUFFICIENT_EVIDENCE"
+                            record["comments"] += " Planner 修订未改变研究问题、核心机制、预测或证伪条件，未消耗修订额度。"
+                            idea["novelty_reviews"].append(record)
+                            idea["status"] = "INSUFFICIENT_EVIDENCE"
+                            self._save()
+                            break
                         idea["hypothesis"] = revised
+                        record["revision_diff"] = _revision_diff(hypothesis, revised, changed)
                         self._update_card(idea, revised)
                         idea["revision_count"] += 1
                         idea["status"] = "REVISING"
                 else:
-                    idea["status"] = "NOVELTY_ACCEPTED" if review["decision"] == "ACCEPT" else "NOVELTY_REJECTED"
+                    idea["status"] = (decision if decision in {"PASS", "PROVISIONAL_PASS"}
+                                      else "NOVELTY_REJECTED")
                 idea["novelty_reviews"].append(record)
                 self._save()
                 if idea["status"] == "REVISING":
                     idea["status"] = "GENERATED"
                     self._save()
+        unresolved = [idea["idea_id"] for idea in self.workflow["ideas"]
+                      if idea["status"] == "INSUFFICIENT_EVIDENCE"]
+        if unresolved:
+            self.workflow["unresolved_idea_ids"] = unresolved
+            qualified = any(idea["status"] in {"PASS", "PROVISIONAL_PASS", "NOVELTY_ACCEPTED"}
+                            for idea in self.workflow["ideas"])
+            if not qualified:
+                self.workflow["phase"] = "NEEDS_HUMAN"
+                self.workflow["needs_human_reason"] = (
+                    "以下 Idea 的检索/全文证据仍不足以区分重复与潜在贡献，需要人工复核 · "
+                    + ", ".join(unresolved)
+                )
+                self._save()
+                return self.workflow["needs_human_reason"]
+            self._save()
         return None
+
+    def _screen_idea_novelty(self, hypothesis: dict, iteration: int, *, supplementary: bool) -> dict:
+        """收集多条互补查询、筛选相关论文，并在机制证据缺失时深读近邻工作。"""
+        return screen_innovation_novelty(
+            self.brief, hypothesis, self.planner, self.protocol, self.evidence, self.synthesis,
+            iteration, supplementary=supplementary,
+        )
 
     def _assess_feasibility(self, ideas: list[dict]) -> None:
         """核对 Idea 的技术执行条件和费用、时间估算，再进行数据源检索。"""
@@ -240,6 +350,7 @@ class InnovationDiscoveryWorkflow:
         hypotheses = []
         for idea in self.workflow["ideas"]:
             hypothesis = dict(idea["hypothesis"])
+            hypothesis["novelty_status"] = _hypothesis_novelty_status(idea)
             if idea["idea_id"] != selected["idea_id"]:
                 hypothesis["candidate_experiment_id"] = "unsupported"
                 hypothesis.pop("generated_plan", None)
@@ -305,3 +416,256 @@ def _novelty_query(brief: ResearchBrief, hypothesis: Mapping) -> str:
     if len(query) < 3:
         raise PlannerError("Idea 无法生成有效的公共学术检索词")
     return query
+
+
+def _deduplicate_papers(papers: Iterable[Mapping]) -> list[dict]:
+    """跨查询按 DOI、URL 或标题合并论文，并补齐任一来源提供的摘要和全文链接。"""
+    unique = {}
+    for source in papers:
+        row = dict(source)
+        identity = str(row.get("doi") or row.get("source_url") or row.get("title") or row.get("paper_id"))
+        key = re.sub(r"\s+", " ", identity).strip().casefold()
+        if not key:
+            continue
+        old = unique.get(key)
+        if old is None:
+            unique[key] = row
+            continue
+        merged = {name: (value if value not in (None, "", []) else old.get(name))
+                  for name, value in row.items()}
+        if len(str(row.get("abstract") or "")) < len(str(old.get("abstract") or "")):
+            merged["abstract"] = old.get("abstract")
+        for name in ("html_url", "pdf_url", "authors", "venue", "year", "doi"):
+            if not old.get(name) and row.get(name):
+                merged[name] = row[name]
+        unique[key] = merged
+    return list(unique.values())
+
+
+def _attach_prior_full_text(papers: list[dict], evidence: Iterable[Mapping]) -> list[dict]:
+    """把 LIT 已完成的全文引文匹配到定向搜索命中的同一论文记录。"""
+    evidence_rows = list(evidence)
+    by_doi = {str(row.get("doi")).casefold(): row for row in evidence_rows if row.get("doi")}
+    by_title = {_title_identity(str(row.get("title") or "")): row for row in evidence_rows
+                if row.get("title")}
+    merged = []
+    for paper in papers:
+        prior = (by_doi.get(str(paper.get("doi")).casefold()) if paper.get("doi") else None)
+        prior = prior or by_title.get(_title_identity(str(paper.get("title") or "")))
+        if prior and prior.get("fulltext_status") == "ok":
+            paper = dict(paper)
+            paper["source_evidence_id"] = prior.get("paper_id") or prior.get("evidence_id")
+            paper["verified_full_text_fields"] = prior.get("fields", {})
+        merged.append(paper)
+    return merged
+
+
+def _title_identity(value: str) -> str:
+    """正规化论文标题，供检索记录与 LIT 全文回执连接。"""
+    return re.sub(r"[^a-z0-9]+", "", value.casefold())
+
+
+def _empty_novelty_comparison() -> dict:
+    """表示尚无足够论文证据进行机制比较。"""
+    return {"closest_work": [], "mechanism_overlap": "Evidence is insufficient to compare mechanisms.",
+            "problem_solved": "The retrieved sources do not establish the problem solved.",
+            "research_gap": "Supplementary search or verified full text is needed.",
+            "difference_is_only_combination": False, "no_meaningful_gap": False,
+            "distinguishing_experiment": "Define this after the evidence gap is resolved.",
+            "reasoning": "Current evidence is insufficient for an accept or reject decision."}
+
+
+def _substantive_revision_fields(before: Mapping, after: Mapping) -> list[str]:
+    """比较研究问题、机制、目标和检验条件，拒绝只有换说法的修订。"""
+    changed = []
+    for field in ("research_question", "target_phenomenon", "claim", "mechanism", "novelty_gap"):
+        old, new = before.get(field), after.get(field)
+        if isinstance(old, str) and isinstance(new, str) and _material_text_change(old, new):
+            changed.append(field)
+    for field in ("predictions", "falsification_criteria"):
+        old, new = before.get(field), after.get(field)
+        if isinstance(old, list) and isinstance(new, list) and old != new:
+            old_text = " ".join(str(item) for item in old)
+            new_text = " ".join(str(item) for item in new)
+            if _material_text_change(old_text, new_text):
+                changed.append(field)
+    return list(dict.fromkeys(changed))
+
+
+def _revision_diff(before: Mapping, after: Mapping, fields: Iterable[str]) -> dict[str, dict]:
+    """把实质修订字段的前后值保存到审查回执，供复核与报告追溯。"""
+    return {field: {"before": before.get(field), "after": after.get(field)}
+            for field in fields if before.get(field) != after.get(field)}
+
+
+def _material_text_change(before: str, after: str) -> bool:
+    """过滤仅改语序或少量措辞的改写，保留明显改变研究内容的差异。"""
+    old = re.findall(r"[^\W_]+", before.casefold(), flags=re.UNICODE)
+    new = re.findall(r"[^\W_]+", after.casefold(), flags=re.UNICODE)
+    if not old or not new or old == new:
+        return False
+    left, right = set(old), set(new)
+    overlap = len(left & right) / max(1, len(left | right))
+    sequence = SequenceMatcher(None, " ".join(old), " ".join(new)).ratio()
+    return overlap < 0.72 and sequence < 0.82
+
+
+def screen_innovation_novelty(
+    brief: ResearchBrief, hypothesis: dict, planner: ResearchPlanner, protocol: ProtocolManagement,
+    evidence: Iterable[Mapping], synthesis: Mapping, iteration: int, *, supplementary: bool = False,
+) -> dict:
+    """共享 Idea 与派生假设的新颖性检索、相关性、全文阅读和证据门槛。"""
+    query_planner = getattr(planner, "plan_innovation_search_queries", None)
+    queries = (query_planner(brief, hypothesis, supplementary=supplementary)
+               if callable(query_planner) else [_novelty_query(brief, hypothesis)])
+    search_records, papers, unavailable = [], [], []
+    for query in queries:
+        search, found = protocol.search_related_works(query)
+        search_records.append({"query": query, **search})
+        if search.get("status") == "UNAVAILABLE":
+            unavailable.append(search.get("reason", "检索源不可用"))
+        papers.extend(found)
+    papers = _attach_prior_full_text(_deduplicate_papers(papers)[:12], evidence)
+    if unavailable and not any(item.get("status") in {"FOUND", "NO_RESULTS"} for item in search_records):
+        return {"query": queries[0], "queries": queries, "search_status": "UNAVAILABLE",
+                "search_records": search_records, "related_works": papers[:4],
+                "evidence_status": "INSUFFICIENT", "paper_assessments": [],
+                "decision": "INSUFFICIENT_EVIDENCE", "similarity_score": 0.5,
+                "comments": "; ".join(str(item) for item in unavailable)[:600],
+                "evidence_refs": [], "comparison": _empty_novelty_comparison()}
+    if not papers:
+        return {"query": queries[0], "queries": queries, "search_status": "NO_RESULTS",
+                "search_records": search_records, "related_works": [],
+                "evidence_status": "INSUFFICIENT", "paper_assessments": [],
+                "decision": "INSUFFICIENT_EVIDENCE", "similarity_score": 0.5,
+                "comments": "多条定向查询没有返回可供机制比较的论文记录，不能据此判为重复。",
+                "evidence_refs": [], "comparison": _empty_novelty_comparison()}
+    assessor = getattr(planner, "assess_innovation_evidence", None)
+    assessments = (assessor(brief, hypothesis, papers) if callable(assessor) else
+                   [{"paper_id": item.get("paper_id"), "relevance": "MEDIUM",
+                     "reason": "兼容评审器未提供逐篇字段级证据，不能用于拒绝 Idea。",
+                     "core_mechanism": None, "task_setting": None, "contribution": None,
+                     "limitations": None, "full_text_needed": True} for item in papers])
+    relevant = [item for item in assessments if item.get("relevance") in {"HIGH", "MEDIUM"}]
+    missing_paper_ids = {item.get("paper_id") for item in relevant
+                         if item.get("full_text_needed")
+                         or not all(item.get(field) for field in
+                                    ("core_mechanism", "task_setting", "contribution"))}
+    assessment_by_id = {item.get("paper_id"): item for item in assessments}
+    paper_positions = {paper.get("paper_id"): index for index, paper in enumerate(papers)}
+    to_read = [paper for paper in papers if paper.get("paper_id") in missing_paper_ids]
+    to_read.sort(key=lambda paper: (
+        -{"HIGH": 2, "MEDIUM": 1}.get(
+            assessment_by_id.get(paper.get("paper_id"), {}).get("relevance"), 0,
+        ),
+        -int(bool(assessment_by_id.get(paper.get("paper_id"), {}).get("full_text_needed"))),
+        paper_positions.get(paper.get("paper_id"), len(papers)),
+    ))
+    to_read = to_read[:2]
+    deep_reader = getattr(protocol, "deep_read_related_works", None)
+    fulltext_records = []
+    if to_read and callable(deep_reader):
+        fulltext_records = deep_reader(to_read, limit=2)
+        for fulltext in fulltext_records:
+            assessment = next((item for item in assessments if item.get("paper_id") == fulltext.get("paper_id")), None)
+            if assessment is None:
+                continue
+            assessment["deep_read_status"] = fulltext.get("deep_read_status", "unavailable")
+            fields = fulltext.get("full_text_fields", {})
+            for name, target in (("methods", "core_mechanism"), ("datasets", "task_setting"),
+                                 ("experimental_design", "task_setting"),
+                                 ("reported_results", "contribution"), ("limitations", "limitations")):
+                extracted = fields.get(name, [])
+                if extracted and not assessment.get(target):
+                    fact = extracted[0]
+                    assessment[target] = {"value": fact["value"], "quote": fact["quote"],
+                                          "source": "full_text", "quote_verified": True,
+                                          **({"locator": fact["locator"]} if fact.get("locator") else {})}
+    full_text_assessor = getattr(planner, "assess_innovation_full_text", None)
+    if fulltext_records and callable(full_text_assessor):
+        for item in full_text_assessor(brief, hypothesis, fulltext_records):
+            assessment = next((row for row in assessments if row.get("paper_id") == item.get("paper_id")), None)
+            if assessment is not None:
+                for field in ("core_mechanism", "task_setting", "contribution", "limitations"):
+                    if item.get(field) and not assessment.get(field):
+                        assessment[field] = item[field]
+    relevant = [item for item in assessments if item.get("relevance") in {"HIGH", "MEDIUM"}]
+    comparison_ready = [item for item in relevant if all(item.get(field) for field in
+                        ("core_mechanism", "task_setting", "contribution"))]
+    evidence_status = "SUFFICIENT" if comparison_ready else "INSUFFICIENT"
+    references_by_id = {item.get("paper_id"): item for item in papers}
+    for assessment in assessments:
+        paper = references_by_id.get(assessment.get("paper_id"), {})
+        assessment.update({key: paper.get(key) for key in ("title", "year", "venue")})
+        if paper.get("source_evidence_id"):
+            assessment["source_evidence_id"] = paper["source_evidence_id"]
+    if evidence_status == "INSUFFICIENT":
+        return {"query": queries[0], "queries": queries, "search_status": "FOUND",
+                "search_records": search_records, "related_works": papers[:4],
+                "evidence_status": evidence_status, "paper_assessments": assessments,
+                "decision": "INSUFFICIENT_EVIDENCE", "similarity_score": 0.5,
+                "comments": "相关论文已初筛，但机制、任务设定或贡献缺少可核验的摘要/全文引文；补充全文证据前不能裁定重复。",
+                "evidence_refs": [], "comparison": _empty_novelty_comparison()}
+    reviewable_ids = {item["paper_id"] for item in relevant}
+    reviewable_papers = [paper for paper in papers if paper.get("paper_id") in reviewable_ids]
+    review = planner.review_innovation_novelty(
+        brief, hypothesis, reviewable_papers, evidence, synthesis, iteration,
+        queries=queries, paper_assessments=relevant, evidence_status=evidence_status,
+    )
+    return {"query": queries[0], "queries": queries, "search_status": "FOUND",
+            "search_records": search_records, "related_works": papers[:4], **review,
+            "evidence_status": evidence_status, "paper_assessments": assessments}
+
+
+def _attach_prior_full_text(papers: list[dict], evidence: Iterable[Mapping]) -> list[dict]:
+    """将新检索命中的论文匹配到 LIT 已有的全文字段和稳定证据 ID。"""
+    rows = list(evidence)
+    by_doi = {str(row.get("doi")).casefold(): row for row in rows if row.get("doi")}
+    by_title = {_title_identity(str(row.get("title") or "")): row for row in rows if row.get("title")}
+    result = []
+    for paper in papers:
+        prior = by_doi.get(str(paper.get("doi")).casefold()) if paper.get("doi") else None
+        prior = prior or by_title.get(_title_identity(str(paper.get("title") or "")))
+        if prior and prior.get("fulltext_status") == "ok":
+            paper = {**paper, "source_evidence_id": prior.get("paper_id") or prior.get("evidence_id"),
+                     "verified_full_text_fields": _prior_novelty_fields(prior.get("fields", {}))}
+        result.append(paper)
+    return result
+
+
+def _prior_novelty_fields(fields: Mapping) -> dict[str, list[dict]]:
+    """把 LIT 的全文字段映射为新颖性审核所需的逐句证据。"""
+    sources = {
+        "core_mechanism": ("methods",),
+        "task_setting": ("datasets", "experimental_design"),
+        "contribution": ("reported_results",),
+        "limitations": ("limitations",),
+    }
+    mapped = {}
+    for target, source_fields in sources.items():
+        facts = []
+        for source in source_fields:
+            for fact in fields.get(source, []):
+                if (not isinstance(fact, Mapping) or fact.get("evidence_level") != "FULLTEXT_QUOTED"
+                        or not isinstance(fact.get("value"), str)
+                        or not isinstance(fact.get("quote"), str)
+                        or not isinstance(fact.get("locator"), str)):
+                    continue
+                facts.append({"value": fact["value"], "quote": fact["quote"],
+                              "locator": fact["locator"]})
+        if facts:
+            mapped[target] = facts
+    return mapped
+
+
+def _hypothesis_novelty_status(idea: Mapping) -> str:
+    """将 Idea 审查状态映射到 Manager 使用的假设新颖性状态。"""
+    reviews = idea.get("novelty_reviews", [])
+    decision = reviews[-1].get("decision") if reviews else None
+    if decision == "PASS" or decision == "ACCEPT":
+        return "ACCEPTED"
+    if decision == "PROVISIONAL_PASS":
+        return "PROVISIONAL"
+    if decision == "REJECT" or idea.get("status") == "NOVELTY_REJECTED":
+        return "REJECTED"
+    return "PENDING"

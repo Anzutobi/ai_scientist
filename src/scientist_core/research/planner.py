@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from difflib import SequenceMatcher
 from importlib.metadata import packages_distributions
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
@@ -52,6 +53,8 @@ LITERATURE_SYSTEM = """你是 Research Planner 的文献综合模式。只根据
 
 HYPOTHESIS_SYSTEM = """你是 Research Planner 的假设生成模式。提出 3–5 个可证伪且有文献依据的候选假设。依据证据和预算选择数量，优先覆盖不同机制或实验条件。每项简明，避免重复字段解释。
 每个假设必须给出机制、明确预测、证伪条件、混杂因素、候选数据集/基线/指标、预估成本与可行性/价值说明。
+创新探索时每个候选额外给出 target_phenomenon，明确要解释或改变的具体现象，并将它与笼统研究主题区分开。
+伪标签/自训练类假设只能使用训练折内部明确划出的无标签子集。不得把 held-out、test 或 evaluation 样本并入训练；若提出 transductive setting，必须是用户明确要求并在设计与报告中明示。
 每项必须含 hypothesis_id (H1 等)、claim、mechanism、novelty_gap、related_evidence_ids、predictions、
 falsification_criteria、confounders、dataset_candidates、baseline_candidates、method_candidates、metric_candidates、
 expected_cost 对象只能含 wall_minutes、api_cost_usd 两个数值字段。
@@ -199,6 +202,32 @@ class ResearchPlanner:
             raise PlannerError("literature synthesis cited an unknown evidence ID")
         return result
 
+    def frame_innovation_question(
+        self, brief: ResearchBrief, synthesis: Mapping[str, Any], evidence: Iterable[Mapping[str, Any]],
+    ) -> dict:
+        """在创新候选生成前，将用户问题和已有文献证据收敛为可追溯研究空白。"""
+        rows = list(evidence)
+        valid_ids = {str(row.get("evidence_id") or row.get("paper_id")) for row in rows
+                     if row.get("evidence_id") or row.get("paper_id")}
+        result = self._ask(
+            INNOVATION_GUIDANCE + "\n在生成任何 Idea 前，先界定用户研究问题、目标任务/人群、目标现象，"
+            "再从提供的文献证据中归纳有出处的候选 Gap。区分已报告事实与未解决问题。"
+            "不能因为材料中没有提到某项方法就断言它未被研究。每个 candidate_gap 必须绑定输入证据，"
+            "证据不足的内容放入 unknowns。只返回 research_question、target_setting、target_phenomenon、"
+            "candidate_gaps（每项含 gap/evidence_refs）、unknowns、evidence_refs。",
+            {"user_research_question": brief.research_question, "background": brief.background,
+             "domain": brief.domain, "literature_synthesis": dict(synthesis),
+             "literature_evidence": _compact(rows[:30], 950),
+             "valid_evidence_ids": sorted(valid_ids)},
+        )
+        result.update(schema_version=1)
+        validate_artifact("innovation_frame", result, source="Planner innovation research frame")
+        refs = set(result["evidence_refs"])
+        if not refs <= valid_ids or any(not set(item["evidence_refs"]) <= valid_ids
+                                        for item in result["candidate_gaps"]):
+            raise PlannerError("创新研究框架引用了输入中不存在的文献证据")
+        return result
+
     def generate_hypotheses(
         self,
         brief: ResearchBrief,
@@ -209,6 +238,7 @@ class ResearchPlanner:
         innovative: bool = False,
         direct_experiment: bool = False,
         direct_spec: Mapping[str, Any] | None = None,
+        innovation_frame: Mapping[str, Any] | None = None,
     ) -> List[Dict[str, Any]]:
         """生成并逐条校验有预测、反证条件和来源的候选假设。"""
         evidence_rows = list(evidence)
@@ -228,6 +258,8 @@ class ResearchPlanner:
             "paper_enrichment": _compact([row for row in evidence_rows if row.get("paper_id")][:6], 560),
             "experiment_catalog": [] if brief.dataset_format else list(experiment_catalog),
             "direct_experiment_spec": dict(direct_spec) if direct_spec else None,
+            "innovation_research_frame": dict(innovation_frame) if innovation_frame else None,
+            "innovation_evidence_ids": sorted(str(item) for item in valid_ids if item),
         }
         for attempt in range(2):
             system_prompt = HYPOTHESIS_SYSTEM
@@ -253,7 +285,10 @@ class ResearchPlanner:
                 }
             if innovative:
                 system_prompt += (
-                    "本次是创新探索。每个候选都必须使用 python.generated.v1，明确具体机制与可证伪预测，"
+                    INNOVATION_GUIDANCE + "\n本次是创新探索。先围绕 innovation_research_frame 中有证据引用的 Gap 提出候选，"
+                    "每项 Idea 明确写出聚焦、可检验的 research_question，并区分 target_phenomenon 与假设 claim。"
+                    "候选必须有不同的核心机制，不能仅靠换分类器、数据集、指标或调参形成差异。"
+                    "每个候选都必须使用 python.generated.v1，明确具体机制与可证伪预测，"
                     "dataset 可使用 discover:public、公开直链或内置数据。不得把重新比较已知方法包装成创新。"
                     "dataset.ref 必须逐字出现在同一候选的 dataset_candidates 中。baseline_candidates[0] "
                     "必须与 method_candidates 至少一个条目不同，并且对照和候选都要写明可执行的方法机制。"
@@ -280,6 +315,14 @@ class ResearchPlanner:
                     hypothesis["candidate_experiment_id"] = direct_spec["executor_id"]
                 if innovative and any(item["candidate_experiment_id"] != GENERATED for item in hypotheses):
                     raise ContractError("创新 Idea 必须使用经过 Supervisor 隔离的数据审核执行器")
+                if innovative:
+                    for item in hypotheses:
+                        item.setdefault("research_question", (innovation_frame or {}).get(
+                            "research_question", brief.research_question,
+                        ))
+                        item.setdefault("target_phenomenon", item["claim"])
+                        if not item.get("related_evidence_ids"):
+                            raise ContractError("创新 Idea 必须引用支持其研究问题或机制的文献证据")
                 return hypotheses
             except (ContractError, PlannerError, KeyError, TypeError, ValueError) as exc:
                 if attempt:
@@ -326,9 +369,158 @@ class ResearchPlanner:
 
     def generate_innovative_ideas(
         self, brief: ResearchBrief, synthesis: Mapping[str, Any], evidence: Iterable[Mapping[str, Any]],
+        *, innovation_frame: Mapping[str, Any] | None = None,
     ) -> List[Dict[str, Any]]:
         """从 LIT 证据生成必须经新颖性与数据门禁的创新候选 Idea。"""
-        return self.generate_hypotheses(brief, synthesis, evidence, (), innovative=True)
+        return self.generate_hypotheses(brief, synthesis, evidence, (), innovative=True,
+                                        innovation_frame=innovation_frame)
+
+    def plan_innovation_search_queries(
+        self, brief: ResearchBrief, hypothesis: Mapping[str, Any], *, supplementary: bool = False,
+    ) -> list[str]:
+        """为一个 Idea 生成互补的短查询，分别检索机制、任务和近邻方法。"""
+        result = self._ask(
+            INNOVATION_GUIDANCE + "\n为当前研究 Idea 制定 3 到 5 条互补的学术检索查询。分别覆盖核心机制及同义词、"
+            "目标任务/目标现象，以及最近邻方法或同类机制。查询应短而具体，可直接用于 OpenAlex/arXiv。"
+            "不要把整段研究问题、主张和机制拼接成长查询。"
+            + ("这是补充检索轮，优先改写上一轮未覆盖的机制或任务词。" if supplementary else "")
+            + "只返回 queries 数组。",
+            {"research_question": brief.research_question, "background": brief.background,
+             "idea": dict(hypothesis), "supplementary_search": supplementary},
+        )
+        queries = result.get("queries")
+        if not isinstance(queries, list):
+            raise PlannerError("创新检索计划缺少 queries 数组")
+        cleaned = []
+        for value in queries:
+            if not isinstance(value, str):
+                continue
+            query = " ".join(value.split())
+            if (3 <= len(query) <= 180 and not re.search(r"[:/\\@]", query)
+                    and query.casefold() not in {item.casefold() for item in cleaned}):
+                cleaned.append(query)
+        if len(cleaned) < 3:
+            raise PlannerError("创新检索计划至少需要三条互补的公共学术查询")
+        return cleaned[:5]
+
+    def assess_innovation_evidence(
+        self, brief: ResearchBrief, hypothesis: Mapping[str, Any], papers: Iterable[Mapping[str, Any]],
+    ) -> list[dict]:
+        """筛选定向检索结果相关性，并验证摘要中的机制/任务引文是否足以比较。"""
+        rows = [dict(row) for row in papers]
+        if not rows:
+            return []
+        result = self._ask(
+            INNOVATION_GUIDANCE + "\n逐篇评估检索结果与 Idea 的相关性。HIGH 表示可能覆盖核心机制或相同任务，"
+            "MEDIUM 表示相邻机制/设定值得核对，LOW 表示只有宽泛主题词重合。"
+            "只使用每篇提供的标题、摘要、元数据和 verified_full_text_fields。抽取 core_mechanism、task_setting、"
+            "contribution、limitations 时，每个非空字段都必须附带对应来源的逐字 quote；"
+            "全文字段的 quote 必须逐字匹配 verified_full_text_fields 中同字段的 quote。"
+            "没有来源支持的字段设为 null。"
+            "full_text_needed=true 表示摘要不能确定机制重叠或贡献差异，值得查全文。"
+            "不根据标题猜论文贡献。只返回 paper_assessments 数组，每项含 paper_id、relevance、reason、"
+            "core_mechanism、task_setting、contribution、limitations、full_text_needed。",
+            {"research_question": brief.research_question, "idea": dict(hypothesis),
+             "papers": [{key: row.get(key) for key in
+                         ("paper_id", "source_evidence_id", "title", "year", "venue", "abstract", "source", "url")}
+                        | {"verified_full_text_fields": row.get("verified_full_text_fields", {})}
+                        for row in rows]},
+        )
+        assessments = result.get("paper_assessments")
+        by_id = {row.get("paper_id"): row for row in rows}
+        if not isinstance(assessments, list):
+            raise PlannerError("相关性审核缺少 paper_assessments 数组")
+        normalized = []
+        seen = set()
+        for item in assessments:
+            if (not isinstance(item, dict) or item.get("paper_id") not in by_id
+                    or item["paper_id"] in seen
+                    or item.get("relevance") not in {"HIGH", "MEDIUM", "LOW"}
+                    or not isinstance(item.get("reason"), str) or len(item["reason"].strip()) < 8
+                    or type(item.get("full_text_needed")) is not bool):
+                continue
+            seen.add(item["paper_id"])
+            paper = by_id[item["paper_id"]]
+            abstract = _normalized_quote_source(str(paper.get("abstract") or ""))
+            fields = {}
+            for field in ("core_mechanism", "task_setting", "contribution", "limitations"):
+                declared = item.get(field)
+                if not isinstance(declared, dict):
+                    fields[field] = None
+                    continue
+                value, quote = declared.get("value"), declared.get("quote")
+                abstract_quote = (isinstance(quote, str) and len(quote.strip()) >= 12
+                                  and _normalized_quote_source(quote) in abstract)
+                prior_full_text = next((row.get("verified_full_text_fields", {}).get(field)
+                                        for row in [paper] if row.get("verified_full_text_fields", {}).get(field)), None)
+                full_text_quote = (isinstance(quote, str) and isinstance(prior_full_text, list)
+                                   and any(_normalized_quote_source(quote) == _normalized_quote_source(
+                                       item.get("quote", "")) for item in prior_full_text))
+                if (not isinstance(value, str) or len(value.strip()) < 4
+                        or not isinstance(quote, str) or len(quote.strip()) < 12
+                        or not (abstract_quote or full_text_quote)):
+                    fields[field] = None
+                    continue
+                fields[field] = {"value": value.strip(), "quote": quote.strip(),
+                                 "source": "abstract" if abstract_quote else "full_text",
+                                 "quote_verified": True}
+            normalized.append({"paper_id": item["paper_id"],
+                               "source_evidence_id": paper.get("source_evidence_id"),
+                               "relevance": item["relevance"],
+                               "reason": item["reason"].strip(), **fields,
+                               "full_text_needed": item["full_text_needed"]})
+        if {item["paper_id"] for item in normalized} != {row.get("paper_id") for row in rows}:
+            raise PlannerError("相关性检查未覆盖全部检索论文，不能据此进行新颖性裁定")
+        return normalized
+
+    def assess_innovation_full_text(
+        self, brief: ResearchBrief, hypothesis: Mapping[str, Any], papers: Iterable[Mapping[str, Any]],
+    ) -> list[dict]:
+        """从全文方法与实验片段提取最近邻机制、目标设定和贡献，并逐字核验引文。"""
+        rows = [dict(item) for item in papers if item.get("full_text_sections")]
+        if not rows:
+            return []
+        result = self._ask(
+            INNOVATION_GUIDANCE + "\n阅读已抓取的论文全文章节片段，为每篇论文提取其自身提出的方法机制、"
+            "目标任务/数据设定、主要贡献及局限。不得根据标题或领域常识补齐。每个非空字段都必须提供"
+            "来自对应片段的逐字 quote 和 locator；找不到就填 null。只返回 paper_assessments 数组，"
+            "每项包含 paper_id、core_mechanism、task_setting、contribution、limitations。",
+            {"research_question": brief.research_question, "idea": dict(hypothesis),
+             "papers": [{"paper_id": item.get("paper_id"), "title": item.get("title"),
+                         "abstract_assessment": item.get("verified_full_text_fields", {}),
+                         "sections": item.get("full_text_sections", [])[:8]} for item in rows]},
+        )
+        assessments = result.get("paper_assessments")
+        allowed = {item.get("paper_id"): item for item in rows}
+        if not isinstance(assessments, list):
+            return []
+        normalized = []
+        seen = set()
+        for item in assessments:
+            if not isinstance(item, dict) or item.get("paper_id") not in allowed or item["paper_id"] in seen:
+                continue
+            seen.add(item["paper_id"])
+            source_text = _normalized_quote_source(" ".join(
+                section.get("text", "") for section in allowed[item["paper_id"]]["full_text_sections"]
+                if isinstance(section, Mapping)))
+            fields = {}
+            for field in ("core_mechanism", "task_setting", "contribution", "limitations"):
+                declared = item.get(field)
+                if not isinstance(declared, dict):
+                    fields[field] = None
+                    continue
+                value, quote, locator = declared.get("value"), declared.get("quote"), declared.get("locator")
+                if (not isinstance(value, str) or len(value.strip()) < 4
+                        or not isinstance(quote, str) or len(quote.strip()) < 12
+                        or _normalized_quote_source(quote) not in source_text
+                        or not isinstance(locator, str) or not locator.strip()):
+                    fields[field] = None
+                    continue
+                fields[field] = {"value": value.strip(), "quote": quote.strip(),
+                                 "source": "full_text", "quote_verified": True,
+                                 "locator": locator.strip()}
+            normalized.append({"paper_id": item["paper_id"], **fields})
+        return normalized
 
     @staticmethod
     def _validate_hypotheses(hypotheses, valid_ids: set, brief: ResearchBrief, *, minimum: int = 3) -> List[Dict[str, Any]]:
@@ -360,41 +552,122 @@ class ResearchPlanner:
             raise ValueError("已提供本地数据，使用 python.generated.v1 读取 input:dataset")
         if not set(hypothesis["related_evidence_ids"]) <= valid_ids:
             raise PlannerError("hypothesis cited an unknown evidence ID")
+        boundary_text = " ".join(str(hypothesis.get(field, "")) for field in
+                                  ("claim", "mechanism", "novelty_gap", "predictions", "confounders",
+                                   "method_candidates"))
+        uses_evaluation_samples = _uses_evaluation_samples_for_pseudo_label_training(boundary_text)
+        if uses_evaluation_samples:
+            task_text = f"{brief.research_question}\n{brief.background}"
+            transductive_requested = _explicit_transductive_request(task_text)
+        else:
+            transductive_requested = True
+        if uses_evaluation_samples and not transductive_requested:
+            raise PlannerError("自训练/伪标签候选把 held-out 测试样本纳入训练，存在数据泄漏", "method_candidates")
         return hypothesis
 
     def review_innovation_novelty(
         self, brief: ResearchBrief, hypothesis: Mapping[str, Any], references: Iterable[Mapping[str, Any]],
         evidence: Iterable[Mapping[str, Any]], synthesis: Mapping[str, Any], iteration: int,
+        *, queries: Iterable[str] = (), paper_assessments: Iterable[Mapping[str, Any]] = (),
+        evidence_status: str = "INSUFFICIENT",
     ) -> dict:
-        """根据 LIT 与针对性检索证据判断一个创意是否值得继续修订。"""
+        """依据逐篇相关性和机制证据比较 Idea，不以主题相似度代替新颖性裁定。"""
         rows = list(references)
         evidence_rows = list(evidence)
+        assessments = list(paper_assessments)
+        query_rows = list(queries)
         available_ids = {str(row.get("evidence_id") or row.get("paper_id"))
                          for row in [*rows, *evidence_rows]
                          if row.get("evidence_id") or row.get("paper_id")}
         result = self._ask(
-            INNOVATION_GUIDANCE + "\n审查一个研究创意与当前相关工作是否存在高度重叠。检索未穷尽所有文献，"
-            "ACCEPT 只表示当前输入证据下暂未发现明显重复，不能声称证明了全新。"
-            "有明确重叠但存在可修正研究空白时选 REVISE；缺乏合理区分时选 REJECT。"
-            "只返回 decision、similarity_score、comments、evidence_refs。"
-            "similarity_score 为 0 到 1，引用只能来自给定证据 ID。",
+            INNOVATION_GUIDANCE + "\n对一个候选进行贡献级比较，而非主题词相似度判断。逐项回答最相似已有工作、"
+            "双方核心机制差异、已有工作实际解决的问题、Idea 试图填补的 gap、差异是否只是组件/参数组合、"
+            "以及可以区分两者的实验。所有关于文献的事实必须绑定该论文已验证引文。"
+            "若 evidence_status=INSUFFICIENT，必须裁定 INSUFFICIENT_EVIDENCE，不能 REJECT。"
+            "REJECT 只用于已引用证据明确显示核心机制与目标设定均被覆盖，或差异仅为无实质组合，"
+            "并解释为什么不存在有研究价值的剩余差异。"
+            "若没有直接覆盖证据但存在可检验贡献，可裁定 PROVISIONAL_PASS，表示只值得进入可行性评估，"
+            "不等于证明原创。若方向可修订，给出可实质改变研究问题、机制、目标现象或预测的意见。"
+            "只返回 decision、similarity_score、comments、evidence_refs、paper_assessments、comparison。"
+            "comparison 含 closest_work（证据 ID 数组）、mechanism_overlap、problem_solved、research_gap、"
+            "difference_is_only_combination、no_meaningful_gap、distinguishing_experiment、reasoning。"
+            "no_meaningful_gap=true 只可用于核心机制与目标设定均被直接工作覆盖，且不存在可检验剩余差异。"
+            "PASS/PROVISIONAL_PASS 必须指出最接近的已评估工作并引用它；comparison.closest_work 中的 ID 必须来自"
+            " HIGH/MEDIUM relevance 的 paper_assessments。"
+            "引用只能来自 available_evidence_refs。",
             {"research_question": brief.research_question, "idea": dict(hypothesis),
              "iteration": iteration, "literature_synthesis": dict(synthesis),
-             "related_works": _compact(rows[:6], 900),
+             "search_queries": query_rows,
+             "evidence_status": evidence_status,
+             "related_works": _compact(rows[:8], 1400),
+             "paper_assessments": assessments,
              "literature_evidence": _compact(evidence_rows[:8], 700),
              "available_evidence_refs": sorted(available_ids)},
         )
         decision, score, comments, refs = (result.get("decision"), result.get("similarity_score"),
                                            result.get("comments"), result.get("evidence_refs"))
-        if (decision not in {"ACCEPT", "REVISE", "REJECT"} or type(score) not in (int, float)
+        comparison = result.get("comparison")
+        if isinstance(comparison, dict):
+            closest = comparison.get("closest_work")
+            if (not isinstance(closest, list) or not all(isinstance(item, str) for item in closest)
+                    or not isinstance(comparison.get("difference_is_only_combination"), bool)
+                    or type(comparison.get("no_meaningful_gap")) is not bool
+                    or any(not isinstance(comparison.get(field), str) or len(comparison[field].strip()) < 8
+                           for field in ("mechanism_overlap", "problem_solved", "research_gap",
+                                         "distinguishing_experiment", "reasoning"))):
+                comparison = None
+        supplied_ids = {str(item.get("paper_id")) for item in assessments}
+        supplied_ids.update(str(item.get("source_evidence_id")) for item in assessments
+                            if item.get("source_evidence_id"))
+        direct_coverage = any(
+            item.get("relevance") == "HIGH"
+            and (item.get("core_mechanism") or {}).get("quote_verified")
+            and (item.get("task_setting") or {}).get("quote_verified")
+            for item in assessments if isinstance(item, Mapping)
+        )
+        if decision == "ACCEPT":
+            decision = "PASS"
+        if evidence_status != "SUFFICIENT":
+            decision = "INSUFFICIENT_EVIDENCE"
+        if (decision == "REJECT" and (not direct_coverage or comparison is None
+                or not comparison["closest_work"]
+                or not set(comparison["closest_work"]) <= available_ids
+                or not comparison["no_meaningful_gap"]
+                or not set(comparison["closest_work"]) <= supplied_ids
+                or any(not any(paper.get("paper_id") == paper_id
+                               and paper.get("relevance") == "HIGH"
+                               and (paper.get("core_mechanism") or {}).get("quote_verified")
+                               and (paper.get("task_setting") or {}).get("quote_verified")
+                               for paper in assessments)
+                       for paper_id in comparison["closest_work"]))):
+            decision = "INSUFFICIENT_EVIDENCE"
+        if decision == "REVISE" and comparison is None:
+            decision = "INSUFFICIENT_EVIDENCE"
+        if (decision not in {"PASS", "PROVISIONAL_PASS", "REVISE", "REJECT", "INSUFFICIENT_EVIDENCE"}
+                or type(score) not in (int, float)
                 or not 0 <= score <= 1 or not isinstance(comments, str) or len(comments.strip()) < 8
-                or not isinstance(refs, list) or not all(isinstance(ref, str) for ref in refs)
-                ):
+                or not isinstance(refs, list) or not all(isinstance(ref, str) for ref in refs)):
             raise PlannerError("新颖性审核缺少有效裁定、相似度或可核验引文")
         if not set(refs) <= available_ids:
             raise PlannerError("新颖性审核引用了未知 evidence ID")
+        if decision == "REJECT" and not set(comparison["closest_work"]) <= set(refs):
+            decision = "INSUFFICIENT_EVIDENCE"
+            comments = comments.strip() + " REJECT 未引用最近邻工作，已降级为证据不足。"
+        if decision in {"PASS", "PROVISIONAL_PASS"} and (
+                comparison is None or not comparison["closest_work"]
+                or not set(comparison["closest_work"]) <= available_ids
+                or not set(comparison["closest_work"]) <= set(refs)
+                or any(not any(paper.get("paper_id") == paper_id
+                               and paper.get("relevance") in {"HIGH", "MEDIUM"}
+                               and (paper.get("core_mechanism") or {}).get("quote_verified")
+                               and (paper.get("task_setting") or {}).get("quote_verified")
+                               for paper in assessments)
+                       for paper_id in comparison["closest_work"])):
+            decision = "INSUFFICIENT_EVIDENCE"
+            comments = comments.strip() + " 模型未给出可核验的最近邻机制比较，已降级为证据不足。"
         return {"decision": decision, "similarity_score": float(score), "comments": comments.strip(),
-                "evidence_refs": refs}
+                "evidence_refs": refs, "evidence_status": evidence_status,
+                "paper_assessments": assessments, "comparison": comparison}
 
     def revise_innovation_idea(
         self, brief: ResearchBrief, hypothesis: Mapping[str, Any], review: Mapping[str, Any],
@@ -417,6 +690,12 @@ class ResearchPlanner:
                    "budget": dict(brief.budget)}
         prompt = (
             INNOVATION_GUIDANCE + "\n根据相近工作及审查意见修订该创新创意。保留假设编号，针对具体局限形成可证伪差异，"
+            "必须回应 novelty_review.comparison 中指出的研究问题、核心机制或预测差异。只改变至少一项实质研究要素，"
+            "禁止通过反复追加不相关组件、正则项或同义改写来消耗修订次数。target_phenomenon 可用于明确研究对象。"
+            "如果改变研究问题、目标现象或 novelty_gap，应返回更新后的明确字段。所有新增长的文献事实或 Gap 依据都必须"
+            "引用 valid_literature_evidence_ids 中已有的 LIT ID；review- 开头的近邻搜索 ID 只能支持当前比较，"
+            "不能伪装成已加入 LIT 的稳定证据 ID。若 Gap 是待检验问题而非已确认事实，要明确标成未解决问题。"
+            "若设计自训练/伪标签，只可从每个训练折内部划出无标签训练子集；不得训练于 held-out/test/evaluation 样本。"
             "不得只替换模型、数据集或参数名称。返回完整且符合附带 hypothesis schema 的对象。"
             "related_evidence_ids 只能使用 valid_literature_evidence_ids 中的 ID。"
             "related_works 中以 review- 开头的检索结果只供新颖性审查，不得作为文献引用。"
@@ -424,6 +703,10 @@ class ResearchPlanner:
         )
         result = self._ask(prompt, context)
         result["hypothesis_id"] = hypothesis["hypothesis_id"]
+        if "research_question" in hypothesis:
+            result.setdefault("research_question", hypothesis["research_question"])
+        if "target_phenomenon" in hypothesis:
+            result.setdefault("target_phenomenon", hypothesis["target_phenomenon"])
         try:
             return self._validate_hypothesis(result, valid_ids, brief)
         except PlannerError as exc:
@@ -435,6 +718,10 @@ class ResearchPlanner:
                 context,
             )
             repaired["hypothesis_id"] = hypothesis["hypothesis_id"]
+            if "research_question" in hypothesis:
+                repaired.setdefault("research_question", hypothesis["research_question"])
+            if "target_phenomenon" in hypothesis:
+                repaired.setdefault("target_phenomenon", hypothesis["target_phenomenon"])
             return self._validate_hypothesis(repaired, valid_ids, brief)
 
     def assess_innovation_feasibility(self, brief: ResearchBrief, hypothesis: Mapping[str, Any]) -> dict:
@@ -1081,6 +1368,45 @@ def _normalize_import_packages(packages: list[str]) -> list[str]:
             raise ContractError(f"依赖 {package} 没有可用的 Python 导入名")
         normalized.append(module)
     return list(dict.fromkeys(normalized))
+
+
+def _normalized_quote_source(text: str) -> str:
+    """统一摘要与引文空白及大小写，用于确定性验证模型引用原文。"""
+    return " ".join(text.split()).casefold()
+
+
+def _uses_evaluation_samples_for_pseudo_label_training(text: str) -> bool:
+    """只拦截明确把验证/测试样本用于训练的伪标签描述，允许说明其被排除。"""
+    sample = r"(?:held[- ]?out|test|validation|evaluation)(?:\s+(?:set|samples?|data(?:set)?|folds?|examples?|pool|partition))?"
+    training = r"(?:training(?:\s+(?:set|data|fold|pool))?|train(?:ing)?|pseudo[- ]label(?:ing)?|self[- ]train(?:ing)?)"
+    action = r"(?:add|append|include|incorporate|use|select|choose|train|fit|update|augment|pseudo[- ]label(?:ing)?|self[- ]train(?:ing)?)"
+    patterns = (
+        re.compile(rf"\b{action}\b.{{0,100}}\b{sample}\b.{{0,60}}\b{training}\b", re.I),
+        re.compile(rf"\b{sample}\b.{{0,60}}\b{action}\b.{{0,60}}\b{training}\b", re.I),
+        re.compile(rf"\b(?:train|fit|update|pseudo[- ]label(?:ing)?|self[- ]train(?:ing)?)\b.{{0,80}}\b{sample}\b", re.I),
+    )
+    negation = re.compile(
+        r"\b(?:not|never|no|without|exclude|excluding|avoid|avoiding|prohibit(?:ed|s)?|"
+        r"forbid(?:den|s)?|cannot|can't|mustn't|don't|do not|does not|isn't|are not|"
+        r"outside|out of|kept out|remain(?:s)? outside)\b|"
+        r"不得|不能|不可|禁止|不要|不应|不使用|不包含|排除|避免|未使用",
+        re.I,
+    )
+    clauses = re.split(r"[.!?;\n]+|\bbut\b|\bhowever\b", text, flags=re.I)
+    return any(any(pattern.search(clause) for pattern in patterns)
+               and not negation.search(clause) for clause in clauses)
+
+
+def _explicit_transductive_request(text: str) -> bool:
+    """仅当用户问题或背景正面提出传导式设定时允许跨评估边界使用样本。"""
+    term = re.compile(r"\btransductive(?:\s+(?:learning|setting|evaluation))?\b|传导式(?:学习|设定|评估)?", re.I)
+    negation = re.compile(
+        r"\b(?:not|never|without|avoid|exclude|prohibit|forbid|don't|do not|not requested|not allowed)\b|"
+        r"不采用|不使用|不需要|未要求|禁止|不得",
+        re.I,
+    )
+    return any(term.search(clause) and not negation.search(clause)
+               for clause in re.split(r"[.!?;\n]+", text, flags=re.I))
 
 
 def _string_list(value: Any) -> List[str]:

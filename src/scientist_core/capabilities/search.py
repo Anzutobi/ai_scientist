@@ -283,6 +283,7 @@ def parse_openalex(payload: Dict[str, Any]) -> List[Paper]:
         work_type = (work.get("type") or "").lower() or None
         best = work.get("best_oa_location") or {}
         pdf_url = best.get("pdf_url") or location.get("pdf_url")
+        html_url = best.get("landing_page_url") or location.get("landing_page_url")
         authors = tuple(
             _clean(item.get("author", {}).get("display_name") or "")
             for item in work.get("authorships", [])
@@ -307,6 +308,7 @@ def parse_openalex(payload: Dict[str, Any]) -> List[Paper]:
                 is_preprint=work_type == "preprint" or source_type == "repository",
                 is_retracted=bool(work.get("is_retracted")),
                 pdf_url=pdf_url,
+                html_url=html_url,
             )
         )
     return papers

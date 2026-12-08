@@ -73,6 +73,7 @@ class DeepReadTest(unittest.TestCase):
                 "baselines": ["MLP"],
                 "datasets": ["toy graph"],
                 "metrics": ["accuracy"],
+                "reported_results": ["The GNN improves accuracy."],
                 "experimental_design": ["GNN vs MLP, 3 seeds, depth ablation"],
                 "useful_methods": ["depth ablation"],
                 "limitations": ["single dataset"],
@@ -87,6 +88,7 @@ class DeepReadTest(unittest.TestCase):
         self.assertEqual(result.status, "ok")
         self.assertEqual(result.provider, "llm")
         self.assertIn("message passing", result.methods)
+        self.assertEqual(result.reported_results, ["The GNN improves accuracy."])
         self.assertIn("GNN vs MLP, 3 seeds, depth ablation", result.experimental_design)
 
     def test_llm_failure_keeps_sections(self) -> None:

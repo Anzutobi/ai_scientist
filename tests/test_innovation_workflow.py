@@ -14,11 +14,14 @@ from unittest.mock import Mock, patch
 
 from scientist_core.contracts.loader import now_iso, read_json, sha256_file, validate_artifact, write_json_atomic
 from scientist_core.research.dataset_audit import load_innovation_dataset_audit, prepare_innovation_dataset
-from scientist_core.research.innovation import InnovationDiscoveryWorkflow
+from scientist_core.research.innovation import (
+    InnovationDiscoveryWorkflow, _attach_prior_full_text, _substantive_revision_fields,
+)
 from scientist_core.research.execution import SupervisorAdapter
 from scientist_core.research.manager import ExperimentManager
 from scientist_core.research.models import ResearchBrief
 from scientist_core.research.planner import PlannerError, ResearchPlanner
+from scientist_core.research.protocol_management import digest
 from scientist_core.research.resources import GENERATED, prepare_resources
 from scientist_core.research.intent import INNOVATION, select_research_mode
 from scientist_core.stages.base import StageContext
@@ -71,7 +74,41 @@ class ScriptedPlanner:
         self.revisions = {}
         self.selections = 0
 
-    def review_innovation_novelty(self, brief, hypothesis, references, evidence, synthesis, iteration):
+    def plan_innovation_search_queries(self, brief, hypothesis, *, supplementary=False):
+        return [f"{hypothesis['hypothesis_id']} mechanism literature",
+                f"{hypothesis['hypothesis_id']} target task literature",
+                f"{hypothesis['hypothesis_id']} closest method literature"]
+
+    def assess_innovation_evidence(self, brief, hypothesis, papers):
+        return [{"paper_id": paper["paper_id"], "relevance": "HIGH",
+                 "reason": "The result covers a related method and setting.",
+                 "core_mechanism": {"value": "Related mechanism", "quote": paper["abstract"],
+                                    "source": "abstract", "quote_verified": True},
+                 "task_setting": {"value": "Small sample classification", "quote": paper["abstract"],
+                                  "source": "abstract", "quote_verified": True},
+                 "contribution": {"value": "A documented contribution", "quote": paper["abstract"],
+                                  "source": "abstract", "quote_verified": True},
+                 "limitations": None, "full_text_needed": False} for paper in papers]
+
+    def plan_innovation_search_queries(self, brief, hypothesis, *, supplementary=False):
+        suffix = "supplement" if supplementary else "initial"
+        return [f"{hypothesis['hypothesis_id']} mechanism {suffix}",
+                f"{hypothesis['hypothesis_id']} task setting {suffix}",
+                f"{hypothesis['hypothesis_id']} closest method {suffix}"]
+
+    def assess_innovation_evidence(self, brief, hypothesis, papers):
+        return [{"paper_id": paper["paper_id"], "relevance": "HIGH",
+                 "reason": "The work studies an adjacent method and setting.",
+                 "core_mechanism": {"value": "Related mechanism", "quote": paper["abstract"],
+                                    "source": "abstract", "quote_verified": True},
+                 "task_setting": {"value": "Small sample classification", "quote": paper["abstract"],
+                                  "source": "abstract", "quote_verified": True},
+                 "contribution": {"value": "A reported contribution", "quote": paper["abstract"],
+                                  "source": "abstract", "quote_verified": True},
+                 "limitations": None, "full_text_needed": False} for paper in papers]
+
+    def review_innovation_novelty(self, brief, hypothesis, references, evidence, synthesis, iteration,
+                                  *, queries=(), paper_assessments=(), evidence_status="INSUFFICIENT"):
         self.reviews[hypothesis["hypothesis_id"]] = self.reviews.get(hypothesis["hypothesis_id"], 0) + 1
         if self.revise_all or hypothesis["hypothesis_id"] == "H1" and iteration == 1:
             decision = "REVISE"
@@ -79,13 +116,31 @@ class ScriptedPlanner:
             decision = "REJECT"
         else:
             decision = "ACCEPT"
+        if decision == "ACCEPT":
+            decision = "PROVISIONAL_PASS"
+        if decision == "ACCEPT":
+            decision = "PROVISIONAL_PASS"
         return {"decision": decision, "similarity_score": 0.25,
                 "comments": "相近研究的条件范围仍有可检验空白。",
-                "evidence_refs": ["EV_001"]}
+                "evidence_refs": ["R1"],
+                "paper_assessments": list(paper_assessments),
+                "comparison": {"closest_work": ["R1"], "mechanism_overlap": "机制存在可定位的部分重叠。",
+                               "problem_solved": "已有工作研究相邻问题。", "research_gap": "当前设置仍有空白。",
+                               "difference_is_only_combination": False, "no_meaningful_gap": False,
+                               "distinguishing_experiment": "对比已登记的机制和预测。",
+                               "reasoning": "当前证据显示部分重叠但保留了可检验差异。"}}
 
     def revise_innovation_idea(self, brief, hypothesis, review, references):
         self.revisions[hypothesis["hypothesis_id"]] = self.revisions.get(hypothesis["hypothesis_id"], 0) + 1
-        return {**hypothesis, "claim": f"Revised claim with a controlled mechanism for {hypothesis['hypothesis_id']}."}
+        mechanisms = (
+            "Select pseudo-labeled minority samples by calibrated prediction uncertainty and fold-local reliability.",
+            "Measure minority feature-selection stability across resampled training folds and constrain unstable features.",
+        )
+        mechanism = mechanisms[(self.revisions[hypothesis["hypothesis_id"]] - 1) % len(mechanisms)]
+        return {**hypothesis,
+                "claim": f"Test whether {mechanism} improves minority generalization in {hypothesis['hypothesis_id']}.",
+                "mechanism": mechanism,
+                "predictions": [f"The registered minority metric improves when {mechanism}"]}
 
     def assess_innovation_feasibility(self, brief, hypothesis):
         score = 0.9 if hypothesis["hypothesis_id"] == "H1" else 0.8
@@ -189,17 +244,18 @@ class InnovationWorkflowTests(unittest.TestCase):
         self.assertEqual(planner.selections, 1)
         self.assertEqual(planner.reviews, {"H1": 2, "H2": 1, "H3": 1})
 
-    def test_exhausted_revision_cap_rejects_and_no_sources_falls_back(self):
+    def test_exhausted_revision_cap_keeps_unresolved_ideas_for_review(self):
+        """修订上限不被当成科学拒绝，持续 REVISE 的候选需证据或人工处理。"""
         planner = ScriptedPlanner(revise_all=True)
         result = self.workflow(planner).run(
             [innovative_hypothesis(f"H{index}") for index in range(1, 4)],
             source_resolver(no_sources=True),
             lambda _: self.fail("data audit cannot run when no source passed discovery"),
         )
-        self.assertEqual(result["status"], "KNOWLEDGE_FALLBACK")
+        self.assertEqual(result["status"], "NEEDS_HUMAN")
         saved = read_json(self.root / "plan/innovation_discovery.json")
-        self.assertEqual(saved["phase"], "KNOWLEDGE_FALLBACK")
-        self.assertTrue(all(idea["status"] == "NOVELTY_REJECTED" for idea in saved["ideas"]))
+        self.assertEqual(saved["phase"], "NEEDS_HUMAN")
+        self.assertTrue(all(idea["status"] == "INSUFFICIENT_EVIDENCE" for idea in saved["ideas"]))
         self.assertTrue(all(idea["revision_count"] == 2 for idea in saved["ideas"]))
         self.assertTrue(all(planner.reviews[idea] == 3 for idea in planner.reviews))
 
@@ -255,6 +311,399 @@ class InnovationWorkflowTests(unittest.TestCase):
         self.assertEqual(saved["selection"]["selected_idea_id"], "H2")
         self.assertEqual(saved["selection"]["task_constraint_check"], "passed")
         self.assertEqual(saved["selection"]["fallback_reason"], "Planner returned invalid Idea ID twice")
+
+    def test_h1_to_h4_historical_ideas_are_rechecked_against_their_papers(self):
+        """用保存的 H1–H4 文本与 LIT 引文回归检查误拒、全文门槛和保留不确定性。"""
+        historical_specs = [
+            ("H1", "A contrastive anchor-based oversampling method with uncertainty-aware anchor selection and a small-sample regularization term improves minority class recognition and generalization stability in small tabular medical data compared to standard SMOTE and existing anchor-based oversampling.",
+             "Select minority anchors based on predictive uncertainty from a Bayesian logistic regression model, then generate synthetic samples using a contrastive loss that pulls generated samples toward minority anchors and pushes them away from majority anchors, with an additional regularization term penalizing samples that fall outside the estimated minority manifold to prevent overfitting in few-shot settings.",
+             "ev-005", "Anchor-based oversampling for imbalanced tabular data via contrastive and adversarial learning",
+             "This study presents a framework based on boundary anchor samples to tackle the imbalance learning challenge. First, we select and use anchor samples to train a multilayer perceptron. We define a new generator loss function based on reprocessed anchor samples and contrastive learning."),
+            ("H2", "A self-training approach with class-balanced pseudo-label selection and uncertainty-aware threshold scheduling improves minority recognition and generalization stability on small medical tabular data compared to supervised learning and standard self-training.",
+             "Train an initial classifier on labeled data, then add high-confidence pseudo-labels selected with class-balanced thresholds. For each split, draw the unlabeled pool from the training fold and keep held-out evaluation samples outside pseudo-label training.",
+             "ev-014", "Weakly-supervised Generative Adversarial Networks for medical image classification",
+             "First, we combine with MixMatch to generate pseudo labels for the fake images and unlabeled images to do the classification. The experimental results on four medical image datasets show that WSGAN can obtain relatively high learning performance by using few labeled and unlabeled data."),
+            ("H3", "A stability selection variant with class-specific weights and a minority-class-focused base selector improves minority recognition and reduces overfitting in small medical tabular data.",
+             "Apply weighted stability selection where bootstrap samples use class-specific weights, then use a balanced-accuracy-focused selector to retain features consistently important for minority discrimination.",
+             "ev-002", "AutoML-Med: A Framework for Automated Machine Learning in Medical Tabular Data",
+             "This paper introduces AutoML-Med, an Automated Machine Learning tool specifically designed to address class imbalance and small sample counts, identifying combinations of preprocessing techniques and predictive models."),
+            ("H4", "A soft-voting ensemble with class weighting and a diversity-aware weighting scheme improves minority-class recognition and generalization stability on small medical tabular data.",
+             "Combine diverse classifiers using soft voting and class weights. Optimize ensemble weights using classifier diversity and individual balanced accuracy.",
+             "ev-003", "Uncertainty estimation for classification and risk prediction on medical tabular data",
+             "This work advances uncertainty estimation for classification and risk prediction on medical tabular data. It observes that ensembles and related techniques perform poorly at detecting out-of-domain examples."),
+        ]
+        ideas = []
+        search_rows = {}
+        evidence_rows = []
+        for identifier, claim, mechanism, evidence_id, title, abstract in historical_specs:
+            idea = innovative_hypothesis(identifier)
+            idea.update(
+                research_question=self.brief.research_question,
+                target_phenomenon="Minority recognition and generalization stability in small medical tabular data.",
+                claim=claim,
+                mechanism=mechanism,
+                novelty_gap=f"The cited work {evidence_id} may leave a mechanism-level question unresolved.",
+                related_evidence_ids=[evidence_id],
+            )
+            if identifier == "H2":
+                unsafe = {**idea, "mechanism": (
+                    "Iteratively add unlabeled or held-out samples with high-confidence pseudo-labels "
+                    "to the training set."
+                )}
+                with self.assertRaisesRegex(PlannerError, "数据泄漏"):
+                    ResearchPlanner._validate_hypothesis(unsafe, {evidence_id}, self.brief)
+                ResearchPlanner._validate_hypothesis(idea, {evidence_id}, self.brief)
+            ideas.append(idea)
+            search_rows[identifier] = {
+                "paper_id": f"review-{identifier}", "title": title,
+                "source_url": f"https://fixture.invalid/{identifier}", "abstract": abstract,
+                "source": "historical-run-fixture",
+            }
+            evidence_rows.append({"evidence_id": evidence_id, "paper_id": evidence_id,
+                                  "title": title, "quote": abstract})
+
+        anchor_method_quote = "This study presents a framework based on boundary anchor samples to tackle the imbalance learning challenge."
+        anchor_dataset_quote = "Our experiments on 16 real-world imbalanced datasets illustrate that Anch-SCGAN outperforms the renowned methods in imbalanced learning."
+        ensemble_method_quote = "We used this method as an intuitive simple counterpart to the deep ensemble, in order to investigate the influence and added value of model flexibility."
+        ensemble_design_quote = "We devised a number of scenarios to simulate clinically-relevant situations and evaluated the uncertainty estimate empirically."
+        enrichment_rows = [
+            {"paper_id": "title:anchorbasedoversamplingforimbalancedtabulardataviacontrastiveandadversariallearning",
+             "title": historical_specs[0][4], "fulltext_status": "ok", "fields": {
+                 "methods": [{"value": "Anchor-based oversampling", "quote": anchor_method_quote,
+                              "locator": "section:Abstract", "evidence_level": "FULLTEXT_QUOTED"}],
+                 "datasets": [{"value": "Sixteen real-world imbalanced datasets", "quote": anchor_dataset_quote,
+                               "locator": "section:Abstract", "evidence_level": "FULLTEXT_QUOTED"}],
+                 "reported_results": [{"value": "Anch-SCGAN outperforms renowned methods", "quote": anchor_dataset_quote,
+                                       "locator": "section:Abstract", "evidence_level": "FULLTEXT_QUOTED"}],
+             }},
+            {"paper_id": "title:uncertaintyestimationforclassificationandriskpredictiononmedicaltabulardata",
+             "title": historical_specs[3][4], "fulltext_status": "ok", "fields": {
+                 "methods": [{"value": "Bootstrapped logistic regression", "quote": ensemble_method_quote,
+                              "locator": "section:Method", "evidence_level": "FULLTEXT_QUOTED"}],
+                 "experimental_design": [{"value": "Clinically relevant uncertainty scenarios", "quote": ensemble_design_quote,
+                                          "locator": "section:Evaluation methods", "evidence_level": "FULLTEXT_QUOTED"}],
+             }},
+            {"paper_id": "title:automlmedaframeworkforautomatedmachinelearninginmedicaltabulardata",
+             "title": historical_specs[2][4], "fulltext_status": "partial", "fields": {}},
+        ]
+
+        class Search:
+            def __init__(self):
+                self.queries = []
+                self.deep_read_requests = []
+
+            def search_related_works(self, query):
+                self.queries.append(query)
+                identifier = query.split()[0]
+                return ({"status": "FOUND", "query": query}, [dict(search_rows[identifier])])
+
+            def deep_read_related_works(self, papers, *, limit=2):
+                self.deep_read_requests.extend(paper["paper_id"] for paper in papers[:limit])
+                results = []
+                for paper in papers[:limit]:
+                    if paper["paper_id"] == "review-H3":
+                        results.append({"paper_id": paper["paper_id"], "deep_read_status": "unavailable",
+                                        "full_text_sections": [], "full_text_fields": {}})
+                    elif paper["paper_id"] == "review-H1":
+                        results.append({"paper_id": paper["paper_id"], "deep_read_status": "ok",
+                                        "full_text_sections": [{"name": "Abstract", "text": paper["abstract"]}],
+                                        "full_text_fields": {
+                                            "methods": [{"value": "Anchor-based oversampling",
+                                                          "quote": anchor_method_quote,
+                                                          "locator": "section:Abstract",
+                                                          "evidence_level": "FULLTEXT_QUOTED"}],
+                                            "datasets": [{"value": "Sixteen real-world imbalanced datasets",
+                                                          "quote": anchor_dataset_quote,
+                                                          "locator": "section:Abstract",
+                                                          "evidence_level": "FULLTEXT_QUOTED"}],
+                                            "reported_results": [{"value": "Anch-SCGAN outperforms renowned methods",
+                                                                  "quote": anchor_dataset_quote,
+                                                                  "locator": "section:Abstract",
+                                                                  "evidence_level": "FULLTEXT_QUOTED"}],
+                                        }})
+                    else:
+                        results.append({"paper_id": paper["paper_id"], "deep_read_status": "ok",
+                                        "full_text_sections": [{"name": "Method", "text": ensemble_method_quote}],
+                                        "full_text_fields": {
+                                            "methods": [{"value": "Bootstrapped logistic regression",
+                                                          "quote": ensemble_method_quote,
+                                                          "locator": "section:Method",
+                                                          "evidence_level": "FULLTEXT_QUOTED"}],
+                                            "experimental_design": [{"value": "Clinically relevant uncertainty scenarios",
+                                                                     "quote": ensemble_design_quote,
+                                                                     "locator": "section:Evaluation methods",
+                                                                     "evidence_level": "FULLTEXT_QUOTED"}],
+                                        }})
+                return results
+
+        class NoveltyPlanner(ScriptedPlanner):
+            def __init__(self):
+                super().__init__()
+                self.planned_queries = {}
+                self.reviewed = []
+
+            def plan_innovation_search_queries(self, brief, idea, *, supplementary=False):
+                identifier = idea["hypothesis_id"]
+                queries = [f"{identifier} {idea['research_question']}",
+                           f"{identifier} {idea['mechanism'][:70]}",
+                           f"{identifier} closest related method"]
+                if supplementary:
+                    queries = [f"{query} supplementary" for query in queries]
+                self.planned_queries.setdefault(identifier, []).append(queries)
+                return queries
+
+            def assess_innovation_evidence(self, brief, idea, papers):
+                identifier = idea["hypothesis_id"]
+                rows = []
+                for paper in papers:
+                    abstract = paper["abstract"]
+                    verified = paper.get("verified_full_text_fields", {})
+                    if identifier == "H1":
+                        source_mechanism = verified["core_mechanism"][0]
+                        mechanism = {**source_mechanism, "source": "full_text", "quote_verified": True}
+                        task_quote = "boundary anchor samples"
+                        contribution_quote = "contrastive learning"
+                        relevance, need_full_text = "HIGH", True
+                    elif identifier == "H2":
+                        mechanism = {"value": "MixMatch pseudo-labeling for unlabeled images",
+                                     "quote": "generate pseudo labels for the fake images and unlabeled images",
+                                     "source": "abstract", "quote_verified": True}
+                        task_quote = "four medical image datasets"
+                        contribution_quote = "few labeled and unlabeled data"
+                        relevance, need_full_text = "MEDIUM", False
+                    elif identifier == "H3":
+                        mechanism = None
+                        task_quote = "medical tabular data"
+                        contribution_quote = "optimal combination of preprocessing techniques and predictive models"
+                        relevance, need_full_text = "MEDIUM", True
+                    else:
+                        source_mechanism = verified["core_mechanism"][0]
+                        mechanism = {**source_mechanism, "source": "full_text", "quote_verified": True}
+                        source_task = verified["task_setting"][0]
+                        task_quote = source_task["quote"]
+                        contribution_quote = "ensembles and related techniques perform poorly when it comes to detecting out-of-domain examples"
+                        relevance, need_full_text = "MEDIUM", True
+                    def abstract_fact(value, quote):
+                        return {"value": value, "quote": quote, "source": "abstract",
+                                "quote_verified": True}
+                    rows.append({
+                        "paper_id": paper["paper_id"], "relevance": relevance,
+                        "reason": "The source is compared with the candidate's mechanism and task setting.",
+                        "core_mechanism": (mechanism if mechanism is None or "quote_verified" in mechanism
+                                           else {**mechanism, "source": "full_text", "quote_verified": True}),
+                        "task_setting": ({**verified["task_setting"][0], "source": "full_text",
+                                          "quote_verified": True} if identifier in {"H1", "H4"}
+                                         else abstract_fact("Medical image datasets" if identifier == "H2"
+                                                            else "Medical tabular data", task_quote)),
+                        "contribution": abstract_fact("Reported contribution", contribution_quote),
+                        "limitations": None, "full_text_needed": need_full_text,
+                    })
+                return rows
+
+            def review_innovation_novelty(self, brief, idea, references, evidence, synthesis, iteration,
+                                          *, queries=(), paper_assessments=(), evidence_status="INSUFFICIENT"):
+                identifier = idea["hypothesis_id"]
+                self.reviewed.append((identifier, iteration, list(queries)))
+                if identifier == "H1" and iteration == 1:
+                    decision, comments = "REVISE", "Anchor-based contrastive generation overlaps, while the added selection question needs a clearer test."
+                elif identifier == "H1":
+                    decision, comments = "PASS", "The revised question tests an evidence-grounded mechanism distinction."
+                elif identifier == "H2" and iteration == 1:
+                    decision, comments = "INSUFFICIENT_EVIDENCE", "The image-domain abstract does not resolve the tabular threshold mechanism."
+                elif identifier == "H2":
+                    decision, comments = "PROVISIONAL_PASS", "No retrieved work directly covers fold-local class-balanced thresholds for this setting."
+                elif identifier == "H4":
+                    decision, comments = "PROVISIONAL_PASS", "The closest work studies ensemble uncertainty, not diversity-aware weights."
+                else:
+                    raise AssertionError("H3 must remain unreviewed while its mechanism evidence is incomplete")
+                closest = [f"review-{identifier}"]
+                return {"decision": decision, "similarity_score": 0.45,
+                        "comments": comments, "evidence_refs": closest,
+                        "comparison": {"closest_work": closest,
+                                       "mechanism_overlap": "The work shares the broad task but differs in the specified mechanism.",
+                                       "problem_solved": "The cited work addresses its reported task.",
+                                       "research_gap": "No cited quote establishes the candidate mechanism as already covered.",
+                                       "difference_is_only_combination": False,
+                                       "no_meaningful_gap": False,
+                                       "distinguishing_experiment": "Compare the proposed mechanism with the cited approach under the same folds.",
+                                       "reasoning": "The decision follows quoted mechanism and task evidence."}}
+
+            def revise_innovation_idea(self, brief, idea, review, references):
+                return {**idea,
+                        "research_question": "How does minority anchor stability across training subsets relate to recall?",
+                        "target_phenomenon": "Minority-anchor stability across training subsets.",
+                        "claim": "Minority-anchor stability across training subsets predicts recall.",
+                        "mechanism": "Estimate anchor selection stability within each training fold and test its relation to minority recall.",
+                        "novelty_gap": "The cited anchor method does not report how uncertainty-selected anchors vary across training subsets.",
+                        "predictions": ["More stable uncertainty-selected anchors predict higher minority recall."],
+                        "falsification_criteria": ["Anchor stability does not predict recall across held-out folds."]}
+
+        planner = NoveltyPlanner()
+        workflow = self.workflow(planner)
+        workflow.evidence = [*evidence_rows, *enrichment_rows]
+        workflow.enrichment = enrichment_rows
+        workflow.workflow["ideas"] = [workflow._idea(item) for item in ideas]
+        search = Search()
+        workflow.protocol = search
+        self.assertIsNone(workflow._review_ideas())
+        states = {item["idea_id"]: item for item in workflow.workflow["ideas"]}
+        self.assertEqual(states["H1"]["status"], "PASS")
+        self.assertEqual(states["H1"]["revision_count"], 1)
+        self.assertIn("research_question", states["H1"]["novelty_reviews"][0]["changed_elements"])
+        self.assertIn("novelty_gap", states["H1"]["novelty_reviews"][0]["changed_elements"])
+        revision_diff = states["H1"]["novelty_reviews"][0]["revision_diff"]
+        self.assertEqual(revision_diff["research_question"]["before"], self.brief.research_question)
+        self.assertIn("minority anchor stability", revision_diff["research_question"]["after"].lower())
+        self.assertIn("novelty_gap", revision_diff)
+        self.assertNotEqual(planner.planned_queries["H1"][0], planner.planned_queries["H1"][1])
+        self.assertIn("minority anchor stability", " ".join(planner.planned_queries["H1"][1]).lower())
+        self.assertEqual(states["H2"]["status"], "PROVISIONAL_PASS")
+        self.assertTrue(states["H2"]["novelty_reviews"][0]["supplementary_search"])
+        self.assertEqual(states["H3"]["status"], "INSUFFICIENT_EVIDENCE")
+        self.assertEqual(states["H3"]["novelty_reviews"][-1]["evidence_status"], "INSUFFICIENT")
+        self.assertEqual(states["H4"]["status"], "PROVISIONAL_PASS")
+        self.assertIn("review-H1", search.deep_read_requests)
+        self.assertIn("review-H3", search.deep_read_requests)
+        self.assertIn("review-H4", search.deep_read_requests)
+        self.assertIn("H3", workflow.workflow["unresolved_idea_ids"])
+        from scientist_core.stages.research_plan import _write_innovation_markdown
+
+        report_path = self.root / "plan" / "innovation.md"
+        _write_innovation_markdown(report_path, workflow.workflow)
+        report = report_path.read_text(encoding="utf-8")
+        self.assertIn("当前研究问题", report)
+        self.assertIn("修订对比（research_question）", report)
+        self.assertIn("Minority recognition and generalization stability", report)
+
+    def test_no_search_hits_are_not_rejected_and_second_round_is_provisional(self):
+        """初次与补充检索均无命中时保留不确定记录，不能伪装成重复拒绝。"""
+        class EmptySearch:
+            calls = 0
+
+            def search_related_works(self, query):
+                self.calls += 1
+                return {"status": "NO_RESULTS", "query": query}, []
+
+        planner = ScriptedPlanner()
+        workflow = self.workflow(planner)
+        search = EmptySearch()
+        workflow.protocol = search
+        workflow.workflow["ideas"] = [workflow._idea(innovative_hypothesis(f"H{i}")) for i in range(1, 4)]
+        self.assertIsNone(workflow._review_ideas())
+        self.assertEqual(search.calls, 18)
+        self.assertTrue(all(idea["status"] == "PROVISIONAL_PASS" for idea in workflow.workflow["ideas"]))
+        self.assertTrue(all(idea["novelty_reviews"][0]["decision"] == "INSUFFICIENT_EVIDENCE"
+                            for idea in workflow.workflow["ideas"]))
+
+    def test_revision_without_material_change_does_not_consume_revision_budget(self):
+        """Planner 原样重复 Idea 时进入证据不足待复核状态，不计一次修订。"""
+        class NoMaterialRevisionPlanner(ScriptedPlanner):
+            def revise_innovation_idea(self, brief, hypothesis, review, references):
+                if hypothesis["hypothesis_id"] == "H1":
+                    return dict(hypothesis)
+                return super().revise_innovation_idea(brief, hypothesis, review, references)
+
+        planner = NoMaterialRevisionPlanner()
+        workflow = self.workflow(planner)
+        workflow.workflow["ideas"] = [workflow._idea(innovative_hypothesis(f"H{i}")) for i in range(1, 4)]
+        reason = workflow._review_ideas()
+        first = next(item for item in workflow.workflow["ideas"] if item["idea_id"] == "H1")
+        self.assertIsNone(reason)
+        self.assertIn("H1", workflow.workflow["unresolved_idea_ids"])
+        self.assertEqual(first["revision_count"], 0)
+        self.assertEqual(first["status"], "INSUFFICIENT_EVIDENCE")
+        self.assertEqual(first["novelty_reviews"][-1]["changed_elements"], [])
+
+    def test_substantive_revision_tracks_question_and_evidence_gap(self):
+        """研究问题或文献差异发生实质变化时记录对应的修订要素。"""
+        before = {
+            "research_question": "Does stability selection improve minority-class recall?",
+            "target_phenomenon": "Minority recall under limited training data.",
+            "mechanism": "Select features that persist across bootstrap samples.",
+            "novelty_gap": "Prior work does not examine class-specific selection stability.",
+            "predictions": ["Stable minority features improve recall."],
+            "falsification_criteria": ["Recall does not improve on confirmation folds."],
+        }
+        after = {
+            **before,
+            "research_question": (
+                "How does minority-discriminative feature stability across training subsets "
+                "relate to recall?"
+            ),
+            "novelty_gap": (
+                "The cited AutoML pipeline reports preprocessing search but no stability "
+                "measurement for minority features."
+            ),
+        }
+        changed = _substantive_revision_fields(before, after)
+        self.assertIn("research_question", changed)
+        self.assertIn("novelty_gap", changed)
+        self.assertFalse(_substantive_revision_fields(before, dict(before)))
+
+    def test_resume_migrates_old_idea_cards_to_the_focused_question(self):
+        """旧检查点保留已完成的 Idea，同时补齐新版本的研究问题字段。"""
+        old_workflow = self.workflow(ScriptedPlanner())
+        old_workflow.workflow["ideas"] = [old_workflow._idea(innovative_hypothesis(f"H{index}"))
+                                           for index in range(1, 4)]
+        old_workflow._save()
+        saved = read_json(old_workflow.path)
+        saved["source_sha256"] = digest({
+            "research_id": self.state["run_id"], "task": self.task,
+            "question": self.brief.research_question,
+            "evidence": old_workflow.evidence, "paper_evidence": old_workflow.enrichment,
+            "synthesis": old_workflow.synthesis,
+        })
+        for idea in saved["ideas"]:
+            idea["hypothesis"].pop("research_question", None)
+        write_json_atomic(old_workflow.path, saved)
+        frame = {"research_question": "Does fold-local minority feature stability predict recall?"}
+
+        resumed = InnovationDiscoveryWorkflow(
+            self.root, self.state, self.task, self.brief, ScriptedPlanner(), NoveltySearch(),
+            self.evidence, [], self.synthesis, innovation_frame=frame,
+        )
+        self.assertTrue(all(idea["hypothesis"]["research_question"] == frame["research_question"]
+                            for idea in resumed.workflow["ideas"]))
+
+    def test_lit_full_text_fields_are_reused_for_novelty_quotes(self):
+        """把 LIT 的方法、数据和结果引文映射给新颖性逐篇审核。"""
+        title = "Anchor-based oversampling for imbalanced tabular data"
+        method_quote = "This study presents a framework based on boundary anchor samples."
+        dataset_quote = "Our experiments use 16 real-world imbalanced datasets."
+        result_quote = "Anch-SCGAN outperforms established methods in imbalanced learning."
+        prior = {
+            "paper_id": "title:anchorbasedoversampling",
+            "title": title,
+            "fulltext_status": "ok",
+            "fields": {
+                "methods": [{"value": "Anchor-based oversampling", "quote": method_quote,
+                             "locator": "section:Abstract", "evidence_level": "FULLTEXT_QUOTED"}],
+                "datasets": [{"value": "Imbalanced tabular datasets", "quote": dataset_quote,
+                              "locator": "section:Abstract", "evidence_level": "FULLTEXT_QUOTED"}],
+                "reported_results": [{"value": "Outperforms established methods", "quote": result_quote,
+                                      "locator": "section:Abstract", "evidence_level": "FULLTEXT_QUOTED"}],
+            },
+        }
+        paper = _attach_prior_full_text([{"paper_id": "review-H1", "title": title,
+                                          "abstract": "Short abstract without the method details."}], [prior])[0]
+        self.assertEqual(paper["source_evidence_id"], prior["paper_id"])
+        self.assertIn("core_mechanism", paper["verified_full_text_fields"])
+        response = {"paper_assessments": [{
+            "paper_id": "review-H1", "relevance": "HIGH",
+            "reason": "The work uses the same anchor-based mechanism.",
+            "core_mechanism": {"value": "Anchor-based oversampling", "quote": method_quote,
+                               "source": "full_text", "quote_verified": True},
+            "task_setting": {"value": "Imbalanced tabular datasets", "quote": dataset_quote,
+                             "source": "full_text", "quote_verified": True},
+            "contribution": {"value": "Outperforms established methods", "quote": result_quote,
+                             "source": "full_text", "quote_verified": True},
+            "limitations": None, "full_text_needed": False,
+        }]}
+        assessment = ResearchPlanner(lambda _: response).assess_innovation_evidence(
+            self.brief, innovative_hypothesis("H1"), [paper],
+        )[0]
+        self.assertTrue(assessment["core_mechanism"]["quote_verified"])
+        self.assertEqual(assessment["core_mechanism"]["source"], "full_text")
 
     def test_manager_supplies_verified_audit_to_pilot_design(self):
         """Manager 在调用 Pilot 设计前复核并传入所选 Idea 的 DA Worker 统计。"""
@@ -446,7 +895,7 @@ class InnovationPlanStageTests(unittest.TestCase):
                             "research_gaps": ["The mechanism is untested."], "unknowns": [],
                             "evidence_refs": ["EV_001"]}
 
-                def generate_innovative_ideas(self, *_args):
+                def generate_innovative_ideas(self, *_args, innovation_frame=None):
                     return hypotheses
 
                 def review_innovation_novelty(self, *_args):
@@ -518,6 +967,9 @@ class InnovationPlanStageTests(unittest.TestCase):
 
             self.assertTrue(gate.checks[0].ok, gate.checks)
             plan = read_json(root / "plan/research_plan.v1.json")
+            frame = read_json(root / "plan/innovation_frame.json")
+            self.assertEqual(frame["research_question"], task["question"])
+            self.assertEqual(frame["evidence_refs"], ["EV_001"])
             self.assertEqual(read_json(root / "plan/recommendation.json")["recommended_hypothesis_id"], "H2")
             self.assertEqual(plan["hypotheses"][1]["candidate_experiment_id"], GENERATED)
             self.assertEqual(sum(item["candidate_experiment_id"] != "unsupported"
