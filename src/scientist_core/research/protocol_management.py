@@ -404,7 +404,7 @@ class ProtocolManagement:
         evidence = [*evidence, *(row for row in evaluation.get("evidence", [])
                                  if row["paper_id"] not in known)]
         record = self._versioned("experiment", hypothesis["hypothesis_id"], spec, evidence, problems, context)
-        if user_spec is not None and not problems and record["verdict"] in {"NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED"}:
+        if user_spec is not None and spec.get("executor_id") != GENERATED and not problems and record["verdict"] in {"NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED"}:
             record["suggestions"] = record.get("issues", [])
             record["issues"] = []
             record["verdict"] = "APPROVED"

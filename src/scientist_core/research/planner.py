@@ -288,6 +288,13 @@ class ResearchPlanner:
                     "omitted_parameters": "use registered defaults shared by both arms",
                     "user_text": brief.research_question,
                 }
+            generated_direct = direct_experiment and direct_spec and direct_spec["executor_id"] == GENERATED
+            if generated_direct:
+                system_prompt = (HYPOTHESIS_SYSTEM + "\n本次只返回一个用户指定的直接对照实验。严格沿用其方法、数据、"
+                                 "全部指标和训练边界。使用 python.generated.v1，按 generated_plan_schema 定义指标。"
+                                 "在 metric_candidates 中先写主指标，其余为次指标。")
+                context["direct_experiment_requirements"] = {
+                    "source": brief.research_question, "executor_id": GENERATED, "single_hypothesis": True}
             if innovative:
                 system_prompt += (
                     INNOVATION_GUIDANCE + "\n本次是创新探索。先围绕 innovation_research_frame 中有证据引用的 Gap 提出候选，"
@@ -310,7 +317,9 @@ class ResearchPlanner:
                 )
                 if direct_experiment and len(hypotheses) != 1:
                     raise ContractError("DIRECT_EXPERIMENT 必须只生成一个用户指定假设")
-                if direct_experiment and direct_spec:
+                if generated_direct and hypotheses[0]["candidate_experiment_id"] != GENERATED:
+                    raise ContractError("通用直接对照实验必须保留全部指定指标")
+                if direct_experiment and direct_spec and not generated_direct:
                     hypothesis = hypotheses[0]
                     hypothesis["dataset_candidates"] = [direct_spec["dataset_ref"]]
                     hypothesis["baseline_candidates"] = [direct_spec["baseline_method_ref"]]
@@ -339,9 +348,9 @@ class ResearchPlanner:
         """将用户明确的直接比较映射到登记数据集、方法和指标，不发明额外研究方向。"""
         entries = list(catalog)
         result = self._ask(
-            "把用户明确要求解析成一项直接对照实验。只允许选择 experiment_catalog 中的数据集、"
+            "把用户明确要求解析成一项直接对照实验。优先选择 experiment_catalog 中的数据集、"
             "baseline_method_ref、candidate_method_ref 和指标。必须保留用户指定的比较。"
-            "未指定但登记配置已有默认值时使用共享默认值。不要提出其他假设、方法或指标。"
+            "未指定但登记配置已有默认值时使用共享默认值。若任一明确指定的指标或方法无法由登记组合完整执行，只返回 {\"executor_id\":\"python.generated.v1\"}，后续生成并审核一套冻结方案。不要遗漏、替换用户要求。"
             "只返回 dataset_ref、executor_id、baseline_method_ref、candidate_method_ref、"
             "primary_metric、secondary_metrics。",
             {"user_request": brief.research_question, "background": brief.background,
@@ -351,15 +360,18 @@ class ResearchPlanner:
         )
         by_executor = {item["executor_id"]: item for item in entries}
         entry = by_executor.get(result.get("executor_id"))
-        metrics = ([result.get("primary_metric")] + result.get("secondary_metrics", [])
-                   if isinstance(result.get("secondary_metrics", []), list) else [])
+        secondary = result.get("secondary_metrics", [])
+        metrics = [result.get("primary_metric"), *secondary] if isinstance(secondary, list) else []
+        source = {"path": "task.yaml", "field": "question", "text": brief.research_question}
         if (not entry or result.get("dataset_ref") != entry["dataset_ref"]
                 or result.get("baseline_method_ref") != entry["baseline_ref"]
                 or result.get("candidate_method_ref") not in entry["method_refs"]
-                or result.get("candidate_method_ref") == result.get("baseline_method_ref")
-                or not metrics or not set(metrics) <= set(entry["metrics"])
-                or len(set(metrics)) != len(metrics)):
-            raise PlannerError("直接实验规格未能映射到登记的单一数据集、方法和指标")
+                or not metrics or not all(isinstance(metric, str) for metric in metrics)
+                or not set(metrics) <= set(entry["metrics"])):
+            # 目录中没有完整组合时，由下一阶段按同一用户原文生成并审查单一假设。
+            return {"executor_id": GENERATED, "source": source}
+        if result["baseline_method_ref"] == result["candidate_method_ref"] or len(set(metrics)) != len(metrics):
+            raise PlannerError("直接实验需要不同的对照方法和互不重复的指标")
         from .catalog import model_config
 
         baseline = model_config(result["baseline_method_ref"])
@@ -369,8 +381,7 @@ class ResearchPlanner:
         if baseline_core != candidate_core:
             raise PlannerError("登记对照方法和候选方法存在多个执行配置差异")
         return {**result, "secondary_metrics": metrics[1:], "baseline_config": baseline,
-                "candidate_config": candidate, "source": {"path": "task.yaml", "field": "question",
-                                                            "text": brief.research_question}}
+                "candidate_config": candidate, "source": source}
 
     def generate_innovative_ideas(
         self, brief: ResearchBrief, synthesis: Mapping[str, Any], evidence: Iterable[Mapping[str, Any]],
@@ -993,6 +1004,7 @@ class ResearchPlanner:
         """为活跃假设设计 Pilot，并将结果校验为 ExperimentSpec。"""
         entries = list(catalog)
         payload = self._ask(PILOT_SYSTEM, {
+            "experiment_schema": load_schema("experiment"),
             "research_id": research_id,
             "research_question": brief.research_question,
             "background": brief.background,
@@ -1070,7 +1082,7 @@ class ResearchPlanner:
         """在保持假设内容不变的前提下，根据审核意见修订分支评价候选。"""
         fields = {"generated_plan", "dataset_candidates", "metric_candidates"}
         revised = self._ask(
-            "根据独立协议审核所列问题修订评价方案。保持假设、对照和候选方法不变。"
+            "根据独立协议审核所列问题仅修订评价方案。保持假设、方法、任务类型、数据及已审核资源不变；不得更换数据集来迎合评分要求。"
             "沿用已有登记引用；未登记指标按论文定义编写公式与测试，引用原文。只选实际输入能复算的指标。不能修正时返回空 JSON 对象。"
             "只返回要更新的 generated_plan、dataset_candidates、metric_candidates 字段。",
             {"hypothesis": hypothesis, "review": feedback, "limits": dict(brief.hard_constraints),
@@ -1082,6 +1094,11 @@ class ResearchPlanner:
         candidate = {**hypothesis, **revised}
         validate_artifact("hypothesis", candidate, source="评价修订")
         config = expand_registered_metrics(candidate["generated_plan"])
+        original_config = hypothesis["generated_plan"]
+        if ({key: value for key, value in config.items() if key != "metrics"}
+                != {key: value for key, value in original_config.items() if key != "metrics"}
+                or candidate["dataset_candidates"] != hypothesis["dataset_candidates"]):
+            raise PlannerError("评价修订只能更改指标，不能换掉已审核的数据、训练比例或资源", "generated_plan.dataset")
         candidate["generated_plan"] = revised["generated_plan"] = config
         validate_artifact("generated_plan", config, source="评价修订")
         validate_dataset_source(config["dataset"], brief.dataset_format)

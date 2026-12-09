@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import da_worker
@@ -61,7 +62,7 @@ class ContainerAnalysisExecutor:
         try:
             byte_limit = min(int(policy["max_artifact_bytes"]), 20_000_000)
             if execution_mode() == "local":
-                exit_code = _run_local_analysis(artifact_dir, mounts, stdin_path, log_path, deadline, byte_limit)
+                exit_code = _run_local_analysis(mounts, stdin_path, log_path, deadline, byte_limit)
             else:
                 container = WorkerContainer(deadline)
                 exit_code = container.run(["/runner.py", "/action.py", str(byte_limit)], log_path, deadline,
@@ -77,30 +78,28 @@ class ContainerAnalysisExecutor:
                 "timed_out": False, "artifact_dir": str(artifact_dir)}
 
 
-def _run_local_analysis(artifact_dir: Path, mounts: list[tuple[Path, str]], stdin_path: Path | None,
+def _run_local_analysis(mounts: list[tuple[Path, str]], stdin_path: Path | None,
                         log_path: Path, deadline: float, byte_limit: int) -> int:
     """在项目解释器的临时工作目录运行同一分析 Runner。"""
     sources = {target: source for source, target in mounts}
-    workspace = artifact_dir / "workspace"
-    workspace.mkdir()
-    shutil.copytree(sources["/analysis-data"], workspace / "data")
-    shutil.copytree(sources["/analysis-previous"], workspace / "previous_output")
-    (workspace / "output").mkdir()
-    command = [sys.executable, "-I", "-X", "utf8", str(sources["/runner.py"]),
-               str(sources["/action.py"]), str(byte_limit)]
-    stdin = stdin_path.open("rb") if stdin_path else None
-    try:
-        with log_path.open("wb") as log:
-            environment = os.environ.copy()
-            environment["SCIENTIST_ANALYSIS_WORKSPACE"] = str(workspace)
-            process = subprocess.run(command, cwd=workspace, stdin=stdin or subprocess.DEVNULL,
-                                     stdout=log, stderr=subprocess.STDOUT,
-                                     timeout=max(0.1, deadline - time.monotonic()), check=False,
-                                     env=environment)
-    finally:
-        if stdin is not None:
-            stdin.close()
-    return process.returncode
+    with TemporaryDirectory(prefix="science-da-") as scratch:
+        workspace = Path(scratch)
+        shutil.copytree(sources["/analysis-data"], workspace / "data")
+        shutil.copytree(sources["/analysis-previous"], workspace / "previous_output")
+        (workspace / "output").mkdir()
+        command = [sys.executable, "-I", "-X", "utf8", str(sources["/runner.py"]),
+                   str(sources["/action.py"]), str(byte_limit)]
+        stdin = stdin_path.open("rb") if stdin_path else None
+        try:
+            with log_path.open("wb") as log:
+                environment = os.environ.copy()
+                environment["SCIENTIST_ANALYSIS_WORKSPACE"] = str(workspace)
+                return subprocess.run(command, cwd=workspace, stdin=stdin or subprocess.DEVNULL,
+                                      stdout=log, stderr=subprocess.STDOUT,
+                                      timeout=max(0.1, deadline - time.monotonic()), env=environment).returncode
+        finally:
+            if stdin is not None:
+                stdin.close()
 
 
 def main() -> None:

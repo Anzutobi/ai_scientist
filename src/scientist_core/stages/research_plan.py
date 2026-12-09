@@ -179,7 +179,7 @@ class ResearchPlanStage:
                 planner, brief, synthesis, [*evidence, *enrichments], plan_dir,
                 direct_experiment=direct_experiment, direct_spec=direct_spec,
             )
-            if direct_experiment:
+            if direct_experiment and not (plan_dir / "user_experiment_spec.json").exists():
                 _write_user_experiment_spec(plan_dir, ctx.task, hypotheses[0], direct_spec)
             sources = {}
             if ctx.state.get("workflow") == "research":
@@ -574,10 +574,23 @@ def _load_hypotheses(planner, brief, synthesis, evidence, plan_dir, *, direct_ex
 
 def _write_user_experiment_spec(plan_dir, task, hypothesis, resolved):
     """冻结直接实验的用户要求、登记执行配置、默认补全值和原文来源。"""
+    if resolved["executor_id"] == GENERATED:
+        metrics = hypothesis["metric_candidates"]
+        config = hypothesis["generated_plan"]
+        if not metrics or set(metrics) != set(config["metrics"]):
+            raise PlannerError("直接对照的评价规格必须覆盖全部声明指标")
+        resolved = {**resolved, "dataset_ref": config["dataset"]["ref"],
+                    "baseline_method_ref": hypothesis["baseline_candidates"][0],
+                    "candidate_method_ref": hypothesis["method_candidates"][0],
+                    "baseline_config": {"method": hypothesis["baseline_candidates"][0]},
+                    "candidate_config": {"method": hypothesis["method_candidates"][0]},
+                    "primary_metric": metrics[0], "secondary_metrics": metrics[1:]}
     baseline_ref = resolved["baseline_method_ref"]
     candidate_ref = resolved["candidate_method_ref"]
     baseline = resolved["baseline_config"]
     candidate = resolved["candidate_config"]
+    generated = resolved["executor_id"] == GENERATED
+    split = "generated-holdout-v1" if generated else "paired-holdout-v1"
     spec = {
         "schema_version": 1,
         "mode": "DIRECT_EXPERIMENT",
@@ -594,16 +607,12 @@ def _write_user_experiment_spec(plan_dir, task, hypothesis, resolved):
         "fixed_fields": ["dataset", "baseline", "candidate", "primary_metric", "secondary_metrics",
                          "experiment_stages"],
         "resolved_fields": {
-            "split_ref": "paired-holdout-v1",
+            "split_ref": split,
             "pilot_seeds": [42],
             "confirmation_seeds": [42, 43, 44],
-            "estimator": baseline["estimator"],
-            "estimator_params": baseline["params"],
-            "distance_metric": baseline["params"].get("metric", "minkowski"),
-            "distance_p": baseline["params"].get("p", 2),
         },
         "defaults_used": {
-            "split_ref": "paired-holdout-v1",
+            "split_ref": split,
             "seeds": {"pilot": [42], "confirmation": [42, 43, 44]},
             "baseline_execution": baseline,
             "candidate_execution": candidate,
@@ -615,14 +624,20 @@ def _write_user_experiment_spec(plan_dir, task, hypothesis, resolved):
             "primary_metric": resolved["source"],
             "secondary_metrics": resolved["source"],
             "experiment_stages": resolved["source"],
-            "split_ref": {"source": "registered_default", "value": "paired-holdout-v1"},
+            "split_ref": {"source": "registered_default", "value": split},
             "pilot_seeds": {"source": "registered_default", "value": [42]},
             "confirmation_seeds": {"source": "registered_default", "value": [42, 43, 44]},
+        },
+    }
+    if not generated:
+        params = baseline["params"]
+        spec["resolved_fields"].update(estimator=baseline["estimator"], estimator_params=params,
+                                       distance_metric=params.get("metric", "minkowski"), distance_p=params.get("p", 2))
+        spec["field_sources"].update({
             "estimator_params": {"source": "method_registry", "method_ref": baseline_ref},
             "baseline.execution": {"source": "method_registry", "method_ref": baseline_ref},
             "candidate.execution": {"source": "method_registry", "method_ref": candidate_ref},
-        },
-    }
+        })
     spec["spec_sha256"] = hashlib.sha256(json.dumps(
         spec, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
     ).encode("utf-8")).hexdigest()

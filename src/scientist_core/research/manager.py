@@ -556,7 +556,7 @@ class ExperimentManager:
                 feedback = self._revision_feedback(tree, hypothesis, review)
                 if feedback is None:
                     self._mark_protocol_blocked(tree, hypothesis, {
-                        "verdict": "NEEDS_REVISION", "reason": "Planner 无法生成合规草案，实验协议修订次数已用尽",
+                        "verdict": "NEEDS_REVISION", "reason": f"Planner 无法生成合规草案，实验协议修订次数已用尽 · {exc}",
                     })
                     return None
                 continue

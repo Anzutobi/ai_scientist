@@ -236,6 +236,43 @@ class PlannerTests(unittest.TestCase):
         self.assertIsNone(result["recommended_hypothesis_id"])
         self.assertEqual(result["task_constraint_check"], "failed")
 
+    def test_metric_revision_cannot_replace_audited_dataset(self):
+        """评价修订即使返回结构相同的另一项内置数据也不能通过。"""
+        h = hypothesis()
+        h.update(candidate_experiment_id="python.generated.v1", generated_plan={
+            "task_type": "classification",
+            "dataset": {"ref": "sklearn.iris", "source": "builtin:sklearn.iris", "format": "csv", "target": "target"},
+            "metrics": {"accuracy": {"recipe": "accuracy", "direction": "maximize"}},
+        })
+        changed = {**h["generated_plan"], "dataset": {**h["generated_plan"]["dataset"],
+                   "ref": "sklearn.wine", "source": "builtin:sklearn.wine"}}
+        planner = ResearchPlanner(lambda _: {"generated_plan": changed, "dataset_candidates": ["sklearn.wine"]})
+        with self.assertRaisesRegex(PlannerError, "不能换掉"):
+            planner.revise_evaluation(h, {}, self.brief())
+        self.assertEqual(h["generated_plan"]["dataset"]["ref"], "sklearn.iris")
+
+    def test_direct_experiment_freezes_generated_scoring_and_split(self):
+        """目录外的概率指标通过直接研究入口保留方法、评价目标与种子。"""
+        from tempfile import TemporaryDirectory
+        from scientist_core.contracts.loader import read_json
+        from scientist_core.stages.research_plan import _write_user_experiment_spec, _load_direct_experiment_spec
+
+        planner = ResearchPlanner(lambda _: {"executor_id": "python.generated.v1"})
+        resolved = planner.resolve_direct_experiment(self.brief(), [])
+        h = hypothesis()
+        h.update(metric_candidates=["brier_score", "ece"], generated_plan={
+            "dataset": {"ref": "sklearn.wine"},
+            "metrics": {"brier_score": {"recipe": "brier_score"}, "ece": {"recipe": "ece"}}})
+        task = {"question": self.brief().research_question}
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            _write_user_experiment_spec(folder, task, h, resolved)
+            spec = read_json(folder / "user_experiment_spec.json")
+            self.assertEqual(spec, _load_direct_experiment_spec(folder, task=task))
+            self.assertEqual(spec["primary_metric"], "brier_score")
+            self.assertEqual(spec["secondary_metrics"], ["ece"])
+            self.assertEqual(spec["resolved_fields"]["split_ref"], "generated-holdout-v1")
+
     def test_direct_experiment_resolves_registered_single_factor_methods(self):
         """直接实验规格只选择登记的原始/标准化 KNN 方法对。"""
         catalog = [{"executor_id": "sklearn.iris.v1", "dataset_ref": "sklearn.iris",
