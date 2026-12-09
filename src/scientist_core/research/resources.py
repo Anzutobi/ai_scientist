@@ -35,8 +35,9 @@ dataset.source 可用支持平台的公开直达 HTTPS 文件、builtin:<登记�
 input:dataset 仅在 task_dataset_input 存在时使用，沿用其 format，目标列由用户背景或已知数据结构确定。
 本地 legacy 引用 local:相对路径须来自用户背景的明确声明。公开镜像须对应同一版本。不将目标别名或泄漏标签的列列为 features。
 assets 每项含 name、source，可选 revision、sha256、license；使用明确文件链接提供权重、tokenizer 等。packages 为 Python 导入名列表，例如发行包 scikit-learn 的导入名是 sklearn。
-metrics 为指标名到定义的映射，定义含 recipe、direction。recipe 允许 accuracy、macro_f1、balanced_accuracy、mae、rmse、exact_match、mean_formula、ari、nmi、silhouette。
-mean_formula 仅用于回归，对每对数值用 pred、target、算术和 abs/min/max，随后取均值，须提交至少两组 targets/predictions/expected 校验。structured 仅支持 exact_match。聚类需要一致的数值特征。ARI/NMI 使用外部参考标签，silhouette 使用留出特征，方向均为 maximize。
+metrics 为指标名到定义的映射，含 recipe、direction，可附 description。内置分类 accuracy、macro_f1、balanced_accuracy；class_precision 和 class_recall 需要指定编码正类 positive_label。回归 mae/rmse；结构化 exact_match；聚类 ari/nmi/silhouette。
+概率评价 brier_score 为所有类别概率的平方误差之和再按样本取均值（0–2），ece 为等宽 top-label ECE（bins 默认为10），均 minimize，需要完整概率向量。伪标签评价 pseudo_label_coverage 和 pseudo_label_accuracy 均 maximize。使用训练审计必须在 generated_plan 声明 audit_labeled_fraction（0到1之间，代表保留真标签的训练比例）；控制器留存其余训练池真值，覆盖率分母是无标签池总数，没有选中伪标签时准确率无定义。含纯监督对照时，伪标签准确率通过分臂辅助审计报告，选两臂都可计算的指标作配对主次指标。
+新论文公式须给 paper_id、source_quote（证据中 metrics 引句原文）、description、至少两个预期答案不同的 checks。分类 confusion_formula 用 tp/fp/fn/tn、正类编码 positive_label、有限算术和 max 等书写。数值分类/回归 mean_formula 用 pred 和 target、比较及算术，逐样本算出后取均值。概率公式 probability_formula 逐样本可用 p_true（真实类概率）、confidence、correct、squared_error（多类概率平方误差和），取均值。训练池 audit_formula 可用 pool_size、selected、correct 三个计数，需 audit_labeled_fraction。程序检查样例，独立审稿核对论文口径，然后在项目级登记。后续可按所提供的 registered 引用复用，新实验会将完整定义冻结。没有可核对出处时应标记缺证据。聚类 ari/nmi/silhouette 的方向均为 maximize。
 clustering 可设置 feature_scaling（none 或 standardize_train，默认 none）与 distance（euclidean 或 manhattan，默认 euclidean）。
 实验需说明簇数选择、距离、预处理、预先固定的种子和未见样本如何分簇。
 dataset_candidates 包含 dataset.ref，metric_candidates 包含指标名。baseline_candidates 和 method_candidates 提供明确且不同的方法方案。""",
@@ -206,16 +207,36 @@ def prepare_resources(directory: Path, spec: dict, *, deadline: float, byte_limi
     return manifest
 
 
+def generated_contract_sha256(config: dict) -> str:
+    """计算数据审计所绑定的完整生成式实验契约哈希。"""
+    data = json.dumps(config, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
+def matches_audited_resources(root: Path, manifest: dict, config: dict, hypothesis_id: str) -> bool:
+    """在评价协议只修改指标时复用原始 PLAN 的数据和资源绑定。"""
+    expected = manifest.get("dataset_contract_sha256")
+    if expected == generated_contract_sha256(config):
+        return True
+    plan_path = root / "plan" / "research_plan.v1.json"
+    if not plan_path.is_file():
+        return False
+    for item in read_json(plan_path)["hypotheses"]:
+        previous = item.get("generated_plan")
+        if item.get("hypothesis_id") == hypothesis_id and previous:
+            return (generated_contract_sha256(previous) == expected
+                    and {k: v for k, v in previous.items() if k != "metrics"}
+                    == {k: v for k, v in config.items() if k != "metrics"})
+    return False
+
+
 def _copy_frozen_resources(directory: Path, spec: dict, source: Path, deadline: float) -> dict:
     """把创新阶段已审核的资源复制进 Pilot 快照并核对数据契约。"""
     source = Path(source).resolve()
     manifest = read_json(source / "resources" / "manifest.json")
     verify_resources(source, manifest)
     config = spec["generated_plan"]
-    contract_hash = hashlib.sha256(json.dumps(
-        config, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
-    ).encode("utf-8")).hexdigest()
-    if (manifest.get("dataset_contract_sha256") != contract_hash
+    if (not matches_audited_resources(source, manifest, config, spec.get("hypothesis_id"))
             or manifest.get("dataset_audit", {}).get("hypothesis_id") != spec.get("hypothesis_id")
             or manifest.get("dataset_audit", {}).get("artifact_state") != "APPROVED"
             or manifest.get("dataset_audit", {}).get("feasibility", {}).get("verdict") != "SUITABLE"):

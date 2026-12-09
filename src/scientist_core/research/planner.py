@@ -13,6 +13,7 @@ from ..capabilities import llm
 from ..contracts.loader import ContractError, load_schema, read_json, validate_artifact
 from .budget import BudgetError
 from .generated_evaluator import validate_metrics
+from .metric_registry import expand_registered_metrics, registered_metrics
 from .models import ResearchBrief
 from .resources import (GENERATED, GENERATED_CAPABILITY, generated_entry, validate_dataset_source,
                         validate_local_sources)
@@ -86,6 +87,7 @@ python.generated.v1 的目录项来自当前假设，沿用其数据引用与算
 primary_metric、secondary_metrics、benchmark_context、seeds、
 resource_budget (max_wall_seconds、max_evaluator_calls，每个 cell 的评价次数等于指标数)、
 controls (same_data_split、paired_seed 为 true)、promotion_conditions、stop_conditions。
+通用 Python 实验在 experimental_procedure 对象的 baseline 和 candidate 中分别写可执行步骤、训练数据范围、关键超参数与停止条件，供 Worker 照做。含纯监督基线时将伪标签准确率记入分臂辅助审计，配对指标选择两臂均有定义的评分。若研究缺失或噪声，明确注入机制、比例及在哪个划分应用。Pilot 检查可行性，单种子不能检验跨种子显著性。
 Pilot 恰用一个种子；确认只需返回 seeds 和 resource_budget，使用 3–5 个不同种子，首个与 Pilot 相同。
 benchmark_context 应说明基准是否与本实验的数据划分、指标及基线可比。缺少可比数值时，写明局限。可选的 min_effect 用实验指标的原生单位表示最小有意义改善。
 """
@@ -245,6 +247,9 @@ class ResearchPlanner:
         valid_ids = {row.get("evidence_id") or row.get("paper_id") for row in evidence_rows}
         context = {
             "generated_experiment_capability": GENERATED_CAPABILITY,
+            "registered_metrics": registered_metrics(),
+            "metric_sources": [{"paper_id": row["paper_id"], "metrics": row.get("fields", {}).get("metrics", [])[:3]}
+                               for row in evidence_rows if row.get("paper_id") and row.get("fields", {}).get("metrics")][:8],
             "generated_plan_schema": load_schema("generated_plan"),
             "candidate_schema": load_schema("hypothesis"),
             "task_dataset_input": ({"source": "input:dataset", "format": brief.dataset_format}
@@ -456,7 +461,7 @@ class ResearchPlanner:
                 full_text_quote = (isinstance(quote, str) and isinstance(prior_full_text, list)
                                    and any(_normalized_quote_source(quote) == _normalized_quote_source(
                                        item.get("quote", "")) for item in prior_full_text))
-                if (not isinstance(value, str) or len(value.strip()) < 4
+                if (not isinstance(value, str) or len(value.strip()) < 1
                         or not isinstance(quote, str) or len(quote.strip()) < 12
                         or not (abstract_quote or full_text_quote)):
                     fields[field] = None
@@ -542,7 +547,10 @@ class ResearchPlanner:
         validate_artifact("hypothesis", hypothesis, source="Planner hypothesis")
         executor = hypothesis["candidate_experiment_id"]
         if executor == GENERATED:
-            config = hypothesis.get("generated_plan")
+            if not isinstance(hypothesis.get("generated_plan"), dict):
+                raise PlannerError("通用实验需要 generated_plan")
+            config = expand_registered_metrics(hypothesis["generated_plan"])
+            hypothesis["generated_plan"] = config
             config["packages"] = _normalize_import_packages(config.get("packages", []))
             validate_artifact("generated_plan", config, source="Planner resources")
             validate_dataset_source(config["dataset"], brief.dataset_format, pending=True)
@@ -682,6 +690,7 @@ class ResearchPlanner:
                                            not str(row["paper_id"]).startswith("review-"))
         }
         context = {"research_question": brief.research_question,
+                   "registered_metrics": registered_metrics(),
                    "hypothesis_schema": load_schema("hypothesis"),
                    "generated_plan_schema": load_schema("generated_plan"),
                    "hypothesis": dict(hypothesis), "novelty_review": dict(review),
@@ -727,13 +736,13 @@ class ResearchPlanner:
     def assess_innovation_feasibility(self, brief: ResearchBrief, hypothesis: Mapping[str, Any]) -> dict:
         """在检索数据源前审核 Idea 的技术成本、预算及初步可行性。"""
         result = self._ask(
-            INNOVATION_GUIDANCE + "\n只根据当前项目执行能力、Idea 的数据和方法要求及剩余预算评估初步可行性。"
+            INNOVATION_GUIDANCE + "\n先根据执行能力、数据和方法评估技术可行性。时间和费用单独估算，由系统核对额度，勿仅因预算给出 INFEASIBLE。"
             "分别给出 FEASIBLE、DEFER 或 INFEASIBLE，评分 0 到 1，估计总 wall_minutes 和 api_cost_usd。"
             "FEASIBLE 表示适合继续探测数据源，不表示实验结果成立。只返回 decision、score、reason、"
             "wall_minutes、api_cost_usd。",
             {"research_question": brief.research_question, "domain": brief.domain,
              "background": brief.background, "idea": dict(hypothesis), "budget": dict(brief.budget),
-             "capability": GENERATED_CAPABILITY},
+             "registered_metrics": registered_metrics(), "capability": GENERATED_CAPABILITY},
         )
         decision, score, reason = result.get("decision"), result.get("score"), result.get("reason")
         wall, cost = result.get("wall_minutes"), result.get("api_cost_usd")
@@ -742,8 +751,11 @@ class ResearchPlanner:
                 or type(wall) not in (int, float) or wall < 0 or type(cost) not in (int, float) or cost < 0):
             raise PlannerError("Idea 可行性评估缺少有效状态、预算估算或理由")
         if wall > brief.budget.get("max_wall_minutes", 0) or cost > brief.budget.get("max_cost_usd", 0):
+            if decision == "FEASIBLE":
+                return {"decision": "INFEASIBLE", "budget_only": True, "score": float(score),
+                        "reason": "估算资源超出当前任务预算 · " + reason.strip(),
+                        "expected_cost": {"wall_minutes": float(wall), "api_cost_usd": float(cost)}}
             decision = "INFEASIBLE"
-            reason = "估算资源超出当前任务预算 · " + reason.strip()
         return {"decision": decision, "score": float(score), "reason": reason.strip()[:500],
                 "expected_cost": {"wall_minutes": float(wall), "api_cost_usd": float(cost)}}
 
@@ -1059,16 +1071,18 @@ class ResearchPlanner:
         fields = {"generated_plan", "dataset_candidates", "metric_candidates"}
         revised = self._ask(
             "根据独立协议审核所列问题修订评价方案。保持假设、对照和候选方法不变。"
-            "优先采用系统确实支持且能验证原假设的指标和数据。不能修正时返回空 JSON 对象。"
+            "沿用已有登记引用；未登记指标按论文定义编写公式与测试，引用原文。只选实际输入能复算的指标。不能修正时返回空 JSON 对象。"
             "只返回要更新的 generated_plan、dataset_candidates、metric_candidates 字段。",
             {"hypothesis": hypothesis, "review": feedback, "limits": dict(brief.hard_constraints),
-             "capability": GENERATED_CAPABILITY},
+             "generated_plan_schema": load_schema("generated_plan"),
+             "registered_metrics": registered_metrics(), "capability": GENERATED_CAPABILITY},
         )
         if not revised or revised.keys() - fields:
             raise PlannerError("Planner 未提供允许范围内的评价修订")
         candidate = {**hypothesis, **revised}
         validate_artifact("hypothesis", candidate, source="评价修订")
-        config = candidate["generated_plan"]
+        config = expand_registered_metrics(candidate["generated_plan"])
+        candidate["generated_plan"] = revised["generated_plan"] = config
         validate_artifact("generated_plan", config, source="评价修订")
         validate_dataset_source(config["dataset"], brief.dataset_format)
         validate_local_sources(config, brief.background)

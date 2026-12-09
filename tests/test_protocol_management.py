@@ -36,7 +36,8 @@ class ProtocolTests(unittest.TestCase):
         })
         self.supervisor = FakeSupervisor()
         self.supervisor.evaluators = {
-            "builtin.classification.v1": {"status": "APPROVED", "supported_metrics": ["accuracy", "macro_f1"]}
+            "builtin.classification.v1": {"status": "APPROVED", "supported_metrics": [
+                "accuracy", "macro_f1", "balanced_accuracy"]}
         }
 
     def manager(self, planner, reviewer):
@@ -253,6 +254,35 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(runtime["evaluator_ref"], "generated.metrics.v1")
         self.assertEqual(runtime["registration_artifact"], "evaluator_registration.json")
         self.assertIn("runtime_evaluator", reviewed[-1]["context"])
+
+    def test_project_formula_publication_requires_independent_approval(self):
+        """未批准的文献公式不共享，批准后另一研究可复用已核验定义。"""
+        from scientist_core.research.generated_evaluator import GeneratedEvaluator
+        from scientist_core.research.metric_registry import expand_registered_metrics, registered_metrics
+
+        quote = "Twice the true positives divided by twice the true positives plus errors."
+        definition = {"recipe": "confusion_formula", "direction": "maximize", "paper_id": "PAPER_A",
+                      "source_quote": quote, "positive_label": 1, "formula": "2*tp/max(1,2*tp+fp+fn)",
+                      "checks": [{"targets": [1, 0], "predictions": [1, 0], "expected": 1},
+                                 {"targets": [1, 1], "predictions": [1, 0], "expected": 2/3}]}
+        evidence = [{"paper_id": "PAPER_A", "source_url": "https://example.org/study", "fields": {
+            "metrics": [{"value": "F1", "quote": quote, "locator": "section 2", "evidence_level": "FULLTEXT_QUOTED"}]}}]
+        config = {"task_type": "classification", "dataset": {"ref": "sklearn.iris", "format": "csv",
+                  "target": "target", "source": "builtin:sklearn.iris"}, "metrics": {"class_one_f1": definition}}
+        candidate = self.plan["hypotheses"][0]
+        candidate.update(candidate_experiment_id=GENERATED, generated_plan=config, dataset_candidates=["sklearn.iris"],
+                         metric_candidates=["class_one_f1"])
+        entry = generated_entry(candidate)
+        with patch.dict("os.environ", SCIENTIST_METRIC_REGISTRY=str(self.root / "registry")):
+            protocol = ProtocolManagement(self.root, self.state, self.task, lambda _: APPROVE, "fixture")
+            self.assertEqual(protocol.evaluation(candidate, entry, [], {})["verdict"], "NEEDS_REVISION")
+            self.assertEqual(registered_metrics(), {})
+            record = protocol.evaluation(candidate, entry, evidence, {})
+            self.assertEqual(record["verdict"], "APPROVED")
+            resolved = expand_registered_metrics({**config, "metrics": registered_metrics()})
+            score = GeneratedEvaluator({"candidate_id": "new-run", "targets": [1, 1, 0],
+                                        "predictions": [1, 0, 1], "metric_definitions": resolved["metrics"]})
+            self.assertEqual(score.score("class_one_f1"), 0.5)
 
     def test_novelty_full_text_reader_returns_quote_verified_paper_fields(self):
         """新颖性流程可读取高相关论文全文，并通过全文引句返回机制证据。"""

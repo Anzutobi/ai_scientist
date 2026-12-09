@@ -166,7 +166,7 @@ class ResearchCliTests(unittest.TestCase):
             task = read_yaml(run / "task.yaml")
             self.assertEqual(task["question"], question)
             self.assertNotIn("background", task)
-            self.assertEqual(task["budget"]["max_wall_minutes"], 90)
+            self.assertEqual(task["budget"]["max_wall_minutes"], 900)
             state = read_json(run / "state.json")
             self.assertEqual(state["status"], "DONE", [
                 path.read_text(encoding="utf-8") for path in (run / "gates").glob("*.json")

@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from scientist_core.contracts.loader import now_iso, read_json, sha256_file, validate_artifact, write_json_atomic
-from scientist_core.research.dataset_audit import load_innovation_dataset_audit, prepare_innovation_dataset
+from scientist_core.research.dataset_audit import DataAnalysisError, load_innovation_dataset_audit, prepare_innovation_dataset
 from scientist_core.research.innovation import (
     InnovationDiscoveryWorkflow, _attach_prior_full_text, _substantive_revision_fields,
 )
@@ -197,6 +197,25 @@ class InnovationWorkflowTests(unittest.TestCase):
         """绑定测试中的可恢复状态机和检索替身。"""
         return InnovationDiscoveryWorkflow(self.root, self.state, self.task, self.brief, planner, NoveltySearch(),
                                            self.evidence, [], self.synthesis)
+
+    def test_feasible_idea_waits_for_budget_then_continues_data_discovery(self):
+        """预算超出时保留可行性审查，追加额度后继续原有创意。"""
+        planner = ScriptedPlanner()
+        workflow = self.workflow(planner)
+        items = [innovative_hypothesis(f"H{index}") for index in range(1, 4)]
+        estimate = {"decision": "INFEASIBLE", "budget_only": True, "score": .8,
+                    "reason": "执行能力符合要求，预计实验超过当前时间额度。",
+                    "expected_cost": {"wall_minutes": 30, "api_cost_usd": .1}}
+        with patch.object(planner, "assess_innovation_feasibility", side_effect=lambda *args: dict(estimate)):
+            result = workflow.run(items, lambda _: self.fail("预算尚未获准"), lambda _: self.fail("预算尚未获准"))
+        self.assertEqual(result["status"], "BUDGET_PAUSED")
+        self.brief.budget["max_wall_minutes"] = 31
+        class DiscoveryReached(Exception):
+            pass
+        def found(idea):
+            raise DiscoveryReached(idea["hypothesis_id"])
+        with self.assertRaises(DiscoveryReached):
+            workflow.run(items, found, lambda _: self.fail("已经超出测试阶段"))
 
     def test_revise_feasibility_select_audit_and_resume_without_repeating_reviews(self):
         planner = ScriptedPlanner()
@@ -645,6 +664,7 @@ class InnovationWorkflowTests(unittest.TestCase):
         old_workflow = self.workflow(ScriptedPlanner())
         old_workflow.workflow["ideas"] = [old_workflow._idea(innovative_hypothesis(f"H{index}"))
                                            for index in range(1, 4)]
+        old_workflow.workflow["ideas"][0]["evidence_research_retries"] = 2
         old_workflow._save()
         saved = read_json(old_workflow.path)
         saved["source_sha256"] = digest({
@@ -839,13 +859,24 @@ class DatasetReadinessTests(unittest.TestCase):
                     lambda **_: LocalAnalysisGateway(), byte_limit=100_000, offline=False,
                 )
                 verified = load_innovation_dataset_audit(root, idea, require_suitable=True)
+                write_json_atomic(root / "plan/research_plan.v1.json", {"hypotheses": [idea]})
+                revised = {**idea, "generated_plan": {**idea["generated_plan"], "metrics": {
+                    "balanced_accuracy": {"recipe": "balanced_accuracy", "direction": "maximize"},
+                }}}
+                reused = load_innovation_dataset_audit(root, revised, require_suitable=True)
+                self.assertEqual(reused["resource"]["sha256"], verified["resource"]["sha256"])
                 pilot = root / "H1" / "runs" / "research-audit-001-EXP001-H1-R01"
                 frozen = prepare_resources(
-                    pilot, {"hypothesis_id": "H1", "generated_plan": idea["generated_plan"]},
+                    pilot, {"hypothesis_id": "H1", "generated_plan": revised["generated_plan"]},
                     deadline=time.monotonic() + 10, byte_limit=100_000, offline=True, pilot=None,
                     frozen_from=root,
                 )
                 SupervisorAdapter._verify_dataset_audit(pilot, frozen)
+                changed = {**revised, "generated_plan": {**revised["generated_plan"], "dataset": {
+                    **revised["generated_plan"]["dataset"], "target": "feature",
+                }}}
+                with self.assertRaisesRegex(DataAnalysisError, "未批准当前 Idea"):
+                    load_innovation_dataset_audit(root, changed, require_suitable=True)
             self.assertEqual(result["audit"]["artifact_state"], "APPROVED")
             self.assertEqual(verified["statistics"]["rows_checked"], 40)
             self.assertEqual(verified["audit"]["feasibility"]["verdict"], "SUITABLE")

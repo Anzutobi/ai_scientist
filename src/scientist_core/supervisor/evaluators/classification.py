@@ -1,4 +1,4 @@
-"""轻量通用分类评价器：accuracy 与 macro-F1。"""
+"""轻量通用分类评价器：accuracy、Macro-F1 与 Balanced Accuracy。"""
 from __future__ import annotations
 
 import json
@@ -8,7 +8,7 @@ from pathlib import Path
 class ClassificationEvaluator:
     """根据 labels/predictions 计算基础分类指标。"""
 
-    supported_metrics = ("accuracy", "macro_f1")
+    supported_metrics = ("accuracy", "macro_f1", "balanced_accuracy")
 
     def __init__(self, input_path: Path):
         """读取含 candidate_id、labels、predictions 的 JSON 评价输入。"""
@@ -25,10 +25,16 @@ class ClassificationEvaluator:
         self.labels, self.predictions = tuple(labels), tuple(predictions)
 
     def score(self, metric: str) -> float:
-        """返回 accuracy 或按真实/预测标签并集宏平均的 F1；零分母类别记为零。"""
+        """返回 accuracy、Macro-F1 或逐类召回率均值；零分母类别记为零。"""
         correct = sum(actual == predicted for actual, predicted in zip(self.labels, self.predictions))
         if metric == "accuracy":
             return correct / len(self.labels)
+        if metric == "balanced_accuracy":
+            classes = set(self.labels)
+            recalls = [sum(actual == label and predicted == label
+                           for actual, predicted in zip(self.labels, self.predictions))
+                       / sum(actual == label for actual in self.labels) for label in classes]
+            return sum(recalls) / len(recalls)
         if metric != "macro_f1":
             raise ValueError(f"Unsupported classification metric: {metric}")
 

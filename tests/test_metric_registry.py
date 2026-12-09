@@ -1,0 +1,67 @@
+"""验证项目共享公式、来源与概率/训练池核验的独立输入。"""
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+
+from scientist_core.contracts.loader import validate_artifact
+from scientist_core.research.generated_evaluator import score, validate_metrics
+from scientist_core.research.metric_registry import (
+    expand_registered_metrics, publish_metric, registered_metrics, verified_metric_source,
+)
+
+
+class MetricRegistrationTests(unittest.TestCase):
+    def test_publish_reuse_and_reject_conflicts(self):
+        """并发提交同一经核验定义只发布一次，另一任务可按摘要读取。"""
+        quote = "Sensitivity is the proportion of correctly detected positives."
+        evidence = [{"paper_id": "paper-1", "source_url": "https://example.org/paper",
+                     "fields": {"metrics": [{"quote": quote, "locator": "Methods"}]}}]
+        definition = {"recipe": "confusion_formula", "direction": "maximize", "positive_label": 1,
+                      "paper_id": "paper-1", "source_quote": quote, "formula": "tp/max(1,tp+fn)",
+                      "checks": [{"targets": [1, 0], "predictions": [1, 1], "expected": 1},
+                                 {"targets": [1, 1], "predictions": [0, 1], "expected": .5}]}
+        with tempfile.TemporaryDirectory() as folder, patch.dict("os.environ", SCIENTIST_METRIC_REGISTRY=folder):
+            with self.assertRaisesRegex(ValueError, "原文"):
+                verified_metric_source("sensitivity", definition, "classification", [])
+            source = verified_metric_source("sensitivity", definition, "classification", evidence)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                receipts = list(pool.map(lambda _: publish_metric("sensitivity", definition, "classification",
+                                                                   source, "a" * 64), range(10)))
+            self.assertEqual(len(set(receipts)), 1)
+            refs = registered_metrics()
+            plan = expand_registered_metrics({"task_type": "classification", "metrics": refs})
+            self.assertEqual(plan["metrics"]["sensitivity"], definition)
+            self.assertEqual(verified_metric_source("sensitivity", definition, "classification", []), source)
+            with self.assertRaisesRegex(ValueError, "另一份定义"):
+                verified_metric_source("sensitivity", {**definition, "positive_label": 0}, "classification", evidence)
+            with self.assertRaisesRegex(ValueError, "版本"):
+                expand_registered_metrics({"task_type": "regression", "metrics": refs})
+
+    def test_probability_and_pseudo_label_scores_use_distinct_inputs(self):
+        """用手算参考核对多类 Brier、ECE、训练池覆盖率和准确率。"""
+        probabilities = [[.2, .8], [.4, .6]]
+        args = ([1, 0], [1, 1])
+        self.assertAlmostEqual(score("brier_score", *args, probabilities=probabilities), .4)
+        self.assertAlmostEqual(score("ece", *args, probabilities=probabilities, bins=2), .2)
+        audit = {"pool_size": 4, "targets": [0, 1], "predictions": [1, 1]}
+        self.assertEqual(score("pseudo_label_coverage", *args, pseudo_label_audit=audit), .5)
+        self.assertEqual(score("pseudo_label_accuracy", *args, pseudo_label_audit=audit), .5)
+        self.assertEqual(score("audit_formula", *args, "correct/pool_size", pseudo_label_audit=audit), .25)
+        self.assertAlmostEqual(score("probability_formula", *args, "1-p_true", probabilities=probabilities), .4)
+        with self.assertRaisesRegex(ValueError, "无定义"):
+            score("pseudo_label_accuracy", *args, pseudo_label_audit={"pool_size": 3, "targets": [], "predictions": []})
+        with self.assertRaisesRegex(ValueError, "概率"):
+            score("ece", *args, probabilities=[[.2, .9], [.4, .6]])
+        self.assertEqual(validate_metrics({"brier_score": {"recipe": "brier_score", "direction": "minimize"}},
+                                         "classification"), {"brier_score": [0, 2]})
+
+    def test_schema_requires_masked_training_pool_for_audit_metrics(self):
+        """选用伪标签指标必须同时登记训练集的标注比例。"""
+        from scientist_core.contracts.loader import ContractError
+        config = {"task_type": "classification", "dataset": {"ref": "digits", "source": "builtin:sklearn.digits",
+                  "format": "csv", "target": "target"}, "metrics": {"coverage": {"recipe": "pseudo_label_coverage",
+                                                                                "direction": "maximize"}}}
+        with self.assertRaises(ContractError):
+            validate_artifact("generated_plan", config)
+        validate_artifact("generated_plan", {**config, "audit_labeled_fraction": .1})

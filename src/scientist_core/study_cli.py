@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import re
 from pathlib import Path
 import shutil
 import sys
@@ -12,6 +13,7 @@ import yaml
 
 from . import orchestrator
 from .contracts.loader import ContractError, read_json, read_yaml, sha256_file, validate_jsonl, write_json_atomic
+from .research.budget import active_wall_seconds, effective_task
 from .research.intent import EXPERIMENTAL, KNOWLEDGE, MODE_PATH, load_research_mode
 from .research.knowledge import MARKDOWN_PATH, REPORT_PATH, load_knowledge_report
 from .research.layout import overview_path
@@ -74,7 +76,7 @@ def start(existing: Path | None = None, *, data: Path | None = None,
                 apply_user_research_decision(run_dir, decision)
             elif decision == "supervision-reviewed":
                 raise ContractError("当前研究没有待复核的 Supervisor 阻断")
-            if tree_path.is_file() and read_json(tree_path).get("status") == "WAITING_HUMAN":
+            elif tree_path.is_file() and read_json(tree_path).get("status") == "WAITING_HUMAN":
                 if decision is None:
                     pending = read_json(tree_path).get("pending_decision", {})
                     if pending:
@@ -90,6 +92,9 @@ def start(existing: Path | None = None, *, data: Path | None = None,
             elif decision is not None:
                 raise ContractError("当前研究没有等待用户确认的 ResearchDecision")
             if state["status"] == "WAITING_HUMAN":
+                if not (additional_wall_minutes or additional_cost_usd or additional_experiment_cells):
+                    if _budget_request(run_dir, state):
+                        return _summarize(run_dir, _budget_dialog(run_dir, state))
                 orchestrator.resume(run_dir, additional_wall_minutes=additional_wall_minutes,
                                     additional_cost_usd=additional_cost_usd,
                                     additional_experiment_cells=additional_experiment_cells)
@@ -97,6 +102,7 @@ def start(existing: Path | None = None, *, data: Path | None = None,
                 write_report(run_dir, state)
                 return _summarize(run_dir, state)
         state = orchestrator.run(run_dir, research=True, on_event=_progress)
+        state = _budget_dialog(run_dir, state)
         return _summarize(run_dir, state)
     except (EOFError, KeyboardInterrupt):
         print("\n已停止。")
@@ -244,6 +250,83 @@ def _progress(event: dict) -> None:
         print("本阶段遇到问题，正在按任务设置重试。", flush=True)
 
 
+def _budget_request(run_dir: Path, state: dict) -> tuple[str, dict] | None:
+    """从当前暂停门禁和下一步预算估算得出增量，兼容没有研究树的阶段。"""
+    if state["status"] != "WAITING_HUMAN":
+        return None
+    gate_path = run_dir / "gates" / orchestrator.GATE_FILES[state["stage"]]
+    if not gate_path.is_file():
+        return None
+    failed = [item for item in read_json(gate_path)["checks"] if not item["ok"]]
+    innovation_budget = any(item.get("id") == "INNOVATION-BUDGET" for item in failed)
+    reasons = [item.get("detail", "") for item in failed]
+    reason = "；".join(reasons)
+    tree_path = run_dir / "research/tree.json"
+    tree = read_json(tree_path) if tree_path.is_file() else {}
+    if not (innovation_budget or tree.get("status") in {"BUDGET_PAUSED", "BUDGET_EXHAUSTED"}
+            or any(text in reason for text in ("全局墙钟预算耗尽", "研究时间预算已耗尽", "API 费用预算不足", "实际用量超过费用预算"))):
+        return None
+    budget = effective_task(run_dir)["budget"]
+    minutes_left = budget["max_wall_minutes"] - active_wall_seconds(state) / 60
+    ledger = run_dir / "research/llm_budget.json"
+    usd_left = budget["max_cost_usd"] - (read_json(ledger)["cost_usd"] if ledger.exists() else 0)
+    cells_left = budget.get("max_experiment_cells", 24) - tree.get("budget", {}).get("cells_used", 0)
+    candidates = [h for h in tree.get("hypotheses", [])
+                  if h.get("candidate_experiment_id") != "unsupported"
+                  and "容量" not in h.get("failure_reason", "")
+                  and (h["hypothesis_id"] == tree.get("current_hypothesis_id")
+                       or h.get("status") == "INFEASIBLE_RESOURCE")]
+    # Manager 已按推荐顺序排列，本轮只申请一个可恢复方向的缺口。
+    candidate = next(iter(candidates), {})
+    expected = candidate.get("expected_cost", {})
+    if innovation_budget:
+        ideas = read_json(run_dir / "plan/innovation_discovery.json")["ideas"]
+        expected = next(idea["feasibility"]["expected_cost"] for idea in ideas
+                        if (idea.get("feasibility") or {}).get("budget_only"))
+    required_minutes = max(expected.get("wall_minutes", 0), candidate.get("required_seconds", 0) / 60)
+    if minutes_left <= 0 and not required_minutes:
+        # 全局超时但尚未选题时，只请求一段和本次初始时限相同的执行窗口。
+        required_minutes = read_yaml(run_dir / "task.yaml")["budget"]["max_wall_minutes"]
+        reason += f"；尚无候选耗时估算，建议再运行一个初始时间窗口（{required_minutes:g} 分钟）"
+    fee = re.search(r"缺口 ([0-9.]+) 美元", reason)
+    minutes = max(0, math.ceil(required_minutes - minutes_left))
+    if "剩余时间不足" in reason and not minutes:
+        minutes = 1
+    difference = max(0, expected.get("api_cost_usd", 0) - usd_left, float(fee[1]) if fee else 0)
+    cells = max(0, candidate.get("required_cells", 0) - cells_left)
+    return reason, {"additional_wall_minutes": minutes, "additional_cost_usd": math.ceil(difference * 100) / 100,
+                    "additional_experiment_cells": cells}
+
+
+def _budget_dialog(run_dir: Path, state: dict) -> dict:
+    """交互环境逐次确认预算缺口；批处理和输入中断保留暂停记录。"""
+    while (request := _budget_request(run_dir, state)) is not None:
+        reason, values = request
+        minutes, usd, cells = values.values()
+        print(f"\n{reason}")
+        if not any(values.values()):
+            print("旧记录没有具体缺口，请核对后用 --resume 和所需预算增量恢复。")
+            return state
+        print(f"建议追加 {minutes:g} 分钟、{usd:g} 美元、{cells} 个实验单元。")
+        if not sys.stdin.isatty():
+            return state
+        try:
+            answer = input("同意并继续请输入 y，拒绝并终止请输入 n；回车保留暂停。\n> ").strip().casefold()
+        except EOFError:
+            return state
+        if answer in {"n", "no", "否"}:
+            state["status"] = "ABORTED"
+            orchestrator.append_history(state, state["stage"], "ABORT", detail="用户拒绝追加预算，停止研究")
+            orchestrator.save_state(run_dir, state)
+            write_report(run_dir, state)
+            return state
+        if answer not in {"y", "yes", "是"}:
+            return state
+        orchestrator.resume(run_dir, **values)
+        state = orchestrator.run(run_dir, research=True, on_event=_progress)
+    return state
+
+
 def _summarize(run_dir: Path, state: dict) -> int:
     """用中文呈现终态、原因、产物核对和可直接使用的继续命令。"""
     tree_path = run_dir / "research" / "tree.json"
@@ -264,12 +347,15 @@ def _summarize(run_dir: Path, state: dict) -> int:
             if pending["proposed_action"] in {"SWITCH_HYPOTHESIS", "SPAWN_HYPOTHESIS"}:
                 print(f'批准推荐路线  python -m scientist_core study --resume "{run_dir}" --decision approve')
             print(f'停止研究  python -m scientist_core study --resume "{run_dir}" --decision stop')
-        elif tree.get("status") in {"BUDGET_PAUSED", "BUDGET_EXHAUSTED"}:
-            print(f'增加预算后恢复  python -m scientist_core study --resume "{run_dir}" --add-minutes 30 --add-cost-usd 0.5 --add-cells 6')
+        elif (request := _budget_request(run_dir, state)) is not None:
+            _, values = request
+            flags = ("--add-minutes", "--add-cost-usd", "--add-cells")
+            args = " ".join(f"{flag} {amount:g}" for flag, amount in zip(flags, values.values()) if amount)
+            print(f'核对预算后恢复  python -m scientist_core study --resume "{run_dir}" {args}')
         else:
             print(f'修复问题后恢复  python -m scientist_core study --resume "{run_dir}"')
     elif state["status"] == "ABORTED":
-        print("\n研究达到时间上限，已保存目前的文件。")
+        print("\n研究已终止。", state["history"][-1].get("detail", ""))
     elif (mode := load_research_mode(run_dir)) and mode["mode"] == KNOWLEDGE:
         report = load_knowledge_report(run_dir)
         print("\n知识综合已结束。未执行实验。")

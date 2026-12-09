@@ -355,6 +355,9 @@ def _innovation_plan(ctx, plan_dir, brief, planner, protocol, supervisor_root, e
             checks=[Check("INNOVATION-DATA-AUDIT", False, detail=str(error))],
             artifacts=[MODE_PATH, WORKFLOW_PATH, "resources/manifest.json"], wait_for_human=True,
         )
+    if result["status"] == "BUDGET_PAUSED":
+        return GateResult(checks=[Check("INNOVATION-BUDGET", False, detail=result["reason"])],
+                          artifacts=[MODE_PATH, WORKFLOW_PATH], wait_for_human=True)
     if result["status"] == "NEEDS_HUMAN":
         return GateResult(
             checks=[Check("INNOVATION-NOVELTY-SEARCH", False, detail=result["reason"])],

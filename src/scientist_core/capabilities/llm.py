@@ -117,7 +117,8 @@ def chat_json_with_usage(
     choices = data.get("choices") or []
     if not choices:
         raise LLMError("LLM returned no choices")
-    content = (choices[0].get("message") or {}).get("content") or ""
+    choice = choices[0]
+    content = (choice.get("message") or {}).get("content") or ""
     if not content.strip():
         raise LLMError("LLM returned empty content")
     raw_usage = data.get("usage") or {}
@@ -125,7 +126,12 @@ def chat_json_with_usage(
         "prompt_tokens": _nonnegative_int(raw_usage.get("prompt_tokens")),
         "completion_tokens": _nonnegative_int(raw_usage.get("completion_tokens")),
     }
-    return parse_json(content), usage
+    try:
+        return parse_json(content), usage
+    except LLMError as error:
+        if choice.get("finish_reason") == "length":
+            raise LLMError(f"LLM JSON was truncated at max_tokens: {error}") from error
+        raise
 
 
 def chat_json(

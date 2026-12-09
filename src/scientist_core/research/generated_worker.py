@@ -5,6 +5,7 @@ import ast
 import json
 import math
 import os
+import random
 from pathlib import Path
 import shutil
 from statistics import fmean, pstdev
@@ -15,7 +16,7 @@ import time
 
 from ..contracts.loader import ContractError, read_json, sha256_file, write_json_atomic
 from .backends import ExecutionBackend
-from .generated_evaluator import MAX_SILHOUETTE_ROWS
+from .generated_evaluator import AUDIT_METRICS, MAX_SILHOUETTE_ROWS, PROBABILITY_METRICS
 from .worker_container import WorkerContainer
 from .protocol_management import ProtocolChangeRequested
 from .resources import load_rows, split_rows
@@ -27,8 +28,11 @@ WORKER_PROMPT = """你是科研实验 Worker。针对 arm 写完整 Python 源�
 实现 predict(train_rows, test_rows, seed, resources)。train_rows 的行格式 {"features":{...},"target":...}；
 test_rows 每行只有特征字典。返回与 test_rows 顺序一致的 Python 标量或 JSON 结构列表。分类返回整数标签，回归返回有限数值。
 聚类 train_rows 只有 features，返回每个 test_rows 样本的非负整数簇 ID。仅用训练划分拟合，采用冻结的距离。
+若 data.output_fields 非空，返回 JSON 对象，predictions 为最终预测标签。probabilities 为按编码 0..K-1 排列、每行和为一的概率矩阵，预测类别必须达到该行最大概率。
+当 data.audit_labeled_fraction 存在时，每个训练行有 sample_id，缺少 target 的行为唯一允许使用的无标签池。用带 target 的训练行拟合初始模型。不能使用测试行做任何训练或选阈值。
+如要求 pseudo_labels，请返回最终接受的训练伪标签列表 [{"sample_id":训练行ID,"label":编码标签}]；每个 ID 只报一次，完全未使用伪标签的臂返回 []。勿上报真实标签或汇总分数。
 控制器已按 feature_scaling 准备输入，两个方法使用相同特征空间。训练声明的簇数选择规则必须在训练划分上执行。
-训练代码可自行定义训练算法、函数和类，使用标准库及声明过的已安装依赖。使用明确指定的输入特征。禁止下载、安装依赖、执行 shell 或读取参考标签。
+训练代码可自行定义训练算法、函数和类，使用标准库及声明过的已安装依赖。使用明确指定的输入特征。内部交叉验证、调参或概率校准时，把标准化、填补和特征选择放入每个内部训练折的 Pipeline。禁止下载、安装依赖、执行 shell 或读取参考标签。
 resources 是文件名到本地路径的映射。需要预训练权重或 tokenizer 时，从这些冻结文件加载，使用本地模式。
 实现本臂方法，遵守数据划分与实验条件。若设置对照和候选只改变一个因素，候选应沿用对照的其他设置。
 错误反馈只用于修复工程问题。请将简短的训练步骤、损失或模型更新记录写到标准输出。"""
@@ -84,12 +88,85 @@ def _prediction_valid(payload: dict, data: dict, kind: str) -> bool:
     if len(values) != len(data["evaluation_ids"]):
         return False
     if kind == "classification":
-        return all(type(value) is int and value in data["classes"] for value in values)
+        classes = data["classes"]
+        if not all(type(value) is int and value in classes for value in values):
+            return False
+        for key in data.get("output_fields", []):
+            if key not in payload:
+                return False
+        if "probabilities" in payload:
+            matrix = payload["probabilities"]
+            if not isinstance(matrix, list) or len(matrix) != len(values):
+                return False
+            for label, row in zip(values, matrix):
+                if (not isinstance(row, list) or len(row) != len(classes)
+                        or any(type(p) not in (int, float) or not 0 <= p <= 1 for p in row)
+                        or not math.isclose(sum(row), 1, abs_tol=1e-6)
+                        or row[label] != max(row)):
+                    return False
+        if "pseudo_labels" in payload:
+            pool = {row["sample_id"] for row in data["training_rows"] if "target" not in row}
+            if not pool or not isinstance(payload["pseudo_labels"], list):
+                return False
+            for record in payload["pseudo_labels"]:
+                if (not isinstance(record, dict) or record.keys() != {"sample_id", "label"}
+                        or type(record["sample_id"]) is not int or record["sample_id"] not in pool
+                        or type(record["label"]) is not int or record["label"] not in classes):
+                    return False
+                pool.remove(record["sample_id"])
+        return True
     if kind == "clustering":
         return all(type(value) is int and 0 <= value < 2**31 for value in values)
     if kind == "regression":
         return all(type(value) in (int, float) and math.isfinite(value) for value in values)
     return True
+
+
+def _hidden_training_ids(train, targets, fraction, seed):
+    """按类别抽取训练审计池，两臂共享同一隐藏标签划分。"""
+    if type(fraction) not in (int, float) or not 0 < fraction < 1:
+        raise GeneratedWorkerError("训练标注比例须在 0 与 1 之间")
+    groups = {}
+    for index in train:
+        groups.setdefault(targets[index], []).append(index)
+    hidden = []
+    rng = random.Random(seed)
+    for indexes in groups.values():
+        rng.shuffle(indexes)
+        keep = max(1, round(len(indexes) * fraction))
+        hidden.extend(indexes[keep:])
+    if not hidden:
+        raise GeneratedWorkerError("训练划分过小，无法保留非空的无标签审计池")
+    return sorted(hidden)
+
+
+def audit_evaluator_inputs(prediction, training, reference, split):
+    """使用监督端保管的训练真值复核审计 ID，并构造独立评分输入。"""
+    if not _prediction_valid(prediction, training, "classification"):
+        raise ValueError("概率或训练伪标签输出与冻结输入不符")
+    result = {}
+    if "probabilities" in prediction:
+        result["probabilities"] = prediction["probabilities"]
+    if "pseudo_labels" in prediction:
+        ids = reference["audit_ids"]
+        targets = reference["audit_targets"]
+        hidden = {row["sample_id"] for row in training["training_rows"] if "target" not in row}
+        if (not ids or len(ids) != len(targets) or len(set(ids)) != len(ids) or set(ids) != hidden
+                or not hidden.issubset(split["train_ids"]) or hidden.intersection(split["evaluation_ids"])
+                or ids != split["audit_ids"] or any(y not in training["classes"] for y in targets)):
+            raise ValueError("伪标签审计池与冻结训练划分不符")
+        truth = dict(zip(ids, targets))
+        records = prediction["pseudo_labels"]
+        actual = [truth[row["sample_id"]] for row in records]
+        reported = [row["label"] for row in records]
+        accepted = len(reported)
+        correct = sum(y == label for y, label in zip(actual, reported))
+        result["pseudo_label_audit"] = {"pool_size": len(ids), "targets": actual, "predictions": reported}
+        result["pseudo_label_summary"] = {
+            "pool_size": len(ids), "accepted_count": accepted, "correct_count": correct,
+            "coverage": accepted / len(ids), "accuracy": correct / accepted if accepted else None,
+        }
+    return result
 
 
 def prepare_cells(directory: Path, spec: dict, manifest: dict) -> tuple[dict, dict]:
@@ -101,6 +178,14 @@ def prepare_cells(directory: Path, spec: dict, manifest: dict) -> tuple[dict, di
     settings = config.get("clustering", {})
     needs_features = clustering and any(config["metrics"][key]["recipe"] == "silhouette"
                                         for key in (spec["primary_metric"], *spec["secondary_metrics"]))
+    recipes = {config["metrics"][name]["recipe"] for name in (spec["primary_metric"], *spec["secondary_metrics"])}
+    output_fields = []
+    if recipes & PROBABILITY_METRICS:
+        output_fields.append("probabilities")
+    if "audit_labeled_fraction" in config:
+        output_fields.append("pseudo_labels")
+    elif recipes & AUDIT_METRICS:
+        raise GeneratedWorkerError("伪标签指标需要冻结训练标注比例 audit_labeled_fraction")
     assets = {Path(item["path"]).name: item["path"]
               for item in manifest["files"] if item["path"].startswith("assets/")}
     references = {}
@@ -121,6 +206,17 @@ def prepare_cells(directory: Path, spec: dict, manifest: dict) -> tuple[dict, di
             reference.update(features=[list(row.values()) for row in evaluation_features],
                              distance=settings.get("distance", "euclidean"))
         split = {"train_ids": train, "evaluation_ids": evaluated, "seed": seed, "kind": spec["experiment_kind"]}
+        if "audit_labeled_fraction" in config:
+            if kind != "classification":
+                raise GeneratedWorkerError("训练标签审计仅适用于分类实验")
+            ids = _hidden_training_ids(train, targets, config["audit_labeled_fraction"], seed)
+            hidden = set(ids)
+            for i, row in zip(train, training_rows):
+                row["sample_id"] = i
+                if i in hidden:
+                    del row["target"]
+            reference.update(audit_ids=ids, audit_targets=[targets[i] for i in ids])
+            split["audit_ids"] = ids
         for arm, method in (("baseline", spec["baseline_ref"]), ("candidate", spec["method_ref"])):
             cell = directory / f"cell-{index:02d}-{arm}"
             folder = cell / "worker"
@@ -128,6 +224,7 @@ def prepare_cells(directory: Path, spec: dict, manifest: dict) -> tuple[dict, di
             write_json_atomic(folder / "experiment_spec.json", {"seed": seed, "method_ref": method})
             write_json_atomic(folder / "training_data.json", {
                 "training_rows": training_rows,
+                **({"output_fields": output_fields} if output_fields else {}),
                 "evaluation_features": evaluation_features, "evaluation_ids": evaluated,
                 "classes": [] if clustering else list(labels.values()), "assets": assets,
             })
@@ -135,6 +232,10 @@ def prepare_cells(directory: Path, spec: dict, manifest: dict) -> tuple[dict, di
             references[cell] = reference
     profile = {"columns": {key: type(value).__name__ for key, value in features[0].items()},
                "class_ids": [] if clustering else list(labels.values()), "dataset_rows": len(features), "assets": list(assets)}
+    if output_fields:
+        profile["output_fields"] = output_fields
+    if "audit_labeled_fraction" in config:
+        profile["audit_labeled_fraction"] = config["audit_labeled_fraction"]
     if clustering:
         profile["clustering"] = {"feature_scaling": "none", "distance": "euclidean", **settings}
     return profile, references
@@ -210,6 +311,7 @@ print(json.dumps({"python": sys.version.split()[0], "versions": versions, "missi
                     {"role": "system", "content": WORKER_PROMPT},
                     {"role": "user", "content": json.dumps({
                         "arm": arm, "method": method, "task_type": spec["task_type"],
+                        "experimental_procedure": spec.get("experimental_procedure", {}).get(arm),
                         "protocol_version": spec.get("protocol_binding", {}).get("version"),
                         "data": profile, "packages": packages,
                         "research_question": spec["research_question"][:400],

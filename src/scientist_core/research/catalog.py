@@ -53,7 +53,7 @@ REGRESSION_METHODS = tuple(key for key, value in MODEL_CONFIGS.items()
 DATASET = "sklearn.iris"
 BASELINE = "knn.raw"
 EVALUATOR = "builtin.classification.v1"
-METRICS = ("accuracy", "macro_f1")
+METRICS = ("accuracy", "macro_f1", "balanced_accuracy")
 METHODS = ("knn.standardized", "knn.distance_weighted", "knn.standardized_distance")
 METHOD_ALIASES = {
     "knn.raw": ("classification", "KNeighborsClassifier", False,
@@ -113,7 +113,7 @@ def _dataset(executor_id: str, dataset_ref: str, name: str, task_type: str,
              baseline_ref: str, method_refs: Tuple[str, ...], size_bytes: int) -> dict:
     """声明数据集、任务类型、可信评价器、指标和 Executor 实现。"""
     is_classification = task_type == "classification"
-    metrics = ("accuracy", "macro_f1") if is_classification else ("mae", "rmse")
+    metrics = ("accuracy", "macro_f1", "balanced_accuracy") if is_classification else ("mae", "rmse")
     direction = "maximize" if is_classification else "minimize"
     return {
         "executor_id": executor_id, "dataset_ref": dataset_ref, "dataset_name": name,

@@ -470,6 +470,21 @@ class PlannerTests(unittest.TestCase):
         self.assertIsNone(assessment["contribution"])
         self.assertTrue(assessment["full_text_needed"])
 
+    def test_short_abbreviation_is_valid_when_its_quote_is_verified(self):
+        """允许来源中真实存在的短领域缩写进入新颖性证据。"""
+        paper = {"paper_id": "P1", "title": "GIL calibration", "abstract":
+                 "GIL improves confidence calibration in small classification datasets."}
+        response = {"paper_assessments": [{
+            "paper_id": "P1", "relevance": "HIGH", "reason": "The source names the same calibration method.",
+            "core_mechanism": {"value": "GIL", "quote": "GIL improves confidence calibration",
+                               "source": "abstract", "quote_verified": True},
+            "task_setting": None, "contribution": None, "limitations": None, "full_text_needed": False,
+        }]}
+        assessment = ResearchPlanner(lambda _: response).assess_innovation_evidence(
+            self.brief(), hypothesis(), [paper],
+        )[0]
+        self.assertEqual(assessment["core_mechanism"]["value"], "GIL")
+
     def test_empty_evidence_cannot_be_rejected_and_rejection_needs_direct_coverage(self):
         """空证据或未核验的相似主题不得支撑 REJECT。"""
         comparison = {"closest_work": ["P1"], "mechanism_overlap": "The mechanism is shared.",

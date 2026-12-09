@@ -24,9 +24,9 @@ from ..supervisor.registry import registry_paths
 from .backends import GENERATED, ExecutionBackend
 from .catalog import experiment_entry, load_dataset
 from .dataset_audit import DatasetAuditGenerator
-from .generated_evaluator import validate_metrics
+from .generated_evaluator import AUDIT_METRICS, PROBABILITY_METRICS, validate_metrics
 from .generated_worker import (DEFAULT_WORKER_REPAIRS, GeneratedWorkerError, WorkerRepairExhausted,
-                               prepare_cells, train)
+                               audit_evaluator_inputs, prepare_cells, train)
 from .layout import filesystem_path
 from .planner import PlannerError
 from .protocol_management import verify_binding
@@ -215,7 +215,8 @@ class SupervisorAdapter:
             pilot_spec = read_json(pilot / "experiment_spec.json")
             keys = ("generated_plan", "task_type", "dataset_ref", "baseline_ref", "method_ref",
                     "primary_metric", "secondary_metrics")
-            if any(spec[key] != pilot_spec[key] for key in keys):
+            if (any(spec[key] != pilot_spec[key] for key in keys)
+                    or spec.get("experimental_procedure") != pilot_spec.get("experimental_procedure")):
                 raise ExecutionError("FAILED_POLICY", "确认实验更改了预实验的资源或方法")
             self.collect(pilot, pilot_spec)
         try:
@@ -229,6 +230,8 @@ class SupervisorAdapter:
             raise ExecutionError("FAILED_POLICY", "确认与预实验的评价器版本不同")
         self._invoke("supervisor_bridge", ["--check", directory], directory, deadline, "FAILED_POLICY")
         try:
+            if ("audit_labeled_fraction" in config and not self.trusted_generated and execution_mode() == "local"):
+                raise IsolationError("隐藏训练真值的审计需要 Docker 只读输入隔离，请在容器训练模式下重试")
             container = (None if self.trusted_generated or execution_mode() == "local"
                          else WorkerContainer(deadline))
             manifest = prepare_resources(directory, spec, deadline=deadline, byte_limit=self.max_resource_bytes,
@@ -635,6 +638,20 @@ class SupervisorAdapter:
                         or (prediction is not None and prediction["sample_ids"] != split["evaluation_ids"])))
                 ):
                     raise ExecutionError("FAILED_POLICY", "训练、预测和 EvaluationRecord 绑定不一致")
+                if generated and spec["task_type"] == "classification":
+                    required = {spec["generated_plan"]["metrics"][m]["recipe"] for m in report["metrics"]}
+                    audit_pool = "audit_labeled_fraction" in spec["generated_plan"]
+                    if audit_pool or required & (PROBABILITY_METRICS | AUDIT_METRICS):
+                        if prediction is None or split is None or evaluator_reference is None:
+                            raise ExecutionError("FAILED_POLICY", "分类审计产物缺失，无法复算")
+                        data = read_json(cell / "worker/training_data.json")
+                        audit_inputs = audit_evaluator_inputs(prediction, data, evaluator_reference, split)
+                        if ((required & PROBABILITY_METRICS and "probabilities" not in audit_inputs)
+                                or ((audit_pool or required & AUDIT_METRICS) and "pseudo_label_audit" not in audit_inputs)
+                                or any(evaluator_input.get(k) != v for k, v in audit_inputs.items())):
+                            raise ExecutionError("FAILED_POLICY", "监督评分与概率或伪标签审计输入不一致")
+                        if audit_pool:
+                            result["pseudo_label_summary"] = audit_inputs["pseudo_label_summary"]
                 targets = evaluator_input[target_key]
                 pairing = (training["dataset_sha256"], targets, evaluator_input.get("features"))
                 if arm == "baseline":
@@ -698,7 +715,7 @@ class SupervisorAdapter:
         else:
             evaluator = self.evaluators[spec["evaluator_ref"]]
         ranges = ranges or {
-            "accuracy": [0, 1], "macro_f1": [0, 1],
+            "accuracy": [0, 1], "macro_f1": [0, 1], "balanced_accuracy": [0, 1],
             "mae": [0, None], "rmse": [0, None],
         }
         if set(metrics) - set(ranges):
@@ -814,6 +831,10 @@ class SupervisorAdapter:
             metrics = [spec["primary_metric"], *spec["secondary_metrics"]]
             payload["metric_definitions"] = {metric: spec["generated_plan"]["metrics"][metric] for metric in metrics}
             payload.update({key: reference[key] for key in ("features", "distance") if key in reference})
+            if spec["task_type"] == "classification":
+                training = read_json(cell / "worker/training_data.json")
+                if training.get("output_fields"):
+                    payload.update(audit_evaluator_inputs(prediction, training, reference, split))
         write_json_atomic(cell / "evaluator_input.json", payload)
 
     def _invoke(self, module: str, args: list, directory: Path, deadline: float, failure: str) -> None:

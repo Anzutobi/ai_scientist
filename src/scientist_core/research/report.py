@@ -12,7 +12,7 @@ from .knowledge import MARKDOWN_PATH, REPORT_PATH, load_knowledge_report
 from .layout import GROUPED_LAYOUT, experiment_directory, filesystem_path, hypothesis_directory, overview_path
 OUTCOMES = {
     "RUNNING": "运行中", "WAITING_HUMAN": "等待处理", "DONE": "流程已结束",
-    "ABORTED": "达到时间上限", "BLOCKED": "运行受阻", "RESEARCHING": "研究进行中",
+    "ABORTED": "运行已终止", "BLOCKED": "运行受阻", "RESEARCHING": "研究进行中",
     "FEASIBILITY_COMPLETE": "确认实验支持当前范围内的可行性",
     "CONDITIONS_LIMITED": "当前实验或调用条件不足以推进",
     "PROTOCOL_BLOCKED": "协议受阻，尚未形成最终确认结论",
@@ -50,7 +50,8 @@ EVENTS = {
 }
 ACTIONS = {"evaluate_model": "计算指标", "stage_artifact": "暂存报告", "submit_artifact": "提交报告"}
 DECISIONS = {"ALLOW": "允许", "DENY": "拒绝", "REQUEST_CHANGE": "等待变更审查", "QUARANTINE": "隔离"}
-METRICS = {"accuracy": "准确率", "macro_f1": "宏平均 F1", "mae": "平均绝对误差", "rmse": "均方根误差"}
+METRICS = {"accuracy": "准确率", "macro_f1": "宏平均 F1", "balanced_accuracy": "平衡准确率",
+           "mae": "平均绝对误差", "rmse": "均方根误差"}
 WORKER_SOURCE = {"model": "模型生成", "generated_python": "模型编写的完整 Python 源码", "registered_template": "登记模板", "pilot_snapshot": "复用预实验代码"}
 
 
@@ -119,6 +120,8 @@ def write_report(root: Path, state: dict, tree: dict | None = None) -> Path:
         stage = state.get("stage")
         location = f" · {_label(stage)}" if stage in ("LIT", "PLAN", "EXP") else ""
         lines.append(f"- **流程状态**　{_label(state['status'])}{location}")
+        if state["status"] == "ABORTED" and state.get("history"):
+            lines.append(f"- **停止原因**　{_text(state['history'][-1].get('detail') or '已终止')}")
     mode = load_research_mode(root)
     if mode:
         lines.append(f"- **研究模式**　{mode['mode']} · {_text(mode['reason'])}")

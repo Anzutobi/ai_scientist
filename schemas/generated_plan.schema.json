@@ -5,6 +5,7 @@
  "else": {"properties": {"dataset": {"required": ["target"]}}, "not": {"required": ["clustering"]}},
  "properties": {
   "task_type": {"enum": ["classification", "regression", "structured", "clustering"]},
+  "audit_labeled_fraction": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
   "dataset": {
    "type": "object", "additionalProperties": false, "required": ["ref", "source", "format"],
    "properties": {
@@ -43,27 +44,44 @@
    "additionalProperties": {
     "type": "object", "additionalProperties": false, "required": ["recipe", "direction"],
     "properties": {
-     "recipe": {"enum": ["accuracy", "macro_f1", "balanced_accuracy", "mae", "rmse", "exact_match", "mean_formula", "ari", "nmi", "silhouette"]},
+     "recipe": {"enum": ["accuracy", "macro_f1", "balanced_accuracy", "class_precision", "class_recall", "probability_formula", "audit_formula", "brier_score", "ece", "pseudo_label_accuracy", "pseudo_label_coverage", "mae", "rmse", "exact_match", "mean_formula", "confusion_formula", "ari", "nmi", "silhouette"]},
      "direction": {"enum": ["maximize", "minimize"]},
+     "description": {"type": "string", "minLength": 1, "maxLength": 500},
+     "paper_id": {"type": "string", "minLength": 1, "maxLength": 300},
+     "source_quote": {"type": "string", "minLength": 12, "maxLength": 1500},
+     "bins": {"type": "integer", "minimum": 1, "maximum": 100},
+     "positive_label": {"type": "integer", "minimum": 0},
      "formula": {"type": "string", "minLength": 1, "maxLength": 200},
      "checks": {"type": "array", "minItems": 2, "maxItems": 8, "items": {
-      "type": "object", "additionalProperties": false, "required": ["predictions", "expected"],
-      "anyOf": [{"required": ["targets"]}, {"required": ["features"]}],
+      "type": "object", "additionalProperties": false, "required": ["expected"],
+      "anyOf": [{"required":["predictions"]},{"required":["pseudo_label_audit"]}],
       "properties": {
        "targets": {"type": "array", "minItems": 1, "maxItems": 20},
        "features": {"type": "array", "minItems": 3, "maxItems": 20, "items": {
         "type": "array", "minItems": 1, "items": {"type": "number"}
        }},
        "predictions": {"type": "array", "minItems": 1, "maxItems": 20},
-       "expected": {"type": "number"}
+       "expected": {"type": "number"},
+       "probabilities": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"type": "array", "minItems": 2, "items": {"type": "number", "minimum": 0, "maximum": 1}}},
+       "pseudo_label_audit": {"type":"object", "additionalProperties": false, "required":["pool_size","targets","predictions"],
+        "properties":{"pool_size":{"type":"integer","minimum":1},"targets":{"type":"array","items":{"type":"integer","minimum":0}},"predictions":{"type":"array","items":{"type":"integer","minimum":0}}}}
       }
      }}
     },
-    "if": {"properties": {"recipe": {"const": "mean_formula"}}},
-    "then": {"required": ["formula", "checks"]}
+    "allOf": [
+     {"if": {"properties": {"recipe": {"const": "confusion_formula"}}}, "then": {"required": ["paper_id", "source_quote", "formula", "checks", "positive_label"]}},
+     {"if": {"properties": {"recipe": {"enum": ["probability_formula", "audit_formula"]}}}, "then": {"required": ["paper_id", "source_quote", "formula", "checks"]}},
+     {"if": {"properties": {"recipe": {"const": "mean_formula"}}}, "then": {"required": ["formula", "checks"]}},
+     {"if": {"properties": {"recipe": {"enum": ["class_precision", "class_recall"]}}}, "then": {"required": ["positive_label"]}}
+    ]
    }
   }
  },
+ "allOf": [
+  {"if":{"required":["audit_labeled_fraction"]},"then":{"properties":{"task_type":{"const":"classification"}}}},
+  {"if":{"properties":{"metrics":{"not":{"additionalProperties":{"properties":{"recipe":{"not":{"enum":["pseudo_label_accuracy","pseudo_label_coverage","audit_formula"]}}}}}}}},
+   "then":{"required":["audit_labeled_fraction"]}}
+ ],
  "definitions": {
   "source": {"type": "string", "pattern": "^(https://|local:).+", "maxLength": 1600},
   "alternatives": {"type": "array", "maxItems": 3, "uniqueItems": true, "items": {"$ref": "#/definitions/source"}},

@@ -32,6 +32,7 @@ class CallRetryExhausted(BudgetError):
 MAX_CALL_RETRIES = 5
 RETRYABLE_HTTP_STATUSES = {408, 425, 429, 500, 502, 503, 504}
 BUDGET_AMENDMENTS = "research/budget_amendments.json"
+INVALID_JSON_REASON = "模型返回内容不符合 JSON 契约"
 
 
 def effective_task(run_dir: Path, task: dict | None = None) -> dict:
@@ -54,10 +55,28 @@ def effective_task(run_dir: Path, task: dict | None = None) -> dict:
 
 
 def remaining_seconds(state: dict, task: dict) -> float:
-    """以研究创建时间为基准计算剩余墙钟时间。"""
-    start = datetime.fromisoformat(state["created_at"].replace("Z", "+00:00"))
-    elapsed = (datetime.now(timezone.utc) - start).total_seconds()
+    """只计算研究实际运行时间，不把等待人工或预算恢复的时间算入。"""
+    elapsed = active_wall_seconds(state)
     return max(0.0, task["budget"]["max_wall_minutes"] * 60 - elapsed)
+
+
+def active_wall_seconds(state: dict) -> float:
+    """根据暂停记录累计运行时长，供研究调度和全局预算门禁共用。"""
+    start = datetime.fromisoformat(state["created_at"].replace("Z", "+00:00"))
+    previous = None
+    paused = 0.0
+    end = datetime.now(timezone.utc)
+    for event in state.get("history", []):
+        at = datetime.fromisoformat(event["at"].replace("Z", "+00:00"))
+        if event["event"] == "HUMAN" and previous and previous["event"] in {"FAIL", "WAITING_BUDGET"}:
+            # 连续 FAIL 可能是自动重试；只有人工恢复前的最后一条才标志暂停。
+            since = datetime.fromisoformat(previous["at"].replace("Z", "+00:00"))
+            paused += max(0.0, (at - since).total_seconds())
+        previous = event
+    if previous and (state.get("status") in {"WAITING_HUMAN", "DONE", "ABORTED"}
+                     or previous["event"] in {"WAITING_BUDGET", "DONE", "ABORT"}):
+        end = datetime.fromisoformat(previous["at"].replace("Z", "+00:00"))
+    return max(0.0, (end - start).total_seconds() - paused)
 
 
 class ResearchChat:
@@ -104,10 +123,21 @@ class ResearchChat:
         ).encode("utf-8")).hexdigest()
         failed_requests = book.setdefault("failed_requests", {})
         failure_record = failed_requests.get(request_key, 0)
+        output_limit_raised = False
         if isinstance(failure_record, dict):
             failed_attempts = int(failure_record.get("attempts", 0))
             last_failure = failure_record.get("last_failure", "未知模型服务错误")
             terminal_failure = bool(failure_record.get("terminal"))
+            output_limit_raised = bool(failure_record.get("output_limit_raised"))
+            if output_limit_raised:
+                output_limit = min(self.config.max_tokens, int(failure_record["max_tokens"]))
+            elif (failed_attempts > MAX_CALL_RETRIES and "output_limit_raised" not in failure_record
+                  and not terminal_failure and last_failure == INVALID_JSON_REASON
+                  and output_limit < self.config.max_tokens):
+                # 旧账本的同额度重试已经用尽，恢复时只尝试一次更高额度。
+                output_limit = min(self.config.max_tokens, output_limit * 2)
+                output_limit_raised = True
+                failed_attempts = MAX_CALL_RETRIES
         else:
             failed_attempts = int(failure_record)
             last_failure = "模型请求在之前的运行中连续失败"
@@ -128,7 +158,9 @@ class ResearchChat:
                 raise BudgetError("模型调用时间预算已耗尽")
             reserve = self._cost(input_bound, output_limit)
             if book["cost_usd"] + reserve > budget["max_cost_usd"]:
-                raise BudgetExhausted("剩余 API 费用预算不足以预留下一次模型请求")
+                shortfall = book["cost_usd"] + reserve - budget["max_cost_usd"]
+                raise BudgetExhausted(f"剩余 API 费用预算不足以预留下一次模型请求，缺口 {shortfall:.8f} 美元"
+                                      f"（输入上界 {input_bound}、输出上限 {output_limit} token）")
             book["calls"] += 1
             book["cost_usd"] += reserve
             write_json_atomic(self.path, book)
@@ -140,9 +172,14 @@ class ResearchChat:
                 failed_attempts += 1
                 last_failure = self._failure_reason(exc)
                 terminal_failure = not self._is_retryable(exc)
+                if (failed_attempts <= MAX_CALL_RETRIES and not output_limit_raised
+                        and last_failure == INVALID_JSON_REASON and output_limit < self.config.max_tokens):
+                    output_limit = min(self.config.max_tokens, output_limit * 2)
+                    output_limit_raised = True
                 failed_requests[request_key] = {
                     "attempts": failed_attempts, "last_failure": last_failure,
-                    "terminal": terminal_failure,
+                    "terminal": terminal_failure, "output_limit_raised": output_limit_raised,
+                    "max_tokens": output_limit,
                 }
                 write_json_atomic(self.path, book)
                 if terminal_failure:
@@ -158,7 +195,8 @@ class ResearchChat:
                 book["cost_usd"] = max(0.0, book["cost_usd"] - reserve + actual)
                 if book["cost_usd"] > budget["max_cost_usd"]:
                     write_json_atomic(self.path, book)
-                    raise BudgetExhausted("供应商报告的实际用量超过费用预算，已停止后续调用")
+                    shortfall = book["cost_usd"] - budget["max_cost_usd"] + reserve
+                    raise BudgetExhausted(f"供应商报告的实际用量超过费用预算，下一同规模请求缺口 {shortfall:.8f} 美元")
             write_json_atomic(self.path, book)
             return reply
         raise self._retry_exhausted(last_failure)
@@ -193,8 +231,8 @@ class ResearchChat:
             return "请求超时"
         if str(error).startswith("LLM returned empty content"):
             return "模型返回空内容，可能达到输出 token 上限"
-        if str(error).startswith("LLM did not return valid JSON"):
-            return "模型返回内容不符合 JSON 契约"
+        if "did not return valid JSON" in str(error) or "JSON was truncated" in str(error):
+            return INVALID_JSON_REASON
         return "网络或响应格式异常"
 
     def _cost(self, input_tokens: int, output_tokens: int) -> float:

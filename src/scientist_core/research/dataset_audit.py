@@ -1,7 +1,6 @@
 """为生成式实验提供可复核的数据质量审核输入。"""
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -13,7 +12,7 @@ from ..analysis.models import AnalysisTaskSpec
 from ..analysis.service import DataAnalysisError, DataAnalysisService
 from ..contracts.loader import read_json, sha256_file, write_json_atomic
 from ..research.budget import remaining_seconds
-from ..research.resources import prepare_resources, verify_resources
+from .resources import generated_contract_sha256, matches_audited_resources, prepare_resources, verify_resources
 from ..supervisor.analysis_artifact_gate import read_approved_analysis
 
 
@@ -58,7 +57,7 @@ def prepare_innovation_dataset(
         manifest = read_json(manifest_path)
         verify_resources(root, manifest)
         if (manifest.get("dataset_contract_sha256")
-                and manifest["dataset_contract_sha256"] != _contract_sha256(config)):
+                and manifest["dataset_contract_sha256"] != generated_contract_sha256(config)):
             raise DataAnalysisError("已冻结的数据来源绑定到另一份实验契约")
         if manifest.get("dataset_audit"):
             cached = load_innovation_dataset_audit(root, hypothesis)
@@ -128,7 +127,7 @@ def prepare_innovation_dataset(
         "artifact_receipt_sha256": sha256_file(folder / "supervisor" / "artifact_receipt.json"),
         "artifact_state": receipt["artifact_state"], "feasibility": assessment,
     }
-    manifest["dataset_contract_sha256"] = _contract_sha256(config)
+    manifest["dataset_contract_sha256"] = generated_contract_sha256(config)
     manifest["dataset_audit"] = audit
     write_json_atomic(manifest_path, manifest)
     return {"audit": audit, "statistics": stats, "resource": resource}
@@ -147,7 +146,7 @@ def load_innovation_dataset_audit(root: Path, hypothesis: dict, *, require_suita
         raise DataAnalysisError(f"所选 Idea 的数据质量审核无法复核 · {error}") from error
     dataset = next((item for item in manifest.get("files", []) if item.get("path") == "dataset"), None)
     if (audit.get("hypothesis_id") != hypothesis.get("hypothesis_id") or audit.get("scope") != "research"
-            or manifest.get("dataset_contract_sha256") != _contract_sha256(hypothesis["generated_plan"])
+            or not matches_audited_resources(root, manifest, hypothesis["generated_plan"], hypothesis["hypothesis_id"])
             or not dataset or record.get("source_sha256") != dataset.get("sha256")
             or receipt.get("artifact_state") != "APPROVED"
             or audit.get("artifact_state") != "APPROVED"
@@ -171,9 +170,3 @@ def _audit_directory(root: Path, audit: dict) -> Path:
     if sha256_file(folder / "supervisor" / "artifact_receipt.json") != audit.get("artifact_receipt_sha256"):
         raise DataAnalysisError("数据审计 Supervisor 回执已更改")
     return folder
-
-
-def _contract_sha256(config: dict) -> str:
-    """为完整的生成式实验数据契约计算稳定指纹。"""
-    value = json.dumps(config, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()

@@ -206,3 +206,39 @@ class GeneratedMetricTests(unittest.TestCase):
                              "checks": [{"targets": [0], "predictions": [2], "expected": 2}] * 2}}
         with self.assertRaisesRegex(ValueError, "自定义指标"):
             validate_metrics(fields, "regression")
+
+    def test_class_precision_and_recall_are_checked_before_registration(self):
+        """Planner 提出的少数类指标必须带正类定义并通过样例校验。"""
+        fields = {
+            "minority_precision": {"recipe": "class_precision", "positive_label": 1,
+                                    "direction": "maximize",
+                                    "checks": [{"targets": [1, 0], "predictions": [1, 1], "expected": 0.5},
+                                                {"targets": [1, 1], "predictions": [1, 0], "expected": 1.0}]},
+            "minority_recall": {"recipe": "class_recall", "positive_label": 1,
+                                 "direction": "maximize",
+                                 "checks": [{"targets": [1, 0], "predictions": [1, 1], "expected": 1.0},
+                                             {"targets": [1, 1], "predictions": [1, 0], "expected": 0.5}]},
+        }
+        ranges = validate_metrics(fields, "classification")
+        self.assertEqual(ranges["minority_precision"], [0, 1])
+        self.assertEqual(ranges["minority_recall"], [0, 1])
+
+    def test_formula_metric_can_be_registered_for_classification(self):
+        """论文定义的可审计公式指标可在样例通过后进入通用评价器。"""
+        fields = {"error_rate": {"recipe": "mean_formula", "formula": "abs(pred - target)",
+                                  "direction": "minimize",
+                                  "checks": [{"targets": [0, 1], "predictions": [0, 0], "expected": 0.5},
+                                              {"targets": [1, 1], "predictions": [1, 0], "expected": 0.5}]}}
+        self.assertEqual(validate_metrics(fields, "classification")["error_rate"], [None, None])
+
+    def test_formula_metric_without_targets_can_measure_prediction_coverage(self):
+        """仅依赖预测的覆盖率公式不需要真实标签，引用标签时仍必须提供。"""
+        fields = {"positive_prediction_rate": {
+            "recipe": "mean_formula", "formula": "pred != 0", "direction": "maximize",
+            "checks": [{"predictions": [0, 1, -1], "expected": 0.6666666666666666},
+                       {"predictions": [1, 1, 0], "expected": 0.6666666666666666}],
+        }}
+        validate_metrics(fields, "classification")
+        fields["positive_prediction_rate"]["formula"] = "abs(pred - target)"
+        with self.assertRaisesRegex(ValueError, "必须提供 targets"):
+            validate_metrics(fields, "classification")

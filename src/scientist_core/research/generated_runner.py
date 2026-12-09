@@ -18,10 +18,18 @@ def main():
     assets = {name: str(resource_path / relative) for name, relative in data["assets"].items()}
     with redirect_stdout(sys.stderr):
         module_spec.loader.exec_module(module)
-        predictions = list(module.predict(data["training_rows"], data["evaluation_features"], spec["seed"], assets))
+        value = module.predict(data["training_rows"], data["evaluation_features"], spec["seed"], assets)
+    fields = data.get("output_fields", [])
+    if fields:
+        if not isinstance(value, dict) or set(value) != {"predictions", *fields}:
+            raise ValueError(f"训练代码应返回 predictions 和 {fields}")
+        output = value
+    else:
+        output = {"predictions": list(value)}
+    predictions = output["predictions"]
     if len(predictions) != len(data["evaluation_ids"]):
         raise ValueError("predict 必须逐行返回预测，数量与留出输入相同")
-    output = json.dumps({"sample_ids": data["evaluation_ids"], "predictions": predictions}, allow_nan=False)
+    output = json.dumps({"sample_ids": data["evaluation_ids"], **output}, allow_nan=False)
     if isolated:
         print("\nSCIENTIST_PREDICTIONS " + output)
     else:

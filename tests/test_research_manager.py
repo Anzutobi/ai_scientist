@@ -206,6 +206,20 @@ class ManagerTests(unittest.TestCase):
         self.assertIn("剩余 API 预算", tree["termination_reason"])
         self.assertFalse(any(node.get("spec") for node in tree["nodes"]))
 
+    def test_evaluation_review_skips_hypothesis_without_execution_capability(self):
+        """无可执行资源的候选应记录阻断原因，不得让审核过程崩溃。"""
+        from unittest.mock import Mock, patch
+
+        manager = self.manager(FakePlanner(), FakeSupervisor())
+        manager.protocol = Mock()
+        tree = {"hypotheses": [], "nodes": [], "events": []}
+        candidate = hypothesis("H-UNSUPPORTED")
+        with patch.object(manager, "_entry", return_value=None), \
+                patch.object(manager, "_mark_protocol_blocked") as mark_blocked:
+            self.assertFalse(manager._review_evaluation(tree, candidate))
+        manager.protocol.evaluation.assert_not_called()
+        mark_blocked.assert_called_once()
+
     def test_added_budget_resumes_same_tree_without_rebuilding_candidates(self):
         """追加预算后重新激活预算受限方向并沿同一 Research Tree 执行。"""
         self.task["budget"]["max_cost_usd"] = 0.001

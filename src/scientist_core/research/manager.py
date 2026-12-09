@@ -21,6 +21,7 @@ from .execution import ExecutionError, SupervisorAdapter
 from .dossier import apply_dossier_decision, write_experiment_dossier
 from .dataset_audit import load_innovation_dataset_audit
 from .dataset_sources import discover_sources
+from .innovation import _substantive_revision_fields, screen_innovation_novelty
 from .intent import INNOVATION, load_research_mode
 from .layout import experiment_directory, hypothesis_directory
 from .literature_refs import benchmark_rows
@@ -42,7 +43,7 @@ def _hypothesis_for_planner(hypothesis: dict, *, status: str | None = None) -> d
     """给 Planner 传入符合 Hypothesis Schema 的业务数据副本，不暴露 Manager 状态。"""
     payload = copy.deepcopy(hypothesis)
     for field in ("node_type", "parent_id", "status", "evaluation_review", "protocol_review",
-                  "failure_reason", "protocol_revision_attempts", "protocol_change_history"):
+                  "failure_reason", "protocol_revision_attempts", "protocol_change_history", "required_cells", "required_seconds"):
         payload.pop(field, None)
     if status is not None:
         payload["status"] = status
@@ -93,7 +94,7 @@ def apply_user_research_decision(root: Path, choice: str) -> dict:
             validate_artifact("hypothesis", candidate, source="Approved derived hypothesis")
             parent = next((item for item in tree["hypotheses"]
                            if item["hypothesis_id"] == candidate.get("parent_hypothesis_id")), None)
-            if (parent is None or candidate.get("novelty_status") != "ACCEPTED"
+            if (parent is None or candidate.get("novelty_status") not in {"ACCEPTED", "PROVISIONAL"}
                     or candidate.get("feasibility_status") != "FEASIBLE"
                     or candidate.get("origin") != "FAILURE_DERIVED"):
                 raise PlannerError("衍生假设的谱系、新颖性或可行性门禁未通过")
@@ -101,7 +102,7 @@ def apply_user_research_decision(root: Path, choice: str) -> dict:
                     or decision["derivation_review"].get("selected_dataset_source", {}).get("status") != "AVAILABLE"
                     or not decision["derivation_review"].get("dataset_selection")):
                 raise PlannerError("衍生假设的精确数据源选择和 DatasetAudit 门禁尚未完成")
-            candidate.update(status="CANDIDATE", novelty_status="ACCEPTED", feasibility_status="FEASIBLE")
+            candidate.update(status="CANDIDATE", feasibility_status="FEASIBLE")
             tree["hypotheses"].append(candidate)
             tree["current_hypothesis_id"] = None
             decision["user_choice"] = "APPROVE_DERIVED_HYPOTHESIS"
@@ -174,6 +175,8 @@ class ExperimentManager:
                             and _budget_limited_reason(str(hypothesis.get("failure_reason", "")))):
                         hypothesis["status"] = "QUEUED"
                         hypothesis.pop("failure_reason", None)
+                        hypothesis.pop("required_seconds", None)
+                        hypothesis.pop("required_cells", None)
             tree["status"] = "RESEARCHING"
             self._save(tree, "RESEARCH_RESUMED", tree["research_id"])
         try:
@@ -282,7 +285,7 @@ class ExperimentManager:
         """在创建任何 ExperimentSpec 前正式获取、审核衍生假设的数据集。"""
         review = hypothesis.get("derivation_review", {})
         selected_source = review.get("selected_dataset_source")
-        if (hypothesis.get("novelty_status") != "ACCEPTED"
+        if (hypothesis.get("novelty_status") not in {"ACCEPTED", "PROVISIONAL"}
                 or hypothesis.get("feasibility_status") != "FEASIBLE"
                 or not isinstance(selected_source, dict) or selected_source.get("status") != "AVAILABLE"
                 or selected_source.get("source_id") is None):
@@ -411,13 +414,10 @@ class ExperimentManager:
                 and entry["baseline_ref"] in spec["baseline_candidates"]
                 and set(entry["method_refs"]) & set(spec["method_candidates"])
                 and set(entry["metrics"]) & set(spec["metric_candidates"])
-                and max_dataset_bytes >= entry.get("dataset_bytes", 1)
-                and cost["wall_minutes"] <= remaining_wall_minutes
-                and cost["api_cost_usd"] <= remaining_api_usd
             )
             hypothesis = {**spec, "node_type": "HYPOTHESIS", "parent_id": plan["research_id"],
-                          "status": "INFEASIBLE_RESOURCE" if resource_limits else "QUEUED" if viable else "UNVIABLE"}
-            if resource_limits:
+                          "status": "UNVIABLE" if not viable else "INFEASIBLE_RESOURCE" if resource_limits else "QUEUED"}
+            if viable and resource_limits:
                 hypothesis["failure_reason"] = "资源预估超过任务边界 · " + "；".join(resource_limits)
             elif not viable:
                 hypothesis["failure_reason"] = "缺少可调度的已登记实验能力、数据、指标或关联证据"
@@ -450,6 +450,7 @@ class ExperimentManager:
             self._save(tree, "PAUSED_BUDGET", hypothesis["hypothesis_id"])
             return None
         if remaining_cells < minimum_cells:
+            hypothesis["required_cells"] = minimum_cells
             self._mark_resource_infeasible(
                 tree, hypothesis, f"该阶段至少需要 {minimum_cells} 个实验单元，剩余 {remaining_cells} 个"
             )
@@ -574,8 +575,10 @@ class ExperimentManager:
                                   > remaining_seconds(self.state, self.task))):
                 limits = []
                 if cells > remaining_cells:
+                    hypothesis["required_cells"] = cells
                     limits.append(f"需要 {cells} 个实验单元，剩余 {remaining_cells} 个")
                 if spec["resource_budget"]["max_wall_seconds"] > remaining_seconds(self.state, self.task):
+                    hypothesis["required_seconds"] = spec["resource_budget"]["max_wall_seconds"]
                     limits.append(
                         f"预计需要 {spec['resource_budget']['max_wall_seconds']} 秒，"
                         f"剩余 {int(remaining_seconds(self.state, self.task))} 秒"
@@ -631,8 +634,10 @@ class ExperimentManager:
                 or spec["resource_budget"]["max_wall_seconds"] > remaining_seconds(self.state, self.task)):
             limits = []
             if cells > remaining_cells:
+                hypothesis["required_cells"] = cells
                 limits.append(f"需要 {cells} 个实验单元，剩余 {remaining_cells} 个")
             if spec["resource_budget"]["max_wall_seconds"] > remaining_seconds(self.state, self.task):
+                hypothesis["required_seconds"] = spec["resource_budget"]["max_wall_seconds"]
                 limits.append(f"预计需要 {spec['resource_budget']['max_wall_seconds']} 秒，"
                               f"剩余 {int(remaining_seconds(self.state, self.task))} 秒")
             self._mark_resource_infeasible(tree, hypothesis, "；".join(limits))
@@ -652,8 +657,13 @@ class ExperimentManager:
 
     def _review_evaluation(self, tree: dict, hypothesis: dict, request: dict | None = None) -> bool:
         """先审评价能力与适用性，再按字段位置限制协议生成阶段的修订。"""
+        entry = self._entry(hypothesis)
+        if entry is None:
+            self._mark_protocol_blocked(tree, hypothesis, {
+                "verdict": "NEEDS_REVISION", "reason": "当前假设没有可审核的已登记或通用实验能力",
+            })
+            return False
         evidence = self._benchmark_evidence(hypothesis)
-        fields = ("node_type", "parent_id", "status", "evaluation_review", "protocol_review")
         if request:
             original = _hypothesis_for_planner(hypothesis)
             try:
@@ -663,8 +673,11 @@ class ExperimentManager:
                 return False
             hypothesis.update(revised)
             self._save(tree, "EVALUATION_REVISED", hypothesis["hypothesis_id"])
-        review = self.protocol.evaluation(hypothesis, self._entry(hypothesis), evidence,
-                                          self.supervisor.evaluators)
+            entry = self._entry(hypothesis)
+            if entry is None:
+                self._mark_protocol_blocked(tree, hypothesis, {"verdict": "NEEDS_REVISION", "reason": "修订后的实验资源不可用"})
+                return False
+        review = self.protocol.evaluation(hypothesis, entry, evidence, self.supervisor.evaluators)
         while review["verdict"] == "NEEDS_REVISION" and hypothesis["candidate_experiment_id"] == GENERATED:
             if request:
                 feedback = review
@@ -682,8 +695,13 @@ class ExperimentManager:
                 continue
             hypothesis.update(revised)
             self._save(tree, "EVALUATION_REVISED", hypothesis["hypothesis_id"])
-            review = self.protocol.evaluation(hypothesis, self._entry(hypothesis), evidence,
-                                              self.supervisor.evaluators)
+            entry = self._entry(hypothesis)
+            if entry is None:
+                review = {"verdict": "NEEDS_REVISION",
+                          "reason": "修订后的假设没有可审核的已登记或通用实验能力",
+                          "issues": []}
+                break
+            review = self.protocol.evaluation(hypothesis, entry, evidence, self.supervisor.evaluators)
         if review["verdict"] == "APPROVED":
             hypothesis["evaluation_review"] = {"path": review["path"], "sha256": digest(review)}
             self._save(tree, "EVALUATION_APPROVED", hypothesis["hypothesis_id"])
@@ -743,10 +761,9 @@ class ExperimentManager:
     def _only_budget_limited(tree: dict) -> bool:
         """区分可随用户追加预算恢复的时间、费用和实验单元不足。"""
         hypotheses = tree.get("hypotheses", [])
-        if not hypotheses or any(item.get("status") != "INFEASIBLE_RESOURCE" for item in hypotheses):
-            return False
-        reasons = [str(item.get("failure_reason", "")) for item in hypotheses]
-        return all(_budget_limited_reason(reason) for reason in reasons)
+        return any(item.get("status") == "INFEASIBLE_RESOURCE"
+                   and _budget_limited_reason(str(item.get("failure_reason", "")))
+                   for item in hypotheses)
 
     @staticmethod
     def _revision_keys(review: dict) -> list[str]:
@@ -795,7 +812,7 @@ class ExperimentManager:
         editable = {"dataset_ref", "split_ref", "baseline_ref", "method_ref", "evaluator_ref",
                     "primary_metric", "secondary_metrics", "metric_directions", "seeds", "resource_budget",
                     "controls", "min_effect", "promotion_conditions", "stop_conditions", "benchmark_context",
-                    "generated_plan"}
+                    "generated_plan", "experimental_procedure"}
         if normalized["field_path"].split(".", 1)[0] not in editable:
             raise ContractError("协议变更请求定位到不可修改的协议字段")
         before = field_value(base_spec, normalized["field_path"])
@@ -1290,7 +1307,7 @@ class ExperimentManager:
                     or candidate.get("parent_hypothesis_id") != hypothesis["hypothesis_id"]
                     or not decision.get("user_approval_required")
                     or not decision.get("derivation_review")
-                    or candidate.get("novelty_status") != "ACCEPTED"
+                    or candidate.get("novelty_status") not in {"ACCEPTED", "PROVISIONAL"}
                     or candidate.get("feasibility_status") != "FEASIBLE"):
                 return "Derived hypothesis lineage or user-approval binding is invalid"
             cost = candidate.get("expected_cost", {})
@@ -1417,33 +1434,49 @@ class ExperimentManager:
             derived = ResearchPlanner._validate_hypothesis(
                 candidate, {row.get("evidence_id") or row.get("paper_id") for row in evidence}, self.brief,
             )
-            query = " ".join((self.brief.research_question, derived["claim"], derived["mechanism"]))[:180]
-            search, related = self.protocol.search_related_works(query) if self.protocol else (
-                {"status": "UNAVAILABLE", "reason": "ProtocolManagement is unavailable"}, [])
-            if search.get("status") == "UNAVAILABLE":
-                return "衍生假设新颖性检索暂不可用"
-            novelty = self.planner.review_innovation_novelty(
-                self.brief, derived, related, evidence, plan["literature_synthesis"], 1,
-            )
-            reviews = [{"iteration": 1, "query": query, "search_status": search["status"],
-                        "related_works": related[:4], **novelty}]
+            if self.protocol is None:
+                return "衍生假设缺少 ProtocolManagement，无法完成新颖性检索"
+            reviews = []
             revision_count = 0
-            while novelty["decision"] == "REVISE" and revision_count < 2:
-                derived = self.planner.revise_innovation_idea(
-                    self.brief, derived, novelty, [*related, *evidence],
+            supplementary = False
+            while True:
+                novelty = screen_innovation_novelty(
+                    self.brief, derived, self.planner, self.protocol, evidence,
+                    plan["literature_synthesis"], len(reviews) + 1, supplementary=supplementary,
                 )
-                revision_count += 1
-                query = " ".join((self.brief.research_question, derived["claim"], derived["mechanism"]))[:180]
-                search, related = self.protocol.search_related_works(query)
-                if search.get("status") == "UNAVAILABLE":
-                    return "衍生假设修订后的新颖性检索暂不可用"
-                novelty = self.planner.review_innovation_novelty(
-                    self.brief, derived, related, evidence, plan["literature_synthesis"], revision_count + 1,
-                )
-                reviews.append({"iteration": revision_count + 1, "query": query,
-                                "search_status": search["status"], "related_works": related[:4], **novelty})
-            if novelty["decision"] != "ACCEPT":
-                return "衍生假设在最多两次修订后仍未通过新颖性初筛"
+                record = {"iteration": len(reviews) + 1, **novelty}
+                reviews.append(record)
+                if novelty["decision"] == "INSUFFICIENT_EVIDENCE":
+                    if not supplementary and novelty["search_status"] != "UNAVAILABLE":
+                        record["supplementary_search"] = True
+                        supplementary = True
+                        continue
+                    relevant = [item for item in novelty["paper_assessments"]
+                                if item.get("relevance") in {"HIGH", "MEDIUM"}]
+                    if not relevant and novelty["search_status"] in {"FOUND", "NO_RESULTS"}:
+                        novelty["decision"] = "PROVISIONAL_PASS"
+                        record["decision"] = "PROVISIONAL_PASS"
+                        record["comments"] += " 两轮检索未发现高/中相关机制覆盖，仅作为待验证潜在贡献。"
+                        break
+                    return "衍生假设的新颖性证据仍不足，不能据此批准切换研究路线"
+                if novelty["decision"] == "REVISE":
+                    if revision_count >= 2:
+                        return "衍生假设仍需实质修订，但已达到两次上限，需人工复核"
+                    revised = self.planner.revise_innovation_idea(
+                        self.brief, derived, novelty, [*novelty["related_works"], *evidence],
+                    )
+                    changed = _substantive_revision_fields(derived, revised)
+                    record["changed_elements"] = changed
+                    record["revision_reason"] = novelty["comments"]
+                    if not changed:
+                        return "衍生假设修订未改变研究问题、核心机制、预测或证伪条件，需人工复核"
+                    derived = revised
+                    revision_count += 1
+                    supplementary = False
+                    continue
+                if novelty["decision"] in {"PASS", "PROVISIONAL_PASS"}:
+                    break
+                return "衍生假设被有直接机制证据的相关工作覆盖"
             feasibility = self.planner.assess_innovation_feasibility(self.brief, derived)
             if feasibility["decision"] != "FEASIBLE":
                 return "衍生假设未通过资源可行性门禁"
@@ -1484,7 +1517,8 @@ class ExperimentManager:
                 dataset["size_bytes"] = selected_source["size_bytes"]
             else:
                 dataset.pop("size_bytes", None)
-            derived.update(novelty_status="ACCEPTED", feasibility_status="FEASIBLE",
+            derived.update(novelty_status="PROVISIONAL" if novelty["decision"] == "PROVISIONAL_PASS"
+                           else "ACCEPTED", feasibility_status="FEASIBLE",
                            revision_count=revision_count)
             decision["derived_hypothesis"] = derived
             decision["derivation_review"] = {
@@ -1654,7 +1688,9 @@ def _assessment_action(action: str, experiment_kind: str, scientific_status: str
 
 
 def _budget_limited_reason(reason: str) -> bool:
-    """识别墙钟、API、数据容量和训练单元的明确预算边界。"""
+    """仅重新激活通过运行时长、费用或实验单元增量能解除的限制。"""
+    if "容量" in reason or "字节" in reason:
+        return False
     markers = ("预计耗时", "剩余时间", "预计 API 费用", "剩余 API 预算", "剩余 API 费用",
                "剩余费用", "数据集容量", "容量上限", "至少需要", "个实验单元，剩余", "超过任务预算")
     return any(marker in reason for marker in markers)

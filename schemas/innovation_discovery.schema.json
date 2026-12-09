@@ -39,6 +39,7 @@
           "INFEASIBLE", "DEFERRED", "FEASIBLE", "SOURCE_SEARCHED", "DATA_READY", "SELECTED",
           "UNSELECTED", "DATA_BLOCKED"]},
         "revision_count": {"type": "integer", "minimum": 0, "maximum": 2},
+        "evidence_research_retries": {"type": "integer", "minimum": 0, "maximum": 2},
         "novelty_reviews": {"type": "array", "items": {"$ref": "#/definitions/novelty_review"}},
         "feasibility": {"$ref": "#/definitions/feasibility"},
         "dataset_sources": {"type": "array", "items": {"$ref": "#/definitions/dataset_source"}},
@@ -113,7 +114,7 @@
         "after": {"type": ["array", "null"], "items": {"type": "string"}}}},
     "paper_fact": {"type": ["object", "null"], "additionalProperties": false,
       "required": ["value", "quote", "source", "quote_verified"],
-      "properties": {"value": {"type": "string", "minLength": 4},
+      "properties": {"value": {"type": "string", "minLength": 1},
         "quote": {"type": "string", "minLength": 12},
         "source": {"enum": ["abstract", "full_text"]},
         "quote_verified": {"const": true}, "locator": {"type": "string"}}},
@@ -123,6 +124,7 @@
       "required": ["decision", "score", "reason", "expected_cost"],
       "properties": {
         "decision": {"enum": ["FEASIBLE", "DEFER", "INFEASIBLE"]},
+        "budget_only": {"type": "boolean"},
         "score": {"type": "number", "minimum": 0, "maximum": 1},
         "reason": {"type": "string", "minLength": 8},
         "expected_cost": {

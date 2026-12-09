@@ -7,7 +7,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Callable, Iterable, Mapping
 
-from ..contracts.loader import read_json, validate_artifact, write_json_atomic, write_jsonl_atomic
+from ..contracts.loader import read_json, read_yaml, validate_artifact, write_json_atomic, write_jsonl_atomic
 from .models import ResearchBrief
 from .planner import PlannerError, ResearchPlanner
 from .protocol_management import ProtocolManagement, digest
@@ -33,11 +33,13 @@ class InnovationDiscoveryWorkflow:
         self.evidence, self.enrichment = [*evidence_rows, *enrichment_rows], enrichment_rows
         self.synthesis = dict(synthesis)
         self.innovation_frame = dict(innovation_frame or {})
-        self.source_sha256 = digest({"research_id": state["run_id"], "task": self.task,
+        # 新增额度另有哈希凭据，创新审查始终绑定初始任务文件。
+        frozen_task = read_yaml(self.root / "task.yaml") if (self.root / "task.yaml").is_file() else self.task
+        self.source_sha256 = digest({"research_id": state["run_id"], "task": frozen_task,
                                      "question": brief.research_question,
                                      "evidence": self.evidence, "paper_evidence": self.enrichment,
                                      "synthesis": self.synthesis, "innovation_frame": self.innovation_frame})
-        legacy_source_sha256 = digest({"research_id": state["run_id"], "task": self.task,
+        legacy_source_sha256 = digest({"research_id": state["run_id"], "task": frozen_task,
                                        "question": brief.research_question,
                                        "evidence": self.evidence, "paper_evidence": self.enrichment,
                                        "synthesis": self.synthesis})
@@ -75,12 +77,23 @@ class InnovationDiscoveryWorkflow:
             if selected is None:
                 raise PlannerError("已冻结的创新 Idea 不在状态记录中")
             return self._ready_plan(selected)
+        for idea in self.workflow["ideas"]:
+            check = idea.get("feasibility") or {}
+            cost = check.get("expected_cost", {})
+            if (idea["status"] == "INFEASIBLE" and check.get("budget_only")
+                    and cost["wall_minutes"] <= self.brief.budget["max_wall_minutes"]
+                    and cost["api_cost_usd"] <= self.brief.budget["max_cost_usd"]):
+                idea["status"] = check["decision"] = "FEASIBLE"
+                check.pop("budget_only")
+                self._save()
         needs_human = self._review_ideas()
         if needs_human:
             return {"status": "NEEDS_HUMAN", "reason": needs_human}
         eligible_states = {"NOVELTY_ACCEPTED", "PASS", "PROVISIONAL_PASS", "FEASIBLE", "DATA_READY", "SOURCE_SEARCHED",
                            "SELECTED", "UNSELECTED"}
         if not any(idea["status"] in eligible_states for idea in self.workflow["ideas"]):
+            if any((idea.get("feasibility") or {}).get("budget_only") for idea in self.workflow["ideas"]):
+                return {"status": "BUDGET_PAUSED", "reason": "可行候选预计超出研究额度，等待追加预算"}
             return self._fallback("没有创意通过当前证据下的新颖性初筛")
 
         self._assess_feasibility([idea for idea in self.workflow["ideas"]
@@ -88,6 +101,8 @@ class InnovationDiscoveryWorkflow:
         source_candidates = {"FEASIBLE", "DATA_READY", "SOURCE_SEARCHED"}
         if (not any(idea["status"] in source_candidates for idea in self.workflow["ideas"])
                 and not self.workflow.get("selection")):
+            if any((idea.get("feasibility") or {}).get("budget_only") for idea in self.workflow["ideas"]):
+                return {"status": "BUDGET_PAUSED", "reason": "可行候选预计超出研究额度，等待追加预算"}
             return self._fallback("通过新颖性初筛的创意均不适合当前实验预算或执行能力")
 
         if not self.workflow.get("selection"):
@@ -260,8 +275,8 @@ class InnovationDiscoveryWorkflow:
                       if idea["status"] == "INSUFFICIENT_EVIDENCE"]
         if unresolved:
             self.workflow["unresolved_idea_ids"] = unresolved
-            qualified = any(idea["status"] in {"PASS", "PROVISIONAL_PASS", "NOVELTY_ACCEPTED"}
-                            for idea in self.workflow["ideas"])
+            qualified = any(idea["status"] in {"PASS", "PROVISIONAL_PASS", "NOVELTY_ACCEPTED", "FEASIBLE", "DATA_READY", "SOURCE_SEARCHED", "SELECTED"}
+                            or (idea.get("feasibility") or {}).get("budget_only") for idea in self.workflow["ideas"])
             if not qualified:
                 self.workflow["phase"] = "NEEDS_HUMAN"
                 self.workflow["needs_human_reason"] = (

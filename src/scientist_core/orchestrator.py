@@ -26,7 +26,7 @@ from .contracts.loader import (
 )
 from .research.intent import KNOWLEDGE, MODE_PATH, load_research_mode
 from .research.innovation import WORKFLOW_PATH
-from .research.budget import BUDGET_AMENDMENTS, effective_task
+from .research.budget import BUDGET_AMENDMENTS, active_wall_seconds, effective_task
 from .research.knowledge import REPORT_PATH, validate_knowledge_report
 from .stages.base import Check, GateResult, Stage, StageContext, derive_verdict
 from .stages.registry import build_registry
@@ -334,12 +334,16 @@ def resume(run_dir: Path, *, additional_wall_minutes: float = 0,
         }
         if old.get("task_sha256") != sha256_file(Path(run_dir) / "task.yaml"):
             raise OrchestratorError("预算补充记录绑定的任务快照已改变")
-        old["additional_wall_minutes"] += float(additional_wall_minutes)
-        old["additional_cost_usd"] += float(additional_cost_usd)
-        old["additional_experiment_cells"] += additional_experiment_cells
-        old["recorded_at"] = now_iso()
-        validate_artifact("budget_amendment", old, source=BUDGET_AMENDMENTS)
-        write_json_atomic(amendment_path, old)
+        # 已写入增量而尚未保存 RUNNING 时重启，同一暂停点的确认只记一次。
+        checkpoint = sha256_file(run_dir / "state.json")
+        if old.get("checkpoint_sha256") != checkpoint:
+            old["additional_wall_minutes"] += float(additional_wall_minutes)
+            old["additional_cost_usd"] += float(additional_cost_usd)
+            old["additional_experiment_cells"] += additional_experiment_cells
+            old["recorded_at"] = now_iso()
+            old["checkpoint_sha256"] = checkpoint
+            validate_artifact("budget_amendment", old, source=BUDGET_AMENDMENTS)
+            write_json_atomic(amendment_path, old)
     stage = state["stage"]
     state["status"] = "RUNNING"
     state["attempts"][stage] = 0
@@ -433,10 +437,9 @@ def _run_artifacts(run_dir: Path, suffix: str) -> list[Path]:
 
 def _wall_minutes(state: Mapping[str, Any]) -> float:
     try:
-        created = datetime.fromisoformat(str(state["created_at"]).replace("Z", "+00:00"))
-    except (KeyError, ValueError):
+        return active_wall_seconds(dict(state)) / 60.0
+    except (KeyError, ValueError, TypeError):
         return 0.0
-    return (datetime.now(timezone.utc) - created).total_seconds() / 60.0
 
 
 def _exp_frozen(run_dir: Path) -> Dict[str, Any]:

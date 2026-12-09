@@ -14,6 +14,8 @@ python -m scientist_core study
 
 研究预算按最长运行时间和 API 费用执行，模型调用次数保留在预算账本中供复核。训练单元数仍可在 `configs/feasibility_task.yaml` 中调整。
 
+新建研究时默认允许 900 分钟、10 美元和 48 个实验单元，可在访谈中调小时间与费用。预计下一步超过余额时，交互终端显示所缺的时间、费用与单元数。输入 `y` 按显示的增量恢复，输入 `n` 终止；回车或无交互终端会保留检查点。每次需要再增加预算时会重新确认。
+
 研究在跨方向切换或派生分支前会停在 `WAITING_HUMAN`。检查 `总览.md` 与 `research/tree.json` 后，用 `study --resume` 和 `--decision approve|stop` 确认。预算不足时，原 `task.yaml` 不变，使用 `--add-minutes`、`--add-cost-usd`、`--add-cells` 追加已确认预算，例如：
 
 ```powershell

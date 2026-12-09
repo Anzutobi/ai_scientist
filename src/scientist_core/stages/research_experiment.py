@@ -3,7 +3,7 @@ from functools import partial
 from pathlib import Path
 
 from ..contracts.loader import ContractError
-from ..research.budget import BudgetError, ResearchChat, effective_task
+from ..research.budget import BudgetError, ResearchChat
 from ..research.execution import ExecutionError, SupervisorAdapter
 from ..research.generated_worker import DEFAULT_WORKER_REPAIRS
 from ..research.intent import INNOVATION, load_research_mode
@@ -27,7 +27,7 @@ class ResearchExperimentStage:
 
     def run(self, ctx: StageContext) -> GateResult:
         """执行已规划的候选，遇到缺配置或契约异常时保留检查点。"""
-        task = effective_task(ctx.run_dir, dict(ctx.task))
+        task = dict(ctx.task)  # 编排器已应用本次运行的预算增量。
         constraints = task.get("constraints", {})
         try:
             chat = ResearchChat(ctx.run_dir)

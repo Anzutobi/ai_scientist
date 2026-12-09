@@ -13,6 +13,7 @@
     "additional_wall_minutes": {"type": "number", "minimum": 0},
     "additional_cost_usd": {"type": "number", "minimum": 0},
     "additional_experiment_cells": {"type": "integer", "minimum": 0},
+    "checkpoint_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
     "approved_by": {"const": "CLI_USER"},
     "recorded_at": {"type": "string", "format": "date-time"}
   },

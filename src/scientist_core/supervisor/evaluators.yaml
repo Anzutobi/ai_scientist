@@ -3,17 +3,17 @@ evaluators:
   - evaluator_ref: builtin.classification.v1
     status: APPROVED
     implementation: evaluators/classification.py
-    implementation_sha256: 47affac2142b50b0e67fe56cd5604decc9e4bc4f578478ce69ef89b695ef973a
+    implementation_sha256: fa09e4a9e6e952436d421cb2b8e21fc13e0029206f15e44484a9973ed29e78a5
     factory: create_evaluator
     input_contract: classification_input_v1
-    supported_metrics: [accuracy, macro_f1]
+    supported_metrics: [accuracy, macro_f1, balanced_accuracy]
     input_kind: classification_labels_and_predictions
-    description: 通用分类准确率和宏平均 F1 评价器 v1
+    description: 通用分类准确率、宏平均 F1 和平衡准确率评价器 v1
 
   - evaluator_ref: builtin.accuracy.v1
     status: APPROVED
     implementation: evaluators/classification.py
-    implementation_sha256: 47affac2142b50b0e67fe56cd5604decc9e4bc4f578478ce69ef89b695ef973a
+    implementation_sha256: fa09e4a9e6e952436d421cb2b8e21fc13e0029206f15e44484a9973ed29e78a5
     factory: create_evaluator
     input_contract: classification_input_v1
     supported_metrics: [accuracy]

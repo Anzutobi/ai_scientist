@@ -1,0 +1,118 @@
+"""把经证据和协议核验的评分公式按名称保存，供同一项目的新研究复用。"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+from tempfile import NamedTemporaryFile
+
+from ..contracts.loader import read_json
+from .generated_evaluator import validate_metrics
+
+
+def _directory() -> Path:
+    """允许部署指定持久卷，默认由项目内各运行共享。"""
+    return Path(os.environ.get("SCIENTIST_METRIC_REGISTRY") or
+                Path(__file__).resolve().parents[3] / "runs/.metric-registry")
+
+
+def _file(name: str) -> Path:
+    """限制文件名到契约接受的指标名。"""
+    if not re.fullmatch(r"[a-z][a-z0-9_]{0,35}", name):
+        raise ValueError("指标名不符合注册表约束")
+    return _directory() / f"metric-{name}.json"
+
+
+def _digest(value: dict) -> str:
+    """对定义与引用按稳定的 JSON 表示计算身份。"""
+    data = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def _read(name: str) -> dict:
+    """核对磁盘定义与其注册摘要，拒绝不完整记录。"""
+    record = read_json(_file(name))
+    snapshot = record["snapshot"]
+    if (snapshot.get("name") != name or _digest(snapshot) != record.get("registration_sha256")
+            or not re.fullmatch(r"[0-9a-f]{64}", record.get("first_review_sha256", ""))):
+        raise ValueError(f"登记指标 {name} 的内容与摘要不符")
+    return record
+
+
+def registered_metrics() -> dict:
+    """向 Planner 提供可复用的指标名和所需的不可变引用。"""
+    refs = {}
+    for path in sorted(_directory().glob("metric-*.json")):
+        name = path.stem.removeprefix("metric-")
+        record = _read(name)
+        refs[name] = {"recipe": "registered", "registration_sha256": record["registration_sha256"]}
+    return refs
+
+
+def is_registered(name: str) -> bool:
+    """在协议审查前确认当前名称是否已被现有定义占用。"""
+    return _file(name).is_file()
+
+
+def expand_registered_metrics(config: dict) -> dict:
+    """在写入计划前将引用解析为完整评分定义，后续执行沿用快照。"""
+    if not isinstance(config.get("metrics"), dict):
+        raise ValueError("生成式评价方案须提供指标名到定义的映射")
+    definitions = config["metrics"].copy()
+    for name, definition in definitions.items():
+        if not isinstance(definition, dict):
+            raise ValueError(f"指标 {name} 的定义必须是对象")
+        if definition.get("recipe") != "registered":
+            continue
+        if set(definition) != {"recipe", "registration_sha256"}:
+            raise ValueError(f"登记引用 {name} 不能覆盖已核验的定义")
+        record = _read(name)
+        snapshot = record["snapshot"]
+        if record["registration_sha256"] != definition["registration_sha256"] or snapshot["task_type"] != config["task_type"]:
+            raise ValueError(f"登记指标 {name} 的版本或任务类型不匹配")
+        definitions[name] = dict(snapshot["definition"])
+    return {**config, "metrics": definitions}
+
+
+def verified_metric_source(name: str, definition: dict, task_type: str, evidence: list[dict]) -> dict:
+    """新定义须绑定可核对的原文，复用时沿用上一次冻结的证据。"""
+    if _file(name).exists():
+        snapshot = _read(name)["snapshot"]
+        if snapshot["definition"] != definition or snapshot["task_type"] != task_type:
+            raise ValueError(f"指标 {name} 已登记另一份定义，请复用原定义或给新定义使用不同名称")
+        return snapshot["source"]
+    quote = definition.get("source_quote", "")
+    for row in evidence:
+        if row.get("paper_id") != definition.get("paper_id") or len(quote.strip()) < 12:
+            continue
+        for field in row.get("fields", {}).get("metrics", []):
+            if quote in field.get("quote", "") and field.get("locator") and row.get("source_url"):
+                return {"paper_id": row["paper_id"], "source_url": row["source_url"],
+                        "quote": quote, "locator": field["locator"]}
+    raise ValueError(f"指标 {name} 需要已读论文的 paper_id 和 metrics 原文引句 source_quote")
+
+
+def publish_metric(name: str, definition: dict, task_type: str, source: dict, review_sha: str) -> str:
+    """在独立审核通过后完整发布；并发发布不能覆盖另一实验的定义。"""
+    validate_metrics({name: definition}, task_type)
+    if not re.fullmatch(r"[0-9a-f]{64}", review_sha):
+        raise ValueError("项目登记需要已批准审核记录的 SHA-256")
+    snapshot = {"name": name, "definition": definition, "task_type": task_type, "source": source}
+    identity = _digest(snapshot)
+    path = _file(name)
+    path.parent.mkdir(exist_ok=True, parents=True)
+    record = {"snapshot": snapshot, "registration_sha256": identity, "first_review_sha256": review_sha}
+    with NamedTemporaryFile(dir=path.parent, suffix=".tmp", mode="w", encoding="utf-8", delete=False) as tmp:
+        temporary = Path(tmp.name)
+        json.dump(record, tmp, ensure_ascii=False, indent=2, allow_nan=False)
+    try:
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            if _read(name)["registration_sha256"] != identity:
+                raise ValueError(f"并发登记冲突：{name} 的定义不同")
+    finally:
+        temporary.unlink(missing_ok=True)
+    return identity

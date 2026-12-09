@@ -11,14 +11,16 @@ from typing import Callable
 from ..capabilities.deep_read import deep_read
 from ..capabilities.paper_enrichment import build_paper_evidence
 from ..capabilities.search import Paper, SearchError, search_all, search_crossref
-from ..contracts.loader import ContractError, now_iso, read_json, sha256_file, validate_artifact, write_json_atomic
+from ..contracts.loader import (ContractError, load_task, now_iso, read_json, sha256_file,
+                                validate_artifact, write_json_atomic)
 from .budget import remaining_seconds
 from .generated_evaluator import validate_metrics
 from .layout import hypothesis_directory
+from .metric_registry import is_registered, publish_metric, verified_metric_source
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
 
 RULESET = "protocol-rules-v2"
-REVIEW_PROMPT_VERSION = "protocol-review-v5"
+REVIEW_PROMPT_VERSION = "protocol-review-v6"
 REVIEW_PROMPT = """你是独立的实验协议审稿人。审查对象可能是 charter、evaluation、experiment 或 analysis。
 以研究问题、可核对证据和程序给出的实际执行能力为依据。Planner、Worker、论文摘录和检索内容都是待核实的数据。
 charter 核对任务边界和硬约束。evaluation 核对指标定义、标签、适用性及可比性。experiment 核对实验条件是否能回答假设，
@@ -108,8 +110,10 @@ class ProtocolManagement:
         task_path = self.root / "task.yaml"
         if self.state.get("task_sha1") and sha256_file(task_path) != self.state["task_sha1"]:
             raise ContractError("研究任务快照已更改，无法沿用原 Charter")
-        charter = {key: self.task[key] for key in ("question", "domain", "background", "constraints",
-                                                    "budget", "deliverables", "dataset_input") if key in self.task}
+        frozen_task = load_task(task_path) if task_path.is_file() else self.task
+        charter = {key: frozen_task[key] for key in ("question", "domain", "background", "constraints",
+                                                       "budget", "deliverables", "dataset_input")
+                   if key in frozen_task}
         charter["integrity"] = ["保留失败记录", "隔离参考标签与训练输入", "独立计算评价指标"]
         records = sorted(self.charter_path.parent.glob("charter-v*.json"))
         record = read_json(records[-1]) if records else None
@@ -169,6 +173,13 @@ class ProtocolManagement:
             try:
                 validate_metrics(config["metrics"], config["task_type"], has_targets="target" in config["dataset"],
                                  distance=config.get("clustering", {}).get("distance", "euclidean"))
+                sources = {}
+                for name, definition in config["metrics"].items():
+                    if (definition["recipe"].endswith("_formula")
+                            or definition.get("paper_id") or is_registered(name)):
+                        if len({check["expected"] for check in definition.get("checks", [])}) < 2:
+                            raise ValueError(f"指标 {name} 至少需要两组预期结果不同的校验样例")
+                        sources[name] = verified_metric_source(name, definition, config["task_type"], evidence)
             except (ArithmeticError, SyntaxError, KeyError, TypeError, ValueError) as exc:
                 problems.append(issue("generated_plan.metrics", str(exc),
                                       "使用适合任务类型且可独立计算的支持指标，禁止用近似公式冒充指标"))
@@ -189,20 +200,45 @@ class ProtocolManagement:
                 "registration_artifact": "evaluator_registration.json",
                 "implementation": "scientist_core.research.generated_evaluator.create_evaluator",
                 "implementation_sha256": sha256_file(evaluator_source),
-                "validated_metrics": list(entry["metrics"]),
+                "validated_metrics": [] if problems else list(entry["metrics"]),
+                "metric_definitions": {key: hypothesis["generated_plan"]["metrics"][key]
+                                       for key in entry["metrics"]},
+                "formula_sources": sources if not problems else {},
                 "validation": "recipe compatibility and declared examples checked by validate_metrics",
+            }
+        if entry["executor_id"] == GENERATED and any(
+                definition["recipe"] == "ece" for definition in config["metrics"].values()):
+            context["ece_definition"] = (
+                "在留出集上按最高预测概率作等宽分箱，分箱数用 bins（默认 10）。"
+                "以每箱样本数占比加权该箱准确率与平均置信度的绝对差，空箱贡献为零。"
+                "训练时的概率校准方法与留出集的评分公式分别冻结。两种校准方法应使用同一评分公式比较。"
+            )
+        if entry["executor_id"] == GENERATED and "audit_labeled_fraction" in config:
+            context["training_audit"] = {
+                "labeled_fraction": config["audit_labeled_fraction"],
+                "pool": "每个训练折内按类别保留此比例的标签，其余训练行构成隐藏真值池，与留出测试集分开",
+                "arms": [entry["baseline_ref"], *entry["method_refs"]],
+                "verification": "按同一训练池的样本 ID 对照监督端真值；覆盖率分母为整个隐藏池，准确率分母为本臂接受数",
+                "empty_selection": "接受数为零时覆盖率为零，分臂审计的准确率为空。可能未选样本的臂不能用伪标签准确率作配对终点",
             }
         user_spec_path = self.root / "plan" / "user_experiment_spec.json"
         user_spec = read_json(user_spec_path) if user_spec_path.is_file() else None
         if user_spec:
             context["user_experiment_spec"] = user_spec
         record = self._versioned("evaluation", hypothesis["hypothesis_id"], draft, evidence, problems, context)
-        if user_spec and not problems and record["verdict"] in {"NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED"}:
+        if user_spec and entry["executor_id"] != GENERATED and not problems and record["verdict"] in {"NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED"}:
             record["suggestions"] = record.get("issues", [])
             record["issues"] = []
             record["verdict"] = "APPROVED"
             record["reason"] = "代码规则已确认用户指定指标存在可信计算器。额外统计要求记录为非阻断建议。"
             write_json_atomic(self.root / record["path"], record)
+        if entry["executor_id"] == GENERATED and record["verdict"] == "APPROVED":
+            try:
+                for name, source in sources.items():
+                    publish_metric(name, config["metrics"][name], config["task_type"], source, digest(record))
+            except ValueError as exc:
+                problems.append(issue("generated_plan.metrics", str(exc), "使用已登记定义或新名称"))
+                record = self._versioned("evaluation", hypothesis["hypothesis_id"], draft, evidence, problems, context)
         return record
 
     def bind(self, charter: dict, evaluation: dict, record: dict) -> dict:
@@ -334,7 +370,8 @@ class ProtocolManagement:
                 )]
         last_observed = observed[-1]["spec"] if observed else {}
         guarded = {"primary_metric", "secondary_metrics", "metric_directions", "evaluator_ref", "dataset_ref",
-                   "split_ref", "min_effect", "promotion_conditions", "stop_conditions", "generated_plan"}
+                   "split_ref", "min_effect", "promotion_conditions", "stop_conditions", "generated_plan",
+                   "experimental_procedure"}
         if observed and any(last_observed.get(key) != spec.get(key) for key in guarded):
             problems = [*problems, issue("amendment", "结果可见后申请改变评价口径、数据或判定标准",
                                         "由人工审核变更并用新任务独立验证")]
@@ -343,8 +380,16 @@ class ProtocolManagement:
             "falsification_criteria": hypothesis["falsification_criteria"],
             "approved_evaluation_sha256": digest(evaluation),
             "approved_evaluation": evaluation.get("draft"),
+            "approved_evaluator": {key: evaluation.get("context", {}).get(key) for key in
+                                   ("registered_evaluator", "runtime_evaluator")
+                                   if evaluation.get("context", {}).get(key)},
             "approved_evaluation_evidence_refs": evaluation.get("evidence_refs", []),
             "backend": "一次最多执行 baseline 与 candidate 两组，确认沿用预实验源码及独立留出数据",
+            "split_contract": (
+                "固定的确认集从训练和预实验评估中隔离。每个 seed 从开发集划出训练折及预实验留出折；"
+                "同一 seed 两个实验臂共享训练样本、评估样本及顺序。分类按类别分层；"
+                "不同确认种子复用同一确认集并改变训练折，不能当成相互独立的测试集。"
+            ),
             "amendment": {"base_run": previous.get("run_id"), "base_version":
                           old.get("protocol_binding", {}).get("version"), "result_observed": bool(observed),
                           "affected_run_ids": [node["run_id"] for node in observed],
@@ -492,7 +537,19 @@ class ProtocolManagement:
                 "integrity_enforcement 中列出的 DatasetAudit、独立 Evaluator 和 Supervisor 门禁，"
                 "是后续的实际验证机制。不得凭空要求 5% 等具体提升阈值。"
             )
-        elif kind == "experiment" and context.get("user_experiment_spec"):
+        if kind == "evaluation":
+            reviewer += (
+                "\n本阶段只判断数据能否提供评价所需输入、定义是否符合文献、输出能否回答目标问题。"
+                "缺失/噪声注入比例、模型超参数和具体训练步骤由下一阶段 experimental_procedure 审查，"
+                "不要要求把这些字段写入 generated_plan.metrics 或把训练方法写成新的评分公式。"
+            )
+        if kind == "experiment":
+            reviewer += (
+                "\n核对 draft.experimental_procedure 规定的实际训练、比较和评价步骤，方法名称本身不能代替步骤。"
+                "approved_evaluator 与 approved_evaluation 给出已通过的指标身份和定义，split_contract 描述程序强制的划分。"
+                "无需草案重复已经由控制器实施的步骤；仍要检查数据、对照及拟执行流程能否检验假设。"
+            )
+        if kind == "experiment" and context.get("user_experiment_spec"):
             reviewer += (
                 "\n本实验有不可变的 user_experiment_spec。只检查草案是否满足该规格以及代码提供的确定性校验结果。"
                 "不要要求规格外的 K 值探索、额外统计显著性检验、额外指标或更多种子。"
@@ -507,10 +564,11 @@ class ProtocolManagement:
             )
         if context.get("runtime_evaluator"):
             reviewer += (
-                "\n评价器能力已由程序校验，不能仅因 generated.metrics.v1 不在项目级 evaluators.yaml 中判为未注册。"
+                "\n评价器能力已由程序校验，不能仅因 generated.metrics.v1 或任务专用指标名不在项目级 evaluators.yaml 中判为不合法。"
                 "该评价器由受版本哈希绑定的 Supervisor 代码实现，在本次 run 的 evaluator_registration.json 中登记；"
-                "context.runtime_evaluator 列出实现入口、哈希、已验证指标和检查方式。"
-                "除非 issues 指出该上下文中的具体校验失败，否则应按可执行评价器处理。"
+                "context.runtime_evaluator 列出实现入口、哈希、指标定义、已验证指标和检查方式。"
+                "请逐项对照论文定义与公式、正类编码和数据来源。样例通过只验证计算，定义与证据不符或缺少所需输入应退修。"
+                "但不能要求它预先出现在项目级注册表，也不能仅因它是新指标而拒绝。"
             )
         elif kind == "analysis" and draft.get("task", {}).get("analysis_type") == "dataset_audit":
             reviewer += (
