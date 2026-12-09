@@ -43,6 +43,8 @@
         "novelty_reviews": {"type": "array", "items": {"$ref": "#/definitions/novelty_review"}},
         "feasibility": {"$ref": "#/definitions/feasibility"},
         "dataset_sources": {"type": "array", "items": {"$ref": "#/definitions/dataset_source"}},
+        "audit_failure": {"type": "string"},
+        "selected_dataset_source_id": {"type": ["string", "null"]},
         "data_sources_found": {"type": "integer", "minimum": 0}
       }
     },
@@ -61,6 +63,7 @@
         "related_works": {"type": "array", "maxItems": 4, "items": {"type": "object"}},
         "decision": {"enum": ["PASS", "PROVISIONAL_PASS", "REVISE", "REJECT", "INSUFFICIENT_EVIDENCE",
           "ACCEPT"]},
+        "candidate_status": {"const": "PROVISIONAL_PASS"},
         "similarity_score": {"type": "number", "minimum": 0, "maximum": 1},
         "comments": {"type": "string", "minLength": 8},
         "evidence_refs": {"type": "array", "items": {"type": "string"}},

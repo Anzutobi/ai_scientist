@@ -125,6 +125,8 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(first["verdict"], "APPROVED")
         self.assertEqual(first, second)
         self.assertEqual(calls, ["charter", "analysis"])
+        self.assertEqual(len(first["context"]["actions"]), 2)
+        self.assertIn("留出集保留原始标签", first["context"]["downstream_use"])
         self.assertEqual(read_json(self.root / first["path"])["draft"]["dataset_sha256"], dataset_hash)
 
     def test_scientific_revision_and_blocked_branch_do_not_consume_training_budget(self):
@@ -488,7 +490,7 @@ class ProtocolTests(unittest.TestCase):
             manager._record_amendment(tree, candidate, request, base, 0)
 
     def test_protocol_generation_revisions_are_counted_per_field(self):
-        """同一位置最多退修两次，另一个字段仍有自己的修订额度。"""
+        """同一位置允许四次退修，另一个字段有独立额度。"""
         from scientist_core.research.manager import _hypothesis_for_planner
 
         manager = self.manager(FakePlanner(), lambda _: APPROVE)
@@ -501,8 +503,8 @@ class ProtocolTests(unittest.TestCase):
         review = {"kind": "experiment", "issues": [
             {"field": "controls", "reason": "缺少配对说明", "action": "补充说明"},
         ]}
-        self.assertIsNotNone(manager._revision_feedback(tree, candidate, review))
-        self.assertIsNotNone(manager._revision_feedback(tree, candidate, review))
+        for _ in range(4):
+            self.assertIsNotNone(manager._revision_feedback(tree, candidate, review))
         self.assertIsNone(manager._revision_feedback(tree, candidate, review))
         other = {"kind": "experiment", "issues": [
             {"field": "seeds", "reason": "重复次数不足", "action": "修订次数"},
@@ -510,7 +512,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertIsNotNone(manager._revision_feedback(tree, candidate, other))
         second_hypothesis = tree["hypotheses"][1]
         self.assertIsNotNone(manager._revision_feedback(tree, second_hypothesis, other))
-        self.assertEqual(manager.protocol_revision_state["H1"]["experiment:controls"], 2)
+        self.assertEqual(manager.protocol_revision_state["H1"]["experiment:controls"], 4)
         self.assertEqual(manager.protocol_revision_state["H2"]["experiment:seeds"], 1)
         self.assertNotIn("protocol_revision_attempts", candidate)
         planner_hypothesis = _hypothesis_for_planner(candidate)

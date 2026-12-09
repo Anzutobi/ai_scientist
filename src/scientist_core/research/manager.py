@@ -19,7 +19,7 @@ from .budget import BudgetError, BudgetExhausted, CallRetryExhausted, remaining_
 from .catalog import experiment_entry
 from .execution import ExecutionError, SupervisorAdapter
 from .dossier import apply_dossier_decision, write_experiment_dossier
-from .dataset_audit import load_innovation_dataset_audit
+from .dataset_audit import load_innovation_dataset_audit, prepare_innovation_dataset
 from .dataset_sources import discover_sources
 from .innovation import _substantive_revision_fields, screen_innovation_novelty
 from .intent import INNOVATION, load_research_mode
@@ -37,6 +37,7 @@ TERMINAL = {"FEASIBILITY_COMPLETE", "CONDITIONS_LIMITED", "INCONCLUSIVE", "PROTO
             "SUPERVISION_BLOCKED"}
 PAUSED = {"BUDGET_EXHAUSTED", "BUDGET_PAUSED", "COMPONENT_PAUSED"}
 MAX_DERIVED_HYPOTHESES = 3
+MAX_PROTOCOL_REVISIONS = 4
 
 
 def _hypothesis_for_planner(hypothesis: dict, *, status: str | None = None) -> dict:
@@ -172,7 +173,7 @@ class ExperimentManager:
             if tree["status"] in {"BUDGET_EXHAUSTED", "BUDGET_PAUSED"}:
                 for hypothesis in tree["hypotheses"]:
                     if (hypothesis.get("status") == "INFEASIBLE_RESOURCE"
-                            and _budget_limited_reason(str(hypothesis.get("failure_reason", "")))):
+                            and _budget_limited_hypothesis(hypothesis)):
                         hypothesis["status"] = "QUEUED"
                         hypothesis.pop("failure_reason", None)
                         hypothesis.pop("required_seconds", None)
@@ -255,8 +256,6 @@ class ExperimentManager:
                     continue
                 tree["current_hypothesis_id"] = hypothesis["hypothesis_id"]
                 self._save(tree, "HYPOTHESIS_SELECTED", hypothesis["hypothesis_id"])
-                if self.protocol and not self._review_evaluation(tree, hypothesis):
-                    continue
                 hypothesis["status"] = "ACTIVE"
                 self._save(tree, "HYPOTHESIS_ACTIVATED", hypothesis["hypothesis_id"])
             hypothesis = next(h for h in tree["hypotheses"] if h["hypothesis_id"] == tree["current_hypothesis_id"])
@@ -280,6 +279,40 @@ class ExperimentManager:
                         break
                     continue
             self._execute(tree, hypothesis, node)
+
+    def _ensure_innovation_audit(self, tree: dict, hypothesis: dict) -> dict | None:
+        """为每个创新候选建立独立的来源审计检查点，失败时把队列交给下一候选。"""
+        if hypothesis.get("candidate_experiment_id") != GENERATED:
+            return {}
+        audit_root = self._innovation_audit_root(hypothesis)
+        try:
+            constraints = self.task.get("constraints", {})
+            bundle = prepare_innovation_dataset(
+                audit_root, hypothesis, self.task, self.state, self.brief, self.planner, self.protocol,
+                self.supervisor.create_analysis_gateway,
+                byte_limit=int(float(constraints.get("max_dataset_gb", 1)) * 10**9),
+                offline=bool(constraints.get("offline")), research_root=self.root,
+            )
+        except (CallRetryExhausted, DataAnalysisError, OSError, ValueError) as error:
+            self._mark_protocol_blocked(tree, hypothesis, {"verdict": "NEEDS_REVISION", "reason": str(error)})
+            return None
+        assessment = bundle["audit"]["feasibility"]
+        if assessment["verdict"] != "SUITABLE":
+            self._mark_resource_infeasible(tree, hypothesis, assessment["reason"])
+            return None
+        self.supervisor.preflight_resources = audit_root
+        return bundle["statistics"]
+
+    def _innovation_audit_root(self, hypothesis: dict) -> Path:
+        """首次执行和恢复时都定位同一候选的数据快照。"""
+        local = hypothesis_directory(self.root, hypothesis["hypothesis_id"]) / "preflight"
+        if local.exists() or hypothesis.get("origin") == "FAILURE_DERIVED":
+            return local
+        manifest = self.root / "resources" / "manifest.json"
+        if (manifest.is_file() and read_json(manifest).get("dataset_audit", {}).get("hypothesis_id")
+                == hypothesis["hypothesis_id"]):
+            return self.root
+        return local
 
     def _prepare_derived_candidate(self, tree: dict, hypothesis: dict) -> None:
         """在创建任何 ExperimentSpec 前正式获取、审核衍生假设的数据集。"""
@@ -439,7 +472,14 @@ class ExperimentManager:
 
     def _reserve(self, tree: dict, hypothesis: dict, kind: str, previous: dict | None) -> dict | None:
         """验证 Pilot 或确认实验，原子预留配对训练单元。"""
-        if self.protocol and not hypothesis.get("evaluation_review") and not self._review_evaluation(tree, hypothesis):
+        audit_statistics = None
+        if (kind == "PILOT" and self.protocol and not hypothesis.get("evaluation_review")
+                and (load_research_mode(self.root) or {}).get("mode") == INNOVATION):
+            audit_statistics = self._ensure_innovation_audit(tree, hypothesis)
+            if audit_statistics is None:
+                return None
+        if (self.protocol and not hypothesis.get("evaluation_review")
+                and not self._review_evaluation(tree, hypothesis, audit_statistics=audit_statistics)):
             return None
         limits = tree["budget"]
         remaining_cells = self.budget.get("max_experiment_cells", 24) - limits["cells_used"]
@@ -510,14 +550,16 @@ class ExperimentManager:
         mode = load_research_mode(self.root)
         dataset_audit = None
         if kind == "PILOT" and mode and mode["mode"] == INNOVATION:
-            preflight_root = (hypothesis_directory(self.root, hypothesis["hypothesis_id"]) / "preflight"
-                              if hypothesis.get("origin") == "FAILURE_DERIVED" else self.root)
+            preflight_root = self._innovation_audit_root(hypothesis)
             try:
                 verified_audit = load_innovation_dataset_audit(
                     self.root, hypothesis, require_suitable=True, preflight_root=preflight_root,
                 )
             except (DataAnalysisError, OSError, ValueError) as error:
-                raise PlannerError(f"Pilot 设计前无法复核所选 Idea 的数据质量审核 · {error}") from error
+                self._mark_protocol_blocked(tree, hypothesis, {
+                    "verdict": "NEEDS_REVISION", "reason": f"Pilot 数据审核仍未通过 · {error}",
+                })
+                return None
             if hasattr(self.supervisor, "preflight_resources"):
                 self.supervisor.preflight_resources = preflight_root
             dataset_audit = {
@@ -550,7 +592,8 @@ class ExperimentManager:
                     })
                     return None
                 field_path = getattr(exc, "field_path", "experiment")
-                review = {"kind": "experiment", "verdict": "NEEDS_REVISION", "reason": str(exc),
+                review = {**({"draft": feedback["draft"]} if feedback and "draft" in feedback else {}),
+                          "kind": "experiment", "verdict": "NEEDS_REVISION", "reason": str(exc),
                           "issues": [{"field": field_path, "reason": str(exc),
                                       "action": "按反馈修订实验协议"}]}
                 feedback = self._revision_feedback(tree, hypothesis, review)
@@ -601,10 +644,10 @@ class ExperimentManager:
                 return None
             if request:
                 revisions = int(request.get("review_revisions", 0))
-                if revisions >= 2:
+                if revisions >= MAX_PROTOCOL_REVISIONS:
                     self._mark_protocol_blocked(tree, hypothesis, {
                         "verdict": "NEEDS_REVISION",
-                        "reason": f"协议变更 {request['field_path']} 经两次修订仍未通过审核",
+                        "reason": f"协议变更 {request['field_path']} 经 {MAX_PROTOCOL_REVISIONS} 次修订仍未通过审核",
                     })
                     return None
                 revised_value = field_value(spec, request["field_path"])
@@ -623,11 +666,11 @@ class ExperimentManager:
                         return None
                 request = {**request, "review_revisions": revisions + 1}
                 continue
-            feedback = self._revision_feedback(tree, hypothesis, feedback)
+            latest_review = feedback
+            feedback = self._revision_feedback(tree, hypothesis, latest_review)
             if feedback is None:
                 self._mark_protocol_blocked(tree, hypothesis, {
-                    "verdict": "NEEDS_REVISION", "reason": "同一协议位置已达到两次自动修订上限",
-                    "issues": [],
+                    **latest_review, "reason": f"同一位置已退修 {MAX_PROTOCOL_REVISIONS} 次 · {latest_review['reason']}",
                 })
                 return None
         if (cells > remaining_cells
@@ -655,7 +698,8 @@ class ExperimentManager:
         self._save(tree, "EXPERIMENT_RESERVED", experiment_id)
         return node
 
-    def _review_evaluation(self, tree: dict, hypothesis: dict, request: dict | None = None) -> bool:
+    def _review_evaluation(self, tree: dict, hypothesis: dict, request: dict | None = None, *,
+                           audit_statistics: dict | None = None) -> bool:
         """先审评价能力与适用性，再按字段位置限制协议生成阶段的修订。"""
         entry = self._entry(hypothesis)
         if entry is None:
@@ -664,6 +708,7 @@ class ExperimentManager:
             })
             return False
         evidence = self._benchmark_evidence(hypothesis)
+        reply = None
         if request:
             original = _hypothesis_for_planner(hypothesis)
             try:
@@ -671,20 +716,19 @@ class ExperimentManager:
             except (PlannerError, ContractError, ValueError) as exc:
                 self._mark_protocol_blocked(tree, hypothesis, {"verdict": "NEEDS_REVISION", "reason": str(exc)})
                 return False
+            reply = revised.pop("review_reply", None)
             hypothesis.update(revised)
             self._save(tree, "EVALUATION_REVISED", hypothesis["hypothesis_id"])
             entry = self._entry(hypothesis)
             if entry is None:
                 self._mark_protocol_blocked(tree, hypothesis, {"verdict": "NEEDS_REVISION", "reason": "修订后的实验资源不可用"})
                 return False
-        review = self.protocol.evaluation(hypothesis, entry, evidence, self.supervisor.evaluators)
+        review = self.protocol.evaluation(hypothesis, entry, evidence, self.supervisor.evaluators,
+                                          previous_reply=reply, audit_statistics=audit_statistics)
         while review["verdict"] == "NEEDS_REVISION" and hypothesis["candidate_experiment_id"] == GENERATED:
-            if request:
-                feedback = review
-            else:
-                feedback = self._revision_feedback(tree, hypothesis, review)
-                if feedback is None:
-                    break
+            feedback = self._revision_feedback(tree, hypothesis, review)
+            if feedback is None:
+                break
             original = _hypothesis_for_planner(hypothesis)
             try:
                 revised = self.planner.revise_evaluation(original, feedback, self.brief)
@@ -693,6 +737,7 @@ class ExperimentManager:
                 if request:
                     break
                 continue
+            reply = revised.pop("review_reply", None)
             hypothesis.update(revised)
             self._save(tree, "EVALUATION_REVISED", hypothesis["hypothesis_id"])
             entry = self._entry(hypothesis)
@@ -701,7 +746,8 @@ class ExperimentManager:
                           "reason": "修订后的假设没有可审核的已登记或通用实验能力",
                           "issues": []}
                 break
-            review = self.protocol.evaluation(hypothesis, entry, evidence, self.supervisor.evaluators)
+            review = self.protocol.evaluation(hypothesis, entry, evidence, self.supervisor.evaluators,
+                                          previous_reply=reply, audit_statistics=audit_statistics)
         if review["verdict"] == "APPROVED":
             hypothesis["evaluation_review"] = {"path": review["path"], "sha256": digest(review)}
             self._save(tree, "EVALUATION_APPROVED", hypothesis["hypothesis_id"])
@@ -762,22 +808,23 @@ class ExperimentManager:
         """区分可随用户追加预算恢复的时间、费用和实验单元不足。"""
         hypotheses = tree.get("hypotheses", [])
         return any(item.get("status") == "INFEASIBLE_RESOURCE"
-                   and _budget_limited_reason(str(item.get("failure_reason", "")))
+                   and _budget_limited_hypothesis(item)
                    for item in hypotheses)
 
     @staticmethod
     def _revision_keys(review: dict) -> list[str]:
         """以协议类型和字段位置区分需要修正的独立问题。"""
         kind = review.get("kind", "experiment")
-        fields = {".".join(part.strip() for part in item["field"].split(".") if part.strip())
+        fields = {".".join(part.strip() for part in item["field"].removeprefix("draft.").split(".") if part.strip())
                   for item in review.get("issues", []) if isinstance(item.get("field"), str)}
         return [f"{kind}:{field}" for field in sorted(fields) if field]
 
     def _revision_feedback(self, tree: dict, hypothesis: dict, review: dict) -> dict | None:
-        """为当前尚未达到两次上限的问题计入一次 Planner 修订。"""
+        """为当前尚未达到四次上限的问题计入一次 Planner 修订。"""
         hypothesis_id = hypothesis["hypothesis_id"]
         attempts = self.protocol_revision_state.setdefault(hypothesis_id, {})
-        eligible = [key for key in self._revision_keys(review) if attempts.get(key, 0) < 2]
+        eligible = [key for key in self._revision_keys(review)
+                    if attempts.get(key, 0) < MAX_PROTOCOL_REVISIONS]
         if not eligible:
             return None
         for key in eligible:
@@ -785,7 +832,7 @@ class ExperimentManager:
         tree["protocol_revision_state"] = self.protocol_revision_state
         allowed_fields = {key.split(":", 1)[1] for key in eligible}
         feedback = {**review, "issues": [item for item in review.get("issues", [])
-                                          if item.get("field") in allowed_fields]}
+                                          if item.get("field", "").removeprefix("draft.") in allowed_fields]}
         self._save(tree, "PROTOCOL_REVISION_REQUESTED", hypothesis["hypothesis_id"])
         return feedback
 
@@ -921,6 +968,8 @@ class ExperimentManager:
 
     def _execute(self, tree: dict, hypothesis: dict, node: dict) -> None:
         """仅将 Supervisor 批准并复核过的结果交给 Planner。"""
+        if (load_research_mode(self.root) or {}).get("mode") == INNOVATION:
+            self.supervisor.preflight_resources = self._innovation_audit_root(hypothesis)
         spec = node["spec"]
         directory = experiment_directory(self.root, self.state, node)
         try:
@@ -1156,6 +1205,18 @@ class ExperimentManager:
                     self._request_next_branch_decision(tree, node, hypothesis, assessment)
                     return
                 decision = None
+            innovation = (load_research_mode(self.root) or {}).get("mode") == INNOVATION
+            if (innovation and decision and decision["proposed_action"] == "SWITCH_HYPOTHESIS"
+                    and any(item["hypothesis_id"] == decision.get("target_hypothesis_id")
+                            and item["status"] == "QUEUED" for item in tree["hypotheses"])):
+                decision["user_approval_required"] = False
+            if (innovation and decision and decision["proposed_action"] == "STOP_RESEARCH"
+                    and not (spec["experiment_kind"] == "CONFIRMATION"
+                             and assessment["scientific_status"] == "PRELIMINARY_SUPPORT"
+                             and assessment.get("supporting_evidence_ids"))
+                    and any(item["status"] == "QUEUED" for item in tree["hypotheses"])):
+                self._request_next_branch_decision(tree, node, hypothesis, assessment)
+                return
             if decision and decision["user_approval_required"]:
                 decision["status"] = "WAITING_HUMAN"
                 node["decision_state"] = "WAITING_HUMAN"
@@ -1358,12 +1419,20 @@ class ExperimentManager:
 
     def _request_next_branch_decision(self, tree: dict, node: dict, hypothesis: dict,
                                      assessment: dict) -> None:
-        """终止单个分支后按最新历史重排候选，并在跨方向执行前等待用户批准。"""
+        """创新研究继续队列中的既有候选，其他模式保留跨方向审批。"""
         hypothesis["status"] = ("CONTRADICTED" if assessment.get("scientific_status") == "CONTRADICTED"
                                 else "INCONCLUSIVE")
         tree["current_hypothesis_id"] = None
         remaining = [item for item in tree["hypotheses"] if item.get("status") == "QUEUED"
                      and not self._hypothesis_resource_limit(item)]
+        if (load_research_mode(self.root) or {}).get("mode") == INNOVATION and any(
+                item["status"] == "QUEUED" for item in tree["hypotheses"]):
+            node["decision_state"] = "APPLIED"
+            self._write_run_dossier(experiment_directory(self.root, self.state, node), node, assessment=assessment,
+                                    decision=node.get("research_decision"))
+            self._record_dossier_written(tree, node)
+            self._save(tree, "NEXT_INNOVATION_CANDIDATE", hypothesis["hypothesis_id"])
+            return
         if not remaining:
             self._finish(tree, "INCONCLUSIVE", "当前假设分支已结束，剩余候选暂不可执行")
             return
@@ -1461,14 +1530,9 @@ class ExperimentManager:
                         record["supplementary_search"] = True
                         supplementary = True
                         continue
-                    relevant = [item for item in novelty["paper_assessments"]
-                                if item.get("relevance") in {"HIGH", "MEDIUM"}]
-                    if not relevant and novelty["search_status"] in {"FOUND", "NO_RESULTS"}:
-                        novelty["decision"] = "PROVISIONAL_PASS"
-                        record["decision"] = "PROVISIONAL_PASS"
-                        record["comments"] += " 两轮检索未发现高/中相关机制覆盖，仅作为待验证潜在贡献。"
-                        break
-                    return "衍生假设的新颖性证据仍不足，不能据此批准切换研究路线"
+                    record["candidate_status"] = "PROVISIONAL_PASS"
+                    record["comments"] += " 现有证据不足以裁定重复，继续审核可行性和数据来源。"
+                    break
                 if novelty["decision"] == "REVISE":
                     if revision_count >= 2:
                         return "衍生假设仍需实质修订，但已达到两次上限，需人工复核"
@@ -1530,6 +1594,8 @@ class ExperimentManager:
             derived.update(novelty_status="PROVISIONAL" if novelty["decision"] == "PROVISIONAL_PASS"
                            else "ACCEPTED", feasibility_status="FEASIBLE",
                            revision_count=revision_count)
+            if record.get("candidate_status") == "PROVISIONAL_PASS":
+                derived["novelty_status"] = "PROVISIONAL"
             decision["derived_hypothesis"] = derived
             decision["derivation_review"] = {
                 "novelty_reviews": reviews, "feasibility": feasibility,
@@ -1698,11 +1764,17 @@ def _assessment_action(action: str, experiment_kind: str, scientific_status: str
     }[action]
 
 
+def _budget_limited_hypothesis(hypothesis: dict) -> bool:
+    """新运行按结构化的预算缺口恢复，旧运行兼容历史原因记录。"""
+    return bool(hypothesis.get("required_seconds") or hypothesis.get("required_cells")
+                or _budget_limited_reason(str(hypothesis.get("failure_reason", ""))))
+
+
 def _budget_limited_reason(reason: str) -> bool:
     """仅重新激活通过运行时长、费用或实验单元增量能解除的限制。"""
     if "容量" in reason or "字节" in reason:
         return False
-    markers = ("预计耗时", "剩余时间", "预计 API 费用", "剩余 API 预算", "剩余 API 费用",
+    markers = ("预计需要", "预计耗时", "剩余时间", "预计 API 费用", "剩余 API 预算", "剩余 API 费用",
                "剩余费用", "数据集容量", "容量上限", "至少需要", "个实验单元，剩余", "超过任务预算")
     return any(marker in reason for marker in markers)
 

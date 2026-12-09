@@ -46,7 +46,7 @@ class DatasetAuditGenerator:
 
 def prepare_innovation_dataset(
     root: Path, hypothesis: dict, task: dict, state: dict, brief, planner, protocol, gateway_factory,
-    *, byte_limit: int, offline: bool,
+    *, byte_limit: int, offline: bool, research_root: Path | None = None,
 ) -> dict:
     """在创新模式的 PLAN 阶段冻结数据并审核，成功后才允许 Planner 设计 Pilot。"""
     root = Path(root).resolve()
@@ -57,7 +57,7 @@ def prepare_innovation_dataset(
         manifest = read_json(manifest_path)
         verify_resources(root, manifest)
         if (manifest.get("dataset_contract_sha256")
-                and manifest["dataset_contract_sha256"] != generated_contract_sha256(config)):
+                and not matches_audited_resources(root, manifest, config, hypothesis["hypothesis_id"])):
             raise DataAnalysisError("已冻结的数据来源绑定到另一份实验契约")
         if manifest.get("dataset_audit"):
             cached = load_innovation_dataset_audit(root, hypothesis)
@@ -65,7 +65,7 @@ def prepare_innovation_dataset(
     else:
         manifest = prepare_resources(root, {"generated_plan": config}, deadline=deadline,
                                      byte_limit=byte_limit, offline=offline, pilot=None,
-                                     input_run=root if task.get("dataset_input") else None)
+                                     input_run=(research_root or root) if task.get("dataset_input") else None)
     resource = next((item for item in manifest["files"] if item["path"] == "dataset"), None)
     if resource is None:
         raise DataAnalysisError("创新数据快照缺少 dataset 资源")
@@ -127,6 +127,8 @@ def prepare_innovation_dataset(
         "artifact_receipt_sha256": sha256_file(folder / "supervisor" / "artifact_receipt.json"),
         "artifact_state": receipt["artifact_state"], "feasibility": assessment,
     }
+    if research_root is not None and root != Path(research_root).resolve():
+        audit["preflight_root"] = root.relative_to(Path(research_root).resolve()).as_posix()
     manifest["dataset_contract_sha256"] = generated_contract_sha256(config)
     manifest["dataset_audit"] = audit
     write_json_atomic(manifest_path, manifest)

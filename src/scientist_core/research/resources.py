@@ -219,6 +219,8 @@ def matches_audited_resources(root: Path, manifest: dict, config: dict, hypothes
     if expected == generated_contract_sha256(config):
         return True
     plan_path = root / "plan" / "research_plan.v1.json"
+    if root.name == "preflight" and root.parent.name == hypothesis_id:
+        plan_path = root.parent.parent / "plan" / "research_plan.v1.json"
     if not plan_path.is_file():
         return False
     for item in read_json(plan_path)["hypotheses"]:

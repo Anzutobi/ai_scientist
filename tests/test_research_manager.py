@@ -267,6 +267,21 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(tree["pending_decision"]["proposed_action"], "SWITCH_HYPOTHESIS")
         self.assertEqual([node["hypothesis_id"] for node in tree["nodes"] if "spec" in node], ["H1"])
 
+    def test_innovation_switch_tries_screened_backup(self):
+        """同题的创新候选已获授权，首个分支结束后继续下一候选。"""
+        from unittest.mock import patch
+        from scientist_core.research.intent import INNOVATION
+
+        manager = self.manager(ClosingPlanner("SWITCH_HYPOTHESIS"), FakeSupervisor())
+        # 此处只测已核验 Pilot 后的调度，测试假设使用现有固定执行器。
+        with patch("scientist_core.research.manager.load_research_mode", return_value={"mode": INNOVATION}), \
+                patch("scientist_core.research.manager.load_innovation_dataset_audit",
+                      return_value={"statistics": {}, "audit": {"feasibility": {}}, "resource": {}}):
+            tree = manager.run()
+        self.assertEqual(tree["status"], "FEASIBILITY_COMPLETE")
+        self.assertEqual([node["hypothesis_id"] for node in tree["nodes"] if node.get("spec")],
+                         ["H1", "H2", "H2"])
+
     def test_verified_pilot_can_contradict_a_hypothesis(self):
         """Pilot 反向结果达到 Planner 判定标准时可结束该假设分支。"""
         class FalsifyingPlanner(FakePlanner):

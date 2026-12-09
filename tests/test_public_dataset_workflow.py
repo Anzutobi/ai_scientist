@@ -201,6 +201,7 @@ class DatasetAuditTests(unittest.TestCase):
                         with self.assertRaisesRegex(ExecutionError, "changed"):
                             adapter._verify_dataset_audit(confirmation, reused)
                         self.assertEqual(received[0]["target_distinct"], 2)
+                        self.assertEqual(received[0]["class_counts_by_encoded_id"], [9, 9])
                     else:
                         with self.assertRaisesRegex(ExecutionError, "无法支持"):
                             adapter._audit_dataset("research-1", spec, directory, manifest, deadline)

@@ -153,7 +153,8 @@ class ProtocolManagement:
             "budget_policy": "预算是用户授权的上限；后续门禁按此约束暂停或缩小执行范围，不自行提高预算。",
         }
 
-    def evaluation(self, hypothesis: dict, entry: dict, evidence: list[dict], registered: dict) -> dict:
+    def evaluation(self, hypothesis: dict, entry: dict, evidence: list[dict], registered: dict,
+                   *, previous_reply: str | None = None, audit_statistics: dict | None = None) -> dict:
         """审查候选分支的评价能力与数据来源，给出明确的退修理由。"""
         draft = {
             "hypothesis_id": hypothesis["hypothesis_id"], "dataset_ref": entry["dataset_ref"],
@@ -189,10 +190,23 @@ class ProtocolManagement:
             if not evaluator or not set(entry["metrics"]) <= set(evaluator.get("supported_metrics", [])):
                 problems.append(issue("evaluator_ref", "Supervisor 注册表未批准评价器或指标",
                                       "选择受支持且适合假设的评价器"))
-        context = {"claim": hypothesis["claim"], "predictions": hypothesis["predictions"],
+        context = {"review_scope": "本轮审核指标、数据划分及评价器能否公平衡量假设。训练数据如何注入噪声、缺失概率及增强参数在下一轮实验步骤中冻结并独立审查。仅当问题影响评分本身时才在本轮要求退修。",
+                   "claim": hypothesis["claim"], "predictions": hypothesis["predictions"],
                    "falsification_criteria": hypothesis["falsification_criteria"],
                    "backend": "同一数据划分上的 baseline/candidate 配对实验，每次只运行一对方法",
                    "registered_evaluator": registered.get(entry["evaluator_ref"])}
+        if entry["executor_id"] == GENERATED:
+            context["split_contract"] = (
+                "两臂按同一组种子配对；分类按类分层。预实验仅用开发集，确认集独立保留。"
+                "确认重用同一确认集，每个训练种子独立训练。具体注入步骤由实验协议审查。"
+            )
+        if audit_statistics:
+            context["observed_data"] = {key: audit_statistics[key] for key in (
+                "rows_checked", "sample_truncated", "target_distinct", "class_counts_by_encoded_id",
+                "class_counts_range", "column_count",
+            ) if key in audit_statistics}
+        if previous_reply:
+            context["planner_reply"] = previous_reply
         if entry["evaluator_ref"] == "generated.metrics.v1":
             evaluator_source = Path(__file__).with_name("generated_evaluator.py")
             context["runtime_evaluator"] = {
@@ -258,7 +272,8 @@ class ProtocolManagement:
         if not re.fullmatch(r"[0-9a-f]{64}", dataset_sha256):
             raise ContractError("分析数据集必须绑定有效 SHA-256")
         draft = {"task": task, "dataset_sha256": dataset_sha256}
-        identity = digest({"draft": draft, "rules": RULESET, "prompt": REVIEW_PROMPT_VERSION,
+        identity = digest({"draft": draft, **({"audit_guidance": 2} if task["analysis_type"] == "dataset_audit" else {}),
+                           "rules": RULESET, "prompt": REVIEW_PROMPT_VERSION,
                            "model": self.model, "charter_sha256": digest(self.charter())})
         path = self.root / "research" / "analysis_protocols" / f"{task['task_id']}.json"
         if path.is_file():
@@ -287,6 +302,12 @@ class ProtocolManagement:
         }
         if task["analysis_type"] == "dataset_audit":
             context.update(
+                actions=["Worker 调用已登记的数据质量统计 Skill", "Worker 提交该 Skill 的 JSON，供 Supervisor 核验"],
+                downstream_use=(
+                    "统计行数与类别分布供 Planner 判断能否分层划分，字段缺失、重复及泄漏提示用于决定是否适用，"
+                    "批准后的统计进入预实验设计。实验若研究标签噪声，可在训练折按协议翻转部分原始标签，"
+                    "留出集保留原始标签；本次审计仅描述原数据。"
+                ),
                 audit_definitions={
                     "missing": "每列抽样行数减去该列非空计数，target_missing 单独统计目标缺失数。",
                     "type": "记录读入后的实际标量类型集合，不推断医学含义。",
@@ -540,7 +561,7 @@ class ProtocolManagement:
             )
         if kind == "evaluation":
             reviewer += (
-                "\n本阶段只判断数据能否提供评价所需输入、定义是否符合文献、输出能否回答目标问题。"
+                "\n本阶段只判断数据能否提供评价所需输入、定义是否符合文献、输出能否回答目标问题。若研究少数类，比较 observed_data 中各编码的样本数与 positive_label。若数据经过下采样或审计仅有范围，不能凭正类编号推断类频数。"
                 "缺失/噪声注入比例、模型超参数和具体训练步骤由下一阶段 experimental_procedure 审查，"
                 "不要要求把这些字段写入 generated_plan.metrics 或把训练方法写成新的评分公式。"
             )
@@ -549,6 +570,13 @@ class ProtocolManagement:
                 "\n核对 draft.experimental_procedure 规定的实际训练、比较和评价步骤，方法名称本身不能代替步骤。"
                 "approved_evaluator 与 approved_evaluation 给出已通过的指标身份和定义，split_contract 描述程序强制的划分。"
                 "无需草案重复已经由控制器实施的步骤；仍要检查数据、对照及拟执行流程能否检验假设。"
+            )
+        if kind == "experiment" and draft.get("experiment_kind") == "PILOT":
+            reviewer += (
+                "Pilot 的一个随机种子、两臂共享样本和确认集隔离已由执行器强制。当前审核目的是判断"
+                "预实验能否在这些边界内有效运行。允许结果为负，也无需通过显著性检验才能运行。"
+                "列出会造成泄漏、破坏对照、无法复现所提机制或使评分无效的具体阻断项。"
+                "对今后扩展种子、功效、额外基线的建议记入 reason。"
             )
         if kind == "experiment" and context.get("user_experiment_spec"):
             reviewer += (

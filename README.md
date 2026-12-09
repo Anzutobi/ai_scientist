@@ -10,13 +10,13 @@
 python -m scientist_core study
 ~~~
 
-终端会先请你描述研究问题，再询问可选背景、时间预算、API 费用上限和结果保存位置。可选项按回车使用默认值。确认后，程序会自动创建本次研究文件夹，保存初始任务协议并检索文献，再由 Planner 路由到知识综合、创新探索、论文复现、直接实验或数据探索。知识问题生成带出处的 `LITERATURE_ONLY` 报告。验证和复现任务沿用现有协议、Pilot 与 Confirmation 流程。创新探索会生成 3–5 条有文献引用的 Idea，对每条执行新颖性检索，最多修订两次，再评估可行性；仅对前三条可行 Idea 探测数据源。Planner 冻结首选方向后，系统先下载并审核数据，Supervisor 批准数据审计且 Planner 判为适用后，才设计 Pilot。若没有合适数据源，实验分支转为基于文献的知识综合，不启动实验。模式和理由保存在 `plan/research_mode.json`，审查进度与来源记录保存在 `plan/innovation_discovery.json` 和 `plan/dataset_sources.json`，恢复时复用。
+终端会先请你描述研究问题，再询问可选背景、时间预算、API 费用上限和结果保存位置。可选项按回车使用默认值。确认后，程序会自动创建本次研究文件夹，保存初始任务协议并检索文献，再由 Planner 路由到知识综合、创新探索、论文复现、直接实验或数据探索。知识问题生成带出处的 `LITERATURE_ONLY` 报告。验证和复现任务沿用现有协议、Pilot 与 Confirmation 流程。创新探索会生成 3–5 条有文献引用的 Idea，对每条执行新颖性检索，最多修订两次，找不到足以判断重复的原文时保留候选，并注明新颖性待验证。系统对可行候选按顺序探测数据源。Planner 冻结首选方向后，系统先下载并审核数据，Supervisor 批准数据审计且 Planner 判为适用后，才设计 Pilot。首选方向的数据审核或协议修订失败时，系统尝试其余可执行候选。每个候选单独核验数据，同一协议字段最多自动退修四次。若没有合适数据源，实验分支转为基于文献的知识综合，不启动实验。模式和理由保存在 `plan/research_mode.json`，审查进度与来源记录保存在 `plan/innovation_discovery.json` 和 `plan/dataset_sources.json`，恢复时复用。
 
 研究预算按最长运行时间和 API 费用执行，模型调用次数保留在预算账本中供复核。训练单元数仍可在 `configs/feasibility_task.yaml` 中调整。
 
 新建研究时默认允许 900 分钟、10 美元和 48 个实验单元，可在访谈中调小时间与费用。预计下一步超过余额时，交互终端显示所缺的时间、费用与单元数。输入 `y` 按显示的增量恢复，输入 `n` 终止；回车或无交互终端会保留检查点。每次需要再增加预算时会重新确认。
 
-研究在跨方向切换或派生分支前会停在 `WAITING_HUMAN`。检查 `总览.md` 与 `research/tree.json` 后，用 `study --resume` 和 `--decision approve|stop` 确认。预算不足时，原 `task.yaml` 不变，使用 `--add-minutes`、`--add-cost-usd`、`--add-cells` 追加已确认预算，例如：
+创新研究可自动尝试同一题目下已筛查的后备候选。提出新的派生分支或其他需要用户决定的路线时，研究会停在 `WAITING_HUMAN`。检查 `总览.md` 与 `research/tree.json` 后，用 `study --resume` 和 `--decision approve|stop` 确认。预算不足时，原 `task.yaml` 不变，使用 `--add-minutes`、`--add-cost-usd`、`--add-cells` 追加已确认预算，例如：
 
 ```powershell
 python -m scientist_core study --resume "D:\研究结果\<run_id>" --add-minutes 30 --add-cost-usd 0.5 --add-cells 6

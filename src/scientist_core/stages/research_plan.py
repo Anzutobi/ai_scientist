@@ -25,6 +25,7 @@ from ..research.intent import (DATA_EXPLORATION, DIRECT_EXPERIMENT, EXPERIMENTAL
                                INNOVATION, KNOWLEDGE, MODE_PATH,
                                select_research_mode)
 from ..research.knowledge import REPORT_PATH, save_knowledge_report
+from ..research.layout import hypothesis_directory
 from ..research.models import ResearchBrief
 from ..research.planner import PlannerError, ResearchPlanner
 from ..research.protocol_management import ProtocolManagement
@@ -341,15 +342,19 @@ def _innovation_plan(ctx, plan_dir, brief, planner, protocol, supervisor_root, e
             ctx.run_dir, dict(ctx.state), dict(ctx.task), brief, planner, protocol,
             evidence, enrichments, synthesis, innovation_frame=innovation_frame,
         )
-        result = workflow.run(
-            hypotheses,
-            lambda idea: _discover_innovation_sources(ctx, idea, evidence, synthesis),
-            lambda idea: prepare_innovation_dataset(
-                ctx.run_dir, idea, dict(ctx.task), dict(ctx.state), brief, planner, protocol,
+        def audit_candidate(idea):
+            """首选保留原有产物位置，后备候选使用自己的冻结目录。"""
+            rejected = any(card["status"] == "DATA_BLOCKED" for card in workflow.workflow["ideas"])
+            root = (hypothesis_directory(ctx.run_dir, idea["hypothesis_id"]) / "preflight"
+                    if rejected else ctx.run_dir)
+            return prepare_innovation_dataset(
+                root, idea, dict(ctx.task), dict(ctx.state), brief, planner, protocol,
                 supervisor.create_analysis_gateway, byte_limit=byte_limit,
-                offline=bool(constraints.get("offline")),
-            ),
-        )
+                offline=bool(constraints.get("offline")), research_root=ctx.run_dir,
+            )
+
+        result = workflow.run(hypotheses, lambda idea: _discover_innovation_sources(ctx, idea, evidence, synthesis),
+                              audit_candidate)
     except (DataAnalysisError, ExecutionError, OSError) as error:
         return GateResult(
             checks=[Check("INNOVATION-DATA-AUDIT", False, detail=str(error))],
@@ -379,10 +384,10 @@ def _innovation_plan(ctx, plan_dir, brief, planner, protocol, supervisor_root, e
     write_json_atomic(plan_dir / "research_plan.v1.json", plan)
     _write_hypotheses_markdown(plan_dir / "hypotheses.md", result["hypotheses"], recommendation)
     _write_innovation_markdown(plan_dir / "innovation.md", read_json(plan_dir / "innovation_discovery.json"))
-    audit = read_json(ctx.run_dir / "resources" / "manifest.json")["dataset_audit"]
+    manifest, audit_dir = _selected_audit_paths(ctx.run_dir, recommendation["recommended_hypothesis_id"])
     return GateResult(
         checks=[Check("INNOVATION-DISCOVERY", True, detail="创新筛查与所选数据审核完成"),
-                Check("RESEARCH-PLAN", True, detail="仅调度已冻结的首选 Idea"),
+                Check("RESEARCH-PLAN", True, detail="首选和可用候补已登记"),
                 Check("RESEARCH-PLAN-REFERENCES", True),
                 Check("RESEARCH-ENRICHMENT-COVERAGE", not bool(
                     {"methods", "baselines", "datasets", "metrics"} &
@@ -391,7 +396,7 @@ def _innovation_plan(ctx, plan_dir, brief, planner, protocol, supervisor_root, e
                    "plan/innovation_frame.json", "plan/innovation_discovery.json", "plan/innovation.md",
                    "plan/dataset_sources.json",
                    "plan/research_plan.v1.json", "plan/recommendation.json", "plan/hypothesis_pool.jsonl",
-                   "plan/hypotheses.md", "resources/manifest.json", audit["directory"]],
+                   "plan/hypotheses.md", manifest, audit_dir],
     )
 
 
@@ -457,6 +462,15 @@ def _innovation_knowledge_fallback(ctx, plan_dir, brief, evidence, enrichments, 
     )
 
 
+def _selected_audit_paths(root: Path, hypothesis_id: str) -> tuple[str, str]:
+    """报告已选方向的资源与审计路径，兼容旧研究的根目录快照。"""
+    local = hypothesis_directory(root, hypothesis_id) / "preflight"
+    base = local if local.exists() else root
+    manifest = base / "resources" / "manifest.json"
+    directory = base / read_json(manifest)["dataset_audit"]["directory"]
+    return manifest.relative_to(root).as_posix(), directory.relative_to(root).as_posix()
+
+
 def _completed_innovation_plan(ctx, plan_dir):
     """恢复已完成 PLAN 时复核冻结方向和数据回执，避免重做审查或下载。"""
     try:
@@ -468,15 +482,15 @@ def _completed_innovation_plan(ctx, plan_dir):
         _validate_recommendation(recommendation, plan["hypotheses"], plan["literature_synthesis"])
         selected = next(item for item in plan["hypotheses"]
                         if item["hypothesis_id"] == recommendation["recommended_hypothesis_id"])
-        load_innovation_dataset_audit(ctx.run_dir, selected, require_suitable=True)
+        manifest, audit_dir = _selected_audit_paths(ctx.run_dir, selected["hypothesis_id"])
+        load_innovation_dataset_audit((ctx.run_dir / manifest).parent.parent, selected, require_suitable=True)
     except (ContractError, DataAnalysisError, KeyError, StopIteration, OSError, ValueError) as error:
         return GateResult(checks=[Check("INNOVATION-RESUME", False, detail=str(error))],
                           artifacts=[MODE_PATH, WORKFLOW_PATH], wait_for_human=True)
-    audit = read_json(ctx.path("resources", "manifest.json"))["dataset_audit"]
     return GateResult(
         checks=[Check("INNOVATION-DISCOVERY", True, detail="复用已审核的创新方向和数据快照")],
         artifacts=[MODE_PATH, WORKFLOW_PATH, "plan/research_plan.v1.json", "plan/recommendation.json",
-                   "plan/hypothesis_pool.jsonl", "resources/manifest.json", audit["directory"]],
+                   "plan/hypothesis_pool.jsonl", manifest, audit_dir],
     )
 
 

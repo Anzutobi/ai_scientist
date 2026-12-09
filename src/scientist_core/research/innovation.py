@@ -7,13 +7,13 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Callable, Iterable, Mapping
 
+from ..analysis.service import DataAnalysisError
 from ..contracts.loader import read_json, read_yaml, validate_artifact, write_json_atomic, write_jsonl_atomic
 from .models import ResearchBrief
 from .planner import PlannerError, ResearchPlanner
 from .protocol_management import ProtocolManagement, digest
 
 MAX_IDEA_REVISIONS = 2
-DATA_SOURCE_SHORTLIST = 3
 WORKFLOW_PATH = "plan/innovation_discovery.json"
 
 
@@ -71,6 +71,20 @@ class InnovationDiscoveryWorkflow:
         if not self.workflow["ideas"]:
             self.workflow["ideas"] = [self._idea(item) for item in hypotheses]
             self._save()
+        migrated_uncertainty = False
+        for idea in self.workflow["ideas"]:
+            idea.setdefault("selected_dataset_source_id", None)
+            if idea["status"] == "INSUFFICIENT_EVIDENCE" and self.workflow["phase"] != "READY":
+                idea["status"] = "PROVISIONAL_PASS"
+                if idea.get("novelty_reviews"):
+                    review = idea["novelty_reviews"][-1]
+                    review["candidate_status"] = "PROVISIONAL_PASS"
+                migrated_uncertainty = True
+        if self.workflow["phase"] == "NEEDS_HUMAN" and migrated_uncertainty:
+            self.workflow["phase"] = "NOVELTY_REVIEW"
+            self.workflow.pop("needs_human_reason", None)
+        if migrated_uncertainty:
+            self._save()
         if self.workflow["phase"] == "READY" and self.workflow.get("selection"):
             selected = next((idea for idea in self.workflow["ideas"]
                              if idea["idea_id"] == self.workflow["selection"]["hypothesis_id"]), None)
@@ -105,10 +119,10 @@ class InnovationDiscoveryWorkflow:
                 return {"status": "BUDGET_PAUSED", "reason": "可行候选预计超出研究额度，等待追加预算"}
             return self._fallback("通过新颖性初筛的创意均不适合当前实验预算或执行能力")
 
-        if not self.workflow.get("selection"):
+        if (not self.workflow.get("selection") or any(idea["status"] == "FEASIBLE" for idea in self.workflow["ideas"])):
             ranked = sorted([idea for idea in self.workflow["ideas"]
                              if idea["status"] in {"FEASIBLE", "DATA_READY", "SOURCE_SEARCHED"}],
-                            key=self._ranking_key)[:DATA_SOURCE_SHORTLIST]
+                            key=self._ranking_key)
             self.workflow["phase"] = "DATA_DISCOVERY"
             self._save()
             for idea in ranked:
@@ -122,14 +136,17 @@ class InnovationDiscoveryWorkflow:
                         ).hexdigest()[:16])
                     idea["dataset_sources"] = candidates
                     idea["data_sources_found"] = sum(item.get("status") == "AVAILABLE" for item in candidates)
+                    first_available = next((item for item in candidates if item.get("status") == "AVAILABLE"), None)
+                    if first_available:
+                        idea["selected_dataset_source_id"] = first_available["source_id"]
                     idea["status"] = "DATA_READY" if any(
                         item.get("status") == "AVAILABLE" for item in candidates
                     ) else "SOURCE_SEARCHED"
                     self._save()
 
             available = [idea for idea in ranked if idea["status"] == "DATA_READY"]
-            if not available:
-                return self._fallback("前排可行创意没有可访问且符合预算的数据源")
+            if not available and not self.workflow.get("selection"):
+                return self._fallback("可行创意均没有可访问且符合预算的数据源")
             self._select_idea(available)
         if self.workflow["phase"] == "NEEDS_HUMAN":
             return {"status": "NEEDS_HUMAN", "reason": self.workflow["needs_human_reason"]}
@@ -141,18 +158,30 @@ class InnovationDiscoveryWorkflow:
             return self._ready_plan(selected)
         self.workflow["phase"] = "DATA_AUDIT"
         self._save()
-        audit = audit_dataset(selected["hypothesis"])
-        self.workflow["dataset_audit"] = {
-            "status": "APPROVED", "directory": audit["audit"]["directory"],
-            "task_id": audit["audit"]["task_id"], "record_sha256": audit["audit"]["record_sha256"],
-            "receipt_sha256": audit["audit"]["artifact_receipt_sha256"],
-            "feasibility": audit["audit"]["feasibility"],
-        }
-        if audit["audit"]["feasibility"]["verdict"] != "SUITABLE":
-            selected["status"] = "DATA_BLOCKED"
+        try:
+            audit = audit_dataset(selected["hypothesis"])["audit"]
+        except (DataAnalysisError, ValueError, OSError) as error:
+            if self.workflow.get("dataset_audit"):
+                raise
+            failure = str(error)
+        else:
+            self.workflow["dataset_audit"] = {
+                "status": "APPROVED", "directory": audit["directory"], "task_id": audit["task_id"],
+                "record_sha256": audit["record_sha256"], "receipt_sha256": audit["artifact_receipt_sha256"],
+                "feasibility": audit["feasibility"],
+            }
+            failure = audit["feasibility"]["reason"] if audit["feasibility"]["verdict"] != "SUITABLE" else ""
+        if failure:
+            selected.update(status="DATA_BLOCKED", audit_failure=failure)
+            self.workflow.pop("dataset_audit", None)
+            self.workflow.pop("selection")
+            for idea in self.workflow["ideas"]:
+                if idea["status"] == "UNSELECTED":
+                    idea["status"] = "DATA_READY" if idea["data_sources_found"] else "FEASIBLE"
             self._save()
-            return self._fallback("所选方向的数据质量不足以支持 Pilot · " +
-                                   audit["audit"]["feasibility"]["reason"])
+            if any(idea["status"] in {"DATA_READY", "FEASIBLE"} for idea in self.workflow["ideas"]):
+                return self.run(hypotheses, discover_sources, audit_dataset)
+            return self._fallback("通过可行性筛查的候选均缺少适用的数据 · " + failure)
         self.workflow["phase"] = "READY"
         self._save()
         return self._ready_plan(selected)
@@ -168,10 +197,6 @@ class InnovationDiscoveryWorkflow:
                 iteration = len(idea["novelty_reviews"]) + 1
                 supplementary = any(item.get("supplementary_search") for item in idea["novelty_reviews"])
                 screening = self._screen_idea_novelty(hypothesis, iteration, supplementary=supplementary)
-                if screening["search_status"] == "UNAVAILABLE":
-                    self.workflow["phase"] = "NEEDS_HUMAN"
-                    self._save()
-                    return "针对性新颖性检索源不可用，无法据此判定创新性 · " + screening["comments"]
                 record = {"iteration": iteration, **screening}
                 idea["novelty_score"] = (max(0.0, min(1.0, 1.0 - screening["similarity_score"]))
                                          if screening["evidence_status"] == "SUFFICIENT" else None)
@@ -192,21 +217,8 @@ class InnovationDiscoveryWorkflow:
                                 if item.get("relevance") in {"HIGH", "MEDIUM"}]
                     unresolved_relevant = [item for item in relevant if not all(item.get(field) for field in
                                           ("core_mechanism", "task_setting", "contribution"))]
-                    if not relevant and screening["search_status"] in {"FOUND", "NO_RESULTS"}:
-                        # Repeated targeted searches found no direct coverage. Keep the uncertainty explicit.
-                        record["decision"] = "PROVISIONAL_PASS"
-                        record["comments"] += (
-                            " 两轮互补检索仍未发现高/中相关的直接机制覆盖；这不是原创性证明，"
-                            "仅允许进入有界可行性评估。"
-                        )
-                        idea["status"] = "PROVISIONAL_PASS"
-                    elif relevant and not unresolved_relevant:
-                        retry = int(idea.get("evidence_research_retries", 0))
-                        if retry >= 2:
-                            idea["novelty_reviews"].append(record)
-                            idea["status"] = "INSUFFICIENT_EVIDENCE"
-                            self._save()
-                            break
+                    retry = int(idea.get("evidence_research_retries", 0))
+                    if relevant and not unresolved_relevant and retry < 2:
                         refreshed = self.planner.revise_innovation_idea(
                             self.brief, hypothesis, screening,
                             [*screening["related_works"], *self.evidence],
@@ -231,17 +243,19 @@ class InnovationDiscoveryWorkflow:
                         idea["novelty_reviews"].append(record)
                         self._save()
                         continue
-                    else:
-                        idea["novelty_reviews"].append(record)
-                        idea["status"] = "INSUFFICIENT_EVIDENCE"
-                        self._save()
-                        break
+                    if not relevant and screening["search_status"] in {"FOUND", "NO_RESULTS"}:
+                        record["decision"] = "PROVISIONAL_PASS"
+                    record["candidate_status"] = "PROVISIONAL_PASS"
+                    record["comments"] += " 当前证据未能判定重复，保留候选并继续可行性筛查。"
+                    idea["status"] = "PROVISIONAL_PASS"
                 elif decision == "REVISE":
                     if idea["revision_count"] >= MAX_IDEA_REVISIONS:
                         record["decision"] = "INSUFFICIENT_EVIDENCE"
                         record["comments"] += " 已达到最多两次实质修订上限，但审查意见仍要求修订，不能据此作出科学性拒绝。"
                         idea["novelty_reviews"].append(record)
-                        idea["status"] = "INSUFFICIENT_EVIDENCE"
+                        idea["status"] = "PROVISIONAL_PASS"
+                        record["candidate_status"] = "PROVISIONAL_PASS"
+                        record["comments"] += " 保留为待验证候选。"
                         self._save()
                         break
                     else:
@@ -255,7 +269,9 @@ class InnovationDiscoveryWorkflow:
                             record["decision"] = "INSUFFICIENT_EVIDENCE"
                             record["comments"] += " Planner 修订未改变研究问题、核心机制、预测或证伪条件，未消耗修订额度。"
                             idea["novelty_reviews"].append(record)
-                            idea["status"] = "INSUFFICIENT_EVIDENCE"
+                            idea["status"] = "PROVISIONAL_PASS"
+                            record["candidate_status"] = "PROVISIONAL_PASS"
+                            record["comments"] += " 保留为待验证候选。"
                             self._save()
                             break
                         idea["hypothesis"] = revised
@@ -272,19 +288,10 @@ class InnovationDiscoveryWorkflow:
                     idea["status"] = "GENERATED"
                     self._save()
         unresolved = [idea["idea_id"] for idea in self.workflow["ideas"]
-                      if idea["status"] == "INSUFFICIENT_EVIDENCE"]
+                      if idea.get("status") == "PROVISIONAL_PASS" and idea.get("novelty_reviews")
+                      and idea["novelty_reviews"][-1].get("decision") == "INSUFFICIENT_EVIDENCE"]
         if unresolved:
             self.workflow["unresolved_idea_ids"] = unresolved
-            qualified = any(idea["status"] in {"PASS", "PROVISIONAL_PASS", "NOVELTY_ACCEPTED", "FEASIBLE", "DATA_READY", "SOURCE_SEARCHED", "SELECTED"}
-                            or (idea.get("feasibility") or {}).get("budget_only") for idea in self.workflow["ideas"])
-            if not qualified:
-                self.workflow["phase"] = "NEEDS_HUMAN"
-                self.workflow["needs_human_reason"] = (
-                    "以下 Idea 的检索/全文证据仍不足以区分重复与潜在贡献，需要人工复核 · "
-                    + ", ".join(unresolved)
-                )
-                self._save()
-                return self.workflow["needs_human_reason"]
             self._save()
         return None
 
@@ -334,16 +341,8 @@ class InnovationDiscoveryWorkflow:
                                         and item.get("status") == "AVAILABLE"), None)
                 if selected_source is None:
                     raise PlannerError("冻结的 DatasetSourceCandidate 不在 Idea 的可用来源中")
-                dataset = idea["hypothesis"]["generated_plan"]["dataset"]
-                dataset["source"] = selected_source["url"]
-                if selected_source.get("size_bytes") is not None:
-                    dataset["size_bytes"] = selected_source["size_bytes"]
-                else:
-                    dataset.pop("size_bytes", None)
-                for key, field in (("version", "revision"), ("license", "license"),
-                                   ("sha256", "sha256")):
-                    if selected_source.get(key) is not None:
-                        dataset[field] = selected_source[key]
+                _freeze_candidate_source(idea["hypothesis"], selected_source)
+                idea["selected_dataset_source_id"] = selected_source_id
                 self._update_card(idea, idea["hypothesis"])
             elif idea["status"] in {"DATA_READY", "FEASIBLE"}:
                 idea["status"] = "UNSELECTED"
@@ -361,12 +360,21 @@ class InnovationDiscoveryWorkflow:
         self._save()
 
     def _ready_plan(self, selected: dict) -> dict:
-        """仅把冻结方向设为可调度，保留其他 Idea 的审查结果供人工查看。"""
+        """保留已通过可行性和来源筛查的后备方向，数据审计由调度时完成。"""
         hypotheses = []
         for idea in self.workflow["ideas"]:
             hypothesis = dict(idea["hypothesis"])
             hypothesis["novelty_status"] = _hypothesis_novelty_status(idea)
-            if idea["idea_id"] != selected["idea_id"]:
+            source_id = idea.get("selected_dataset_source_id")
+            available = [row for row in idea.get("dataset_sources", []) if row["status"] == "AVAILABLE"]
+            source = next((row for row in available if row["source_id"] == source_id), None)
+            if source is None and available and idea["status"] in {"UNSELECTED", "DATA_READY"}:
+                source = available[0]
+            executable = idea is selected or (idea["status"] in {"UNSELECTED", "DATA_READY"} and source is not None)
+            if idea is not selected and executable and source:
+                hypothesis["generated_plan"] = dict(hypothesis["generated_plan"])
+                _freeze_candidate_source(hypothesis, source)
+            if not executable:
                 hypothesis["candidate_experiment_id"] = "unsupported"
                 hypothesis.pop("generated_plan", None)
             validate_artifact("hypothesis", hypothesis, source=f"Innovation Idea {idea['idea_id']}")
@@ -404,6 +412,7 @@ class InnovationDiscoveryWorkflow:
                 "related_works": [], "novelty_score": None, "feasibility_score": None,
                 "status": "GENERATED", "revision_count": 0, "novelty_reviews": [],
                 "dataset_sources": [], "data_sources_found": 0}
+        card["selected_dataset_source_id"] = None
         InnovationDiscoveryWorkflow._update_card(card, hypothesis)
         return card
 
@@ -420,6 +429,19 @@ class InnovationDiscoveryWorkflow:
         return (-idea["feasibility"]["score"], -hypothesis["discovery_value"]["score"],
                 -hypothesis["performance_value"]["score"], hypothesis["expected_cost"]["wall_minutes"],
                 idea["idea_id"])
+
+
+def _freeze_candidate_source(hypothesis: dict, source: dict) -> None:
+    """按选中的来源冻结版本和摘要，避免沿用另一个候选文件的元数据。"""
+    old = hypothesis["generated_plan"]["dataset"]
+    dataset = {k: v for k, v in old.items() if k != "fallback_sources"}
+    for key, field in (("version", "revision"), ("license", "license"), ("sha256", "sha256"), ("size_bytes", "size_bytes")):
+        if source.get(key) is not None:
+            dataset[field] = source[key]
+        elif old.get("source") != source["url"]:
+            dataset.pop(field, None)
+    dataset["source"] = source["url"]
+    hypothesis["generated_plan"]["dataset"] = dataset
 
 
 def _novelty_query(brief: ResearchBrief, hypothesis: Mapping) -> str:
@@ -679,7 +701,7 @@ def _hypothesis_novelty_status(idea: Mapping) -> str:
     decision = reviews[-1].get("decision") if reviews else None
     if decision == "PASS" or decision == "ACCEPT":
         return "ACCEPTED"
-    if decision == "PROVISIONAL_PASS":
+    if decision == "PROVISIONAL_PASS" or (reviews and reviews[-1].get("candidate_status") == "PROVISIONAL_PASS"):
         return "PROVISIONAL"
     if decision == "REJECT" or idea.get("status") == "NOVELTY_REJECTED":
         return "REJECTED"

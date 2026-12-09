@@ -175,6 +175,9 @@ def audit(path, spec):
         "target_distinct": len(labels) if target else None,
         "class_counts_range": [min(labels.values()), max(labels.values())]
         if labels and task_type == "classification" else None,
+        # 编码顺序与 load_rows 一致。完整且类别数有限时才报告，不披露原始标签。
+        **({"class_counts_by_encoded_id": [labels[label] for label in sorted(labels)]}
+           if task_type == "classification" and labels and not truncated and len(labels) <= COLUMN_SUMMARY_LIMIT else {}),
         "possible_target_leakage": [name[:100] for name in leaks[:COLUMN_SUMMARY_LIMIT]],
         "blockers": sorted(problems),
     }

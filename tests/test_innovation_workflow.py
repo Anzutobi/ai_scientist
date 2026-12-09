@@ -13,7 +13,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 from scientist_core.contracts.loader import now_iso, read_json, sha256_file, validate_artifact, write_json_atomic
-from scientist_core.research.dataset_audit import DataAnalysisError, load_innovation_dataset_audit, prepare_innovation_dataset
+from scientist_core.research.dataset_audit import (
+    DataAnalysisError, load_innovation_dataset_audit,
+    prepare_innovation_dataset,
+)
 from scientist_core.research.innovation import (
     InnovationDiscoveryWorkflow, _attach_prior_full_text, _substantive_revision_fields,
 )
@@ -263,18 +266,55 @@ class InnovationWorkflowTests(unittest.TestCase):
         self.assertEqual(planner.selections, 1)
         self.assertEqual(planner.reviews, {"H1": 2, "H2": 1, "H3": 1})
 
-    def test_exhausted_revision_cap_keeps_unresolved_ideas_for_review(self):
-        """修订上限不被当成科学拒绝，持续 REVISE 的候选需证据或人工处理。"""
+    def test_failed_selected_audit_advances_to_another_eligible_idea(self):
+        """首选资料审核退回后尝试下一候选，并保留各自的审核原因。"""
+        workflow = self.workflow(ScriptedPlanner())
+        calls = []
+        def discover(idea):
+            template = source_resolver()({"hypothesis_id": "H2"})[1]
+            return idea, template
+
+        def audit(idea):
+            calls.append(idea["hypothesis_id"])
+            if calls == ["H2"]:
+                raise DataAnalysisError("当前候选缺少有效标签")
+            return {"audit": {"directory": "analysis/dataset_audit/dataset-audit-H1",
+                              "task_id": "dataset-audit-H1", "record_sha256": "a" * 64,
+                              "artifact_receipt_sha256": "b" * 64,
+                              "feasibility": {"verdict": "SUITABLE", "reason": "Labels support the pilot."}}}
+
+        result = workflow.run([innovative_hypothesis(f"H{i}") for i in range(1, 5)], discover, audit)
+        self.assertEqual(calls, ["H2", "H1"])
+        self.assertEqual(result["recommendation"]["recommended_hypothesis_id"], "H1")
+        self.assertEqual(result["hypotheses"][1]["candidate_experiment_id"], "unsupported")
+        self.assertEqual(result["hypotheses"][3]["candidate_experiment_id"], GENERATED)
+        self.assertEqual(workflow.workflow["ideas"][1]["audit_failure"], "当前候选缺少有效标签")
+
+    def test_exhausted_revision_cap_keeps_unresolved_ideas_as_provisional(self):
+        """修订上限不被当成科学拒绝，候选带着证据不足状态继续筛选。"""
         planner = ScriptedPlanner(revise_all=True)
+        audit = {
+            "audit": {"status": "APPROVED", "scope": "research",
+                      "directory": "analysis/dataset_audit/dataset-audit-H2",
+                      "task_id": "dataset-audit-H2", "record_sha256": "a" * 64,
+                      "artifact_receipt_sha256": "b" * 64, "artifact_state": "APPROVED",
+                      "hypothesis_id": "H2",
+                      "feasibility": {"verdict": "SUITABLE", "reason": "Data supports the pilot."}},
+            "statistics": {"rows_checked": 40, "blockers": []},
+            "resource": {"source": "https://huggingface.co/datasets/demo/data.csv"},
+        }
         result = self.workflow(planner).run(
             [innovative_hypothesis(f"H{index}") for index in range(1, 4)],
-            source_resolver(no_sources=True),
-            lambda _: self.fail("data audit cannot run when no source passed discovery"),
+            source_resolver(),
+            lambda idea: audit if idea["hypothesis_id"] == "H2" else self.fail("only sourced H2 can be audited"),
         )
-        self.assertEqual(result["status"], "NEEDS_HUMAN")
+        self.assertEqual(result["status"], "READY")
         saved = read_json(self.root / "plan/innovation_discovery.json")
-        self.assertEqual(saved["phase"], "NEEDS_HUMAN")
-        self.assertTrue(all(idea["status"] == "INSUFFICIENT_EVIDENCE" for idea in saved["ideas"]))
+        self.assertEqual(saved["phase"], "READY")
+        self.assertTrue(all(idea["status"] in {"PROVISIONAL_PASS", "FEASIBLE", "DATA_READY",
+                                                "SOURCE_SEARCHED", "UNSELECTED", "SELECTED"}
+                            for idea in saved["ideas"]))
+        self.assertTrue(all(idea["status"] != "NOVELTY_REJECTED" for idea in saved["ideas"]))
         self.assertTrue(all(idea["revision_count"] == 2 for idea in saved["ideas"]))
         self.assertTrue(all(planner.reviews[idea] == 3 for idea in planner.reviews))
 
@@ -578,7 +618,7 @@ class InnovationWorkflowTests(unittest.TestCase):
         self.assertIn("minority anchor stability", " ".join(planner.planned_queries["H1"][1]).lower())
         self.assertEqual(states["H2"]["status"], "PROVISIONAL_PASS")
         self.assertTrue(states["H2"]["novelty_reviews"][0]["supplementary_search"])
-        self.assertEqual(states["H3"]["status"], "INSUFFICIENT_EVIDENCE")
+        self.assertEqual(states["H3"]["status"], "PROVISIONAL_PASS")
         self.assertEqual(states["H3"]["novelty_reviews"][-1]["evidence_status"], "INSUFFICIENT")
         self.assertEqual(states["H4"]["status"], "PROVISIONAL_PASS")
         self.assertIn("review-H1", search.deep_read_requests)
@@ -615,7 +655,7 @@ class InnovationWorkflowTests(unittest.TestCase):
                             for idea in workflow.workflow["ideas"]))
 
     def test_revision_without_material_change_does_not_consume_revision_budget(self):
-        """Planner 原样重复 Idea 时进入证据不足待复核状态，不计一次修订。"""
+        """Planner 原样重复 Idea 时保留候选，不计一次实质修订。"""
         class NoMaterialRevisionPlanner(ScriptedPlanner):
             def revise_innovation_idea(self, brief, hypothesis, review, references):
                 if hypothesis["hypothesis_id"] == "H1":
@@ -630,7 +670,8 @@ class InnovationWorkflowTests(unittest.TestCase):
         self.assertIsNone(reason)
         self.assertIn("H1", workflow.workflow["unresolved_idea_ids"])
         self.assertEqual(first["revision_count"], 0)
-        self.assertEqual(first["status"], "INSUFFICIENT_EVIDENCE")
+        self.assertEqual(first["status"], "PROVISIONAL_PASS")
+        self.assertEqual(first["novelty_reviews"][-1]["candidate_status"], "PROVISIONAL_PASS")
         self.assertEqual(first["novelty_reviews"][-1]["changed_elements"], [])
 
     def test_substantive_revision_tracks_question_and_evidence_gap(self):
@@ -853,35 +894,37 @@ class DatasetReadinessTests(unittest.TestCase):
                     "draft": {"task": task_spec, "dataset_sha256": source_sha},
                 },
             })()
+            audit_root = root / "H1" / "preflight"
             with patch.dict(os.environ, {"SCIENTIST_RESOURCE_ROOT": str(inputs)}):
                 result = prepare_innovation_dataset(
-                    root, idea, task, state, brief, DatasetReadinessPlanner(), protocol,
-                    lambda **_: LocalAnalysisGateway(), byte_limit=100_000, offline=False,
+                    audit_root, idea, task, state, brief, DatasetReadinessPlanner(), protocol,
+                    lambda **_: LocalAnalysisGateway(), byte_limit=100_000, offline=False, research_root=root,
                 )
-                verified = load_innovation_dataset_audit(root, idea, require_suitable=True)
+                self.assertEqual(result["audit"]["preflight_root"], "H1/preflight")
+                verified = load_innovation_dataset_audit(audit_root, idea, require_suitable=True)
                 write_json_atomic(root / "plan/research_plan.v1.json", {"hypotheses": [idea]})
                 revised = {**idea, "generated_plan": {**idea["generated_plan"], "metrics": {
                     "balanced_accuracy": {"recipe": "balanced_accuracy", "direction": "maximize"},
                 }}}
-                reused = load_innovation_dataset_audit(root, revised, require_suitable=True)
+                reused = load_innovation_dataset_audit(audit_root, revised, require_suitable=True)
                 self.assertEqual(reused["resource"]["sha256"], verified["resource"]["sha256"])
                 pilot = root / "H1" / "runs" / "research-audit-001-EXP001-H1-R01"
                 frozen = prepare_resources(
                     pilot, {"hypothesis_id": "H1", "generated_plan": revised["generated_plan"]},
                     deadline=time.monotonic() + 10, byte_limit=100_000, offline=True, pilot=None,
-                    frozen_from=root,
+                    frozen_from=audit_root,
                 )
                 SupervisorAdapter._verify_dataset_audit(pilot, frozen)
                 changed = {**revised, "generated_plan": {**revised["generated_plan"], "dataset": {
                     **revised["generated_plan"]["dataset"], "target": "feature",
                 }}}
                 with self.assertRaisesRegex(DataAnalysisError, "未批准当前 Idea"):
-                    load_innovation_dataset_audit(root, changed, require_suitable=True)
+                    load_innovation_dataset_audit(audit_root, changed, require_suitable=True)
             self.assertEqual(result["audit"]["artifact_state"], "APPROVED")
             self.assertEqual(verified["statistics"]["rows_checked"], 40)
             self.assertEqual(verified["audit"]["feasibility"]["verdict"], "SUITABLE")
-            self.assertTrue((root / "resources/dataset").is_file())
-            self.assertTrue((root / verified["audit"]["directory"] / "analysis_record.json").is_file())
+            self.assertTrue((audit_root / "resources/dataset").is_file())
+            self.assertTrue((audit_root / verified["audit"]["directory"] / "analysis_record.json").is_file())
             self.assertEqual(frozen["files"][0]["sha256"], verified["resource"]["sha256"])
 
 
@@ -1003,8 +1046,8 @@ class InnovationPlanStageTests(unittest.TestCase):
             self.assertEqual(frame["evidence_refs"], ["EV_001"])
             self.assertEqual(read_json(root / "plan/recommendation.json")["recommended_hypothesis_id"], "H2")
             self.assertEqual(plan["hypotheses"][1]["candidate_experiment_id"], GENERATED)
-            self.assertEqual(sum(item["candidate_experiment_id"] != "unsupported"
-                                 for item in plan["hypotheses"]), 1)
+            self.assertEqual([item["hypothesis_id"] for item in plan["hypotheses"]
+                              if item["candidate_experiment_id"] == GENERATED], ["H1", "H2", "H3"])
             self.assertTrue((root / "plan/innovation.md").is_file())
 
 

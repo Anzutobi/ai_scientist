@@ -45,6 +45,19 @@ class PlannerTests(unittest.TestCase):
         return ResearchBrief("Does scaling improve classifier accuracy?", "machine-learning",
                              {"max_wall_minutes": 20}, {})
 
+    def test_missingness_audit_receives_task_design_and_preserves_verdict(self):
+        """审核者区分模拟缺失与自然缺失，并可拒绝不符合研究要求的数据。"""
+        import json
+        brief = ResearchBrief.from_task({"question": "缺失值研究", "background": "对完整数据模拟缺失"})
+        def review(messages):
+            payload = json.loads(messages[-1]["content"])
+            self.assertEqual(payload["task_background"], brief.background)
+            self.assertEqual(payload["quality_statistics"], {"missing": 0})
+            self.assertIn("受控注入", messages[0]["content"])
+            return {"verdict": "UNSUITABLE", "reason": "本数据没有方案要求的分组字段"}
+        result = ResearchPlanner(review).assess_innovation_dataset(brief, {}, {"missing": 0}, {})
+        self.assertEqual(result["verdict"], "UNSUITABLE")
+
     def test_distribution_name_is_normalized_to_python_import_name(self):
         """把模型常写的 scikit-learn 发行名转换为 Worker 可验证的 sklearn 导入名。"""
         self.assertEqual(_normalize_import_packages(["scikit-learn", "numpy", "sklearn"]),
@@ -250,6 +263,21 @@ class PlannerTests(unittest.TestCase):
         with self.assertRaisesRegex(PlannerError, "不能换掉"):
             planner.revise_evaluation(h, {}, self.brief())
         self.assertEqual(h["generated_plan"]["dataset"]["ref"], "sklearn.iris")
+
+    def test_metric_revision_preserves_data_and_can_reply_to_reviewer(self):
+        """字段级修订或只回复意见都保留已审数据。"""
+        from tests.test_innovation_workflow import innovative_hypothesis
+        idea = innovative_hypothesis("H1")
+        idea["dataset_candidates"] = ["sklearn.iris"]
+        idea["generated_plan"]["dataset"].update(ref="sklearn.iris", source="builtin:sklearn.iris", target="target")
+        metrics = {"accuracy": {"recipe": "accuracy", "direction": "maximize"}}
+        for response in ({"metrics": metrics}, {"review_reply": "注入规则将在实验方案中审查。"}):
+            revised = ResearchPlanner(lambda _, r=response: dict(r)).revise_evaluation(idea, {}, self.brief())
+            self.assertEqual(revised["generated_plan"]["dataset"], idea["generated_plan"]["dataset"])
+            if "metrics" in response:
+                self.assertEqual(revised["metric_candidates"], ["accuracy"])
+            else:
+                self.assertEqual(revised["review_reply"], response["review_reply"])
 
     def test_direct_experiment_freezes_generated_scoring_and_split(self):
         """目录外的概率指标通过直接研究入口保留方法、评价目标与种子。"""
@@ -630,6 +658,25 @@ class PlannerTests(unittest.TestCase):
             ResearchPlanner(lambda _: {}).analyze_experiment(
                 {"experiment_id": "EXP001-H1"}, {"verification_status": "QUARANTINED"}, {},
             )
+
+    def test_assessment_repairs_invalid_citation_once(self):
+        """允许模型更正一次错误引用，反复引用不存在记录仍然拒绝。"""
+        import json
+        spec = {"experiment_id": "EXP001-H1", "hypothesis_id": "H1", "experiment_kind": "PILOT"}
+        record = {"verification_status": "VERIFIED", "run_id": "2026-12-01-001-EXP001-H1-R01",
+                  "metrics": {}, "evaluation_ids": ["cell-A/evaluation_001"]}
+        response = {"scientific_status": "INCONCLUSIVE", "recommended_action": "TERMINATE_INCONCLUSIVE",
+                    "supporting_evidence_ids": [], "contradicting_evidence_ids": [],
+                    "pilot_evidence_ids": ["unknown"], "limitations": ["Only one seed."],
+                    "reasoning_summary": "Only one pilot result is available."}
+        def revise(messages):
+            context = json.loads(messages[-1]["content"])
+            return {**response, "pilot_evidence_ids": context.get("citation_feedback", {}).get(
+                "evaluation_ids", ["unknown"])}
+        self.assertEqual(ResearchPlanner(revise).analyze_experiment(spec, record, {})["pilot_evidence_ids"],
+                         record["evaluation_ids"])
+        with self.assertRaisesRegex(PlannerError, "不存在"):
+            ResearchPlanner(lambda _: dict(response)).analyze_experiment(spec, record, {})
 
     def test_assessment_normalizes_null_optional_protocol_change(self):
         """OpenAI-compatible null for an omitted optional change request is normalized away."""
