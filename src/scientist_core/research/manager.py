@@ -894,7 +894,7 @@ class ExperimentManager:
             pilot = previous["spec"]
             comparable = ("dataset_ref", "split_ref", "baseline_ref", "evaluator_ref",
                           "method_ref", "primary_metric", "secondary_metrics", "min_effect",
-                          "promotion_conditions", "benchmark_context", "generated_plan")
+                          "promotion_conditions", "benchmark_context", "generated_plan", "pilot_sample_fraction")
             for field in comparable:
                 if spec.get(field) != pilot.get(field):
                     raise PlannerError("确认实验必须沿用 Pilot 的方法、数据与指标", field)
@@ -1051,8 +1051,8 @@ class ExperimentManager:
                 or assessment.get("run_id") != node["run_id"]
                 or assessment.get("experiment_id") != spec["experiment_id"]
                 or assessment.get("metrics") != result["metrics"]
-                or not set(assessment["supporting_evidence_ids"] + assessment["contradicting_evidence_ids"])
-                <= set(result["evaluation_ids"])):
+                or not {*assessment["supporting_evidence_ids"], *assessment["contradicting_evidence_ids"],
+                        *assessment.get("pilot_evidence_ids", [])} <= set(result["evaluation_ids"])):
             raise ExecutionError("FAILED_POLICY", "科学评估与核验结果不一致")
         if not assessment_path.is_file():
             write_json_atomic(assessment_path, assessment)
@@ -1065,7 +1065,8 @@ class ExperimentManager:
             and (item.get("research_decision") or {}).get("status") == "APPLIED"
             for item in tree["nodes"]
         )
-        if spec["experiment_kind"] == "PILOT" and completed_additional >= 1:
+        if (spec["experiment_kind"] == "PILOT" and completed_additional >= 1
+                and assessment.get("recommended_action") != "RUN_CONFIRMATION"):
             self._request_next_branch_decision(tree, node, hypothesis, assessment)
             return
         decision = None
@@ -1242,7 +1243,7 @@ class ExperimentManager:
     def _validate_research_decision(self, tree: dict, hypothesis: dict, node: dict, spec: dict,
                                     assessment: dict, decision: dict) -> str | None:
         """Manager 独立校验 ResearchDecision 的证据、目标、预算和批准边界。"""
-        actions = {"RETRY_SAME_PROTOCOL", "REVISE_EXPERIMENT", "RUN_ADDITIONAL_EVIDENCE",
+        actions = {"RETRY_SAME_PROTOCOL", "REVISE_EXPERIMENT", "RUN_ADDITIONAL_EVIDENCE", "RUN_CONFIRMATION",
                    "SWITCH_HYPOTHESIS", "SPAWN_HYPOTHESIS", "TERMINATE_BRANCH", "STOP_RESEARCH",
                    "PAUSE_FOR_HUMAN"}
         if (not isinstance(decision, dict) or decision.get("status") != "PENDING_VALIDATION"
@@ -1250,8 +1251,8 @@ class ExperimentManager:
                 or decision.get("source_hypothesis_id") != hypothesis["hypothesis_id"]
                 or decision.get("proposed_action") not in actions):
             return "Decision binding or action is invalid"
-        expected = {item for item in assessment["supporting_evidence_ids"] +
-                    assessment["contradicting_evidence_ids"]}
+        expected = {*assessment["supporting_evidence_ids"], *assessment["contradicting_evidence_ids"],
+                    *assessment.get("pilot_evidence_ids", [])}
         diagnostics = node.get("error_analysis", {})
         diagnosis = experiment_directory(self.root, self.state, node) / "analysis/error_analysis/analysis.json"
         if diagnosis.is_file():
@@ -1277,6 +1278,15 @@ class ExperimentManager:
             return "Decision cites evidence outside the verified result and analysis"
         action = decision["proposed_action"]
         target = decision.get("target_hypothesis_id")
+        if action == "RUN_CONFIRMATION" and (
+            spec["experiment_kind"] != "PILOT"
+            or assessment.get("recommended_action") != action
+            or assessment.get("scientific_status") not in {"INCONCLUSIVE", "PRELIMINARY_SUPPORT"}
+            or not set(decision.get("evidence_refs", [])).intersection(assessment.get("pilot_evidence_ids", []))
+            or decision.get("user_approval_required")
+            or target not in {None, hypothesis["hypothesis_id"]}
+        ):
+            return "Confirmation requires the current hypothesis and a cited Pilot feasibility recommendation"
         if action == "SWITCH_HYPOTHESIS":
             candidate = next((item for item in tree["hypotheses"] if item["hypothesis_id"] == target), None)
             if (candidate is None or candidate["status"] not in {"QUEUED", "PROMISING"}
@@ -1642,6 +1652,7 @@ def _render_derived_hypothesis(hypothesis: dict, audit: dict) -> str:
 def _assessment_action(action: str, experiment_kind: str, scientific_status: str) -> str:
     """映射树级允许动作到既有 RunAssessment 与 DecisionPolicy 兼容动作。"""
     return {
+        "RUN_CONFIRMATION": "RUN_CONFIRMATION",
         "RETRY_SAME_PROTOCOL": "REPAIR_AND_RETRY",
         "REVISE_EXPERIMENT": "REVISE_EXPERIMENT",
         "RUN_ADDITIONAL_EVIDENCE": ("PROMOTE_TO_FEASIBILITY"

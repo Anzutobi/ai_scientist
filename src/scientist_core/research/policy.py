@@ -37,6 +37,11 @@ class PlannerRecommendationPolicy:
         action = assessment.get("recommended_action")
         scientific = assessment.get("scientific_status")
         stage = spec.get("experiment_kind")
+        if action == "RUN_CONFIRMATION":
+            if (stage != "PILOT" or scientific not in {"PRELIMINARY_SUPPORT", "INCONCLUSIVE"}
+                    or not assessment.get("pilot_evidence_ids")):
+                raise TransitionError("confirmation requires a feasible, verified Pilot with cited observations")
+            return Transition(action, "PROMISING")
         if action == "PROMOTE_TO_FEASIBILITY":
             if scientific != "PRELIMINARY_SUPPORT" or not assessment.get("supporting_evidence_ids"):
                 raise TransitionError("promotion requires Planner-supported evidence")

@@ -88,10 +88,18 @@ def model_response(messages, config):
             "contradicting_evidence_ids": [], "limitations": ["Limited to the registered holdout."],
             "reasoning_summary": "The verified paired contrast was compared with the frozen threshold.",
         }
+        if value["experiment_spec"]["experiment_kind"] == "PILOT":
+            assert "方法机制是否合理" in system
+            assert result["cells"][0]["sample_counts"]["target_fraction"] == 0.2
+            response.update(
+                recommended_action="RUN_CONFIRMATION", pilot_evidence_ids=result["evaluation_ids"][:1],
+                reasoning_summary="The paired Pilot ran reliably at small scale and justifies a held-out test.",
+            )
     elif "run_assessment" in value and "available_actions" in value:
         assessment = value["run_assessment"]
         if value["dossier_context"].get("experiment_kind") == "PILOT":
-            action = "RUN_ADDITIONAL_EVIDENCE"
+            assert "RUN_CONFIRMATION" in value["available_actions"]
+            action = "RUN_CONFIRMATION"
         elif assessment["recommended_action"] == "PROMOTE_TO_FEASIBILITY":
             action = "STOP_RESEARCH"
         else:
@@ -104,7 +112,8 @@ def model_response(messages, config):
             "proposed_action": action,
             "target_hypothesis_id": targets[0] if action == "SWITCH_HYPOTHESIS" else None,
             "reason": "继续收集独立证据，或由用户确认下一条备选研究路线。",
-            "evidence_refs": assessment["supporting_evidence_ids"] + assessment["contradicting_evidence_ids"],
+            "evidence_refs": (assessment["supporting_evidence_ids"] + assessment["contradicting_evidence_ids"]
+                              + assessment.get("pilot_evidence_ids", [])),
             "required_checks": ["BUDGET", "PROTOCOL"],
             "user_approval_required": action == "SWITCH_HYPOTHESIS",
         }
@@ -190,7 +199,12 @@ class ResearchCliTests(unittest.TestCase):
             self.assertIn("[H1](H1/假设.md)", report)
             self.assertNotIn("[H2](H2/假设.md)", report)
             self.assertFalse((run / "H2/假设.md").exists())
+            assessment = first_hypothesis[0]["assessment"]
+            self.assertEqual(assessment["scientific_status"], "INCONCLUSIVE")
+            self.assertEqual(assessment["supporting_evidence_ids"], [])
+            self.assertEqual(first_hypothesis[0]["research_decision"]["proposed_action"], "RUN_CONFIRMATION")
             self.assertEqual(first_hypothesis[-1]["research_decision"]["proposed_action"], "TERMINATE_BRANCH")
+            self.assertIn("每组训练 18 条，评价 6 条", report)
             self.assertIn("预先登记的晋升条件", report)
             self.assertIn("no comparable holdout result", report)
             self.assertIn("**推荐 H1**", report)
@@ -244,6 +258,14 @@ class ResearchCliTests(unittest.TestCase):
                 self.assertEqual(read_yaml(directory / "runtime_protocol.yaml")["approval"], binding)
                 approved = read_json(run / binding["path"])
                 self.assertEqual(approved["verdict"], "APPROVED")
+            pilot_split = read_json(pilot / "cell-01-baseline/split.json")
+            self.assertEqual(pilot_split, read_json(pilot / "cell-01-candidate/split.json"))
+            for cell in confirmation.glob("cell-*"):
+                confirmation_split = read_json(cell / "split.json")
+                self.assertEqual(len(confirmation_split["train_ids"]), 90)
+                self.assertEqual(len(confirmation_split["evaluation_ids"]), 30)
+                self.assertTrue(set(pilot_split["train_ids"] + pilot_split["evaluation_ids"])
+                                .isdisjoint(confirmation_split["evaluation_ids"]))
             pilot_code = read_json(pilot / "worker_implementation.json")
             confirmation_code = read_json(confirmation / "worker_implementation.json")
             self.assertEqual(confirmation_code["provider"], "pilot_snapshot")

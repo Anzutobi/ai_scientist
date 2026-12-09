@@ -11,6 +11,7 @@ from typing import Callable
 from ..capabilities.deep_read import deep_read
 from ..capabilities.paper_enrichment import build_paper_evidence
 from ..capabilities.search import Paper, SearchError, search_all, search_crossref
+from ..capabilities.skills import load_skill
 from ..contracts.loader import ContractError, now_iso, read_json, sha256_file, validate_artifact, write_json_atomic
 from .budget import remaining_seconds
 from .generated_evaluator import validate_metrics
@@ -334,7 +335,8 @@ class ProtocolManagement:
                 )]
         last_observed = observed[-1]["spec"] if observed else {}
         guarded = {"primary_metric", "secondary_metrics", "metric_directions", "evaluator_ref", "dataset_ref",
-                   "split_ref", "min_effect", "promotion_conditions", "stop_conditions", "generated_plan"}
+                   "split_ref", "min_effect", "promotion_conditions", "stop_conditions", "generated_plan",
+                   "pilot_sample_fraction"}
         if observed and any(last_observed.get(key) != spec.get(key) for key in guarded):
             problems = [*problems, issue("amendment", "结果可见后申请改变评价口径、数据或判定标准",
                                         "由人工审核变更并用新任务独立验证")]
@@ -519,6 +521,10 @@ class ProtocolManagement:
                 "Supervisor ArtifactGate 和 Planner 的验证链。不要要求没有定义的指标或重复运行人工计算。"
                 "字段级风险按 Charter 明确要求核查；CSV 表头在 Skill 执行时才读取，不要求协议提前硬编码未声明字段。"
             )
+        if kind == "experiment" and draft.get("experiment_kind") == "PILOT":
+            skill = load_skill("pilot-experiment")
+            if skill:
+                reviewer += "\n\n" + skill.digest(3500)
         review = self._ask(payload, system_prompt=reviewer)
         if review["verdict"] == "NEEDS_EVIDENCE":
             record["search"], found = self._search(review.get("search_query", ""))

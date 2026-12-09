@@ -25,7 +25,7 @@ LABELS = {
     "DEEP_READ": "安排全文深读", "SUPPLEMENT": "安排补查文献", "LITERATURE_REUSED": "沿用前次文献",
     "CANDIDATE": "候选", "QUEUED": "等待", "ACTIVE": "正在研究", "UNVIABLE": "当前不可执行",
     "INFEASIBLE_RESOURCE": "资源条件不可行", "FAILED_CONDITIONS": "调用条件失败",
-    "PROMISING": "预实验支持继续", "CONTRADICTED": "证据与假设相反",
+    "PROMISING": "获准进入确认实验", "CONTRADICTED": "证据与假设相反",
     "CONFIRMED_WITHIN_SCOPE": "在当前范围内获得支持",
     "PILOT": "预实验", "CONFIRMATION": "确认实验", "VERIFIED": "已核验", "PLANNED": "已预留",
     "FAILED_POLICY": "协议或核验失败", "FAILED_ENGINEERING": "执行失败", "TIMED_OUT": "超时",
@@ -33,6 +33,7 @@ LABELS = {
     "BLOCKED_PROTOCOL": "协议待处理", "AMENDMENT_REQUESTED": "已提交变更请求",
     "DRAFT_SUPERSEDED": "旧草案待替换",
     "AMENDMENT_REJECTED": "协议变更请求已拒绝",
+    "RUN_CONFIRMATION": "建议运行确认实验",
     "PROMOTE_TO_FEASIBILITY": "建议晋升或完成确认", "REVISE_EXPERIMENT": "建议修改预实验",
     "SWITCH_HYPOTHESIS": "建议切换假设", "TERMINATE_INCONCLUSIVE": "建议结束，证据不足",
     "REPAIR_AND_RETRY": "建议修复并重试",
@@ -273,6 +274,14 @@ def _experiment(lines: list[str], directory: Path, report: Path, node: dict, hea
                   f"- 数据 · {_text(spec.get('dataset_name', spec['dataset_ref']))}",
                   f"- 比较 · {spec['baseline_ref']} → {spec['method_ref']}",
                   f"- 评价器 · {spec['evaluator_ref']}　种子 · {', '.join(map(str, spec['seeds']))}"])
+    result_cells = (node.get("result") or {}).get("cells", [])
+    counts = result_cells[0].get("sample_counts") if result_cells else None
+    if counts:
+        lines.append(f"- 每组训练 {counts['train_rows']} 条，评价 {counts['evaluation_rows']} 条")
+        if "target_fraction" in counts:
+            lines.append(f"- 预实验目标比例 {counts['target_fraction']:.0%}。"
+                         f"对应完整规模每组训练 {counts['full_train_rows']} 条，评价 {counts['full_evaluation_rows']} 条")
+            lines.extend(f"- 抽样调整 · {_text(reason)}" for reason in counts["adjustments"])
     if spec.get("protocol_binding"):
         binding = spec["protocol_binding"]
         link = binding["path"] if report.parent.name != "research" else "../" + binding["path"]

@@ -20,8 +20,9 @@
     "metrics": {"type": "object", "additionalProperties": {"type": "number"}},
     "supporting_evidence_ids": {"type": "array", "items": {"type": "string"}},
     "contradicting_evidence_ids": {"type": "array", "items": {"type": "string"}},
+    "pilot_evidence_ids": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string"}},
     "limitations": {"type": "array", "items": {"type": "string"}},
-    "recommended_action": {"enum": ["PROMOTE_TO_FEASIBILITY", "REVISE_EXPERIMENT", "SWITCH_HYPOTHESIS",
+    "recommended_action": {"enum": ["PROMOTE_TO_FEASIBILITY", "RUN_CONFIRMATION", "REVISE_EXPERIMENT", "SWITCH_HYPOTHESIS",
       "TERMINATE_INCONCLUSIVE", "REPAIR_AND_RETRY", "RUN_ADDITIONAL_EVIDENCE", "SPAWN_HYPOTHESIS",
       "STOP_RESEARCH", "PAUSE_FOR_HUMAN"]},
     "protocol_change_request": {

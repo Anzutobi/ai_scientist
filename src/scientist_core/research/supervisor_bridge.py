@@ -112,7 +112,9 @@ def verify_cell(cell: Path, external_root: Path, research_id: str, experiment_id
         training_data = cell / "worker/training_data.json"
         if training_data.is_file():
             input_paths.append(training_data)
+        counts = read_json(cell / "split.json").get("sample_counts")
         write_json_atomic(cell / "verified.json", {
+            **({"sample_counts": counts} if counts else {}),
             "run_id": run_id, "metrics": scores, "report": report.relative_to(cell).as_posix(),
             "report_sha256": sha256_file(report),
             "inputs": {path.relative_to(cell).as_posix(): sha256_file(path) for path in input_paths},

@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
 from ..capabilities import llm
+from ..capabilities.skills import load_skill
 from ..contracts.loader import ContractError, load_schema, read_json, validate_artifact
 from .budget import BudgetError
 from .generated_evaluator import validate_metrics
@@ -18,6 +19,7 @@ from .resources import (GENERATED, GENERATED_CAPABILITY, generated_entry, valida
                         validate_local_sources)
 
 ChatJson = Callable[[List[Dict[str, str]]], Dict[str, Any]]
+PILOT_SAMPLE_FRACTION = 0.2
 _INNOVATION_SKILL = Path(__file__).resolve().parents[3] / "skills" / "innovation-discovery" / "SKILL.md"
 try:
     INNOVATION_GUIDANCE = _INNOVATION_SKILL.read_text(encoding="utf-8")
@@ -87,14 +89,18 @@ primary_metric、secondary_metrics、benchmark_context、seeds、
 resource_budget (max_wall_seconds、max_evaluator_calls，每个 cell 的评价次数等于指标数)、
 controls (same_data_split、paired_seed 为 true)、promotion_conditions、stop_conditions。
 Pilot 恰用一个种子；确认只需返回 seeds 和 resource_budget，使用 3–5 个不同种子，首个与 Pilot 相同。
-benchmark_context 应说明基准是否与本实验的数据划分、指标及基线可比。缺少可比数值时，写明局限。可选的 min_effect 用实验指标的原生单位表示最小有意义改善。
+benchmark_context 应说明基准是否与本实验的数据划分、指标及基线可比。缺少可比数值时，写明局限。
+在 promotion_conditions 内分别说明预实验续跑的可行性要求和确认实验的科学判定条件。
+可选的 min_effect 用实验指标的原生单位表示确认实验中最小有意义改善。
 """
 
 ASSESSMENT_SYSTEM = """你是 Research Planner 的实验评价模式。只能基于已通过 Supervisor 核验的 EvaluationRecord 和实验协议作判断。
 Pilot 结果只允许标为 PRELIMINARY_SUPPORT、CONTRADICTED 或 INCONCLUSIVE，不写成最终科学结论。
-推荐动作只能是 PROMOTE_TO_FEASIBILITY、REVISE_EXPERIMENT、SWITCH_HYPOTHESIS、TERMINATE_INCONCLUSIVE 或 REPAIR_AND_RETRY。修订与重试建议只用于 Pilot。
+推荐动作只能是 RUN_CONFIRMATION（仅 Pilot）、PROMOTE_TO_FEASIBILITY（确认实验支持结论）、REVISE_EXPERIMENT、SWITCH_HYPOTHESIS、TERMINATE_INCONCLUSIVE 或 REPAIR_AND_RETRY。修订与重试建议只用于 Pilot。
 只返回 scientific_status、recommended_action、supporting_evidence_ids、contradicting_evidence_ids、
- limitations、reasoning_summary，以及可选 protocol_change_request。使用 REVISE_EXPERIMENT 时必须给出
+ limitations、reasoning_summary，以及可选 protocol_change_request 和 pilot_evidence_ids。
+ RUN_CONFIRMATION 可搭配 INCONCLUSIVE，需在 pilot_evidence_ids 引用本次核验记录，并在 reasoning_summary 解释方法可靠性。
+ 使用 REVISE_EXPERIMENT 时必须给出
  protocol_change_request，含 field_path、reason 和 proposed_value，明确希望修改的协议位置、原因和 JSON 新值。
 证据 ID 只能引用核验记录中的 ID，建议晋升时至少引用一条。
 使用预登记的评价标准，解释相对基线的差值、方向、一致性和领域实际意义。仅在 benchmark 可比时参考其分数。
@@ -110,6 +116,12 @@ EXPLORATORY_ANALYSIS_SYSTEM = """你负责审核 ErrorAnalysis 提出的补充�
 RUN 必须选择输入中的 question_id。SKIP 的 question_id 为 null。
 补充探索用于解释和生成假设，禁止将其当成预登记统计结果或改变实验协议。
 """
+
+
+def _pilot_guidance() -> str:
+    """在设计、结果评估和续跑决策时加载同一份预实验方法说明。"""
+    skill = load_skill("pilot-experiment")
+    return "\n\n" + skill.digest(3500) if skill else ""
 
 
 class PlannerError(RuntimeError):
@@ -980,7 +992,8 @@ class ResearchPlanner:
     ) -> Dict[str, Any]:
         """为活跃假设设计 Pilot，并将结果校验为 ExperimentSpec。"""
         entries = list(catalog)
-        payload = self._ask(PILOT_SYSTEM, {
+        pilot_sample_fraction = previous.get("pilot_sample_fraction") if previous else PILOT_SAMPLE_FRACTION
+        payload = self._ask(PILOT_SYSTEM + _pilot_guidance(), {
             "research_id": research_id,
             "research_question": brief.research_question,
             "background": brief.background,
@@ -989,6 +1002,7 @@ class ResearchPlanner:
             "hard_constraints": dict(brief.hard_constraints),
             "experiment_catalog": entries,
             "experiment_kind": kind,
+            "pilot_sample_fraction": pilot_sample_fraction,
             "previous_experiment": previous,
             "previous_assessment": previous_assessment,
             "protocol_feedback": protocol_feedback,
@@ -996,6 +1010,9 @@ class ResearchPlanner:
             "dataset_audit": dict(dataset_audit) if dataset_audit is not None else None,
             "user_experiment_spec": dict(user_experiment_spec) if user_experiment_spec is not None else None,
         })
+        payload.pop("pilot_sample_fraction", None)
+        if kind == "PILOT" and pilot_sample_fraction is not None:
+            payload["pilot_sample_fraction"] = pilot_sample_fraction
         if kind == "CONFIRMATION" and previous is not None:
             payload = {**{key: value for key, value in previous.items() if key != "protocol_binding"},
                        **{key: payload.get(key) for key in ("seeds", "resource_budget")}}
@@ -1116,14 +1133,14 @@ class ResearchPlanner:
         direct_spec = read_json(direct_spec_path) if direct_spec_path and direct_spec_path.is_file() else None
         evidence = {key: verified_result[key] for key in ("run_id", "metrics", "evaluation_ids")}
         evidence["cells"] = [
-            {key: cell[key] for key in ("arm", "seed", "metrics", "evaluation_ids")}
+            {key: cell[key] for key in ("arm", "seed", "metrics", "evaluation_ids", "sample_counts") if key in cell}
             for cell in verified_result.get("cells", [])
         ]
-        prompt = ASSESSMENT_SYSTEM
+        prompt = ASSESSMENT_SYSTEM + (_pilot_guidance() if experiment["experiment_kind"] == "PILOT" else "")
         if direct_spec:
             prompt += (
                 "\n这是用户锁定的直接实验。不得提出修改对照、候选、数据、指标或假设范围。"
-                "Pilot 只可建议 PROMOTE_TO_FEASIBILITY 或 TERMINATE_INCONCLUSIVE。"
+                "Pilot 只可建议 RUN_CONFIRMATION 或 TERMINATE_INCONCLUSIVE。"
                 "规格外的指标、显著性检验和额外随机划分只能列入 limitations，不得要求为阻断条件。"
             )
         payload = self._ask(prompt, {
@@ -1145,7 +1162,14 @@ class ResearchPlanner:
             raise PlannerError("REVISE_EXPERIMENT 必须明确提供字段、原因和建议值")
         validate_artifact("run_assessment", payload, source="Planner RunAssessment")
         valid_ids = set(verified_result["evaluation_ids"])
-        cited = set(payload["supporting_evidence_ids"] + payload["contradicting_evidence_ids"])
+        cited = {*payload["supporting_evidence_ids"], *payload["contradicting_evidence_ids"],
+                 *payload.get("pilot_evidence_ids", [])}
+        if payload["recommended_action"] == "RUN_CONFIRMATION" and (
+            experiment["experiment_kind"] != "PILOT"
+            or payload["scientific_status"] not in {"INCONCLUSIVE", "PRELIMINARY_SUPPORT"}
+            or not payload.get("pilot_evidence_ids")
+        ):
+            raise PlannerError("建议确认实验时，必须引用本次预实验记录并报告结果与局限")
         if not cited <= valid_ids:
             raise PlannerError("结果分析引用了不存在的评价记录")
         return payload
@@ -1161,8 +1185,12 @@ class ResearchPlanner:
         available = {"RETRY_SAME_PROTOCOL", "REVISE_EXPERIMENT", "RUN_ADDITIONAL_EVIDENCE",
                      "SWITCH_HYPOTHESIS", "SPAWN_HYPOTHESIS", "TERMINATE_BRANCH", "STOP_RESEARCH",
                      "PAUSE_FOR_HUMAN"}
+        pilot = dossier_context.get("experiment_kind") == "PILOT"
+        if pilot and assessment.get("recommended_action") == "RUN_CONFIRMATION":
+            available.add("RUN_CONFIRMATION")
         allowed_evidence = set(assessment.get("supporting_evidence_ids", []))
         allowed_evidence.update(assessment.get("contradicting_evidence_ids", []))
+        allowed_evidence.update(assessment.get("pilot_evidence_ids", []))
         diagnostics = dossier_context.get("analysis_report") or {}
         findings = diagnostics.get("findings", []) if isinstance(diagnostics, Mapping) else []
         finding_ids = {item.get("finding_id") for item in findings if isinstance(item, Mapping)}
@@ -1174,7 +1202,9 @@ class ResearchPlanner:
             "切换既有假设或创建衍生假设必须设置 user_approval_required=true。"
             "TERMINATE_BRANCH 只结束当前假设，STOP_RESEARCH 才结束整个研究。"
             "只返回 proposed_action、target_hypothesis_id、reason、evidence_refs、required_checks、"
-            "user_approval_required。",
+            "user_approval_required。"
+            "RUN_CONFIRMATION 延续当前方案，只在已复核可行性且预算允许时使用，引用本次 Pilot 的核验记录。"
+            + (_pilot_guidance() if pilot else ""),
             {"run_assessment": dict(assessment), "dossier_context": dict(dossier_context),
              "remaining_hypotheses": hypotheses,
              "research_history": history,
@@ -1191,6 +1221,11 @@ class ResearchPlanner:
                 or not set(refs) <= allowed_refs or not isinstance(checks, list)
                 or not all(isinstance(item, str) for item in checks) or type(requires_approval) is not bool):
             raise PlannerError("ResearchDecision 缺少合法动作、原因、证据或审核要求")
+        if action == "RUN_CONFIRMATION" and (
+            not set(refs).intersection(assessment.get("pilot_evidence_ids", [])) or requires_approval
+            or target not in {None, dossier_context["hypothesis_id"]}
+        ):
+            raise PlannerError("确认实验必须沿用当前假设并引用其已核验的 Pilot 记录")
         if action == "SWITCH_HYPOTHESIS" and (target not in available_targets or not requires_approval):
             raise PlannerError("切换假设必须指定真实候选并等待用户批准")
         if action == "SPAWN_HYPOTHESIS" and (not requires_approval or not refs):
