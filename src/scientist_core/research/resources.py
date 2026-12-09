@@ -437,3 +437,47 @@ def split_rows(targets, kind: str, seed: int, classification: bool, *, min_evalu
         train.extend(development[width:])
         evaluation.extend(development[:width] if kind == "PILOT" else confirmation)
     return sorted(train), sorted(evaluation)
+
+
+def scale_experiment_split(spec: dict, seed: int, train: list[int], evaluation: list[int], *,
+                           strata=None, min_train: int = 2, min_evaluation: int = 1
+                           ) -> tuple[list[int], list[int], dict]:
+    """在已有开发划分内缩小 Pilot，记录目标、实际规模以及扩大样本的原因。"""
+    fraction = spec.get("pilot_sample_fraction")
+    if fraction is None:
+        return train, evaluation, {}
+    counts = {"full_train_rows": len(train), "full_evaluation_rows": len(evaluation)}
+    if spec["experiment_kind"] == "PILOT":
+        counts.update(target_fraction=fraction, adjustments=[])
+        rng = random.Random(seed)
+        for name, indexes, minimum, min_per_class in (
+            ("train", train, min_train, 2), ("evaluation", evaluation, min_evaluation, 1),
+        ):
+            target = math.ceil(len(indexes) * fraction)
+            chosen = _pilot_subset(indexes, target, minimum, strata, min_per_class, rng)
+            if len(chosen) > target:
+                counts["adjustments"].append(
+                    f"{name} 的比例目标为 {target} 条，为保留类别覆盖或满足最小样本数使用 {len(chosen)} 条"
+                )
+            if name == "train":
+                train = chosen
+            else:
+                evaluation = chosen
+    counts.update(train_rows=len(train), evaluation_rows=len(evaluation))
+    return train, evaluation, counts
+
+
+def _pilot_subset(indexes, target, minimum, strata, min_per_class, rng) -> list[int]:
+    """保留每个类别的最小数量，再按原类别占比填满目标样本数。"""
+    if strata is None:
+        return sorted(rng.sample(indexes, min(len(indexes), max(target, minimum))))
+    groups = {}
+    for index in sorted(indexes):
+        groups.setdefault(strata[index], []).append(index)
+    quotas = {label: min(min_per_class, len(group)) for label, group in groups.items()}
+    desired = min(len(indexes), max(target, minimum, sum(quotas.values())))
+    for _ in range(desired - sum(quotas.values())):
+        label = max((label for label in groups if quotas[label] < len(groups[label])),
+                    key=lambda label: desired * len(groups[label]) / len(indexes) - quotas[label])
+        quotas[label] += 1
+    return sorted(index for label, group in groups.items() for index in rng.sample(group, quotas[label]))

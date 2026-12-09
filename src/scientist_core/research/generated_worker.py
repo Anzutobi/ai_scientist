@@ -19,7 +19,7 @@ from .backends import ExecutionBackend
 from .generated_evaluator import AUDIT_METRICS, MAX_SILHOUETTE_ROWS, PROBABILITY_METRICS
 from .worker_container import WorkerContainer
 from .protocol_management import ProtocolChangeRequested
-from .resources import load_rows, split_rows
+from .resources import load_rows, scale_experiment_split, split_rows
 
 DEFAULT_WORKER_REPAIRS = 5
 
@@ -194,6 +194,10 @@ def prepare_cells(directory: Path, spec: dict, manifest: dict) -> tuple[dict, di
             targets if kind == "classification" else range(len(features)), spec["experiment_kind"],
             seed, kind == "classification", min_evaluation_rows=3 if clustering else 1,
         )
+        train, evaluated, counts = scale_experiment_split(
+            spec, seed, train, evaluated, strata=targets if kind == "classification" else None,
+            min_train=3 if clustering else 2, min_evaluation=3 if clustering else 1,
+        )
         if needs_features and len(evaluated) > MAX_SILHOUETTE_ROWS:
             raise GeneratedWorkerError(f"silhouette 留出样本数超过 {MAX_SILHOUETTE_ROWS}，需要修订数据行数预算")
         split_features = (_standardize(features, train)
@@ -217,6 +221,8 @@ def prepare_cells(directory: Path, spec: dict, manifest: dict) -> tuple[dict, di
                     del row["target"]
             reference.update(audit_ids=ids, audit_targets=[targets[i] for i in ids])
             split["audit_ids"] = ids
+        if counts:
+            split["sample_counts"] = counts
         for arm, method in (("baseline", spec["baseline_ref"]), ("candidate", spec["method_ref"])):
             cell = directory / f"cell-{index:02d}-{arm}"
             folder = cell / "worker"

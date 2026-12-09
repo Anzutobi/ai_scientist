@@ -11,7 +11,7 @@
     "decision_id": {"type": "string", "minLength": 8},
     "trigger_run_id": {"type": "string", "minLength": 8},
     "source_hypothesis_id": {"type": "string", "pattern": "^H[1-9][0-9]*(?:-R[1-9][0-9]*)*$"},
-    "proposed_action": {"enum": ["RETRY_SAME_PROTOCOL", "REVISE_EXPERIMENT", "RUN_ADDITIONAL_EVIDENCE",
+    "proposed_action": {"enum": ["RETRY_SAME_PROTOCOL", "REVISE_EXPERIMENT", "RUN_ADDITIONAL_EVIDENCE", "RUN_CONFIRMATION",
       "SWITCH_HYPOTHESIS", "SPAWN_HYPOTHESIS", "TERMINATE_BRANCH", "STOP_RESEARCH", "PAUSE_FOR_HUMAN"]},
     "target_hypothesis_id": {"type": ["string", "null"], "pattern": "^H[1-9][0-9]*(?:-R[1-9][0-9]*)*$"},
     "reason": {"type": "string", "minLength": 8, "maxLength": 1200},

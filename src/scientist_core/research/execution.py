@@ -30,7 +30,7 @@ from .generated_worker import (DEFAULT_WORKER_REPAIRS, GeneratedWorkerError, Wor
 from .layout import filesystem_path
 from .planner import PlannerError
 from .protocol_management import verify_binding
-from .resources import prepare_resources, verify_resources
+from .resources import prepare_resources, scale_experiment_split, verify_resources
 from .worker_container import IsolationError, WorkerContainer, execution_mode
 from .worker_agent import prepare_implementation
 
@@ -652,8 +652,15 @@ class SupervisorAdapter:
                             raise ExecutionError("FAILED_POLICY", "监督评分与概率或伪标签审计输入不一致")
                         if audit_pool:
                             result["pseudo_label_summary"] = audit_inputs["pseudo_label_summary"]
+                counts = result.get("sample_counts")
                 targets = evaluator_input[target_key]
-                pairing = (training["dataset_sha256"], targets, evaluator_input.get("features"))
+                if spec.get("pilot_sample_fraction") and (
+                    not counts or counts["evaluation_rows"] != len(evaluator_input["predictions"])
+                    or (split is not None and (split.get("sample_counts") != counts
+                                              or counts["train_rows"] != len(split["train_ids"])))
+                ):
+                    raise ExecutionError("FAILED_POLICY", "已核验样本数量与执行划分不一致")
+                pairing = (training["dataset_sha256"], targets, evaluator_input.get("features"), counts)
                 if arm == "baseline":
                     reference = pairing, split
                 elif pairing != reference[0] or (split is not None and reference[1] is not None and split != reference[1]):
@@ -773,21 +780,31 @@ class SupervisorAdapter:
             list(range(len(targets))), test_size=0.2,
             stratify=targets if is_classification else None, random_state=2026,
         )
+        min_train = 2
+        if spec.get("pilot_sample_fraction") and spec["experiment_kind"] == "PILOT":
+            implementation = read_json(directory / "worker_implementation.json")
+            min_train = max(min_train, *(arm["parameters"]["params"].get("n_neighbors", 0)
+                                         for arm in implementation["arms"].values()))
         for index, seed in enumerate(spec["seeds"], 1):
             train, pilot = train_test_split(
                 development, test_size=0.25,
                 stratify=targets[development] if is_classification else None, random_state=seed,
             )
             evaluated = pilot if spec["experiment_kind"] == "PILOT" else confirmation
+            train, evaluated, counts = scale_experiment_split(
+                spec, seed, train, evaluated, strata=targets if is_classification else None, min_train=min_train,
+            )
             split = {"train_ids": train, "evaluation_ids": evaluated, "seed": seed,
                      "kind": spec["experiment_kind"]}
+            if counts:
+                split["sample_counts"] = counts
             for arm, method in (("baseline", spec["baseline_ref"]), ("candidate", spec["method_ref"])):
                 cell = directory / f"cell-{index:02d}-{arm}"
                 worker = cell / "worker"
                 evaluator = cell / "evaluator"
                 worker.mkdir(parents=True)
                 evaluator.mkdir()
-                if len(train) < 2 or not evaluated:
+                if len(train) < min_train or not evaluated:
                     raise ExecutionError("FAILED_ENGINEERING", "清理缺失样本后，实验分割为空或样本不足")
                 data = {
                     "training_features": features[train].tolist(),

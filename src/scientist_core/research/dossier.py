@@ -32,6 +32,10 @@ def build_experiment_dossier(run_directory: Path, node: dict, *, analysis_ref: d
             "metrics": dict(result["metrics"]), "seed_count": len(spec["seeds"]),
             "result_sha256": _canonical_sha256(result),
         }
+        counts = {str(cell["seed"]): cell["sample_counts"] for cell in result.get("cells", [])
+                  if cell["arm"] == "baseline" and "sample_counts" in cell}
+        if counts:
+            experiment_summary["sample_counts_by_seed"] = counts
     dataset_audit = _dataset_audit_reference(run_directory)
     limitations = list((assessment or {}).get("limitations", []))
     if result is not None and assessment is None:

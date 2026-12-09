@@ -12,10 +12,25 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from scientist_core.research.execution import SupervisorAdapter
+from scientist_core.research.resources import scale_experiment_split
 from scientist_core.analysis.error_analysis import ErrorAnalysisService
 from scientist_core.contracts.loader import read_json
 from scientist_core.research.worker_agent import source_for
 from scientist_core.supervisor.registry import BUNDLED_SUPERVISOR
+
+
+class PilotSamplingTests(unittest.TestCase):
+    def test_small_stratified_sample_expands_and_records_why(self):
+        """极小类别至少在两组划分中出现，抽样比例不足时记入执行记录。"""
+        spec = {"experiment_kind": "PILOT", "pilot_sample_fraction": 0.2}
+        targets = [0] * 8 + [1] * 3
+        train, evaluation, counts = scale_experiment_split(
+            spec, 42, [0, 1, 2, 3, 4, 8, 9], [5, 6, 7, 10], strata=targets,
+        )
+        self.assertEqual(sorted(targets[i] for i in train), [0, 0, 1, 1])
+        self.assertEqual(sorted(targets[i] for i in evaluation), [0, 1])
+        self.assertEqual(len(counts["adjustments"]), 2)
+        self.assertTrue(set(train).isdisjoint(evaluation))
 
 
 @unittest.skipUnless(
