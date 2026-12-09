@@ -71,6 +71,12 @@
       }
     },
     "notes": {"type": "string"},
+    "writing": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "generate_academic_paper": {"type": "boolean", "default": false}
+      }
+    },
     "memory": {
       "type": "object",
       "additionalProperties": false,

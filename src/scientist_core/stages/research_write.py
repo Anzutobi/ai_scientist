@@ -1,8 +1,11 @@
 """按研究模式交付知识报告或哈希约束的实验 Writer 产物。"""
+import os
+
 from ..contracts.loader import ContractError
 from ..research.budget import BudgetError, BudgetExhausted, ResearchChat
 from ..research.intent import KNOWLEDGE, load_research_mode
 from ..research.knowledge import MARKDOWN_PATH, REPORT_PATH, load_knowledge_report
+from ..research.paper_artifacts import write_academic_paper_artifacts
 from ..research.report import write_knowledge_markdown
 from ..research.writer import write_research_report
 from .base import Check, GateResult, StageContext
@@ -46,7 +49,25 @@ class ResearchWriteStage:
         except (ContractError, OSError, TypeError, ValueError) as error:
             return GateResult(checks=[Check("RESEARCH-WRITER", False, detail=str(error))],
                               artifacts=["paper/writer_input.json"], wait_for_human=True)
+        artifacts = ["paper/writer_input.json", result["paper"], result["claims"], result["checklist"]]
+        writer_check = Check("RESEARCH-WRITER", True, detail=f"claims={result['claim_count']}")
+        configured = bool((ctx.task.get("writing") or {}).get("generate_academic_paper", False))
+        override = os.environ.get("SCIENTIST_GENERATE_ACADEMIC_PAPER", "").strip().casefold()
+        academic_enabled = configured or override in {"1", "true", "yes", "on"}
+        if not academic_enabled:
+            return GateResult(
+                checks=[writer_check, Check("PAPER-LATEX-SKIPPED", True, "warn",
+                                            "writing.generate_academic_paper=false，保留 Markdown、claims 和 checklist")],
+                artifacts=artifacts,
+            )
+        try:
+            paper_artifacts = write_academic_paper_artifacts(ctx.run_dir)
+        except (ContractError, OSError, TypeError, ValueError) as error:
+            return GateResult(checks=[writer_check, Check("PAPER-LATEX-SOURCE", False, detail=str(error))],
+                              artifacts=artifacts, wait_for_human=True)
         return GateResult(
-            checks=[Check("RESEARCH-WRITER", True, detail=f"claims={result['claim_count']}")],
-            artifacts=["paper/writer_input.json", result["paper"], result["claims"], result["checklist"]],
+            checks=[writer_check]
+                   + [Check(item["id"], item["ok"], item["severity"], item["detail"])
+                      for item in paper_artifacts["checks"]],
+            artifacts=[*artifacts, *paper_artifacts["artifacts"]],
         )

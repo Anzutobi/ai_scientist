@@ -156,6 +156,7 @@ class ResearchCliTests(unittest.TestCase):
                 "SCIENTIST_LLM_BASE_URL": "http://127.0.0.1:9999/v1",
                 "SCIENTIST_LLM_MODEL": "test-model",
                 "SCIENTIST_SUPERVISOR_ROOT": str(SUPERVISOR),
+                "SCIENTIST_GENERATE_ACADEMIC_PAPER": "true",
             }), patch("scientist_core.stages.literature.search_all", side_effect=search), \
                  patch("scientist_core.capabilities.deep_read._fetch_text", return_value=HTML), \
                  patch("scientist_core.capabilities.llm.chat_json_with_usage", side_effect=model_response), \
@@ -210,6 +211,13 @@ class ResearchCliTests(unittest.TestCase):
                             read_json(run / "gates/05_write.json"))
             self.assertTrue((run / "paper/claims.jsonl").is_file())
             self.assertTrue((run / "paper/checklist.md").is_file())
+            for relative in ("paper/paper.tex", "paper/paper.template.tex", "paper/refs.bib",
+                             "paper/README.md", "paper/Makefile", "paper/build.ps1",
+                             "paper/tables/per_seed_results.tex", "paper/tables/verified_metrics.tex"):
+                self.assertTrue((run / relative).is_file(), relative)
+            paper_gate = read_json(run / "gates/05_write.json")
+            self.assertIn("PAPER-LATEX-SOURCE", {item["id"] for item in paper_gate["checks"]})
+            self.assertIn("PAPER-PDF | NOT RUN", (run / "paper/checklist.md").read_text(encoding="utf-8"))
             self.assertIn("did not support", (run / "paper/paper.md").read_text(encoding="utf-8"))
             pilot, confirmation = [
                 run / "H1" / "runs" / item["run_id"] for item in first_hypothesis

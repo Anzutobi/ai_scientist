@@ -5,16 +5,24 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import yaml
 
 from scientist_core.contracts.loader import now_iso, read_json, sha256_file, write_json_atomic, write_jsonl_atomic
 from scientist_core.research.dossier import write_experiment_dossier
-from scientist_core.research.writer import build_writer_input, write_research_report
+from scientist_core.research.paper_artifacts import write_academic_paper_artifacts
+from scientist_core.research.writer import (
+    build_writer_input,
+    load_verified_writer_sources,
+    write_research_report,
+)
+from scientist_core.stages.base import StageContext
+from scientist_core.stages.research_write import ResearchWriteStage
 
 
 class ResearchWriterTests(unittest.TestCase):
-    def _research(self, root: Path) -> tuple[Path, dict]:
+    def _research(self, root: Path, *, with_approved_analysis: bool = False) -> tuple[Path, dict]:
         task = yaml.safe_load((Path(__file__).resolve().parents[1] / "configs/feasibility_task.yaml")
                               .read_text(encoding="utf-8"))
         task.update(task_id="writer-fixture", question="Does the verified baseline improve accuracy?")
@@ -22,7 +30,12 @@ class ResearchWriterTests(unittest.TestCase):
         state = {"run_id": "research-writer-001", "output_layout": "by_hypothesis", "created_at": now_iso()}
         write_json_atomic(root / "state.json", state)
         (root / "literature").mkdir()
-        write_jsonl_atomic(root / "literature/evidence.jsonl", [{"evidence_id": "P1", "claim": "A bounded prior result."}])
+        write_jsonl_atomic(root / "literature/evidence.jsonl", [{
+            "evidence_id": "P1", "title": "A paper",
+            "authors": ["Example Author"], "year": 2025,
+            "source": {"type": "paper", "url": "https://example.org/paper.pdf", "doi": "10.1000/example"},
+            "claim": "A bounded prior result.",
+        }])
         (root / "plan").mkdir()
         write_json_atomic(root / "plan/research_mode.json", {
             "mode": "INNOVATION_DISCOVERY", "reason": "Review a new mechanism.", "source": "PLANNER",
@@ -36,17 +49,83 @@ class ResearchWriterTests(unittest.TestCase):
                 "nodes": []}
         run = root / "H1/runs/run-writer-001"
         run.mkdir(parents=True)
-        spec = {"research_id": state["run_id"], "hypothesis_id": "H1", "experiment_id": "EXP001-H1",
+        spec = {"schema_version": 1, "research_id": state["run_id"], "hypothesis_id": "H1", "experiment_id": "EXP001-H1",
                 "experiment_kind": "CONFIRMATION", "research_question": task["question"],
                 "dataset_ref": "sklearn.iris", "baseline_ref": "knn.raw", "method_ref": "knn.scaled",
                 "primary_metric": "accuracy", "secondary_metrics": [], "seeds": [42, 43, 44],
                 "metric_directions": {"accuracy": "maximize"}}
-        (run / "manifest.json").write_text("{}", encoding="utf-8")
         (run / "runtime_protocol.yaml").write_text("status: APPROVED\n", encoding="utf-8")
+        (run / "experiment_spec.json").write_text(
+            json.dumps(spec, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8",
+        )
+        evaluation_ids = ["run-writer-001-baseline", "run-writer-001-candidate"]
+        verified_result = {
+            "verification_status": "VERIFIED", "run_id": run.name, "evaluation_ids": evaluation_ids,
+            "metrics": {"baseline_accuracy": 0.7, "candidate_accuracy": 0.8,
+                        "delta_accuracy": 0.1, "improvement_accuracy": 0.1},
+            "cells": [
+                {"arm": "baseline", "seed": seed, "metrics": {"accuracy": 0.7 + (seed - 42) * 0.01},
+                 "evaluation_ids": [f"{evaluation_ids[0]}-{seed}"]}
+                for seed in (42, 43, 44)
+            ] + [
+                {"arm": "candidate", "seed": seed, "metrics": {"accuracy": 0.8 + (seed - 42) * 0.01},
+                 "evaluation_ids": [f"{evaluation_ids[1]}-{seed}"]}
+                for seed in (42, 43, 44)
+            ],
+        }
+        manifest = {
+            "research_id": state["run_id"], "experiment_id": spec["experiment_id"],
+            "run_id": run.name, "status": "VERIFIED",
+            "experiment_sha256": sha256_file(run / "experiment_spec.json"),
+            "protocol_sha256": sha256_file(run / "runtime_protocol.yaml"),
+            "evaluation_ids": evaluation_ids,
+        }
+        write_json_atomic(run / "manifest.json", manifest)
         node = {"run_id": run.name, "status": "VERIFIED", "spec": spec,
-                "result": {"metrics": {"baseline_accuracy": 0.7, "candidate_accuracy": 0.8,
-                                          "delta_accuracy": 0.1, "improvement_accuracy": 0.1}}}
-        write_experiment_dossier(run, node, analysis_ref=None, assessment={
+                "result": verified_result}
+        analysis_ref = None
+        if with_approved_analysis:
+            analysis_dir = run / "analysis/error_analysis"
+            supervisor_dir = analysis_dir / "supervisor"
+            supervisor_dir.mkdir(parents=True)
+            analysis = {
+                "schema_version": 1, "analysis_id": "analysis-writer-fixture",
+                "research_id": state["run_id"], "hypothesis_id": "H1",
+                "experiment_id": spec["experiment_id"], "run_id": run.name,
+                "status": "COMPLETED",
+                "source": {"verification_status": "VERIFIED"},
+                "scope": {"experiment_kind": "CONFIRMATION", "seed_count": 3},
+                "metric_diagnostics": {"analysis_plan": {"interpretation": "diagnostic_only"},
+                                       "metrics": {"accuracy": {
+                                           "paired_delta": {"mean": 0.1},
+                                           "test": {"ci95": [0.02, 0.18]},
+                                           "p_adjusted": 0.04,
+                                       }}},
+                "findings": [{"finding_id": "finding-001", "category": "error_case",
+                              "description": "One approved diagnostic identifies a repeated minority error.",
+                              "exploratory_only": True}],
+            }
+            write_json_atomic(analysis_dir / "analysis.json", analysis)
+            analysis_sha = sha256_file(analysis_dir / "analysis.json")
+            source_sha = "a" * 64
+            record = {"schema_version": 1, "task_id": "analysis-writer-fixture",
+                      "research_id": state["run_id"], "hypothesis_id": "H1",
+                      "experiment_run_id": run.name, "analysis_type": "error_diagnostic",
+                      "status": "COMPLETED", "verification_status": "VERIFIED",
+                      "source_sha256": source_sha, "output_files": {"analysis.json": analysis_sha},
+                      "generated_at": now_iso()}
+            write_json_atomic(analysis_dir / "analysis_record.json", record)
+            audit_path = supervisor_dir / "audit.jsonl"
+            audit_path.write_text('{"kind":"ANALYSIS_ACTION_COMPLETED","ok":true}\n', encoding="utf-8")
+            write_json_atomic(supervisor_dir / "artifact_receipt.json", {
+                "analysis_id": record["task_id"], "artifact_state": "APPROVED",
+                "analysis_record_sha256": sha256_file(analysis_dir / "analysis_record.json"),
+                "source_sha256": source_sha, "audit_sha256": sha256_file(audit_path),
+                "file_hashes": record["output_files"],
+            })
+            analysis_ref = {"path": "analysis/error_analysis/analysis.json",
+                            "sha256": analysis_sha, "status": "COMPLETED"}
+        write_experiment_dossier(run, node, analysis_ref=analysis_ref, assessment={
             "verification_status": "VERIFIED", "run_id": run.name, "experiment_id": spec["experiment_id"],
             "scientific_status": "PRELIMINARY_SUPPORT", "recommended_action": "PROMOTE_TO_FEASIBILITY",
             "reasoning_summary": "The verified scoped results support the registered hypothesis.",
@@ -63,6 +142,8 @@ class ResearchWriterTests(unittest.TestCase):
             package = build_writer_input(root)["input"]
             self.assertEqual(package["research_mode"], "INNOVATION_DISCOVERY")
             dossier = package["experiment_dossiers"][0]
+            self.assertTrue(dossier["experiment_manifest"]["path"].endswith("/manifest.json"))
+            self.assertTrue(dossier["experiment_spec"]["path"].endswith("/experiment_spec.json"))
             valid_path = dossier["dossier_path"]
             claim_text = "The candidate score increased within the verified scope."
             body = "\n\n".join(f"## {section}\n{claim_text}"
@@ -86,6 +167,170 @@ class ResearchWriterTests(unittest.TestCase):
                                              "evidence": [{"kind": "literature", "ref": "NOT_REGISTERED"}]}]}
             with self.assertRaisesRegex(ValueError, "unregistered literature"):
                 write_research_report(root, lambda _: bad)
+
+    def test_academic_adapter_keeps_existing_claims_and_uses_verified_seed_values(self):
+        """LaTeX、结果表和 BibTeX 只排版现有 claims 与冻结结果来源。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root, _ = self._research(Path(temporary))
+            dossier = build_writer_input(root)["input"]["experiment_dossiers"][0]
+            claim_text = "The registered candidate differs within the verified Iris comparison and remains within scope."
+            literature_text = "The literature source remains explicitly identified [cite:P1]."
+            sections = ("Introduction", "Related Work", "Method", "Experimental Setup", "Results",
+                        "Analysis", "Limitations", "Reproducibility", "Appendix")
+            body = "\n\n".join(
+                f"## {section}\n{claim_text}" + (f"\n\n{literature_text}" if section == "Related Work" else "")
+                for section in sections
+            )
+            claims = [
+                {"claim_id": "claim-001", "text": claim_text, "claim_type": "descriptive",
+                 "supports": ["H1"], "evidence": [{"kind": "dossier", "ref": dossier["dossier_path"]}],
+                 "uncertainty": "Only the registered dataset and split are covered.", "section": "Results"},
+                {"claim_id": "claim-002", "text": literature_text, "claim_type": "literature",
+                 "supports": ["H1"], "evidence": [{"kind": "literature", "ref": "P1"}],
+                 "uncertainty": "The source is included as retrieved background.", "section": "Related Work"},
+            ]
+            response = {"title": "A verified paper artifact fixture",
+                        "abstract": claim_text + " The conclusion remains within the registered scope.",
+                        "body": body, "claims": claims}
+            write_research_report(root, lambda _: response)
+            original_paper = (root / "paper/paper.md").read_bytes()
+            original_claims = (root / "paper/claims.jsonl").read_bytes()
+
+            result = write_academic_paper_artifacts(root)
+
+            paper_dir = root / "paper"
+            self.assertEqual((paper_dir / "paper.md").read_bytes(), original_paper)
+            self.assertEqual((paper_dir / "claims.jsonl").read_bytes(), original_claims)
+            self.assertTrue((paper_dir / "paper.template.tex").is_file())
+            self.assertTrue((paper_dir / "refs.bib").is_file())
+            self.assertTrue((paper_dir / "README.md").is_file())
+            self.assertTrue((paper_dir / "tables/verified_metrics.tex").is_file())
+            seed_table = (paper_dir / "tables/per_seed_results.tex").read_text(encoding="utf-8")
+            self.assertIn("42", seed_table)
+            self.assertIn("43", seed_table)
+            self.assertIn("44", seed_table)
+            self.assertIn("0.7", seed_table)
+            self.assertIn("0.8", seed_table)
+            tex = (paper_dir / "paper.tex").read_text(encoding="utf-8")
+            self.assertIn("\\bibliography{refs}", tex)
+            self.assertIn("\\cite{ref-", tex)
+            self.assertIn("\\input{tables/per_seed_results.tex}", tex)
+            bibliography = (paper_dir / "refs.bib").read_text(encoding="utf-8")
+            self.assertIn("A paper", bibliography)
+            self.assertIn("https://example.org/paper.pdf", bibliography)
+            checklist = (paper_dir / "checklist.md").read_text(encoding="utf-8")
+            self.assertIn("WRITE-NUMBER-TRACE", checklist)
+            self.assertIn("PAPER-PDF | NOT RUN", checklist)
+            self.assertIn("PAPER-RESULT-TABLES", {item["id"] for item in result["checks"]})
+
+    def test_academic_adapter_preserves_frozen_writer_input_hashes(self):
+        """适配层复用 WRITE 阶段输入快照，不能用变更后的来源重新封存。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root, _ = self._research(Path(temporary))
+            package = build_writer_input(root)["input"]
+            package_bytes = (root / "paper/writer_input.json").read_bytes()
+            dossier = package["experiment_dossiers"][0]
+            source_path = root / dossier["dossier_path"]
+            source_path.write_text(source_path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "hash changed"):
+                load_verified_writer_sources(root)
+
+            self.assertEqual((root / "paper/writer_input.json").read_bytes(), package_bytes)
+
+    def test_write_stage_keeps_review_report_when_academic_artifacts_are_disabled(self):
+        """默认测试设置保留 Markdown 报告和 claims，不生成排版副产物。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root, _ = self._research(Path(temporary))
+            context = StageContext(run_dir=root, task={"writing": {"generate_academic_paper": False}}, state={})
+            with patch("scientist_core.stages.research_write.write_research_report",
+                       return_value={"paper": "paper/paper.md", "claims": "paper/claims.jsonl",
+                                     "checklist": "paper/checklist.md", "claim_count": 1}), \
+                 patch("scientist_core.stages.research_write.write_academic_paper_artifacts") as academic_writer:
+                result = ResearchWriteStage().run(context)
+
+            academic_writer.assert_not_called()
+            self.assertIn("paper/paper.md", result.artifacts)
+            self.assertIn("PAPER-LATEX-SKIPPED", {check.id for check in result.checks})
+            self.assertFalse((root / "paper/paper.tex").exists())
+
+    def test_academic_adapter_wraps_long_claim_evidence_and_generates_reproducible_tables(self):
+        """长证据路径采用可折行表格列，逐 seed 表仅记录已核验原值。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root, _ = self._research(Path(temporary))
+            dossier = build_writer_input(root)["input"]["experiment_dossiers"][0]
+            claim_text = "A registered comparison remains within the available verified evidence scope."
+            evidence = [{"kind": "dossier", "ref": dossier["dossier_path"]}]
+            body = "\n\n".join(
+                f"## {section}\n{claim_text}"
+                for section in ("Introduction", "Related Work", "Method", "Experimental Setup", "Results",
+                                "Analysis", "Limitations", "Reproducibility", "Appendix")
+            )
+            response = {
+                "title": "A long-evidence formatting fixture",
+                "abstract": claim_text + " Results remain limited to the registered setting.",
+                "body": body,
+                "claims": [{"claim_id": "claim-001", "text": claim_text, "claim_type": "descriptive",
+                            "supports": ["H1"], "evidence": evidence,
+                            "uncertainty": "The evidence covers one registered dataset and split.",
+                            "section": "Results"}],
+            }
+            write_research_report(root, lambda _: response)
+
+            result = write_academic_paper_artifacts(root)
+
+            self.assertTrue(all(item["ok"] for item in result["checks"] if item["severity"] == "fail"))
+            claims_table = (root / "paper/tables/claims.tex").read_text(encoding="utf-8")
+            self.assertIn(r"L{.22\linewidth}", claims_table)
+            self.assertIn(r"\begin{longtable}", claims_table)
+            self.assertIn(r"\endfirsthead", claims_table)
+            seed_table = (root / "paper/tables/per_seed_results.tex").read_text(encoding="utf-8")
+            self.assertIn("run-writer-001", seed_table)
+            self.assertIn("42", seed_table)
+
+    def test_academic_adapter_uses_only_supervisor_approved_analysis(self):
+        """AnalysisReport 表只从哈希回执批准的 ErrorAnalysis 读取。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root, _ = self._research(Path(temporary), with_approved_analysis=True)
+            package = build_writer_input(root)["input"]
+            dossier = package["experiment_dossiers"][0]
+            self.assertEqual(set(dossier["analysis_approval"]), {"record", "receipt", "audit"})
+            claim_text = "The verified comparison is restricted to the registered scope."
+            body = "\n\n".join(
+                f"## {section}\n{claim_text} This is limited to the registered scope."
+                for section in ("Introduction", "Related Work", "Method", "Experimental Setup", "Results",
+                                "Analysis", "Limitations", "Reproducibility", "Appendix")
+            )
+            response = {"title": "Approved diagnostics remain traceable",
+                        "abstract": claim_text + " This is limited to the registered scope.", "body": body,
+                        "claims": [{"claim_id": "claim-001", "text": claim_text,
+                                    "claim_type": "descriptive", "supports": ["H1"],
+                                    "evidence": [{"kind": "dossier", "ref": dossier["dossier_path"]}],
+                                    "uncertainty": "Only one registered setting was assessed.",
+                                    "section": "Results"}]}
+            write_research_report(root, lambda _: response)
+            result = write_academic_paper_artifacts(root)
+            self.assertTrue(next(check["ok"] for check in result["checks"] if check["id"] == "PAPER-LATEX-SOURCE"))
+            self.assertNotIn("bibtex paper", (root / "paper/build.ps1").read_text(encoding="utf-8"))
+            table = (root / "paper/tables/error_analysis.tex").read_text(encoding="utf-8")
+            self.assertIn("0.1", table)
+            self.assertIn("0.02", table)
+            self.assertIn("0.18", table)
+            self.assertIn("0.04", table)
+            findings = (root / "paper/tables/error_findings.tex").read_text(encoding="utf-8")
+            self.assertIn("exploratory", findings)
+            self.assertIn("repeated minority error", findings)
+
+    def test_writer_input_binds_experiment_manifest_and_rejects_changes(self):
+        """WriterInputPackage 冻结 Supervisor manifest 与 ExperimentSpec 的 SHA-256。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root, _ = self._research(Path(temporary))
+            package = build_writer_input(root)["input"]
+            reference = package["experiment_dossiers"][0]["experiment_manifest"]
+            manifest = root / reference["path"]
+            manifest.write_text(manifest.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "manifest hash changed"):
+                build_writer_input(root)
 
     def test_writer_refuses_unhashed_or_traversing_sources(self):
         with tempfile.TemporaryDirectory() as temporary:

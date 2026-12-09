@@ -13,6 +13,8 @@ deliverables:
   - plan
   - raw_runs
   - analysis_report
+writing:
+  generate_academic_paper: false
 budget:
   max_wall_minutes: 90
   max_cost_usd: 1.0

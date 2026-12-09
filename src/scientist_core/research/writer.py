@@ -1,6 +1,7 @@
 """构造哈希绑定的 Writer 输入包并校验证据边界。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -10,6 +11,7 @@ from typing import Any, Callable
 
 from ..contracts.loader import (ContractError, read_json, sha256_file, validate_artifact,
                                 write_json_atomic, write_jsonl_atomic)
+from ..supervisor.analysis_artifact_gate import read_approved_analysis
 from .intent import load_research_mode
 from .layout import experiment_directory
 
@@ -80,19 +82,64 @@ def build_writer_input(root: Path) -> dict:
         for node in tree["nodes"]:
             if node.get("hypothesis_id") != hypothesis_id or not node.get("spec"):
                 continue
+            if (node.get("status") != "VERIFIED" or not isinstance(node.get("result"), dict)
+                    or node["result"].get("verification_status") != "VERIFIED"):
+                continue
+            if node["result"].get("run_id") != node.get("run_id"):
+                raise ContractError(f"Writer ResearchTree result is bound to another run: {node.get('run_id')}")
             run_dir = experiment_directory(root, state, node)
             dossier_path = run_dir / "analysis" / "dossier.json"
             report_path = run_dir / "analysis" / "report.md"
             if not dossier_path.is_file() or not report_path.is_file():
                 continue
             dossier = read_json(dossier_path)
-            if dossier.get("verification", {}).get("status") != "VERIFIED":
+            verification = dossier.get("verification", {})
+            if (dossier.get("verification", {}).get("status") != "VERIFIED"
+                    or dossier.get("run_id") != node["run_id"]
+                    or dossier.get("hypothesis_id") != hypothesis_id
+                    or dossier.get("experiment_id") != node["spec"].get("experiment_id")
+                    or dossier.get("experiment_kind") != node["spec"].get("experiment_kind")):
                 continue
+            manifest_relative = Path(verification.get("manifest_path", ""))
+            protocol_relative = Path(verification.get("protocol_path", ""))
+            manifest_path = _source_path(run_dir, manifest_relative)
+            protocol_path = _source_path(run_dir, protocol_relative)
+            experiment_spec_path = run_dir / "experiment_spec.json"
+            if not manifest_path.is_file() or not protocol_path.is_file() or not experiment_spec_path.is_file():
+                raise ContractError(f"Writer verified run provenance changed: {node['run_id']}")
+            if sha256_file(manifest_path) != verification.get("manifest_sha256"):
+                raise ContractError(f"Writer Supervisor manifest hash changed: {manifest_path.relative_to(root)}")
+            if sha256_file(protocol_path) != verification.get("protocol_sha256"):
+                raise ContractError(f"Writer experiment protocol hash changed: {protocol_path.relative_to(root)}")
+            manifest = read_json(manifest_path)
+            result = node["result"]
+            summary = dossier.get("experiment_summary") or {}
+            result_sha256 = _canonical_json_sha256(result)
+            if (manifest.get("status") != "VERIFIED" or manifest.get("run_id") != node["run_id"]
+                    or manifest.get("research_id") != tree["research_id"]
+                    or manifest.get("experiment_id") != node["spec"].get("experiment_id")
+                    or manifest.get("experiment_sha256") != sha256_file(experiment_spec_path)
+                    or manifest.get("protocol_sha256") != verification.get("protocol_sha256")
+                    or manifest.get("evaluation_ids") != result.get("evaluation_ids")
+                    or not isinstance(result.get("evaluation_ids"), list)
+                    or not result["evaluation_ids"]
+                    or any(not isinstance(item, str) or not item for item in result["evaluation_ids"])
+                    or len(result["evaluation_ids"]) != len(set(result["evaluation_ids"]))
+                    or result_sha256 != summary.get("result_sha256")
+                    or summary.get("metrics") != result.get("metrics")):
+                raise ContractError(f"Writer verified result does not match its Supervisor manifest: {node['run_id']}")
             analysis = dossier.get("analysis_ref")
             analysis_path = (run_dir / analysis["path"]) if analysis else None
             analysis_sha = analysis.get("sha256") if analysis else None
             if analysis_path and (not analysis_path.is_file() or sha256_file(analysis_path) != analysis_sha):
                 raise ContractError(f"Writer Dossier AnalysisReport hash mismatch: {analysis['path']}")
+            analysis_approval = None
+            if analysis_path:
+                analysis_approval = _validate_approved_error_analysis(
+                    root, run_dir, analysis_path, analysis_sha, node["run_id"],
+                )
+                if not analysis_approval:
+                    raise ContractError("Writer Dossier ErrorAnalysis has no Supervisor approval references")
             dossier_refs.append({
                 "hypothesis_id": hypothesis_id, "run_id": node["run_id"],
                 "experiment_kind": node["spec"]["experiment_kind"],
@@ -102,6 +149,9 @@ def build_writer_input(root: Path) -> dict:
                 "report_sha256": sha256_file(report_path),
                 "analysis_path": analysis_path.relative_to(root).as_posix() if analysis_path else None,
                 "analysis_sha256": analysis_sha,
+                "experiment_manifest": _file_ref(root, manifest_path),
+                "experiment_spec": _file_ref(root, experiment_spec_path),
+                "analysis_approval": analysis_approval,
             })
             runtime_protocol = run_dir / "runtime_protocol.yaml"
             if runtime_protocol.is_file():
@@ -143,6 +193,63 @@ def build_writer_input(root: Path) -> dict:
     validate_artifact("writer_input", writer_input)
     write_json_atomic(paper_dir / "writer_input.json", writer_input)
     return {"input": writer_input, "root": root, "citation_ids": citation_ids}
+
+
+def load_verified_writer_sources(root: Path) -> tuple[dict, dict[str, Any]]:
+    """读取 WRITE 阶段冻结的 WriterInputPackage 并校验其来源哈希。"""
+    root = Path(root).resolve()
+    package_path = root / "paper" / "writer_input.json"
+    if not package_path.is_file():
+        raise ContractError("Frozen WriterInputPackage is missing")
+    writer_input = read_json(package_path)
+    validate_artifact("writer_input", writer_input, source="paper/writer_input.json")
+    citation_ids = {
+        identifier
+        for source in writer_input["literature_sources"]
+        for identifier in source["citation_ids"]
+    }
+    prepared = {"input": writer_input, "root": root, "citation_ids": citation_ids}
+    return prepared, _load_sources(root, writer_input, full_literature=True)
+
+
+def _validate_approved_error_analysis(
+    research_root: Path, run_directory: Path, analysis_path: Path,
+    analysis_sha256: str | None, run_id: str,
+) -> dict[str, dict] | None:
+    """确认 Dossier 引用的 ErrorAnalysis 与 Supervisor 批准回执仍一致。"""
+    analysis_path = Path(analysis_path)
+    try:
+        relative = analysis_path.relative_to(run_directory)
+    except ValueError as error:
+        raise ContractError("Writer ErrorAnalysis path leaves its experiment run") from error
+    if (relative.is_absolute() or ".." in relative.parts or analysis_path.is_symlink()
+            or analysis_path.name != "analysis.json"):
+        raise ContractError("Writer ErrorAnalysis path is not a regular analysis.json source")
+    try:
+        record, receipt = read_approved_analysis(analysis_path.parent)
+    except (ContractError, OSError, ValueError) as error:
+        raise ContractError(f"Writer ErrorAnalysis is not Supervisor-approved: {error}") from error
+    report = read_json(analysis_path)
+    if (not isinstance(analysis_sha256, str)
+            or receipt.get("file_hashes", {}).get("analysis.json") != analysis_sha256
+            or sha256_file(analysis_path) != analysis_sha256
+            or record.get("analysis_type") != "error_diagnostic"
+            or record.get("verification_status") != "VERIFIED"
+            or record.get("experiment_run_id") != run_id
+            or report.get("run_id") != run_id
+            or report.get("source", {}).get("verification_status") != "VERIFIED"):
+        raise ContractError("Writer ErrorAnalysis approval is not bound to the verified run")
+    return {
+        "record": _file_ref(research_root, analysis_path.parent / "analysis_record.json"),
+        "receipt": _file_ref(research_root, analysis_path.parent / "supervisor" / "artifact_receipt.json"),
+        "audit": _file_ref(research_root, analysis_path.parent / "supervisor" / "audit.jsonl"),
+    }
+
+
+def _canonical_json_sha256(value: Any) -> str:
+    """生成与 ExperimentDossier 一致的规范化 JSON 哈希。"""
+    payload = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def write_research_report(root: Path, chat: Callable[[list[dict]], dict]) -> dict:
@@ -275,7 +382,7 @@ def write_research_report(root: Path, chat: Callable[[list[dict]], dict]) -> dic
             "checklist": "paper/checklist.md", "claim_count": len(claims)}
 
 
-def _load_sources(root: Path, package: dict) -> dict[str, Any]:
+def _load_sources(root: Path, package: dict, *, full_literature: bool = False) -> dict[str, Any]:
     """校验每份源文件的相对路径和冻结哈希后再传给 Writer。"""
     inputs = [*package["hypothesis_refs"], *package["literature_sources"], package["research_tree"],
               *package["protocol_refs"], *package["dataset_audit_refs"], *package["decision_history_refs"]]
@@ -283,19 +390,33 @@ def _load_sources(root: Path, package: dict) -> dict[str, Any]:
         inputs.append({"path": dossier["dossier_path"], "sha256": dossier["dossier_sha256"]})
         if dossier["analysis_path"]:
             inputs.append({"path": dossier["analysis_path"], "sha256": dossier["analysis_sha256"]})
+        for name in ("experiment_manifest", "experiment_spec"):
+            if dossier.get(name):
+                inputs.append(dossier[name])
+        if dossier.get("analysis_approval"):
+            for reference in dossier["analysis_approval"].values():
+                inputs.append(reference)
         inputs.append({"path": dossier["report_path"], "sha256": dossier["report_sha256"]})
+    literature_paths = {item["path"] for item in package["literature_sources"]}
     payload = {}
     for reference in {item["path"]: item for item in inputs}.values():
         relative = Path(reference["path"])
         if relative.is_absolute() or ".." in relative.parts:
             raise ContractError("Writer source paths must remain under the research root")
         source = _source_path(root, relative)
-        if not source.is_file() or sha256_file(source) != reference["sha256"]:
+        if not source.is_file():
             raise ContractError(f"Writer source is missing or hash changed: {relative.as_posix()}")
-        raw = source.read_text(encoding="utf-8")
-        if source.suffix in {".json", ".jsonl"}:
-            payload[relative.as_posix()] = [json.loads(line) for line in raw.splitlines()[:40] if line.strip()] \
-                if source.suffix == ".jsonl" else json.loads(raw)
+        data = source.read_bytes()
+        if hashlib.sha256(data).hexdigest() != reference["sha256"]:
+            raise ContractError(f"Writer source is missing or hash changed: {relative.as_posix()}")
+        raw = data.decode("utf-8").replace("\r\n", "\n")
+        if source.suffix == ".jsonl":
+            lines = raw.splitlines()
+            if not (full_literature and relative.as_posix() in literature_paths):
+                lines = lines[:40]
+            payload[relative.as_posix()] = [json.loads(line) for line in lines if line.strip()]
+        elif source.suffix == ".json":
+            payload[relative.as_posix()] = json.loads(raw)
         else:
             payload[relative.as_posix()] = raw[:20_000]
     return payload
@@ -309,6 +430,12 @@ def _all_source_refs(package: dict) -> list[dict]:
         paths.extend([{"path": dossier["dossier_path"]}, {"path": dossier["report_path"]}])
         if dossier["analysis_path"]:
             paths.append({"path": dossier["analysis_path"]})
+        for name in ("experiment_manifest", "experiment_spec"):
+            if dossier.get(name):
+                paths.append({"path": dossier[name]["path"]})
+        if dossier.get("analysis_approval"):
+            paths.extend({"path": reference["path"]}
+                         for reference in dossier["analysis_approval"].values())
     return paths
 
 

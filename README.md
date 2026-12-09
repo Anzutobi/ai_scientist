@@ -115,7 +115,7 @@ python -m scientist_core study --data "D:\我的数据\samples.csv"
 - **Supervisor** 负责可信评价、产物核验和审计。确认实验沿用预实验的模型代码，在预留数据上重复验证。
 - **Manager** 筛选可执行候选、分配预算和维护研究树。每个 VERIFIED run 依次产生 RunAssessment 和 ResearchDecision；Manager 校验目标、证据、预算与协议，再执行当前分支续跑或结束。跨方向切换和衍生假设进入 `WAITING_HUMAN` 后才可启动。
 
-单次实验的人工入口是 `H*/runs/<run_id>/analysis/report.md`，系统恢复读取 `dossier.json`，确定性诊断事实位于 `analysis/error_analysis/analysis.json`。底层 Gate 与哈希审计继续保留。全树使用 `研究总览.md`、`research/tree.json` 和本次实验 Dossier。Writer 在可写作终态核对 `paper/writer_input.json` 所列源文件 hash 后写入草稿、claims 和 checklist。
+单次实验的人工入口是 `H*/runs/<run_id>/analysis/report.md`，系统恢复读取 `dossier.json`，确定性诊断事实位于 `analysis/error_analysis/analysis.json`。底层 Gate 与哈希审计继续保留。全树使用 `研究总览.md`、`research/tree.json` 和本次实验 Dossier。Writer 在可写作终态核对 `paper/writer_input.json` 所列源文件 hash 后写入草稿、claims 和 checklist。标准化 LaTeX、图表与 PDF 构建入口可在 `configs/feasibility_task.yaml` 开启。
 
 以下各节介绍项目架构与开发接口。
 

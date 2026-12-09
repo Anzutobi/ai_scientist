@@ -13,7 +13,7 @@ from scientist_core import orchestrator
 from scientist_core.cli import build_parser
 from scientist_core.study_cli import _interview
 from scientist_core.contracts.loader import read_json, write_json_atomic, write_jsonl_atomic
-from scientist_core.research.intent import EXPERIMENTAL, EXPLORATORY, KNOWLEDGE, select_research_mode
+from scientist_core.research.intent import EXPERIMENTAL, EXPLORATORY, INNOVATION, KNOWLEDGE, select_research_mode
 from scientist_core.research.models import ResearchBrief
 from scientist_core.stages.base import GateResult
 from scientist_core.stages.registry import build_registry
@@ -97,9 +97,26 @@ class ResearchIntentTests(unittest.TestCase):
                 self.assertEqual(report["sources"]["ev-001"]["year"], 2024)
                 self.assertIn("https://doi.org/10.1000/knn",
                               (root / "paper/knowledge_report.md").read_text(encoding="utf-8"))
+                self.assertFalse((root / "paper/paper.tex").exists())
+                self.assertFalse((root / "paper/claims.jsonl").exists())
                 self.assertEqual(orchestrator.validate_artifacts(root)["knowledge_report"], 1)
         self.registry["EXP"].run.assert_not_called()
         self.registry["DIAG"].run.assert_not_called()
+
+    def test_innovation_fallback_runs_only_knowledge_writer(self):
+        """创新缺少可核验文献时通过生产阶段路由交付知识报告。"""
+        self.mode_response = {"mode": INNOVATION, "reason": "需要探索新的改进思路。"}
+        root = self.run_dir("研究一种改进小样本分类的新方法", with_evidence=False)
+        with patch("scientist_core.stages.research_write.write_academic_paper_artifacts") as academic_writer:
+            state = orchestrator.run(root, self.registry, research=True)
+
+        self.assertEqual(state["status"], "DONE")
+        self.assertEqual(read_json(root / "plan/research_mode.json")["mode"], KNOWLEDGE)
+        self.assertEqual(read_json(root / "plan/knowledge_report.json")["verification_status"], "LITERATURE_ONLY")
+        self.assertEqual({item.name for item in (root / "paper").iterdir()}, {"knowledge_report.md"})
+        self.registry["EXP"].run.assert_not_called()
+        self.registry["DIAG"].run.assert_not_called()
+        academic_writer.assert_not_called()
 
     def test_resume_recovers_legacy_effect_misclassification(self):
         root = self.run_dir("有什么好的方法可以提升小样本学习的效果？")

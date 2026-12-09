@@ -59,7 +59,21 @@
         "dossier_path": {"type": "string"}, "dossier_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
         "report_path": {"type": "string"}, "report_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
         "analysis_path": {"type": ["string", "null"]},
-        "analysis_sha256": {"type": ["string", "null"], "pattern": "^[a-f0-9]{64}$"}
+        "analysis_sha256": {"type": ["string", "null"], "pattern": "^[a-f0-9]{64}$"},
+        "experiment_manifest": {"$ref": "#/definitions/file_ref"},
+        "experiment_spec": {"$ref": "#/definitions/file_ref"},
+        "analysis_approval": {"oneOf": [
+          {"$ref": "#/definitions/analysis_approval"}, {"type": "null"}
+        ]}
+      }
+    },
+    "analysis_approval": {
+      "type": "object", "additionalProperties": false,
+      "required": ["record", "receipt", "audit"],
+      "properties": {
+        "record": {"$ref": "#/definitions/file_ref"},
+        "receipt": {"$ref": "#/definitions/file_ref"},
+        "audit": {"$ref": "#/definitions/file_ref"}
       }
     }
   }
