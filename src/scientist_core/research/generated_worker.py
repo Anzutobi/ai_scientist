@@ -25,7 +25,7 @@ DEFAULT_WORKER_REPAIRS = 5
 
 WORKER_PROMPT = """你是科研实验 Worker。针对 arm 写完整 Python 源码，只返回 JSON 对象 {"source":"..."}。如果具备 protocol_version 且锁定协议确实无法执行，可改为返回
 {"protocol_change":{"reason":"具体原因","field_path":"resource_budget.max_wall_seconds","proposed_value":240} }。字段路径和建议值必须精确，等待审理。
-实现 predict(train_rows, test_rows, seed, resources)。train_rows 的行格式 {"features":{...},"target":...}；
+只能使用控制器实际传入的本折 train_rows 和 test_rows；不要重复加载原始公开数据或自行替代已冻结的外层划分。实现 predict(train_rows, test_rows, seed, resources)。train_rows 的行格式 {"features":{...},"target":...}；
 test_rows 每行只有特征字典。返回与 test_rows 顺序一致的 Python 标量或 JSON 结构列表。分类返回整数标签，回归返回有限数值。
 聚类 train_rows 只有 features，返回每个 test_rows 样本的非负整数簇 ID。仅用训练划分拟合，采用冻结的距离。
 若 data.output_fields 非空，返回 JSON 对象，predictions 为最终预测标签。probabilities 为按编码 0..K-1 排列、每行和为一的概率矩阵，预测类别必须达到该行最大概率。
@@ -255,9 +255,13 @@ def _validate_source(source: str, packages: list[str]) -> None:
             modules = [alias.name for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
             modules = [node.module or ""]
+            if node.module == "sklearn" and any(alias.name == "datasets" for alias in node.names):
+                modules.append("sklearn.datasets")
         else:
             continue
         for module in modules:
+            if module == "sklearn.datasets" or module.startswith("sklearn.datasets."):
+                raise GeneratedWorkerError("训练输入已按种子冻结，请直接使用 train_rows/test_rows，勿重新加载内置数据或自行替换留出集")
             root = module.split(".")[0]
             if root in denied or (root not in sys.stdlib_module_names and root not in packages):
                 raise GeneratedWorkerError(f"Worker 导入 {module} 不符合依赖契约")

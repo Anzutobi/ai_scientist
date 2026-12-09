@@ -40,6 +40,14 @@ def spec(kind):
 class AuditTests(unittest.TestCase):
     """用可手算的二分类输出检查独立评分、训练池分割和恢复核验。"""
 
+    def test_worker_cannot_reload_the_full_benchmark(self):
+        """实际生成过重载 Wine 全集的代码；应在训练前退回而非计算错误划分的分数。"""
+        from scientist_core.research.generated_worker import GeneratedWorkerError, _validate_source
+
+        for source in ("from sklearn.datasets import load_wine", "from sklearn import datasets"):
+            with self.assertRaisesRegex(GeneratedWorkerError, "train_rows"):
+                _validate_source(source, ["sklearn"])
+
     def test_collect_and_confirmation_verify_hidden_labels_and_probabilities(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
