@@ -921,7 +921,7 @@ class ProtocolManagement:
         if ambiguous:
             # 只澄清互相冲突的阶段声明，不允许借格式修复替换裁决依据或删除其他问题。
             correction = self.chat([
-                {"role": "system", "content": "澄清审稿意见的严重性与适用阶段。只返回 scopes 对象，以 issue_id 为键，"
+                {"role": "system", "content": "澄清审稿意见的严重性与适用阶段。只返回含 scopes 的 JSON 对象，scopes 以 issue_id 为键，"
                  "值仅含 severity 和 blocking_scope。warning 的阻塞阶段为空数组，blocking 须列出应阻止的阶段。"},
                 {"role": "user", "content": json.dumps({"issues": ambiguous, "draft": payload["draft"],
                                                        "reason": reason}, ensure_ascii=False)},
