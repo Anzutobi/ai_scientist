@@ -861,6 +861,13 @@ class PlannerTests(unittest.TestCase):
                          record["evaluation_ids"])
         with self.assertRaisesRegex(PlannerError, "不存在"):
             ResearchPlanner(lambda _: dict(response)).analyze_experiment(spec, record, {})
+        response.update(recommended_action="RUN_CONFIRMATION", pilot_evidence_ids=[])
+        planner = ResearchPlanner(lambda messages: {**response, "pilot_evidence_ids":
+            json.loads(messages[-1]["content"]).get("citation_feedback", {}).get("evaluation_ids", [])})
+        self.assertEqual(planner.analyze_experiment(spec, record, {})["pilot_evidence_ids"], record["evaluation_ids"])
+        self.assertEqual(planner.calls, 2)
+        with self.assertRaisesRegex(PlannerError, "须引用"):
+            ResearchPlanner(lambda _: dict(response)).analyze_experiment(spec, record, {})
 
     def test_assessment_normalizes_null_optional_protocol_change(self):
         """OpenAI-compatible null for an omitted optional change request is normalized away."""

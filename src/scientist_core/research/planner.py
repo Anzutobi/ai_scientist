@@ -1370,13 +1370,21 @@ class ResearchPlanner:
             payload = self._ask(prompt, context)
             fields = ("supporting_evidence_ids", "contradicting_evidence_ids", "pilot_evidence_ids")
             cited = [ref for field in fields for ref in (payload.get(field) or [])]
-            if all(isinstance(ref, str) and ref in valid_ids for ref in cited):
+            invalid = [ref for ref in cited if not isinstance(ref, str) or ref not in valid_ids]
+            confirmation_conflict = payload.get("recommended_action") == "RUN_CONFIRMATION" and (
+                experiment["experiment_kind"] != "PILOT"
+                or payload.get("scientific_status") not in {"INCONCLUSIVE", "PRELIMINARY_SUPPORT"}
+                or not payload.get("pilot_evidence_ids")
+            )
+            if not invalid and not confirmation_conflict:
                 break
+            problem = ("结果分析引用了不存在的评价记录" if invalid else
+                       "建议确认实验时，须引用本次 Pilot 记录，且科学判断为 INCONCLUSIVE 或 PRELIMINARY_SUPPORT")
             if attempt:
-                raise PlannerError("结果分析引用了不存在的评价记录")
+                raise PlannerError(problem)
             context["citation_feedback"] = {
-                "instruction": "重新评估。各 evidence_ids 逐字引用本次 evaluation_ids 完整值，其他证据只作背景。",
-                "invalid_refs": [ref for ref in cited if not isinstance(ref, str) or ref not in valid_ids],
+                "instruction": problem + "。按真实证据重新评估行动和结论，各 evidence_ids 使用本次 evaluation_ids 完整值。",
+                "invalid_refs": invalid,
                 "evaluation_ids": evidence["evaluation_ids"],
             }
         payload.update(schema_version=1, run_id=verified_result["run_id"],
@@ -1391,12 +1399,6 @@ class ResearchPlanner:
         if payload["recommended_action"] == "REVISE_EXPERIMENT" and not payload.get("protocol_change_request"):
             raise PlannerError("REVISE_EXPERIMENT 必须明确提供字段、原因和建议值")
         validate_artifact("run_assessment", payload, source="Planner RunAssessment")
-        if payload["recommended_action"] == "RUN_CONFIRMATION" and (
-            experiment["experiment_kind"] != "PILOT"
-            or payload["scientific_status"] not in {"INCONCLUSIVE", "PRELIMINARY_SUPPORT"}
-            or not payload.get("pilot_evidence_ids")
-        ):
-            raise PlannerError("建议确认实验时，必须引用本次预实验记录并报告结果与局限")
         return payload
 
     def propose_research_decision(
