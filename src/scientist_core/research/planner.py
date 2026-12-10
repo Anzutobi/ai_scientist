@@ -1166,6 +1166,7 @@ class ResearchPlanner:
         payload.update(schema_version=1, hypothesis_id=hypothesis["hypothesis_id"],
                        source_plan_version="RP_v1", experiment_id=experiment_id,
                        experiment_kind=kind, research_question=brief.research_question)
+        payload.pop("protocol_binding", None)
         validate_artifact("experiment", payload, source="Planner PilotSpec")
         if (kind == "PILOT" and payload["executor_id"] == GENERATED
                 and not all(isinstance(payload.get("experimental_procedure", {}).get(arm), dict)

@@ -622,8 +622,10 @@ class ExperimentManager:
                 spec = self.planner.design_pilot(brief, _hypothesis_for_planner(hypothesis),
                                                  tree["research_id"], [entry], experiment_id,
                                                  kind, previous and previous.get("spec"), **options)
+                # 草案不能继承上一轮的批准凭证。当前凭证只由本轮审核生成。
+                spec = {key: value for key, value in spec.items() if key != "protocol_binding"}
                 if feedback and feedback.get("simplification"):
-                    base = feedback["draft"]
+                    base = {key: value for key, value in feedback["draft"].items() if key != "protocol_binding"}
                     spec = {**base, "experimental_procedure": spec.get("experimental_procedure")}
                     validate_artifact("experiment", spec, source="简化后的 Pilot 协议")
             except (PlannerError, ContractError) as exc:

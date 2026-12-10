@@ -455,6 +455,7 @@ class ProtocolTests(unittest.TestCase):
                 feedback = kwargs.get("protocol_feedback", {})
                 if feedback.get("change_request"):
                     draft["resource_budget"]["max_wall_seconds"] = 150
+                    draft["protocol_binding"] = args[6]["protocol_binding"]
                 return draft
 
         manager = self.manager(AmendmentPlanner(), lambda _: APPROVE)
@@ -466,6 +467,7 @@ class ProtocolTests(unittest.TestCase):
         amended = read_json(self.root / invocations[1]["protocol_binding"]["path"])
         self.assertEqual(registered["draft"]["resource_budget"]["max_wall_seconds"], 120)
         self.assertEqual(amended["draft"]["resource_budget"]["max_wall_seconds"], 150)
+        self.assertNotIn("protocol_binding", amended["draft"])
         self.assertEqual(amended["context"]["amendment"]["base_version"], 1)
         self.assertEqual(amended["context"]["amendment"]["requested_by"], "worker")
 
