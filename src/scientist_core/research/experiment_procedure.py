@@ -56,10 +56,11 @@ def procedure_problems(procedure: dict) -> list[tuple[str, str]]:
                 models.add(output)
             if op == "predict" or (op == "custom" and phase == "inference"
                                    and step.get("parameters", {}).get("produces_predictions") is True):
-                prediction_models = set(inputs) & models
-                if not prediction_models or "evaluation" not in roles:
-                    problems.append((field, "预测必须使用已拟合的模型和独立留出折特征"))
-                used_models.update(upstream & models)
+                prediction_models = upstream & models
+                if not prediction_models:
+                    problems.append((field, "预测必须使用此前步骤拟合的模型"))
+                if "evaluation" in roles:
+                    used_models.update(prediction_models)
             if op == "custom" and phase == "training" and step.get("parameters", {}).get("produces_model") is True:
                 models.add(output)
             artifacts[output] = roles

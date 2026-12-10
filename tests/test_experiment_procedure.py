@@ -122,3 +122,13 @@ class ProcedureTests(unittest.TestCase):
         steps[-2]["input"] = ["complete_train", "training_labels"]
         steps[-1]["input"] = ["model", "complete_evaluation"]
         self.assertEqual(procedure_problems(self.procedure), [])
+
+    def test_training_pool_predictions_can_feed_final_fit(self):
+        """训练池预测允许供采样或伪标签使用，最终模型仍须在留出折评分。"""
+        steps = self.procedure["candidate"]["steps"]
+        steps.insert(0, _step("fit_estimator", ["training_fold"], "initial_model", "logistic"))
+        steps.insert(1, _step("predict", ["initial_model", "training_fold"], "pool_scores", "predict_proba"))
+        steps[2]["input"].append("pool_scores")
+        self.assertEqual(procedure_problems(self.procedure), [])
+        steps[1]["input"] = ["initial_model", "evaluation_fold"]
+        self.assertTrue(any("训练步骤只能" in reason for _, reason in procedure_problems(self.procedure)))
