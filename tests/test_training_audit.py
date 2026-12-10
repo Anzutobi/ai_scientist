@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from scientist_core.contracts.loader import read_json, write_json_atomic
 from scientist_core.research.execution import ExecutionError, SupervisorAdapter
-from scientist_core.research.generated_worker import audit_evaluator_inputs
+from scientist_core.research.generated_worker import _prediction_valid, audit_evaluator_inputs, _repair_hint
 from scientist_core.research.resources import GENERATED
 from scientist_core.supervisor.registry import BUNDLED_SUPERVISOR
 from tests.test_research_manager import experiment
@@ -87,6 +87,17 @@ class AuditTests(unittest.TestCase):
         for source in ("from sklearn.datasets import load_wine", "from sklearn import datasets"):
             with self.assertRaisesRegex(GeneratedWorkerError, "train_rows"):
                 _validate_source(source, ["sklearn"])
+
+    def test_prediction_contract_uses_raw_evaluation_features_and_exact_outputs(self):
+        """留出行直接是特征字典，且输出只包含声明的辅助字段。"""
+        data = {"evaluation_ids": [7, 8], "classes": [0, 1],
+                "training_rows": [{"features": {"x": 1}, "target": 0}],
+                "output_fields": ["selection_sets"]}
+        valid = {"sample_ids": [7, 8], "predictions": [0, 1], "selection_sets": [["x"], ["x"]]}
+        self.assertTrue(_prediction_valid(valid, data, "classification"))
+        self.assertFalse(_prediction_valid({**valid, "probabilities": [[.8, .2], [.2, .8]]}, data, "classification"))
+        hint = _repair_hint(["输出契约错误：辅助字段不符合要求"])
+        self.assertIn("不可访问 row['features']", hint)
 
     def test_collect_and_confirmation_verify_hidden_labels_and_probabilities(self):
         with TemporaryDirectory() as temporary:

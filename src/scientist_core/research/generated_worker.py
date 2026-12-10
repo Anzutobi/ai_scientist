@@ -28,11 +28,11 @@ DEFAULT_WORKER_REPAIRS = 5
 WORKER_PROMPT = """你是科研实验 Worker。针对 arm 写完整 Python 源码，只返回 JSON 对象 {"source":"..."}。如果具备 protocol_version 且锁定协议确实无法执行，可改为返回
 {"protocol_change":{"reason":"具体原因","field_path":"resource_budget.max_wall_seconds","proposed_value":240} }。字段路径和建议值必须精确，等待审理。
 只能使用控制器实际传入的本折 train_rows 和 test_rows；不要重复加载原始公开数据或自行替代已冻结的外层划分。实现 predict(train_rows, test_rows, seed, resources)。train_rows 的行格式 {"features":{...},"target":...}；
-test_rows 每行只有特征字典。返回与 test_rows 顺序一致的 Python 标量或 JSON 结构列表。分类返回整数标签，回归返回有限数值。
+test_rows 每行就是特征字典本身，例如 test_rows[0]["feature_0"]，没有外层 features 键。返回与 test_rows 顺序一致的 Python 标量或 JSON 结构列表。分类返回整数标签，回归返回有限数值。
 涉及少数类时逐折统计当前可见训练标签并按实验步骤选类。评分器的正类可能是多数类，禁止默认少数类是 1。
 applied_data_interventions 是控制器已在两臂输入中执行的处理，不得重复运行。
 聚类 train_rows 只有 features，返回每个 test_rows 样本的非负整数簇 ID。仅用训练划分拟合，采用冻结的距离。
-若 data.output_fields 非空，返回 JSON 对象，predictions 为最终预测标签。probabilities 为按编码 0..K-1 排列、每行和为一的概率矩阵，预测类别必须达到该行最大概率。
+若 data.output_fields 非空，返回 JSON 对象，且键集合必须恰好是 predictions 加 data.output_fields。predictions 为最终预测标签。只有 data.output_fields 明确列出 probabilities 时才能返回该字段。probabilities 按编码 0..K-1 排列、每行和为一的概率矩阵，预测类别必须达到该行最大概率。禁止返回未请求的额外字段。
 当 data.audit_labeled_fraction 存在时，每个训练行有 sample_id，缺少 target 的行为唯一允许使用的无标签池。用带 target 的训练行拟合初始模型。不能使用测试行做任何训练或选阈值。
 如要求 pseudo_labels，请返回最终接受的训练伪标签列表 [{"sample_id":训练行ID,"label":编码标签}]；每个 ID 只报一次，完全未使用伪标签的臂返回 []。勿上报真实标签或汇总分数。
 如要求 selection_sets，按协议重复训练折内子采样，每次返回一个非空且无重复项的特征名数组。两臂沿用相同子采样计划，评分端计算两两 Jaccard。
@@ -58,7 +58,8 @@ def _repair_hint(failures: list[str]) -> str:
         return (
             "\n上次失败是输出契约错误。当前 data.output_fields 已要求辅助字段，"
             "predict 必须返回一个字典，键集合恰好为 predictions 加 data.output_fields。"
-            "predictions 必须是与 test_rows 等长的最终预测列表，不能省略。"
+            "predictions 必须是与 test_rows 等长的最终预测列表，不能省略。test_rows 的每一项直接是特征字典，"
+            "不可访问 row['features']。不要返回任何未列在 data.output_fields 的字段。"
         )
     return ""
 
@@ -100,7 +101,9 @@ def _tail(path: Path) -> str:
 def _prediction_valid(payload: dict, data: dict, kind: str) -> bool:
     """确认预测身份、数量和任务值类型符合冻结接口。"""
     values = payload.get("predictions")
-    if payload.get("sample_ids") != data["evaluation_ids"] or not isinstance(values, list):
+    expected = {"sample_ids", "predictions", *data.get("output_fields", [])}
+    if (set(payload) != expected or payload.get("sample_ids") != data["evaluation_ids"]
+            or not isinstance(values, list)):
         return False
     if len(values) != len(data["evaluation_ids"]):
         return False
