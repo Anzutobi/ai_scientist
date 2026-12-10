@@ -1,6 +1,7 @@
 """在隔离测试目录复算分类概率和训练池伪标签记录。"""
 import json
 import os
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -9,7 +10,7 @@ from unittest.mock import patch
 from scientist_core.contracts.loader import read_json, write_json_atomic
 from scientist_core.research.execution import ExecutionError, SupervisorAdapter
 from scientist_core.research.generated_worker import (
-    _prediction_valid, _repair_hint, audit_evaluator_inputs, preflight_interventions,
+    GeneratedWorkerError, _prediction_valid, _repair_hint, _review_custom_source, audit_evaluator_inputs, preflight_interventions,
 )
 from scientist_core.research.resources import GENERATED
 from scientist_core.supervisor.registry import BUNDLED_SUPERVISOR
@@ -41,6 +42,27 @@ def spec(kind):
 
 class AuditTests(unittest.TestCase):
     """用可手算的二分类输出检查独立评分、训练池分割和恢复核验。"""
+
+    def test_custom_source_review_requires_evidence_for_each_step(self):
+        """复现源码改用 PCA 的退修，并校验缺失或重复的步骤依据。"""
+        steps = [{"method": "train_tabddpm"}, {"method": "generate_tabddpm"}]
+        source = "def predict(rows):\n    return PCA().fit_transform(rows)"
+        checks = [{"step": index, "implemented": True, "line": 2, "reason": "检查该步骤的执行路径"}
+                  for index in (1, 2)]
+        def review(rows):
+            def respond(messages, *, timeout):
+                self.assertGreater(timeout, 0)
+                payload = json.loads(messages[-1]["content"])
+                self.assertEqual(payload["steps"], steps)
+                self.assertIn("2:     return PCA()", payload["source"])
+                return {"checks": rows}
+            return _review_custom_source(steps, source, respond, time.monotonic() + 30)
+        with self.assertRaisesRegex(GeneratedWorkerError, "train_tabddpm.*第 2 行"):
+            review([{**checks[0], "implemented": False, "reason": "用 PCA 替代了去噪训练"}, checks[1]])
+        for invalid in (checks[:1], [checks[0], checks[0]], [checks[0], {**checks[1], "line": 3}]):
+            with self.assertRaisesRegex(GeneratedWorkerError, "不完整"):
+                review(invalid)
+        self.assertEqual(review(checks)["checks"], checks)
 
     def test_missingness_conditions_are_verified_and_reported_separately(self):
         """执行真实 Worker 子进程并核验各条件的配对输入、成绩和重复次数。"""
