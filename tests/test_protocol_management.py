@@ -602,6 +602,30 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(second["verdict"], "APPROVED")
         self.assertEqual(second["resolved_rule_issue_ids"], [first["issues"][0]["issue_id"]])
 
+    def test_controller_intervention_proof_does_not_block_valid_procedure(self):
+        """控制器已有的注入与核验无需重复写在任一实验臂中。"""
+        def reviewer(messages):
+            args = json.loads(messages[-1]["content"])
+            if args["protocol_review_kind"] == "charter":
+                return APPROVE
+            contract = args["context"]["controller_intervention_contract"]
+            self.assertEqual(contract["mode"], "separate")
+            self.assertIn("实际比例", contract["missingness"]["diagnostics"])
+            return {**APPROVE, "verdict": "NEEDS_REVISION", "issues": [
+                {"issue_id": "duplicate-mask-check", "category": "controller_intervention_proof",
+                 "field": "experimental_procedure", "reason": "要求再检查控制器生成的掩码",
+                 "action": "重写缺失注入核验"},
+            ]}
+
+        protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
+        draft = {"experiment_kind": "PILOT", "generated_plan": {
+            "data_intervention_mode": "separate",
+            "data_interventions": [{"type": "missingness", "mechanism": "MAR", "rate": .3, "scope": "both_folds"}],
+        }}
+        review = protocol.experiment(draft, self.plan["hypotheses"][0], {}, [], [], None, [])
+        self.assertEqual(review["verdict"], "APPROVED")
+        self.assertEqual(review["suggestions"][0]["issue_id"], "duplicate-mask-check")
+
     def test_confirmation_issue_does_not_block_pilot(self):
         """同一个功效问题在 Pilot 存为建议，到确认阶段仍需解决。"""
         problem = {"issue_id": "stability-power", "category": "statistics", "field": "promotion_conditions",

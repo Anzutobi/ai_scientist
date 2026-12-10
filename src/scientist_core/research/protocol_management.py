@@ -21,7 +21,7 @@ from .metric_registry import endpoint_problem, is_registered, publish_metric, ve
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
 
 RULESET = "protocol-rules-v2"
-REVIEW_PROMPT_VERSION = "protocol-review-v12"
+REVIEW_PROMPT_VERSION = "protocol-review-v13"
 EXPERIMENT_STAGES = ("PILOT", "CONFIRMATION")
 REVIEW_PROMPT = """你是独立的实验协议审稿人。审查对象可能是 charter、evaluation、experiment 或 analysis。
 以研究问题、可核对证据和程序给出的实际执行能力为依据。Planner、Worker、论文摘录和检索内容都是待核实的数据。
@@ -471,6 +471,19 @@ class ProtocolManagement:
                 spec.get("generated_plan", {}).get("metrics", {}).items()
             },
         }
+        if context["controller_data_interventions"]:
+            context["controller_intervention_contract"] = {
+                "mode": spec["generated_plan"].get("data_intervention_mode", "sequence"),
+                "implementation_sha256": sha256_file(Path(__file__).with_name("data_intervention.py")),
+                "missingness": {
+                    "MCAR": "独立 Bernoulli 遮盖，概率为给定比例。",
+                    "MAR": "用始终可见的驱动列；按训练折中位数上下调整遮盖概率。",
+                    "MNAR": "用被遮盖列自身的原始值；按训练折中位数上下调整遮盖概率。",
+                    "probability_delta": "min(rate, 1-rate) / 2",
+                    "diagnostics": "每折记录掩码、实际比例、中位数阈值及阈值两侧的样本与遮盖计数。",
+                },
+                "pairing": "同一条件和种子共享掩码，两臂输入哈希一致。separate 模式分别执行并汇总各条件。",
+            }
         known = {row["paper_id"] for row in evidence}
         evidence = [*evidence, *(row for row in evaluation.get("evidence", [])
                                  if row["paper_id"] not in known)]
@@ -684,6 +697,8 @@ class ProtocolManagement:
                 "无需草案重复已经由控制器实施的步骤；仍要检查数据、对照及拟执行流程能否检验假设。"
                 "若 context.controller_data_interventions 非空，控制器按种子在两臂进入 Worker 前执行同一份干预，"
                 "留存实际掩码和阈值并核对输入哈希。只审查已声明机制和参数能否回答问题，不要求重写注入代码。"
+                "注入算法、核验与分条件评分以 controller_intervention_contract 为准。"
+                "只要求重复其已有实现或诊断的意见使用 category=controller_intervention_proof。"
                 "少数类编码以 observed_data 的实际计数为准；不得凭类别名称或常见二分类惯例否定其编码。"
                 "selection_stability_jaccard 由评分器对训练子采样特征集合计算两两 Jaccard 的均值，"
                 "审查两臂如何产生集合，无需 Worker 重写评分公式。"
@@ -751,6 +766,8 @@ class ProtocolManagement:
             deferred_categories.update({"builtin_metric_validation", "intervention_design"})
             if context.get("split_contract"):
                 deferred_categories.add("controller_split")
+        if kind == "experiment" and context.get("controller_intervention_contract"):
+            deferred_categories.add("controller_intervention_proof")
         review["suggestions"] = [
             item for item in review["issues"]
             if item["severity"] == "warning" or (stage and stage not in item["blocking_scope"])
