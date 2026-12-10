@@ -639,7 +639,7 @@ class ExperimentManager:
                         "verdict": "NEEDS_REVISION", "reason": f"Planner 无法落实协议变更请求 · {exc}",
                     })
                     return None
-                field_path = getattr(exc, "field_path", "experiment")
+                field_path = getattr(exc, "field_path", None) or "experiment"
                 prior = feedback or {}
                 review = {**{key: prior[key] for key in ("draft", "path", "version") if key in prior},
                           "kind": "experiment", "verdict": "NEEDS_REVISION", "reason": str(exc),
@@ -667,7 +667,7 @@ class ExperimentManager:
             try:
                 cells = self._validate_spec(spec, hypothesis, previous)
             except (ValueError, KeyError, PlannerError) as exc:
-                problems.append(issue(getattr(exc, "field_path", "experiment"), str(exc),
+                problems.append(issue(getattr(exc, "field_path", None) or "experiment", str(exc),
                                       "按当前假设、配对约束和已审评价规范修订"))
             problems.extend(issue(field, reason, "补齐步骤间的输入输出和数据边界")
                             for field, reason in procedure_problems(spec.get("experimental_procedure", {})))

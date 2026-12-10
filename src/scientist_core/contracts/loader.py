@@ -61,6 +61,11 @@ SCHEMA_FILES = {
 class ContractError(ValueError):
     """输入文件或数据不符合契约。"""
 
+    def __init__(self, message: str, *, field_path: str | None = None):
+        """保留可供调用方定向修订的校验位置。"""
+        super().__init__(message)
+        self.field_path = field_path
+
 
 def now_iso() -> str:
     """UTC 时间，秒级，``Z`` 结尾。"""
@@ -107,7 +112,8 @@ def validate_artifact(artifact: str, data: Any, source: str = "<memory>") -> Non
     first = errors[0]
     pointer = "/" + "/".join(str(p) for p in first.absolute_path) if first.absolute_path else "/"
     suffix = f"; {len(errors)} error(s) total" if len(errors) > 1 else ""
-    raise ContractError(f"{source}: {first.message} (at {pointer}){suffix}")
+    field_path = ".".join(str(part) for part in first.absolute_path) or None
+    raise ContractError(f"{source}: {first.message} (at {pointer}){suffix}", field_path=field_path)
 
 
 def read_yaml(path: Path) -> Dict[str, Any]:

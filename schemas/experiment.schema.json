@@ -73,19 +73,18 @@
   "definitions": {
     "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "procedure": {
-      "oneOf": [
-        {"type": "string", "minLength": 12, "maxLength": 2400},
-        {
-          "type": "object", "additionalProperties": false, "required": ["description", "steps"],
-          "properties": {
-            "description": {"type": "string", "minLength": 1, "maxLength": 2400},
-            "steps": {
-              "type": "array", "minItems": 2, "maxItems": 20,
-              "items": {"$ref": "#/definitions/procedure_step"}
-            }
+      "if": {"type": "string"},
+      "then": {"minLength": 12, "maxLength": 2400},
+      "else": {
+        "type": "object", "additionalProperties": false, "required": ["description", "steps"],
+        "properties": {
+          "description": {"type": "string", "minLength": 1, "maxLength": 2400},
+          "steps": {
+            "type": "array", "minItems": 2, "maxItems": 20,
+            "items": {"$ref": "#/definitions/procedure_step"}
           }
         }
-      ]
+      }
     },
     "procedure_step": {
       "type": "object", "additionalProperties": false,

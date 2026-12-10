@@ -1,7 +1,9 @@
 import unittest
 from copy import deepcopy
 
+from scientist_core.contracts.loader import ContractError, validate_artifact
 from scientist_core.research.experiment_procedure import procedure_problems
+from tests.test_research_manager import experiment
 from scientist_core.research.data_intervention import (
     apply_interventions, experiment_pairs, normalize_interventions, task_interventions,
 )
@@ -143,3 +145,11 @@ class ProcedureTests(unittest.TestCase):
         self.assertEqual(procedure_problems(self.procedure), [])
         steps[0]["additional_outputs"].append("evaluation_fold")
         self.assertTrue(any("覆盖已有产物" in reason for _, reason in procedure_problems(self.procedure)))
+
+    def test_schema_reports_the_invalid_step_instead_of_the_whole_arm(self):
+        """保留坏步骤的位置，供 Planner 定向修订。"""
+        spec = {**experiment("PILOT", [42]), "experimental_procedure": self.procedure}
+        self.procedure["candidate"]["steps"][1]["operation"] = "predict_output"
+        with self.assertRaises(ContractError) as raised:
+            validate_artifact("experiment", spec)
+        self.assertEqual(raised.exception.field_path, "experimental_procedure.candidate.steps.1.operation")
