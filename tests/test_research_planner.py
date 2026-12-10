@@ -680,6 +680,42 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(result["experiment_id"], "EXP001-H1")
         self.assertEqual(result["experiment_kind"], "PILOT")
 
+    def test_generated_pilot_binds_only_registered_independent_control(self):
+        """两组草案移除模型多写的对照，明确要求第三组时仍需独立登记及步骤。"""
+        from scientist_core.research.resources import generated_entry
+        from tests.test_innovation_workflow import innovative_hypothesis
+
+        candidate = innovative_hypothesis("H1")
+        entry = generated_entry(candidate)
+        procedure = {"description": "Classifier", "steps": [
+            {"operation": "fit_estimator", "method": "classifier", "input": ["training_fold"],
+             "output": "model"},
+            {"operation": "predict", "method": "classifier", "input": ["model", "evaluation_fold"],
+             "output": "predictions"},
+        ]}
+        draft = {
+            "control_ref": candidate["baseline_candidates"][0],
+            "experimental_procedure": dict.fromkeys(("baseline", "candidate", "control"), procedure),
+            "promotion_conditions": ["The confirmation effect exceeds the registered threshold."],
+            "stop_conditions": ["Training cannot produce predictions."],
+        }
+        planner = ResearchPlanner(lambda _: dict(draft))
+        result = planner.design_pilot(self.brief(), candidate, "2026-11-30-001", [entry], "EXP001-H1", "PILOT")
+        self.assertNotIn("control_ref", result)
+        self.assertNotIn("control", result["experimental_procedure"])
+        self.assertIn("control", draft["experimental_procedure"])
+
+        requested = ResearchBrief("比较简单填补、带缺失指示变量的方案和候选方法。", "machine-learning", {}, {})
+        with self.assertRaisesRegex(PlannerError, "未登记该对照"):
+            planner.design_pilot(requested, candidate, "2026-11-30-001", [entry], "EXP001-H1", "PILOT")
+        candidate["baseline_candidates"].append("baseline_with_indicators")
+        with self.assertRaisesRegex(PlannerError, "独立登记的 control_ref"):
+            planner.design_pilot(requested, candidate, "2026-11-30-001", [entry], "EXP001-H1", "PILOT")
+        draft.pop("control_ref")
+        result = planner.design_pilot(requested, candidate, "2026-11-30-001", [entry], "EXP001-H1", "PILOT")
+        self.assertEqual(result["control_ref"], "baseline_with_indicators")
+        self.assertIn("control", result["experimental_procedure"])
+
     def test_redundant_endpoint_lists_are_resolved_against_evaluator(self):
         """重复的主指标声明不会拦截候选，已提供的辅助指标继续保留。"""
         from tests.test_innovation_workflow import innovative_hypothesis

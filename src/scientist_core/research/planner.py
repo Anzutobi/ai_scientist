@@ -93,7 +93,7 @@ primary_metric、secondary_metrics、benchmark_context、seeds、
 resource_budget (max_wall_seconds、max_evaluator_calls，每个 cell 的评价次数等于指标数)、
 controls (same_data_split、paired_seed 为 true)、promotion_conditions、stop_conditions。
 通用 Python Pilot 的 experimental_procedure.baseline/candidate 均返回 description 和 steps。每步给出 operation、method、input（输入名数组）、output（产物名）及必要的 parameters。
-当假设明确要求第二种对照时，从 baseline_candidates 选择额外方法作为 control_ref，并在 experimental_procedure.control 写完整步骤。所有组使用相同划分和条件。若任务要求比较简单填补、缺失指示和候选方法，两个对照使用同一分类器，各自完整实现简单填补与简单填补加指示。
+仅在假设已独立登记且本次需要第二种对照时，返回 control_ref 和 experimental_procedure.control。只有一个基线时，不要重复生成 control。所有组使用相同划分和条件。若任务要求比较简单填补、缺失指示和候选方法，两个对照使用同一分类器，各自完整实现简单填补与简单填补加指示。
 如果一步产生多个供后续使用的产物，用 additional_outputs 列出其余产物名，例如子采样特征集合。diagnostics 只声明要记录的检查内容。
 控制器输入为 training_fold、training_labels、evaluation_fold；reference_labels 只供独立 score 使用。外层划分已完成，直接使用两个折。用 fit_estimator 显式产出模型，再用 predict 引用模型和留出特征。模型前的复杂操作可以用 custom，声明数学定义、phase 和诊断输出。只有自定义训练步骤直接产出模型时设置 parameters.produces_model=true，只有自定义推理步骤产出预测时设置 parameters.produces_predictions=true。
 若候选机制为集成重加权且使用固定权重，在预测步骤声明 method=weighted_ensemble 和 parameters.ensemble_weights。
@@ -1109,18 +1109,7 @@ class ResearchPlanner:
             if payload.get("method_ref") not in entry["method_refs"]:
                 payload["method_ref"] = entry["method_refs"][0]
             if kind == "PILOT" and not user_experiment_spec:
-                procedure = payload.get("experimental_procedure") or {}
-                question = brief.research_question.casefold()
-                requires_missing_control = (
-                    "缺失指示变量" in question and "简单填补" in question and "候选方法" in question
-                )
-                if requires_missing_control and not payload.get("control_ref"):
-                    payload["control_ref"] = next((name for name in hypothesis["baseline_candidates"][1:]
-                                                   if name not in {entry["baseline_ref"], payload["method_ref"]}), None)
-                if (requires_missing_control or payload.get("control_ref")) and (
-                        not payload.get("control_ref") or not isinstance(procedure.get("control"), dict)):
-                    raise PlannerError("请登记独立的 control_ref，并提供对应的结构化对照步骤",
-                                       "experimental_procedure.control")
+                self._bind_pilot_control(payload, hypothesis, brief.research_question)
             self._bind_generated_protocol(payload, entry, kind, previous)
         else:
             entry = next((item for item in entries if item["executor_id"] == payload.get("executor_id")),
@@ -1233,6 +1222,34 @@ class ResearchPlanner:
         if reply:
             revised["review_reply"] = reply.strip()
         return revised
+
+    @staticmethod
+    def _bind_pilot_control(payload: dict, hypothesis: Mapping[str, Any], question: str) -> None:
+        """按假设登记绑定第三组，防止模型把原基线或候选重复为额外对照。"""
+        excluded = {payload["baseline_ref"], payload["method_ref"]}
+        registered = [name for name in hypothesis["baseline_candidates"] if name not in excluded]
+        procedure = payload.get("experimental_procedure")
+        control = payload.get("control_ref")
+        required = all(term in question for term in ("缺失指示变量", "简单填补", "候选方法"))
+        if not registered:
+            if required:
+                raise PlannerError("任务要求独立的缺失指示对照，但当前假设未登记该对照",
+                                   "baseline_candidates")
+            payload.pop("control_ref", None)
+            if isinstance(procedure, dict):
+                payload["experimental_procedure"] = {arm: steps for arm, steps in procedure.items()
+                                                     if arm != "control"}
+            return
+        if required and not control:
+            control = registered[0]
+        if control is None and not (isinstance(procedure, dict) and "control" in procedure):
+            payload.pop("control_ref", None)
+            return
+        if (control not in registered or not isinstance(procedure, dict)
+                or not isinstance(procedure.get("control"), dict)):
+            raise PlannerError("请使用已独立登记的 control_ref，并提供对应的结构化对照步骤",
+                               "experimental_procedure.control")
+        payload["control_ref"] = control
 
     @staticmethod
     def _bind_generated_protocol(payload: dict, entry: Mapping[str, Any], kind: str,
