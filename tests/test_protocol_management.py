@@ -785,6 +785,33 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(review["verdict"], "APPROVED")
         self.assertEqual(review["suggestions"][0]["issue_id"], "cell-budget")
 
+    def test_review_of_scoring_total_preserves_other_resource_and_algorithm_issues(self):
+        """真实复测中的整轮次数误报可以降级，混合资源问题与算法缺陷仍待修。"""
+        finding = {"issue_id": "calls", "category": "resource_budget", "field": "resource_budget",
+                   "reason": "max_evaluator_calls 为 2，但每种条件需要评估三个方法，至少需要 18 次评估调用。",
+                   "action": "增加 max_evaluator_calls 或减少实验条件。"}
+        mixed = {**finding, "issue_id": "time", "reason": finding["reason"] + " 运行时间也可能不足。"}
+        cells = {**finding, "issue_id": "cells", "action": "追加单元以覆盖整轮训练"}
+        imputer = {**finding, "issue_id": "imputer", "field": "experimental_procedure.control.steps",
+                   "reason": "留出折填补未引用训练折拟合的插补器", "action": "传递拟合产物"}
+        def reviewer(messages):
+            if json.loads(messages[-1]["content"])["protocol_review_kind"] == "charter":
+                return APPROVE
+            return {**APPROVE, "verdict": "NEEDS_REVISION", "issues": [finding, mixed, cells, imputer]}
+
+        protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
+        draft = {**experiment("PILOT", [42]), "executor_id": GENERATED, "control_ref": "indicator",
+                 "generated_plan": {"data_intervention_mode": "separate", "data_interventions": [
+                     {"type": "missingness", "mechanism": mechanism, "rate": rate, "scope": "both_folds"}
+                     for mechanism in ("MCAR", "MAR", "MNAR") for rate in (.15, .30)
+                 ]}}
+        review = protocol.experiment(draft, self.plan["hypotheses"][0], {}, [], [], None, [])
+        self.assertEqual(review["context"]["controller_evaluator_budget"],
+                         {"calls_per_cell": 2, "cells": 18, "total_scoring_calls": 36})
+        self.assertEqual(review["verdict"], "NEEDS_REVISION")
+        self.assertEqual([item["issue_id"] for item in review["suggestions"]], ["calls"])
+        self.assertEqual([item["issue_id"] for item in review["issues"]], ["time", "cells", "imputer"])
+
     def test_omitted_controller_suggestion_stays_nonblocking_in_same_stage(self):
         """复审漏答控制器已负责的项目时，保留建议及其准入状态。"""
         finding = {"issue_id": "repeat-mask-check", "category": "controller_intervention_proof",
