@@ -132,3 +132,14 @@ class ProcedureTests(unittest.TestCase):
         self.assertEqual(procedure_problems(self.procedure), [])
         steps[1]["input"] = ["initial_model", "evaluation_fold"]
         self.assertTrue(any("训练步骤只能" in reason for _, reason in procedure_problems(self.procedure)))
+
+    def test_selector_can_emit_features_and_resample_sets(self):
+        """复现医学候选同时产出最终特征和稳定性评分输入的步骤。"""
+        steps = self.procedure["candidate"]["steps"]
+        steps.insert(0, {**_step("select_features", ["training_fold"], "selected", "stability"),
+                         "additional_outputs": ["resample_sets"]})
+        steps[1]["input"].append("selected")
+        steps.append(_step("score", ["resample_sets"], "stability", "selection_stability_jaccard"))
+        self.assertEqual(procedure_problems(self.procedure), [])
+        steps[0]["additional_outputs"].append("evaluation_fold")
+        self.assertTrue(any("覆盖已有产物" in reason for _, reason in procedure_problems(self.procedure)))

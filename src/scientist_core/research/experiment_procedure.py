@@ -28,6 +28,7 @@ def procedure_problems(procedure: dict) -> list[tuple[str, str]]:
         for index, step in enumerate(plan["steps"]):
             field = f"{path}.steps.{index}"
             op, inputs, output = step["operation"], step["input"], step["output"]
+            outputs = [output, *step.get("additional_outputs", [])]
             weights = step.get("parameters", {}).get("ensemble_weights")
             if isinstance(weights, list) and len(weights) > 1 and all(weight == weights[0] for weight in weights):
                 if arm == "candidate" and step["method"] == "weighted_ensemble":
@@ -38,8 +39,8 @@ def procedure_problems(procedure: dict) -> list[tuple[str, str]]:
             if unknown:
                 problems.append((field, f"输入 {', '.join(unknown)} 未由控制器或此前步骤提供"))
                 continue
-            if output in artifacts:
-                problems.append((field, f"输出 {output} 覆盖已有产物，请给新产物使用新名称"))
+            if set(outputs) & artifacts.keys() or len(outputs) != len(set(outputs)):
+                problems.append((field, "输出名称重复或覆盖已有产物，请为每个产物使用新名称"))
                 continue
             roles = set().union(*(artifacts[name] for name in inputs))
             upstream = set(inputs).union(*(dependencies[name] for name in inputs))
@@ -63,8 +64,9 @@ def procedure_problems(procedure: dict) -> list[tuple[str, str]]:
                     used_models.update(prediction_models)
             if op == "custom" and phase == "training" and step.get("parameters", {}).get("produces_model") is True:
                 models.add(output)
-            artifacts[output] = roles
-            dependencies[output] = upstream
+            for name in outputs:
+                artifacts[name] = roles
+                dependencies[name] = upstream
         if not used_models or models - used_models:
             problems.append((path, "训练的模型须绑定到留出折推理，避免训练分组模型却用全局模型评分"))
     return problems
