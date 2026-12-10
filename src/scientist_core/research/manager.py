@@ -268,7 +268,7 @@ class ExperimentManager:
                         break
                     pending = [item["hypothesis_id"] for item in tree["hypotheses"]
                                if item["status"] == "BLOCKED_PROTOCOL"
-                               and item.get("protocol_review", {}).get("needs_manual_resolution")]
+                               and self._requires_protocol_review(item)]
                     if pending:
                         reason = f"候选 {'、'.join(pending)} 的协议仍需人工复核，详情见运行总览。"
                         tree.update(status="WAITING_HUMAN", termination_reason=reason,
@@ -828,6 +828,7 @@ class ExperimentManager:
         while review["verdict"] == "NEEDS_REVISION" and hypothesis["candidate_experiment_id"] == GENERATED:
             feedback = self._revision_feedback(tree, hypothesis, review)
             if feedback is None:
+                review = {**review, "needs_manual_resolution": True}
                 break
             original = _hypothesis_for_planner(hypothesis)
             try:
@@ -854,6 +855,16 @@ class ExperimentManager:
             return True
         self._mark_protocol_blocked(tree, hypothesis, review)
         return False
+
+    @staticmethod
+    def _requires_protocol_review(hypothesis: dict) -> bool:
+        """生成下一份人工复核名单时，也识别旧检查点中退修已耗尽的评价协议。"""
+        review = hypothesis.get("protocol_review") or {}
+        if review.get("needs_manual_resolution"):
+            return True
+        path = review.get("path")
+        return bool(review.get("exhausted_issue_ids") and path
+                    and Path(path).name.startswith("evaluation-v"))
 
     def _mark_protocol_blocked(self, tree: dict, hypothesis: dict, review: dict) -> None:
         """暂缓当前假设并保留退修理由，让其他可执行候选继续。"""

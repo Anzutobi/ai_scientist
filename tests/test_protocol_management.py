@@ -433,6 +433,32 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(tree["budget"]["cells_used"], 0)
         self.assertFalse(self.supervisor.runs)
 
+    def test_legacy_exhausted_evaluation_waits_for_its_own_review(self):
+        """旧名单的确认仅影响已列候选；耗尽的评价候选在后续调度时单列。"""
+        from scientist_core.research.manager import apply_user_research_decision
+        manager = self.manager(FakePlanner(), lambda _: APPROVE)
+        tree = manager._initialize(self.plan)
+        first, second = tree["hypotheses"][:2]
+        first.update(status="BLOCKED_PROTOCOL", protocol_review={"needs_manual_resolution": True,
+                     "return_status": "QUEUED", "reason": "草案待修订"})
+        second.update(status="BLOCKED_PROTOCOL", protocol_review={"needs_manual_resolution": False,
+                      "return_status": "QUEUED", "exhausted_issue_ids": ["label"],
+                      "path": f"{second['hypothesis_id']}/protocols/evaluation-v003.json",
+                      "reason": "正类未确定"})
+        tree.update(status="WAITING_HUMAN", current_hypothesis_id=None,
+                    pending_protocol_review={"hypothesis_ids": [first["hypothesis_id"]], "reason": "旧名单"})
+        write_json_atomic(manager.path, tree)
+        resumed = apply_user_research_decision(self.root, "protocol-reviewed")
+        a, b = resumed["hypotheses"][:2]
+        self.assertEqual(a["status"], "QUEUED")
+        self.assertEqual(b["status"], "BLOCKED_PROTOCOL")
+        self.assertNotIn("resume_requested", b["protocol_review"])
+        a.update(status="BLOCKED_PROTOCOL", protocol_review={})
+        manager._advance(resumed)
+        self.assertEqual(resumed["status"], "WAITING_HUMAN")
+        self.assertEqual(resumed["pending_protocol_review"]["hypothesis_ids"], [b["hypothesis_id"]])
+        self.assertEqual(resumed["budget"]["cells_used"], 0)
+
     def test_exhausted_charter_model_request_records_conditions_limit(self):
         """任务边界审查的模型请求耗尽重试后留下服务条件。"""
         class FailingCharter:
