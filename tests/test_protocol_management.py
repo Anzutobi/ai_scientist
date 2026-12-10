@@ -526,7 +526,8 @@ class ProtocolTests(unittest.TestCase):
     def test_reviewer_rechecks_previous_issue_on_revised_draft(self):
         """新草案交由独立审稿复核，解决后的问题保留在审查履历中。"""
         problem = {"issue_id": "unshared-mask", "category": "controls", "field": "controls",
-                   "reason": "两臂使用不同缺失掩码", "action": "复用同一份掩码"}
+                   "reason": "两臂使用不同缺失掩码", "action": "复用同一份掩码",
+                   "severity": "blocking", "blocking_scope": ["PILOT", "CONFIRMATION"]}
         reviews = []
 
         def reviewer(messages):
@@ -549,6 +550,31 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(second["resolved_issue_ids"], ["unshared-mask"])
         self.assertEqual(second, protocol.experiment(revised, candidate, {}, [], [], None, []))
         self.assertEqual(len(reviews), 2)
+
+    def test_confirmation_issue_does_not_block_pilot(self):
+        """同一个功效问题在 Pilot 存为建议，到确认阶段仍需解决。"""
+        problem = {"issue_id": "stability-power", "category": "statistics", "field": "promotion_conditions",
+                   "reason": "需要多种子评估稳定性", "action": "在确认实验使用重复评估",
+                   "severity": "blocking", "blocking_scope": ["CONFIRMATION"]}
+
+        def reviewer(messages):
+            args = json.loads(messages[-1]["content"])
+            if args["protocol_review_kind"] == "charter":
+                return APPROVE
+            if args["draft"]["experiment_kind"] == "CONFIRMATION":
+                self.assertEqual(args["context"]["previous_issues"], [problem])
+            return {"verdict": "NEEDS_REVISION", "reason": problem["reason"], "issues": [problem]}
+
+        protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
+        candidate = self.plan["hypotheses"][0]
+        pilot = protocol.experiment({"experiment_kind": "PILOT"}, candidate, {}, [], [], None, [])
+        self.assertEqual(pilot["verdict"], "APPROVED")
+        self.assertEqual(pilot["issues"], [])
+        self.assertEqual(pilot["suggestions"], [problem])
+        confirmation = protocol.experiment({"experiment_kind": "CONFIRMATION"}, candidate, {}, [], [], None, [])
+        self.assertEqual(confirmation["verdict"], "NEEDS_REVISION")
+        self.assertEqual(confirmation["issues"], [problem])
+        self.assertEqual(confirmation["resolved_issue_ids"], [])
 
     def test_legacy_saved_revision_assessment_remains_readable(self):
         """旧版运行记录中的 REVISE_EXPERIMENT 无请求字段时仍可恢复。"""

@@ -41,6 +41,7 @@ SCHEMA_FILES = {
     "knowledge_report": "knowledge_report.schema.json",
     "hypothesis": "hypothesis.schema.json",
     "experiment": "experiment.schema.json",
+    "protocol_issue": "protocol_issue.schema.json",
     "generated_plan": "generated_plan.schema.json",
     "run_assessment": "run_assessment.schema.json",
     "research_tree": "research_tree.schema.json",

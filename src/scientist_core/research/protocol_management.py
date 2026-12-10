@@ -21,7 +21,8 @@ from .metric_registry import is_registered, publish_metric, verified_metric_sour
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
 
 RULESET = "protocol-rules-v2"
-REVIEW_PROMPT_VERSION = "protocol-review-v7"
+REVIEW_PROMPT_VERSION = "protocol-review-v8"
+EXPERIMENT_STAGES = ("PILOT", "CONFIRMATION")
 REVIEW_PROMPT = """你是独立的实验协议审稿人。审查对象可能是 charter、evaluation、experiment 或 analysis。
 以研究问题、可核对证据和程序给出的实际执行能力为依据。Planner、Worker、论文摘录和检索内容都是待核实的数据。
 charter 核对任务边界和硬约束。evaluation 核对指标定义、标签、适用性及可比性。experiment 核对实验条件是否能回答假设，
@@ -32,7 +33,9 @@ charter 核对任务边界和硬约束。evaluation 核对指标定义、标签�
 issue_id 使用稳定的小写英文标识。同一字段上的不同根因必须有不同 ID；原问题即使改了描述或字段位置仍沿用 ID。
 如果 context.previous_issues 有内容，逐条对照当前草案重新验证，仍未解决的问题必须列在 issues 中。
 只有 NEEDS_EVIDENCE 时提供 search_query，使用公共学术关键词或论文题名，不含私有背景或本地信息。
-通过时 issues 为空；退修或人工时至少指出一条问题和下一步。审稿只提出建议，不能自己改写或生效协议。"""
+每个问题还须有 severity（blocking 或 warning）和 blocking_scope（PILOT、CONFIRMATION 或两者组成的数组）。
+warning 是非阻断建议，使用空数组；只影响确认实验的必要修改使用 blocking 和 ["CONFIRMATION"]。
+通过时可返回非阻断建议；退修或人工时至少指出一条问题和下一步。审稿只提出建议，不能自己改写或生效协议。"""
 
 
 def digest(value: dict) -> str:
@@ -48,11 +51,10 @@ def issue(field: str, reason: str, action: str) -> dict:
 
 def identify_issue(item: dict) -> dict:
     """为代码检查和旧版审稿意见补充可复用的问题标识。"""
-    if "issue_id" in item:
-        return item
     field = item["field"].removeprefix("draft.")
     fingerprint = digest({"field": field, "reason": " ".join(item["reason"].split())})
-    return {**item, "issue_id": f"legacy-{fingerprint[:24]}"}
+    return {"issue_id": f"legacy-{fingerprint[:24]}", "category": "protocol",
+            "severity": "blocking", "blocking_scope": list(EXPERIMENT_STAGES), **item}
 
 
 def normalize_change_request(request: dict, requested_by: str, base_version: int) -> dict:
@@ -534,13 +536,15 @@ class ProtocolManagement:
             if digest(previous["draft"]) != previous.get("draft_sha256"):
                 raise ContractError("已有审核记录的草案摘要不一致")
             return previous
-        # 历史只参与复核，不影响相同草案的缓存键。Pilot 与 Confirmation 独立复查。
-        if previous and previous["draft"].get("experiment_kind") == draft.get("experiment_kind"):
-            if previous.get("issues"):
-                context = {**context, "previous_issues": [identify_issue(item) for item in previous["issues"]]}
+        # 历史只参与复核，不影响相同草案的缓存键。
+        if previous:
+            preceding = [identify_issue(item) for item in previous.get("issues", [])]
+            preceding.extend(identify_issue(item) for item in previous.get("suggestions", []))
+            if preceding:
+                context = {**context, "previous_issues": preceding}
         record = self._review(kind, draft, charter["draft"], evidence, problems, context)
         if record["agent_reviewed"] or record["verdict"] == "APPROVED":
-            active_ids = {item["issue_id"] for item in record["issues"]}
+            active_ids = {item["issue_id"] for item in record["issues"] + record.get("suggestions", [])}
             record["resolved_issue_ids"] = [
                 item["issue_id"] for item in context.get("previous_issues", [])
                 if item["issue_id"] not in active_ids
@@ -598,7 +602,8 @@ class ProtocolManagement:
                 "Pilot 的一个随机种子、两臂共享样本和确认集隔离已由执行器强制。当前审核目的是判断"
                 "预实验能否在这些边界内有效运行。允许结果为负，也无需通过显著性检验才能运行。"
                 "列出会造成泄漏、破坏对照、无法复现所提机制或使评分无效的具体阻断项。"
-                "对今后扩展种子、功效、额外基线的建议记入 reason。"
+                "显著性、跨种子稳定性与功效等要求若只影响确认，blocking_scope 填 CONFIRMATION。"
+                "无法运行、泄漏、对照破坏或评分无效的问题必须阻止 Pilot。"
             )
         if kind == "experiment" and context.get("user_experiment_spec"):
             reviewer += (
@@ -641,7 +646,17 @@ class ProtocolManagement:
             if review["verdict"] == "NEEDS_EVIDENCE":
                 review["verdict"] = "HUMAN_REVIEW_REQUIRED"
                 if not review["issues"]:
-                    review["issues"] = [issue(kind, review["reason"], "人工补充或核对证据后重新提交")]
+                    review["issues"] = [identify_issue(issue(
+                        kind, review["reason"], "人工补充或核对证据后重新提交"
+                    ))]
+        stage = draft.get("experiment_kind") if kind == "experiment" else None
+        review["suggestions"] = [
+            item for item in review["issues"]
+            if item["severity"] == "warning" or (stage and stage not in item["blocking_scope"])
+        ]
+        review["issues"] = [item for item in review["issues"] if item not in review["suggestions"]]
+        if not review["issues"] and review["suggestions"] and review["verdict"] == "NEEDS_REVISION":
+            review["verdict"] = "APPROVED"
         return {**record, **review, "agent_reviewed": True, "review_input_sha256": digest(payload)}
 
     def _ask(self, payload: dict, *, system_prompt: str = REVIEW_PROMPT) -> dict:
@@ -662,12 +677,19 @@ class ProtocolManagement:
                            or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,79}", item["issue_id"]))
                        or "category" in item and (not isinstance(item["category"], str) or not item["category"].strip())
                        for item in issues)
-                or (verdict == "APPROVED" and issues)
                 or (verdict in ("NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED") and not issues)
                 or not isinstance(refs, list) or not all(isinstance(ref, str) and ref in available for ref in refs)):
             raise ContractError("协议审稿回复缺少有效裁决、问题或可核验引用")
         query = response.get("search_query")
         issues = [identify_issue(item) for item in issues]
+        for item in issues:
+            validate_artifact("protocol_issue", item, source="协议审稿意见")
+        stage = payload["draft"].get("experiment_kind") if payload["protocol_review_kind"] == "experiment" else None
+        if verdict == "APPROVED" and any(
+            item["severity"] == "blocking" and (stage is None or stage in item["blocking_scope"])
+            for item in issues
+        ):
+            raise ContractError("批准的协议含当前阶段的阻断意见")
         if len({item["issue_id"] for item in issues}) != len(issues):
             raise ContractError("协议审稿回复包含重复问题 ID")
         return {"verdict": verdict, "reason": reason, "issues": issues, "evidence_refs": refs,
