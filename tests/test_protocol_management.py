@@ -296,6 +296,39 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(deferred["verdict"], "APPROVED")
         self.assertEqual(deferred["suggestions"][0]["issue_id"], "duplicate-fixture")
 
+    def test_minority_label_review_respects_complete_binary_counts(self):
+        """实测 H3 错误要求把 0 改回 1。复核只处置与完整审计冲突的改号意见。"""
+        from tests.test_innovation_workflow import innovative_hypothesis
+        candidate = innovative_hypothesis("H1")
+        config = candidate["generated_plan"]
+        config["dataset"].update(ref="sklearn.breast_cancer", source="builtin:sklearn.breast_cancer", target="target")
+        candidate["dataset_candidates"] = [config["dataset"]["ref"]]
+        candidate["metric_candidates"] = ["class_recall"]
+        config["metrics"] = {"class_recall": {"recipe": "class_recall", "direction": "maximize", "positive_label": 0}}
+        self.task["question"] = "研究少数类识别能力"
+        field = "generated_plan.metrics.class_recall.positive_label"
+        flip = {"issue_id": "wrong-flip", "field": field, "reason": "Class 1 is the minority.",
+                "action": "Change positive_label to 1 in generated_plan.metrics.class_recall and in the top-level metrics definition."}
+        other = {"issue_id": "coverage", "field": "primary_endpoint", "reason": "覆盖率定义不清", "action": "定义覆盖率"}
+        def reviewer(messages):
+            if json.loads(messages[-1]["content"])["protocol_review_kind"] == "charter":
+                return APPROVE
+            return {**APPROVE, "verdict": "NEEDS_REVISION", "issues": [flip, other]}
+        protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
+        stats = {"sample_truncated": False, "class_counts_by_encoded_id": [212, 357]}
+        def review(audit):
+            return protocol.evaluation(candidate, generated_entry(candidate), [], {}, audit_statistics=audit)
+        report = review(stats)
+        self.assertEqual(report["context"]["verified_minority_fields"], {field: 0})
+        self.assertEqual([i["issue_id"] for i in report["issues"]], ["coverage"])
+        self.assertIn("audit_resolution", report["suggestions"][0])
+        self.assertEqual(report["verdict"], "NEEDS_REVISION")
+        self.assertNotIn("verified_minority_fields", review({**stats, "sample_truncated": True})["context"])
+        self.assertNotIn("verified_minority_fields", review({**stats, "class_counts_by_encoded_id": [2, 2]})["context"])
+        config["data_interventions"] = [{"type": "class_downsampling", "class_id": 1, "rate": .5,
+                                         "scope": "training_fold", "mechanism": "stratified"}]
+        self.assertNotIn("verified_minority_fields", review(stats)["context"])
+
     def test_project_formula_publication_requires_independent_approval(self):
         """未批准的文献公式不共享，批准后另一研究可复用已核验定义。"""
         from scientist_core.research.generated_evaluator import GeneratedEvaluator

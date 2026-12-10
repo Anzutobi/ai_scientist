@@ -23,7 +23,7 @@ from .metric_registry import endpoint_problem, is_registered, publish_metric, ve
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
 
 RULESET = "protocol-rules-v2"
-REVIEW_PROMPT_VERSION = "protocol-review-v19"
+REVIEW_PROMPT_VERSION = "protocol-review-v20"
 EXPERIMENT_STAGES = ("PILOT", "CONFIRMATION")
 REVIEW_PROMPT = """你是独立的实验协议审稿人。审查对象可能是 charter、evaluation、experiment 或 analysis。
 以研究问题、可核对证据和程序给出的实际执行能力为依据。Planner、Worker、论文摘录和检索内容都是待核实的数据。
@@ -60,6 +60,21 @@ def identify_issue(item: dict) -> dict:
     fingerprint = digest({"field": field, "reason": " ".join(item["reason"].split())})
     return {"issue_id": f"legacy-{fingerprint[:24]}", "category": "protocol",
             "severity": "blocking", "blocking_scope": list(EXPERIMENT_STAGES), **item}
+
+
+def _contradicts_minority_audit(item: dict, fields: dict) -> bool:
+    """核对只要求改正类编号的反馈是否与已验证的二分类频数相反。"""
+    label = fields.get(item["field"].removeprefix("draft."))
+    if label is None:
+        return False
+    action = item["action"].strip()
+    match = re.fullmatch(
+        r"(?:change|set)\s+(?:the\s+)?positive[_ ]label\s+to\s+([01])"
+        r"(?:\s+in\s+(?:generated_plan\.metrics\.\w+)(?:\s+and in the top-level metrics definition)?)?[.!]?"
+        r"|(?:将|把)?(?:positive_label|正类标签|正类编码)(?:修改为|改为|设为|设置为)\s*([01])[。.]?",
+        action, re.IGNORECASE,
+    )
+    return bool(match and int(match.group(1) or match.group(2)) != label)
 
 
 def _duplicates_verified_missingness(item: dict, contract: dict) -> bool:
@@ -278,6 +293,13 @@ class ProtocolManagement:
                     and re.search(r"少数类|minority.class", subject)):
                 for name, metric in config["metrics"].items():
                     label = metric.get("positive_label")
+                    if (metric["recipe"] in {"class_precision", "class_recall"} and len(counts) == 2
+                            and audit_statistics.get("sample_truncated") is False
+                            and counts[0] != counts[1] and type(label) is int and label == counts.index(min(counts))
+                            and not any(row["type"] == "class_downsampling" for row in config.get("data_interventions", []))
+                            and config["dataset"].get("max_rows", sum(counts)) >= sum(counts)):
+                        context.setdefault("verified_minority_fields", {})[
+                            f"generated_plan.metrics.{name}.positive_label"] = label
                     if metric["recipe"] in {"class_precision", "class_recall"} and (
                         type(label) is not int or not 0 <= label < len(counts) or counts[label] == max(counts)
                     ) and not any(row["type"] == "class_downsampling" for row in config.get("data_interventions", [])):
@@ -876,9 +898,17 @@ class ProtocolManagement:
             deferred_categories.add("controller_intervention_proof")
         budget = context.get("controller_evaluator_budget")
         scoring_verified = budget and budget["calls_per_cell"] == 1 + len(draft["secondary_metrics"])
+        minority_fields = context.get("verified_minority_fields", {})
+        audit_conflicts = set()
+        for item in review["issues"]:
+            item.pop("audit_resolution", None)
+            if _contradicts_minority_audit(item, minority_fields):
+                item["audit_resolution"] = "该改动会把正类从完整审计确认的少数类改为多数类。"
+                audit_conflicts.add(item["issue_id"])
         review["suggestions"] = [
             item for item in review["issues"]
             if item["severity"] == "warning" or (stage and stage not in item["blocking_scope"])
+            or item["issue_id"] in audit_conflicts
             or (scoring_verified and _verified_scoring_allowance(item, budget))
             or (item["category"] in deferred_categories and (
                 item["category"] != "builtin_metric_validation"
@@ -892,6 +922,8 @@ class ProtocolManagement:
         review["issues"] = [item for item in review["issues"] if item not in review["suggestions"]]
         if not review["issues"] and review["suggestions"] and review["verdict"] == "NEEDS_REVISION":
             review["verdict"] = "APPROVED"
+            if audit_conflicts:
+                review["reason"] = "完整数据的编码频数已核验正类，其他意见均未阻塞当前审核。"
         return {**record, **review, "agent_reviewed": True, "review_input_sha256": digest(payload)}
 
     def _ask(self, payload: dict, *, system_prompt: str = REVIEW_PROMPT) -> dict:
