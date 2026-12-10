@@ -656,6 +656,22 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(result["experiment_id"], "EXP001-H1")
         self.assertEqual(result["experiment_kind"], "PILOT")
 
+    def test_redundant_endpoint_lists_are_resolved_against_evaluator(self):
+        """重复的主指标声明不会拦截候选，已提供的辅助指标继续保留。"""
+        from tests.test_innovation_workflow import innovative_hypothesis
+
+        candidate = innovative_hypothesis("H1")
+        candidate["primary_endpoint"] = {
+            "construct": "classification_performance", "metric": "accuracy",
+            "direction": "maximize", "measurement": "Fraction of correct predictions",
+        }
+        candidate["secondary_endpoints"] = ["accuracy", "macro_f1"]
+        candidate["generated_plan"]["metrics"]["macro_f1"] = {"recipe": "macro_f1", "direction": "maximize"}
+        checked = ResearchPlanner._validate_hypothesis(
+            candidate, set(candidate["related_evidence_ids"]), self.brief(),
+        )
+        self.assertEqual(checked["secondary_endpoints"], ["macro_f1"])
+
     def test_rejects_analysis_without_approved_supervisor_result(self):
         """Planner 不分析 Worker 自报或隔离的结果。"""
         with self.assertRaisesRegex(PlannerError, "unverified"):

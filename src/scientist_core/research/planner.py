@@ -591,6 +591,16 @@ class ResearchPlanner:
             validate_dataset_source(config["dataset"], brief.dataset_format, pending=True)
             validate_local_sources(config, brief.background)
             entry = generated_entry(hypothesis)
+            if endpoint := hypothesis.get("primary_endpoint"):
+                # generated_plan 已声明可评分的指标，保留它们并去除重复声明的主终点。
+                declared = hypothesis.get("secondary_endpoints", [])
+                hypothesis["secondary_endpoints"] = list(dict.fromkeys(
+                    name for name in [*declared, *entry["metrics"]]
+                    if name in entry["metrics"] and name != endpoint["metric"]
+                ))
+                hypothesis["metric_candidates"] = list(dict.fromkeys([
+                    *hypothesis["metric_candidates"], *entry["metrics"],
+                ]))
             if problem := endpoint_problem(hypothesis, entry["metric_directions"]):
                 raise PlannerError(problem, "primary_endpoint")
         elif brief.dataset_format and executor != "unsupported":
