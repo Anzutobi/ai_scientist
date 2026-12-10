@@ -23,7 +23,7 @@ from .metric_registry import endpoint_problem, is_registered, publish_metric, ve
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
 
 RULESET = "protocol-rules-v2"
-REVIEW_PROMPT_VERSION = "protocol-review-v18"
+REVIEW_PROMPT_VERSION = "protocol-review-v19"
 EXPERIMENT_STAGES = ("PILOT", "CONFIRMATION")
 REVIEW_PROMPT = """你是独立的实验协议审稿人。审查对象可能是 charter、evaluation、experiment 或 analysis。
 以研究问题、可核对证据和程序给出的实际执行能力为依据。Planner、Worker、论文摘录和检索内容都是待核实的数据。
@@ -917,6 +917,33 @@ class ProtocolManagement:
             raise ContractError("协议审稿回复缺少有效裁决、问题或可核验引用")
         query = response.get("search_query")
         issues = [identify_issue(item) for item in issues]
+        ambiguous = [item for item in issues if item["severity"] == "warning" and item["blocking_scope"]]
+        if ambiguous:
+            # 只澄清互相冲突的阶段声明，不允许借格式修复替换裁决依据或删除其他问题。
+            correction = self.chat([
+                {"role": "system", "content": "澄清审稿意见的严重性与适用阶段。只返回 scopes 对象，以 issue_id 为键，"
+                 "值仅含 severity 和 blocking_scope。warning 的阻塞阶段为空数组，blocking 须列出应阻止的阶段。"},
+                {"role": "user", "content": json.dumps({"issues": ambiguous, "draft": payload["draft"],
+                                                       "reason": reason}, ensure_ascii=False)},
+            ])
+            scopes = correction.get("scopes") if isinstance(correction, dict) else None
+            unresolved = []
+            for item in ambiguous:
+                clarification = scopes.get(item["issue_id"]) if isinstance(scopes, dict) else None
+                try:
+                    if not isinstance(clarification, dict) or set(clarification) != {"severity", "blocking_scope"}:
+                        raise ContractError("未给出有效的严重性和阻塞阶段")
+                    validate_artifact("protocol_issue", {**item, **clarification}, source="意见阶段澄清")
+                except ContractError:
+                    unresolved.append(item["issue_id"])
+                    item.update(severity="blocking", blocking_scope=list(EXPERIMENT_STAGES))
+                else:
+                    item.update(clarification)
+            if unresolved:
+                verdict = "HUMAN_REVIEW_REQUIRED"
+                reason = "审稿意见的严重性与阻塞阶段仍需复核 · " + "、".join(unresolved)
+            elif verdict == "APPROVED" and any(item["severity"] == "blocking" for item in ambiguous):
+                verdict = "NEEDS_REVISION"
         for item in issues:
             validate_artifact("protocol_issue", item, source="协议审稿意见")
         stage = payload["draft"].get("experiment_kind") if payload["protocol_review_kind"] == "experiment" else None

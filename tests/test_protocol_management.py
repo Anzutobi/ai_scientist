@@ -861,6 +861,30 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(confirmation["issues"], [problem])
         self.assertEqual(confirmation["resolved_issue_ids"], [])
 
+    def test_ambiguous_warning_is_clarified_without_losing_other_findings(self):
+        """只澄清冲突的意见，保留其他问题，失败时进入人工复核。"""
+        warning = {"issue_id": "sample-size", "field": "seeds", "reason": "确认时核对样本数",
+                   "action": "复核确认结果", "severity": "warning", "blocking_scope": ["CONFIRMATION"]}
+        leak = {"issue_id": "leak", "field": "experimental_procedure", "reason": "使用留出标签",
+                "action": "移除训练中的留出标签"}
+        for correction, expected in (({"severity": "blocking", "blocking_scope": ["CONFIRMATION"]},
+                                      "NEEDS_REVISION"), ({"severity": "warning", "blocking_scope": ["PILOT"]},
+                                                          "HUMAN_REVIEW_REQUIRED")):
+            with self.subTest(expected=expected):
+                def reviewer(messages):
+                    args = json.loads(messages[-1]["content"])
+                    if "protocol_review_kind" in args:
+                        return {"verdict": "NEEDS_REVISION", "reason": "需要退修", "issues": [warning, leak]}
+                    self.assertEqual([item["issue_id"] for item in args["issues"]], ["sample-size"])
+                    return {"scopes": {"sample-size": correction}}
+
+                protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
+                record = protocol._review("experiment", {"experiment_kind": "PILOT"}, {}, [], [], {})
+                self.assertEqual(record["verdict"], expected)
+                self.assertIn("leak", [item["issue_id"] for item in record["issues"]])
+                self.assertEqual([item["issue_id"] for item in record["suggestions"]],
+                                 ["sample-size"] if expected == "NEEDS_REVISION" else [])
+
     def test_reviewer_cannot_change_criterion_without_grounds(self):
         """审稿人反向修改同一问题的标准时保留最初要求及冲突证据。"""
         old = {"issue_id": "pilot-effect", "field": "promotion_conditions",
