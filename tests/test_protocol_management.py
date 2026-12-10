@@ -650,6 +650,30 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(review["issues"], [])
         self.assertEqual(review["suggestions"][0]["issue_id"], "injection-diagnostic")
 
+    def test_evaluator_budget_distinguishes_cell_and_total(self):
+        """多个干预条件各自占用训练单元，评分上限仍按单元计算。"""
+        def reviewer(messages):
+            args = json.loads(messages[-1]["content"])
+            if args["protocol_review_kind"] == "charter":
+                return APPROVE
+            self.assertEqual(args["context"]["controller_evaluator_budget"],
+                             {"calls_per_cell": 2, "cells": 4, "total_scoring_calls": 8})
+            return {**APPROVE, "verdict": "NEEDS_REVISION", "issues": [{
+                "issue_id": "cell-budget", "category": "per_cell_evaluator_budget",
+                "field": "resource_budget.max_evaluator_calls",
+                "reason": "把 8 次总调用写入每个单元的上限", "action": "增加到 8",
+            }]}
+
+        protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
+        draft = {**experiment("PILOT", [42]), "executor_id": GENERATED, "generated_plan": {
+            "data_intervention_mode": "separate",
+            "data_interventions": [{"type": "missingness", "mechanism": "MCAR", "rate": rate,
+                                    "scope": "both_folds"} for rate in (.15, .30)],
+        }}
+        review = protocol.experiment(draft, self.plan["hypotheses"][0], {}, [], [], None, [])
+        self.assertEqual(review["verdict"], "APPROVED")
+        self.assertEqual(review["suggestions"][0]["issue_id"], "cell-budget")
+
     def test_confirmation_issue_does_not_block_pilot(self):
         """同一个功效问题在 Pilot 存为建议，到确认阶段仍需解决。"""
         problem = {"issue_id": "stability-power", "category": "statistics", "field": "promotion_conditions",

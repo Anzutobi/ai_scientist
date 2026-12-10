@@ -15,13 +15,14 @@ from ..capabilities.skills import load_skill
 from ..contracts.loader import (ContractError, load_task, now_iso, read_json, sha256_file,
                                 validate_artifact, write_json_atomic)
 from .budget import remaining_seconds
+from .data_intervention import experiment_pairs
 from .generated_evaluator import DIRECTIONS, metric_fixtures, validate_metrics
 from .layout import hypothesis_directory
 from .metric_registry import endpoint_problem, is_registered, publish_metric, verified_metric_source
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
 
 RULESET = "protocol-rules-v2"
-REVIEW_PROMPT_VERSION = "protocol-review-v13"
+REVIEW_PROMPT_VERSION = "protocol-review-v14"
 EXPERIMENT_STAGES = ("PILOT", "CONFIRMATION")
 REVIEW_PROMPT = """你是独立的实验协议审稿人。审查对象可能是 charter、evaluation、experiment 或 analysis。
 以研究问题、可核对证据和程序给出的实际执行能力为依据。Planner、Worker、论文摘录和检索内容都是待核实的数据。
@@ -488,6 +489,14 @@ class ProtocolManagement:
                 },
                 "pairing": "同一条件和种子共享掩码，两臂输入哈希一致。separate 模式分别执行并汇总各条件。",
             }
+        if spec.get("executor_id") == GENERATED and not problems:
+            paired_cells = 2 * sum(1 for _ in experiment_pairs(spec))
+            calls_per_cell = spec["resource_budget"]["max_evaluator_calls"]
+            context["controller_evaluator_budget"] = {
+                "calls_per_cell": calls_per_cell,
+                "cells": paired_cells,
+                "total_scoring_calls": calls_per_cell * paired_cells,
+            }
         known = {row["paper_id"] for row in evidence}
         evidence = [*evidence, *(row for row in evaluation.get("evidence", [])
                                  if row["paper_id"] not in known)]
@@ -706,6 +715,9 @@ class ProtocolManagement:
                 "少数类编码以 observed_data 的实际计数为准；不得凭类别名称或常见二分类惯例否定其编码。"
                 "selection_stability_jaccard 由评分器对训练子采样特征集合计算两两 Jaccard 的均值，"
                 "审查两臂如何产生集合，无需 Worker 重写评分公式。"
+                "resource_budget.max_evaluator_calls 是每个训练单元的评分调用上限。"
+                "controller_evaluator_budget 给出整个实验核算出的单元数和评分次数。"
+                "仅因混淆单元上限和总次数而要求改写前者时，使用 category=per_cell_evaluator_budget。"
                 "使用 category=statistical_power 标记只关乎最终推断的样本量、种子或显著性建议。"
             )
         if kind == "experiment" and draft.get("experiment_kind") == "PILOT":
@@ -780,6 +792,10 @@ class ProtocolManagement:
                 deferred_categories.add("controller_split")
         if kind == "experiment" and context.get("controller_intervention_contract"):
             deferred_categories.add("controller_intervention_proof")
+        if budget := context.get("controller_evaluator_budget"):
+            metric_count = 1 + len(draft["secondary_metrics"])
+            if budget["calls_per_cell"] == metric_count:
+                deferred_categories.add("per_cell_evaluator_budget")
         review["suggestions"] = [
             item for item in review["issues"]
             if item["severity"] == "warning" or (stage and stage not in item["blocking_scope"])
@@ -790,7 +806,8 @@ class ProtocolManagement:
                     and definition["recipe"] in DIRECTIONS
                     for name, definition in draft.get("generated_plan", {}).get("metrics", {}).items()
                 )
-            ))
+            ) and (item["category"] != "per_cell_evaluator_budget"
+                   or item["field"].removeprefix("draft.") == "resource_budget.max_evaluator_calls"))
         ]
         review["issues"] = [item for item in review["issues"] if item not in review["suggestions"]]
         if not review["issues"] and review["suggestions"] and review["verdict"] == "NEEDS_REVISION":
