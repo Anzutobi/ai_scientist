@@ -23,6 +23,7 @@ from .research.report import write_report
 PROJECT = Path(__file__).resolve().parents[2]
 STAGES = {"LIT": "查找并阅读文献", "PLAN": "整理证据与研究意图",
           "EXP": "运行并核验实验", "DIAG": "汇总实验诊断", "WRITE": "生成研究报告"}
+STAGE_START = {"EXP": "准备实验并审核候选协议"}
 OUTCOMES = {
     "PROTOCOL_BLOCKED": "协议受阻，尚未形成可用于最终结论的确认结果。",
     "BUDGET_PAUSED": "预算已用尽，检查点可在追加预算后恢复。",
@@ -238,7 +239,7 @@ def _progress(event: dict) -> None:
     kind = event["type"]
     if kind == "stage_started":
         stage = event["stage"]
-        print(f"正在{STAGES[stage]}……", flush=True)
+        print(f"正在{STAGE_START.get(stage, STAGES[stage])}……", flush=True)
     elif kind == "experiment_started":
         label = "预实验" if event["experiment_kind"] == "PILOT" else "确认实验"
         print(f"正在运行{label} {event['experiment_id']}，训练基线和候选方法。", flush=True)

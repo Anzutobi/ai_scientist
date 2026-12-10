@@ -13,12 +13,24 @@ from scientist_core.capabilities.search import Paper, SearchReport
 from scientist_core.cli import main
 from scientist_core.contracts.loader import now_iso, read_json, read_yaml
 from scientist_core.research.worker_agent import source_for
+from scientist_core.study_cli import _progress
 from tests.test_research_manager import experiment, plan_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 SUPERVISOR = ROOT / "src/scientist_core/supervisor"
 QUOTE = "We evaluated the nearest-neighbor classifier on Iris against raw KNN using accuracy."
 HTML = f"<html><h2>4 Experimental Setup</h2><p>{QUOTE}</p></html>"
+
+
+class ResearchProgressTests(unittest.TestCase):
+    def test_experiment_stage_start_and_training_have_distinct_messages(self):
+        """实验阶段先说明在审核协议，只有启动训练时才显示预实验正在运行。"""
+        with redirect_stdout(StringIO()) as output:
+            _progress({"type": "stage_started", "stage": "EXP"})
+            _progress({"type": "experiment_started", "experiment_kind": "PILOT", "experiment_id": "EXP001-H1"})
+        lines = output.getvalue().splitlines()
+        self.assertEqual(lines[0], "正在准备实验并审核候选协议……")
+        self.assertIn("正在运行预实验 EXP001-H1", lines[1])
 
 
 def search(query, limit_per_source, sources, **kwargs):
