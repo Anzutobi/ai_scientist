@@ -615,15 +615,7 @@ class ResearchPlanner:
             validate_local_sources(config, brief.background)
             entry = generated_entry(hypothesis)
             if endpoint := hypothesis.get("primary_endpoint"):
-                # generated_plan 已声明可评分的指标，保留它们并去除重复声明的主终点。
-                declared = hypothesis.get("secondary_endpoints", [])
-                hypothesis["secondary_endpoints"] = list(dict.fromkeys(
-                    name for name in [*declared, *entry["metrics"]]
-                    if name in entry["metrics"] and name != endpoint["metric"]
-                ))
-                hypothesis["metric_candidates"] = list(dict.fromkeys([
-                    *hypothesis["metric_candidates"], *entry["metrics"],
-                ]))
+                hypothesis.update(_normalize_endpoints(hypothesis, entry["metrics"], endpoint["metric"]))
             if problem := endpoint_problem(hypothesis, entry["metric_directions"]):
                 raise PlannerError(problem, "primary_endpoint")
         elif brief.dataset_format and executor != "unsupported":
@@ -1211,7 +1203,13 @@ class ResearchPlanner:
         validate_artifact("generated_plan", config, source="评价修订")
         validate_dataset_source(config["dataset"], brief.dataset_format)
         validate_local_sources(config, brief.background)
-        generated_entry(candidate)
+        entry = generated_entry(candidate)
+        if endpoint := candidate.get("primary_endpoint"):
+            endpoints = _normalize_endpoints(candidate, entry["metrics"], endpoint["metric"])
+            candidate.update(endpoints)
+            revised.update(endpoints)
+            if problem := endpoint_problem(candidate, entry["metric_directions"]):
+                raise PlannerError(problem, "primary_endpoint")
         if reply:
             revised["review_reply"] = reply.strip()
         return revised
@@ -1520,6 +1518,17 @@ def _knowledge_synthesis_issue(payload: Mapping[str, Any], brief: ResearchBrief,
     except ContractError as exc:
         return str(exc)
     return None
+
+
+def _normalize_endpoints(hypothesis: dict, registered: list[str], primary: str) -> dict:
+    """根据当前评分表同步辅助终点，保留主终点供审核。"""
+    declared = hypothesis.get("secondary_endpoints", [])
+    return {
+        "secondary_endpoints": list(dict.fromkeys(
+            name for name in [*declared, *registered] if name in registered and name != primary
+        )),
+        "metric_candidates": list(dict.fromkeys([*hypothesis["metric_candidates"], *registered])),
+    }
 
 
 def _normalize_import_packages(packages: list[str]) -> list[str]:

@@ -280,6 +280,20 @@ class PlannerTests(unittest.TestCase):
             else:
                 self.assertEqual(revised["review_reply"], response["review_reply"])
 
+    def test_metric_revision_reconciles_secondary_endpoints(self):
+        """评价修订后，辅助终点与实际登记的评分表保持一致。"""
+        from tests.test_innovation_workflow import innovative_hypothesis
+        idea = innovative_hypothesis("H1")
+        idea["dataset_candidates"] = ["sklearn.iris"]
+        idea["generated_plan"]["dataset"].update(ref="sklearn.iris", source="builtin:sklearn.iris", target="target")
+        idea["primary_endpoint"] = {"construct": "classification_performance", "metric": "accuracy",
+                                    "direction": "maximize", "measurement": "Fraction of correct predictions"}
+        idea["secondary_endpoints"] = ["macro_f1"]
+        metrics = {"accuracy": {"recipe": "accuracy", "direction": "maximize"},
+                   "balanced_accuracy": {"recipe": "balanced_accuracy", "direction": "maximize"}}
+        revised = ResearchPlanner(lambda _: {"metrics": metrics}).revise_evaluation(idea, {}, self.brief())
+        self.assertEqual(revised["secondary_endpoints"], ["balanced_accuracy"])
+
     def test_direct_experiment_freezes_generated_scoring_and_split(self):
         """目录外的概率指标通过直接研究入口保留方法、评价目标与种子。"""
         from tempfile import TemporaryDirectory
