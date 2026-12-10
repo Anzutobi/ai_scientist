@@ -22,7 +22,7 @@ from .metric_registry import endpoint_problem, is_registered, publish_metric, ve
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
 
 RULESET = "protocol-rules-v2"
-REVIEW_PROMPT_VERSION = "protocol-review-v15"
+REVIEW_PROMPT_VERSION = "protocol-review-v16"
 EXPERIMENT_STAGES = ("PILOT", "CONFIRMATION")
 REVIEW_PROMPT = """你是独立的实验协议审稿人。审查对象可能是 charter、evaluation、experiment 或 analysis。
 以研究问题、可核对证据和程序给出的实际执行能力为依据。Planner、Worker、论文摘录和检索内容都是待核实的数据。
@@ -397,7 +397,8 @@ class ProtocolManagement:
             raise ContractError("已批准的研究协议记录已更改")
 
     def experiment(self, spec: dict, hypothesis: dict, evaluation: dict, evidence: list[dict],
-                   problems: list[dict], previous: dict | None, observed: list[dict]) -> dict:
+                   problems: list[dict], previous: dict | None, observed: list[dict], *,
+                   intervention_check: list[dict] | None = None) -> dict:
         """审查假设、运行条件和上一协议差异，在结果可见后拦截关键口径变更。"""
         user_spec_path = self.root / "plan" / "user_experiment_spec.json"
         user_spec = read_json(user_spec_path) if user_spec_path.is_file() else None
@@ -490,6 +491,8 @@ class ProtocolManagement:
                 },
                 "pairing": "同一条件和种子共享掩码，两臂输入哈希一致。separate 模式分别执行并汇总各条件。",
             }
+            if intervention_check is not None:
+                context["controller_intervention_contract"]["verified_preflight"] = intervention_check
         if spec.get("executor_id") == GENERATED and not problems:
             paired_cells = 2 * sum(1 for _ in experiment_pairs(spec))
             calls_per_cell = spec["resource_budget"]["max_evaluator_calls"]
@@ -732,6 +735,7 @@ class ProtocolManagement:
                 "若 context.controller_data_interventions 非空，控制器按种子在两臂进入 Worker 前执行同一份干预，"
                 "留存实际掩码和阈值并核对输入哈希。只审查已声明机制和参数能否回答问题，不要求重写注入代码。"
                 "注入算法、核验与分条件评分以 controller_intervention_contract 为准。"
+                "verified_preflight 存在时，包含对冻结数据真实试算所得的各条件掩码统计。"
                 "只要求重复其已有实现或诊断的意见使用 category=controller_intervention_proof。"
                 "少数类编码以 observed_data 的实际计数为准；不得凭类别名称或常见二分类惯例否定其编码。"
                 "selection_stability_jaccard 由评分器对训练子采样特征集合计算两两 Jaccard 的均值，"

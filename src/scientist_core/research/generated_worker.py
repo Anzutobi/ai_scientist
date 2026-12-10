@@ -199,6 +199,47 @@ def audit_evaluator_inputs(prediction, training, reference, split):
     return result
 
 
+def _paired_fold(spec: dict, features: list, targets: list | None, seed: int):
+    """生成训练和留出索引，供干预预检与正式运行共用。"""
+    kind = spec["task_type"]
+    clustering = kind == "clustering"
+    train, evaluated = split_rows(
+        targets if kind == "classification" else range(len(features)), spec["experiment_kind"],
+        seed, kind == "classification", min_evaluation_rows=3 if clustering else 1,
+    )
+    return scale_experiment_split(
+        spec, seed, train, evaluated, strata=targets if kind == "classification" else None,
+        min_train=3 if clustering else 2, min_evaluation=3 if clustering else 1,
+    )
+
+
+def _fold_inputs(features: list, targets: list | None, train: list[int], evaluated: list[int], clustering: bool):
+    """构造训练行与没有目标字段的留出输入。"""
+    return ([{"features": features[i]} if clustering else {"features": features[i], "target": targets[i]}
+             for i in train], [features[i] for i in evaluated])
+
+
+def preflight_interventions(directory: Path, spec: dict) -> list[dict]:
+    """在已审核的数据上试算干预，仅返回各条件的聚合诊断。"""
+    config = spec["generated_plan"]
+    features, targets, labels = load_rows(directory, config)
+    clustering = spec["task_type"] == "clustering"
+    checks = []
+    for condition, seed, interventions in experiment_pairs(spec):
+        train, evaluated, _ = _paired_fold(spec, features, targets, seed)
+        inputs = _standardize(features, train) if (
+            clustering and config.get("clustering", {}).get("feature_scaling") == "standardize_train"
+        ) else features
+        rows, holdout = _fold_inputs(inputs, targets, train, evaluated, clustering)
+        _, _, receipts = apply_interventions(interventions, rows, holdout, seed, list(labels.values()))
+        checks.append({"condition_index": condition, "seed": seed, "diagnostics": [
+            {key: value for key, value in receipt.items()
+             if key not in {"training_mask", "evaluation_mask", "training_positions"}}
+            for receipt in receipts
+        ]})
+    return checks
+
+
 def prepare_cells(directory: Path, spec: dict, manifest: dict) -> tuple[dict, dict]:
     """按种子准备成对输入，把评价标签另存为监督端资产。"""
     config = spec["generated_plan"]
@@ -222,21 +263,12 @@ def prepare_cells(directory: Path, spec: dict, manifest: dict) -> tuple[dict, di
               for item in manifest["files"] if item["path"].startswith("assets/")}
     references = {}
     for index, (condition, seed, interventions) in enumerate(experiment_pairs(spec), 1):
-        train, evaluated = split_rows(
-            targets if kind == "classification" else range(len(features)), spec["experiment_kind"],
-            seed, kind == "classification", min_evaluation_rows=3 if clustering else 1,
-        )
-        train, evaluated, counts = scale_experiment_split(
-            spec, seed, train, evaluated, strata=targets if kind == "classification" else None,
-            min_train=3 if clustering else 2, min_evaluation=3 if clustering else 1,
-        )
+        train, evaluated, counts = _paired_fold(spec, features, targets, seed)
         if needs_features and len(evaluated) > MAX_SILHOUETTE_ROWS:
             raise GeneratedWorkerError(f"silhouette 留出样本数超过 {MAX_SILHOUETTE_ROWS}，需要修订数据行数预算")
         split_features = (_standardize(features, train)
                           if clustering and settings.get("feature_scaling") == "standardize_train" else features)
-        training_rows = [{"features": split_features[i]} if clustering else
-                         {"features": split_features[i], "target": targets[i]} for i in train]
-        evaluation_features = [split_features[i] for i in evaluated]
+        training_rows, evaluation_features = _fold_inputs(split_features, targets, train, evaluated, clustering)
         reference = {"targets": [targets[i] for i in evaluated] if targets is not None else None}
         if needs_features:
             reference.update(features=[list(row.values()) for row in evaluation_features],

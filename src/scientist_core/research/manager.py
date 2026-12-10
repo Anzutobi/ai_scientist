@@ -19,6 +19,7 @@ from .budget import BudgetError, BudgetExhausted, CallRetryExhausted, remaining_
 from .catalog import experiment_entry
 from .execution import ExecutionError, SupervisorAdapter
 from .experiment_procedure import procedure_problems
+from .generated_worker import preflight_interventions
 from .dossier import apply_dossier_decision, write_experiment_dossier
 from .dataset_audit import load_innovation_dataset_audit, prepare_innovation_dataset
 from .data_intervention import experiment_pairs
@@ -589,6 +590,7 @@ class ExperimentManager:
         review_previous = previous
         mode = load_research_mode(self.root)
         dataset_audit = None
+        intervention_preflights = {}
         if kind == "PILOT" and mode and mode["mode"] == INNOVATION:
             preflight_root = self._innovation_audit_root(hypothesis)
             try:
@@ -695,8 +697,18 @@ class ExperimentManager:
                 raise ContractError("已审核的评价规范已更改")
             if request and previous:
                 review_previous = {**previous, "amendment_request": request}
+            intervention_check = None
+            if not problems and dataset_audit and spec.get("generated_plan", {}).get("data_interventions"):
+                check_key = (tuple(spec["seeds"]), spec.get("pilot_sample_fraction"))
+                try:
+                    if check_key not in intervention_preflights:
+                        intervention_preflights[check_key] = preflight_interventions(preflight_root, spec)
+                    intervention_check = intervention_preflights[check_key]
+                except (OSError, ValueError) as exc:
+                    problems.append(issue("generated_plan.data_interventions", str(exc),
+                                          "检查冻结数据是否能执行已登记的干预条件"))
             feedback = self.protocol.experiment(spec, hypothesis, evaluation, evidence, problems,
-                                                review_previous, observed)
+                                                review_previous, observed, intervention_check=intervention_check)
             if feedback["verdict"] == "APPROVED":
                 spec["protocol_binding"] = self.protocol.bind(self.protocol.charter(), evaluation, feedback)
                 break

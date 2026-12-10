@@ -8,7 +8,9 @@ from unittest.mock import patch
 
 from scientist_core.contracts.loader import read_json, write_json_atomic
 from scientist_core.research.execution import ExecutionError, SupervisorAdapter
-from scientist_core.research.generated_worker import _prediction_valid, audit_evaluator_inputs, _repair_hint
+from scientist_core.research.generated_worker import (
+    _prediction_valid, _repair_hint, audit_evaluator_inputs, preflight_interventions,
+)
 from scientist_core.research.resources import GENERATED
 from scientist_core.supervisor.registry import BUNDLED_SUPERVISOR
 from tests.test_research_manager import experiment
@@ -66,6 +68,14 @@ class AuditTests(unittest.TestCase):
                 result = adapter.execute("conditions", confirmed, root / "confirmed", pilot_directory=root / "pilot")
 
             self.assertEqual(len(pilot["cells"]), 6)
+            preflight = preflight_interventions(root / "pilot", planned)
+            self.assertEqual(len(preflight), 3)
+            for index, check in enumerate(preflight, 1):
+                split = read_json(root / "pilot" / f"cell-{index:02d}-baseline" / "split.json")
+                preview = check["diagnostics"][0]
+                self.assertNotIn("evaluation_mask", preview)
+                self.assertEqual(preview["training_diagnostics"], split["interventions"][0]["training_diagnostics"])
+                self.assertEqual(preview["evaluation_diagnostics"], split["interventions"][0]["evaluation_diagnostics"])
             self.assertEqual(len(result["cells"]), 18)
             self.assertEqual(result["verification_status"], "VERIFIED")
             self.assertEqual(result["metrics"]["n_seeds"], 3)
