@@ -576,6 +576,28 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(confirmation["issues"], [problem])
         self.assertEqual(confirmation["resolved_issue_ids"], [])
 
+    def test_reviewer_cannot_change_criterion_without_grounds(self):
+        """审稿人反向修改同一问题的标准时保留最初要求及冲突证据。"""
+        old = {"issue_id": "pilot-effect", "field": "promotion_conditions",
+               "criterion": "Pilot 仅检查能否执行", "reason": "需要去除效果阈值", "action": "去除效果阈值"}
+        responses = iter((old, {**old, "criterion": "Pilot 必须达到效果阈值", "action": "提高效果阈值"}))
+
+        def reviewer(messages):
+            args = json.loads(messages[-1]["content"])
+            if args["protocol_review_kind"] == "charter":
+                return APPROVE
+            return {**APPROVE, "verdict": "NEEDS_REVISION", "issues": [next(responses)]}
+
+        protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
+        candidate = self.plan["hypotheses"][0]
+        draft = {"experiment_kind": "PILOT", "promotion_conditions": ["分数不低于对照"]}
+        first = protocol.experiment(draft, candidate, {}, [], [], None, [])
+        revised = {**draft, "promotion_conditions": ["程序正常结束"]}
+        second = protocol.experiment(revised, candidate, {}, [], [], None, [])
+        self.assertEqual(second["review_policy_version"], second["prompt_version"])
+        self.assertEqual(second["criterion_conflicts"][0]["issue_id"], "pilot-effect")
+        self.assertEqual(second["issues"], first["issues"])
+
     def test_legacy_saved_revision_assessment_remains_readable(self):
         """旧版运行记录中的 REVISE_EXPERIMENT 无请求字段时仍可恢复。"""
         from scientist_core.contracts.loader import validate_artifact

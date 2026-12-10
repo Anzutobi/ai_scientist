@@ -21,7 +21,7 @@ from .metric_registry import is_registered, publish_metric, verified_metric_sour
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
 
 RULESET = "protocol-rules-v2"
-REVIEW_PROMPT_VERSION = "protocol-review-v8"
+REVIEW_PROMPT_VERSION = "protocol-review-v9"
 EXPERIMENT_STAGES = ("PILOT", "CONFIRMATION")
 REVIEW_PROMPT = """你是独立的实验协议审稿人。审查对象可能是 charter、evaluation、experiment 或 analysis。
 以研究问题、可核对证据和程序给出的实际执行能力为依据。Planner、Worker、论文摘录和检索内容都是待核实的数据。
@@ -32,6 +32,8 @@ charter 核对任务边界和硬约束。evaluation 核对指标定义、标签�
 同时返回 reason、issues（含 issue_id、category、field、reason、action 的对象数组）、evidence_refs（只可引用输入 ID）。
 issue_id 使用稳定的小写英文标识。同一字段上的不同根因必须有不同 ID；原问题即使改了描述或字段位置仍沿用 ID。
 如果 context.previous_issues 有内容，逐条对照当前草案重新验证，仍未解决的问题必须列在 issues 中。
+每个问题提供 criterion，简短记录当前审核标准。沿用原标准；若改了标准、严重度或阻塞范围，须提供 criterion_change_reason 解释依据。
+解释必须指向实际变化的相关草案字段或新增证据，不能仅复述新旧结论。
 只有 NEEDS_EVIDENCE 时提供 search_query，使用公共学术关键词或论文题名，不含私有背景或本地信息。
 每个问题还须有 severity（blocking 或 warning）和 blocking_scope（PILOT、CONFIRMATION 或两者组成的数组）。
 warning 是非阻断建议，使用空数组；只影响确认实验的必要修改使用 blocking 和 ["CONFIRMATION"]。
@@ -541,8 +543,10 @@ class ProtocolManagement:
             preceding = [identify_issue(item) for item in previous.get("issues", [])]
             preceding.extend(identify_issue(item) for item in previous.get("suggestions", []))
             if preceding:
-                context = {**context, "previous_issues": preceding}
+                context = {**context, "previous_issues": preceding, "previous_review_version": previous["version"]}
         record = self._review(kind, draft, charter["draft"], evidence, problems, context)
+        if record["agent_reviewed"] and previous and context.get("previous_issues"):
+            self._validate_review_continuity(record, previous)
         if record["agent_reviewed"] or record["verdict"] == "APPROVED":
             active_ids = {item["issue_id"] for item in record["issues"] + record.get("suggestions", [])}
             record["resolved_issue_ids"] = [
@@ -556,6 +560,39 @@ class ProtocolManagement:
         write_json_atomic(path, record)
         return record
 
+    @staticmethod
+    def _validate_review_continuity(record: dict, previous: dict) -> None:
+        """记录审核标准变化，并保留缺少依据的旧准入要求。"""
+        old_issues = {item["issue_id"]: item for item in record["context"]["previous_issues"]}
+        old_refs = {row["paper_id"] for row in previous.get("evidence", [])}
+        new_refs = set(record["evidence_refs"]) - old_refs
+        stage = record["draft"].get("experiment_kind")
+        conflicts = []
+        for collection in ("issues", "suggestions"):
+            for item in list(record.get(collection, [])):
+                before = old_issues.get(item["issue_id"])
+                if before is None:
+                    continue
+                fields = ("criterion", "severity", "blocking_scope")
+                if not any(before.get(key) != item.get(key) for key in fields):
+                    continue
+                paths = [row["field"].removeprefix("draft.") for row in (before, item)]
+                changed = any(field_value(previous["draft"], path) != field_value(record["draft"], path)
+                              for path in paths)
+                if item.get("criterion_change_reason") and (changed or new_refs):
+                    continue
+                conflicts.append({"issue_id": item["issue_id"], "previous": before, "proposed": item})
+                record[collection].remove(item)
+                blocks = before["severity"] == "blocking" and (stage is None or stage in before["blocking_scope"])
+                record["issues" if blocks else "suggestions"].append(before)
+        if conflicts:
+            record["criterion_conflicts"] = conflicts
+            if record["issues"] and record["verdict"] == "APPROVED":
+                record["verdict"] = "NEEDS_REVISION"
+            if record["verdict"] == "NEEDS_REVISION" and not record["issues"]:
+                record["verdict"] = "APPROVED"
+            record["reason"] = "审核标准变化缺少依据，沿用上一版标准。"
+
     def _review(self, kind: str, draft: dict, charter: dict, evidence: list[dict],
                 problems: list[dict], context: dict) -> dict:
         """先验证硬规则，再请独立审稿人判断，必要时执行一次文献查询。"""
@@ -563,6 +600,7 @@ class ProtocolManagement:
         record = {
             "kind": kind, "version": 1, "draft": draft, "draft_sha256": digest(draft), "created_at": now_iso(),
             "ruleset": RULESET, "prompt_version": REVIEW_PROMPT_VERSION, "reviewer_model": self.model,
+            "review_policy_version": REVIEW_PROMPT_VERSION,
             "context": context, "rule_issues": problems, "evidence": evidence, "search": None,
             "review_input_sha256": digest({"kind": kind, "draft": draft, "charter": charter,
                                            "context": context, "evidence": evidence, "issues": problems}),
