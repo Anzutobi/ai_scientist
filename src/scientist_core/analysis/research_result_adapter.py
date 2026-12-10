@@ -10,6 +10,8 @@ import re
 from typing import Any, Mapping
 
 from ..contracts.loader import read_json, sha256_file
+from ..research.data_intervention import experiment_pairs
+from ..research.layout import filesystem_path
 
 SAMPLE_SIDECARS = ("worker/predictions.json", "evaluator/reference.json", "split.json")
 
@@ -54,6 +56,7 @@ class AnalysisInput:
     protocol_sha256: str
     result_sha256: str
     source_sha256: str
+    condition_indexes: tuple[int, ...] = ()
 
     @property
     def sample_level_available(self) -> bool:
@@ -65,7 +68,7 @@ class ResearchResultAdapter:
 
     def adapt(self, experiment_directory: Path, node: dict) -> AnalysisInput:
         """Read the verified run manifest and bind metrics to approved cell files."""
-        directory = experiment_directory.resolve()
+        directory = filesystem_path(experiment_directory.resolve())
         result = node.get("result")
         spec = node.get("spec")
         if node.get("status") != "VERIFIED" or not isinstance(result, dict):
@@ -90,20 +93,21 @@ class ResearchResultAdapter:
 
         spec = snapshot_spec
         metric_names = (spec["primary_metric"], *spec.get("secondary_metrics", []))
-        expected_seeds = tuple(spec["seeds"])
+        pairs = tuple((condition, seed) for condition, seed, _ in experiment_pairs(spec))
+        expected_seeds = tuple(seed for _, seed in pairs)
+        multiple_conditions = len(pairs) != len(spec["seeds"])
         cells = result.get("cells")
         if not isinstance(cells, list) or len(cells) != len(expected_seeds) * 2:
             raise ResearchResultError("Supervisor result is missing paired seed cells")
-        paired: dict[int, dict[str, dict[str, float]]] = {
-            seed: {} for seed in expected_seeds
-        }
-        cell_by_seed_arm: dict[tuple[int, str], dict] = {}
-        seed_indexes = {seed: index for index, seed in enumerate(expected_seeds, 1)}
+        paired: dict[tuple[int, int], dict[str, dict[str, float]]] = {pair: {} for pair in pairs}
+        cell_by_pair_arm: dict[tuple[tuple[int, int], str], dict] = {}
+        pair_indexes = {pair: index for index, pair in enumerate(pairs, 1)}
         for cell in cells:
             seed, arm = cell.get("seed"), cell.get("arm")
-            if seed not in paired or arm not in {"baseline", "candidate"} or (seed, arm) in cell_by_seed_arm:
+            pair = (cell.get("condition_index", 1), seed)
+            if pair not in paired or arm not in {"baseline", "candidate"} or (pair, arm) in cell_by_pair_arm:
                 raise ResearchResultError("Supervisor result contains an unknown or duplicate seed cell")
-            cell_id = f"cell-{seed_indexes[seed]:02d}-{arm}"
+            cell_id = f"cell-{pair_indexes[pair]:02d}-{arm}"
             folder = directory / cell_id
             receipt = read_json(folder / "receipt.json")
             verified_path = folder / "verified.json"
@@ -118,10 +122,10 @@ class ResearchResultAdapter:
                                / submission / "report.json").resolve()
             if (receipt.get("state") != "APPROVED" or verified.get("run_id") != cell.get("run_id")
                     or cell.get("run_id") != cell_run_id or report_path != expected_report
-                    or not expected_report.is_relative_to(folder.resolve()) or not report_path.is_file()
-                    or sha256_file(report_path) != verified.get("report_sha256")):
+                    or not expected_report.is_relative_to(folder.resolve()) or not filesystem_path(report_path).is_file()
+                    or sha256_file(filesystem_path(report_path)) != verified.get("report_sha256")):
                 raise ResearchResultError(f"{cell_id} lacks its matching approved Supervisor report")
-            approved = read_json(report_path)
+            approved = read_json(filesystem_path(report_path))
             if (approved.get("run_id") != cell_run_id or approved.get("metrics") != cell.get("metrics")
                     or verified.get("metrics") != cell.get("metrics")
                     or verified.get("evaluation_ids") != cell.get("evaluation_ids")):
@@ -130,18 +134,19 @@ class ResearchResultAdapter:
             if not isinstance(inputs, dict) or not inputs:
                 raise ResearchResultError(f"{cell_id} Supervisor receipt is missing its source hashes")
             for relative, expected_hash in inputs.items():
-                source = (folder / relative).resolve()
-                if not source.is_relative_to(folder.resolve()):
+                resolved = (folder / relative).resolve()
+                if not resolved.is_relative_to(folder.resolve()):
                     raise ResearchResultError(f"{cell_id} verified input path leaves the cell: {relative}")
+                source = filesystem_path(resolved)
                 if relative in SAMPLE_SIDECARS and not source.exists():
                     continue
                 if not source.is_file() or sha256_file(source) != expected_hash:
                     raise ResearchResultError(f"{cell_id} verified input hash differs: {relative}")
-            cell_by_seed_arm[(seed, arm)] = {**cell, "inputs": inputs}
+            cell_by_pair_arm[(pair, arm)] = {**cell, "inputs": inputs}
             values = cell.get("metrics")
             if not isinstance(values, dict):
                 raise ResearchResultError("verified cell is missing its metric values")
-            paired[seed][arm] = {metric: _finite(values.get(metric), f"{cell.get('run_id')}/{metric}")
+            paired[pair][arm] = {metric: _finite(values.get(metric), f"{cell.get('run_id')}/{metric}")
                                  for metric in metric_names}
         if any(set(arms) != {"baseline", "candidate"} for arms in paired.values()):
             raise ResearchResultError("each seed must have one baseline and one candidate result")
@@ -153,9 +158,9 @@ class ResearchResultAdapter:
         if manifest.get("evaluation_ids") != evaluation_ids:
             raise ResearchResultError("run manifest evaluation IDs differ from the verified cells")
 
-        baseline_values = {metric: tuple(paired[seed]["baseline"][metric] for seed in expected_seeds)
+        baseline_values = {metric: tuple(paired[pair]["baseline"][metric] for pair in pairs)
                            for metric in metric_names}
-        candidate_values = {metric: tuple(paired[seed]["candidate"][metric] for seed in expected_seeds)
+        candidate_values = {metric: tuple(paired[pair]["candidate"][metric] for pair in pairs)
                             for metric in metric_names}
         self._verify_summary(result.get("metrics", {}), baseline_values, candidate_values, metric_names)
         directions = dict(spec.get("metric_directions", {}))
@@ -167,7 +172,7 @@ class ResearchResultAdapter:
         task_type = spec.get("task_type")
         if task_type is None:
             task_type = "regression" if spec.get("evaluator_ref") == "builtin.regression.v1" else "classification"
-        samples = (tuple(self._candidate_samples(directory, expected_seeds, cell_by_seed_arm))
+        samples = (tuple(self._candidate_samples(directory, pairs, cell_by_pair_arm))
                    if task_type in {"classification", "regression"} else ())
         result_hash = hashlib.sha256(_canonical_json(result)).hexdigest()
         manifest_hash = sha256_file(manifest_path)
@@ -195,6 +200,7 @@ class ResearchResultAdapter:
             protocol_sha256=sha256_file(protocol_path),
             result_sha256=result_hash,
             source_sha256=source_hash,
+            condition_indexes=tuple(condition for condition, _ in pairs) if multiple_conditions else (),
         )
 
     @staticmethod
@@ -212,10 +218,10 @@ class ResearchResultAdapter:
                     raise ResearchResultError(f"verified summary differs from cell values for {name}")
 
     @staticmethod
-    def _candidate_samples(directory: Path, seeds: tuple[int, ...], cells: dict) -> list[SamplePredictions]:
+    def _candidate_samples(directory: Path, pairs: tuple[tuple[int, int], ...], cells: dict) -> list[SamplePredictions]:
         samples = []
-        for index, seed in enumerate(seeds, 1):
-            cell = cells[(seed, "candidate")]
+        for index, (condition, seed) in enumerate(pairs, 1):
+            cell = cells[((condition, seed), "candidate")]
             cell_id = f"cell-{index:02d}-candidate"
             folder = directory / cell_id
             verified_inputs = cell["inputs"]

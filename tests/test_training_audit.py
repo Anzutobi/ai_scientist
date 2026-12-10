@@ -69,6 +69,16 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(len(result["cells"]), 18)
             self.assertEqual(result["verification_status"], "VERIFIED")
             self.assertEqual(result["metrics"]["n_seeds"], 3)
+            from scientist_core.analysis.error_analysis import ErrorAnalysisService
+
+            diagnostics = ErrorAnalysisService().analyze(root / "confirmed", {
+                "run_id": result["run_id"], "status": "VERIFIED", "spec": confirmed, "result": result,
+            })
+            stats = read_json(root / "confirmed/analysis/error_analysis/stats.json")
+            self.assertEqual(diagnostics["verification_status"], "VERIFIED")
+            self.assertEqual(stats["seed_count"], 3)
+            self.assertEqual(stats["analysis_plan"]["test"], "descriptive_only")
+            self.assertEqual(len(stats["metrics"]["accuracy"]["paired_by_seed"]), 9)
             self.assertEqual([row["condition"][0]["mechanism"] for row in result["condition_metrics"]],
                              ["MCAR", "MAR", "MNAR"])
             for condition in result["condition_metrics"]:
