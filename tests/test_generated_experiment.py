@@ -197,6 +197,8 @@ class GeneratedExperimentTests(unittest.TestCase):
             self.assertEqual([node["status"] for node in nodes], ["VERIFIED", "VERIFIED"])
             for node in nodes:
                 self.assertAlmostEqual(node["result"]["metrics"]["candidate_custom_error"], 0)
+                self.assertEqual(node["spec"]["pilot_feasibility"], "verified_paired_execution")
+                self.assertEqual(node["spec"]["promotion_conditions"], ["Lower error on paired holdout."])
             pilot, confirmation = [root / "H1/runs" / node["run_id"] for node in nodes]
             self.assertEqual(read_json(pilot / "resources/manifest.json"), read_json(confirmation / "resources/manifest.json"))
             pilot_split = read_json(pilot / "cell-01-baseline/split.json")

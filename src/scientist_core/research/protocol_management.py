@@ -441,7 +441,7 @@ class ProtocolManagement:
         last_observed = observed[-1]["spec"] if observed else {}
         guarded = {"primary_metric", "secondary_metrics", "metric_directions", "evaluator_ref", "dataset_ref",
                    "split_ref", "min_effect", "promotion_conditions", "stop_conditions", "generated_plan",
-                   "experimental_procedure", "pilot_sample_fraction"}
+                   "experimental_procedure", "pilot_sample_fraction", "pilot_feasibility"}
         if observed and any(last_observed.get(key) != spec.get(key) for key in guarded):
             problems = [*problems, issue("amendment", "结果可见后申请改变评价口径、数据或判定标准",
                                         "由人工审核变更并用新任务独立验证")]
@@ -728,6 +728,11 @@ class ProtocolManagement:
                 "显著性、跨种子稳定性与功效等要求若只影响确认，blocking_scope 填 CONFIRMATION。"
                 "无法运行、泄漏、对照破坏或评分无效的问题必须阻止 Pilot。"
             )
+            if draft.get("pilot_feasibility") == "verified_paired_execution":
+                reviewer += (
+                    "pilot_feasibility 由 Supervisor 核验配对执行和评分。"
+                    "promotion_conditions 单独登记 Confirmation 的科学结果判定条件，不是 Pilot 的续跑条件。"
+                )
         if kind == "experiment" and context.get("user_experiment_spec"):
             reviewer += (
                 "\n本实验有不可变的 user_experiment_spec。只检查草案是否满足该规格以及代码提供的确定性校验结果。"

@@ -100,7 +100,7 @@ controls (same_data_split、paired_seed 为 true)、promotion_conditions、stop_
 含纯监督基线时将伪标签准确率记入分臂辅助审计，配对指标选择两臂均有定义的评分。若研究缺失或噪声，明确注入机制、比例及在哪个划分应用。Pilot 检查可行性，单种子不能检验跨种子显著性。
 Pilot 恰用一个种子；确认只需返回 seeds 和 resource_budget，使用 3–5 个不同种子，首个与 Pilot 相同。
 benchmark_context 应说明基准是否与本实验的数据划分、指标及基线可比。缺少可比数值时，写明局限。
-在 promotion_conditions 内分别说明预实验续跑的可行性要求和确认实验的科学判定条件。resource_budget.max_wall_seconds 填该次运行实际需要的秒数，依据 expected_cost 与 remaining_wall_seconds，勿填整个研究的时间上限。
+promotion_conditions 只登记确认实验判定科学结论的标准。stop_conditions 只登记需要停止执行的工程、数据或核验条件。Pilot 的续跑可行性由独立 pilot_feasibility 字段规定，不使用效果阈值或显著性作为 Pilot 准入条件。resource_budget.max_wall_seconds 填该次运行实际需要的秒数，依据 expected_cost 与 remaining_wall_seconds，勿填整个研究的时间上限。
 可选的 min_effect 用实验指标的原生单位表示确认实验中最小有意义改善。
 """
 
@@ -1149,6 +1149,8 @@ class ResearchPlanner:
             }
         if payload.get("executor_id") == GENERATED:
             payload["generated_plan"] = hypothesis["generated_plan"]
+            if kind == "PILOT":
+                payload["pilot_feasibility"] = "verified_paired_execution"
         if endpoint := hypothesis.get("primary_endpoint"):
             payload["primary_endpoint"] = dict(endpoint)
             payload["primary_metric"] = endpoint["metric"]
@@ -1264,6 +1266,11 @@ class ResearchPlanner:
         if verified_result.get("condition_metrics"):
             evidence["condition_metrics"] = verified_result["condition_metrics"]
         prompt = ASSESSMENT_SYSTEM + (_pilot_guidance() if experiment["experiment_kind"] == "PILOT" else "")
+        if experiment["experiment_kind"] == "PILOT" and experiment.get("pilot_feasibility"):
+            prompt += (
+                "\npilot_feasibility 要求配对训练和评分经过核验。promotion_conditions 只用于确认实验，"
+                "Pilot 的效应量和显著性不作为拒绝确认的门槛。仍需检查实现、样本、对照和诊断证据。"
+            )
         if direct_spec:
             prompt += (
                 "\n这是用户锁定的直接实验。不得提出修改对照、候选、数据、指标或假设范围。"

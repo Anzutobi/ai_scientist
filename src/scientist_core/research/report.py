@@ -430,7 +430,7 @@ def _experiment(lines: list[str], directory: Path, report: Path, node: dict, hea
                          f"| {metrics[f'candidate_{metric}']:.4f} | {improvement:+.4f} |")
         lines.extend(["", "改善量为正表示表现改善。", "",
                       f"基准参考 · {_text(spec.get('benchmark_context') or '实验协议未记录基准可比性。')}",
-                      "", "预先登记的晋升条件", "",
+                      "", "预先登记的确认实验判定条件" if spec.get("pilot_feasibility") else "预先登记的晋升条件", "",
                       *[f"- {_text(condition)}" for condition in spec["promotion_conditions"]]])
         if result.get("condition_metrics"):
             lines.extend(["", "各干预条件的核验结果", "", "| 干预 | 指标 | 基线均值 ± 标准差 | 候选均值 ± 标准差 |",

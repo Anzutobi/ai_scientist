@@ -66,6 +66,7 @@
       }
     },
     "controls": {"type": "object", "minProperties": 1},
+    "pilot_feasibility": {"const": "verified_paired_execution"},
     "promotion_conditions": {"type": "array", "minItems": 1, "items": {"type": "string"}},
     "stop_conditions": {"type": "array", "minItems": 1, "items": {"type": "string"}},
     "source_plan_version": {"type": "string", "minLength": 1}

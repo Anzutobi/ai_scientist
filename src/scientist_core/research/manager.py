@@ -1059,7 +1059,7 @@ class ExperimentManager:
             comparable = ("dataset_ref", "split_ref", "baseline_ref", "evaluator_ref",
                           "method_ref", "primary_metric", "secondary_metrics", "min_effect",
                           "promotion_conditions", "benchmark_context", "generated_plan", "pilot_sample_fraction",
-                          "experimental_procedure")
+                          "experimental_procedure", "pilot_feasibility")
             for field in comparable:
                 if spec.get(field) != pilot.get(field):
                     raise PlannerError("确认实验必须沿用 Pilot 的方法、数据与指标", field)
