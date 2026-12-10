@@ -196,7 +196,12 @@ def write_report(root: Path, state: dict, tree: dict | None = None) -> Path:
         name = EVENTS.get(item["event"], _label(item["event"]))
         node = by_run.get(item["id"])
         identifier = node["node_id"] if node else item["id"]
-        lines.append(f"- {name} · {identifier}")
+        line = f"- {name} · {identifier}"
+        if item.get("attempts_by_issue"):
+            attempts = "，".join(f"{_text(issue_id)} 第 {attempt} 次"
+                                for issue_id, attempt in item["attempts_by_issue"].items())
+            line += f" · {_label(item['review_stage'])} · {attempts}"
+        lines.append(line)
     if not tree.get("events"):
         lines.append("- 尚未记录实验调度。")
     for path in sorted((root / "gates").glob("*.json")):

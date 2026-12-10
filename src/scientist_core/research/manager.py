@@ -950,7 +950,12 @@ class ExperimentManager:
         feedback = {**review, "issues": [
             {**item, "attempts": attempts[key]} for key, item in eligible.items()
         ]}
-        self._save(tree, "PROTOCOL_REVISION_REQUESTED", hypothesis["hypothesis_id"])
+        self._save(tree, "PROTOCOL_REVISION_REQUESTED", hypothesis_id, details={
+            "review_stage": stage,
+            "review_version": review.get("version"),
+            "review_path": review.get("path"),
+            "attempts_by_issue": {item["issue_id"]: attempts[key] for key, item in eligible.items()},
+        })
         return feedback
 
     def _simplification_feedback(self, tree: dict, hypothesis: dict, review: dict) -> dict | None:
@@ -1846,12 +1851,12 @@ class ExperimentManager:
         tree.update(status=status, termination_reason=reason, current_hypothesis_id=None)
         self._save(tree, status, tree["research_id"])
 
-    def _save(self, tree: dict, event: str, identifier: str) -> None:
+    def _save(self, tree: dict, event: str, identifier: str, *, details: dict | None = None) -> None:
         """将事件与状态写入同一个原子文件，避免两份日志失配。"""
         tree["protocol_revision_state"] = self.protocol_revision_state
         at = now_iso()
         tree["updated_at"] = at
-        tree["events"].append({"at": at, "event": event, "id": identifier})
+        tree["events"].append({"at": at, "event": event, "id": identifier, **(details or {})})
         validate_artifact("research_tree", tree)
         write_json_atomic(self.path, tree)
 

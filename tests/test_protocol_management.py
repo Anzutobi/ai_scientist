@@ -838,6 +838,10 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(tree["pending_protocol_review"]["hypothesis_ids"], ["H1", "H2"])
         self.assertEqual(tree["hypotheses"][0]["protocol_review"]["issues"][0]["issue_id"],
                          "mechanism-unspecified")
+        revision = next(event for event in tree["events"] if event["event"] == "PROTOCOL_REVISION_REQUESTED")
+        self.assertEqual(revision["review_stage"], "PILOT")
+        self.assertEqual(revision["attempts_by_issue"], {"mechanism-unspecified": 1})
+        self.assertIn("mechanism-unspecified 第 1 次", (self.root / "总览.md").read_text(encoding="utf-8"))
         resumed = apply_user_research_decision(self.root, "protocol-reviewed")
         self.assertEqual(resumed["status"], "RESEARCHING")
         self.assertEqual(resumed["hypotheses"][0]["status"], "QUEUED")
