@@ -2,7 +2,9 @@ import unittest
 from copy import deepcopy
 
 from scientist_core.research.experiment_procedure import procedure_problems
-from scientist_core.research.data_intervention import apply_interventions, experiment_pairs, normalize_interventions
+from scientist_core.research.data_intervention import (
+    apply_interventions, experiment_pairs, normalize_interventions, task_interventions,
+)
 
 
 def _step(operation, input_names, output, method):
@@ -76,6 +78,14 @@ class ProcedureTests(unittest.TestCase):
         plan["data_interventions"][0]["columns"].append("feature_0")
         with self.assertRaisesRegex(ValueError, "必须保持可见"):
             normalize_interventions(plan)
+
+    def test_explicit_three_mechanisms_share_prespecified_rates(self):
+        """候选之间复用任务条件，不各自改变机制、比例或评价范围。"""
+        config = task_interventions("设计 MCAR、MAR 和 MNAR 缺失注入，比较不同缺失比例")
+        self.assertEqual(config["data_intervention_mode"], "separate")
+        self.assertEqual(len(config["data_interventions"]), 6)
+        self.assertEqual({row["rate"] for row in config["data_interventions"]}, {.15, .30})
+        self.assertEqual(task_interventions("综述 MCAR、MAR 和 MNAR"), {})
 
     def test_fitted_group_model_cannot_be_discarded_at_prediction(self):
         steps = self.procedure["candidate"]["steps"]

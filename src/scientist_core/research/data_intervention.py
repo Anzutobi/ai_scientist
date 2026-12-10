@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import Counter
 from math import isfinite
 import random
+import re
 from statistics import median
 
 
@@ -11,6 +12,23 @@ BREAST_CANCER_FEATURES = (
     "mean radius", "mean texture", "mean perimeter", "mean area", "mean smoothness", "mean compactness",
     "mean concavity", "mean concave points", "mean symmetry", "mean fractal dimension",
 )
+
+
+def task_interventions(question: str) -> dict:
+    """从明确要求对照三种缺失机制的任务冻结公共条件。"""
+    upper = question.upper()
+    mechanisms = ("MCAR", "MAR", "MNAR")
+    if not all(re.search(rf"\b{mechanism}\b", upper) for mechanism in mechanisms):
+        return {}
+    if not re.search(r"(?:模拟|注入|合成|inject|simulat|amputat)", question, re.IGNORECASE):
+        return {}
+    requests = re.findall(r"(\d+(?:\.\d+)?)\s*[%％]", question)
+    rates = list(dict.fromkeys(float(rate) / 100 for rate in requests if 0 < float(rate) < 100))
+    rates = rates or ([.15, .30] if re.search(r"不同缺失比例|varying missing|different missing", question, re.I) else [.30])
+    return {"data_intervention_mode": "separate", "data_interventions": [
+        {"type": "missingness", "mechanism": mechanism, "rate": rate, "scope": "both_folds"}
+        for mechanism in mechanisms for rate in rates
+    ]}
 
 
 def normalize_interventions(config: dict) -> dict:

@@ -13,7 +13,7 @@ from ..capabilities import llm
 from ..capabilities.skills import load_skill
 from ..contracts.loader import ContractError, load_schema, read_json, validate_artifact
 from .budget import BudgetError
-from .data_intervention import normalize_interventions
+from .data_intervention import normalize_interventions, task_interventions
 from .generated_evaluator import validate_metrics
 from .metric_registry import METRIC_CONSTRUCTS, endpoint_problem, expand_registered_metrics, registered_metrics
 from .models import ResearchBrief
@@ -586,7 +586,9 @@ class ResearchPlanner:
         if executor == GENERATED:
             if not isinstance(hypothesis.get("generated_plan"), dict):
                 raise PlannerError("通用实验需要 generated_plan")
-            config = normalize_interventions(expand_registered_metrics(hypothesis["generated_plan"]))
+            config = normalize_interventions(expand_registered_metrics({
+                **hypothesis["generated_plan"], **task_interventions(brief.research_question),
+            }))
             hypothesis["generated_plan"] = config
             config["packages"] = _normalize_import_packages(config.get("packages", []))
             validate_artifact("generated_plan", config, source="Planner resources")
