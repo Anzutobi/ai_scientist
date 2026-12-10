@@ -173,6 +173,13 @@ class ProcedureTests(unittest.TestCase):
         self.assertEqual(fixed[2]["input"], ["evaluation_fold", "imputed_training_fitted_imputer"])
         self.assertEqual(procedure_problems(bound), [])
         self.assertEqual(steps[2]["input"], ["evaluation_fold"])
+        steps[0]["parameters"].pop("fit_on")
+        steps[2]["parameters"]["imputer_fitted_on"] = steps[2]["parameters"].pop("fit_on")
+        self.assertEqual(procedure_problems(bind_imputation_inputs(self.procedure)), [])
+        steps[2]["parameters"]["fit_on"] = "evaluation_fold"
+        self.assertTrue(any("插补器" in reason
+                            for _, reason in procedure_problems(bind_imputation_inputs(self.procedure))))
+        steps[2]["parameters"].pop("fit_on")
         steps[0]["parameters"]["strategy"] = "median"
         steps[2]["parameters"]["use_fitted"] = True
         self.assertTrue(any("插补器" in reason

@@ -23,16 +23,20 @@ def bind_imputation_inputs(procedure: dict) -> dict:
         fitted = []
         for step in plan["steps"]:
             parameters = step.get("parameters", {})
-            if step["operation"] != "impute" or parameters.get("fit_on") != "training_fold":
+            if step["operation"] != "impute":
                 continue
-            if step["input"] == ["training_fold"] and step.get("phase") in (None, "training"):
+            fit_on = {parameters[key] for key in ("fit_on", "imputer_fitted_on")
+                      if isinstance(parameters.get(key), str)}
+            if (step["input"] == ["training_fold"] and step.get("phase") in (None, "training")
+                    and fit_on in (set(), {"training_fold"})):
                 fitted.append(step)
-            elif step["input"] == ["evaluation_fold"] and step.get("phase") in (None, "inference"):
-                ignored = {"fit_on", "apply_to", "use_fitted"}
+            elif (step["input"] == ["evaluation_fold"] and step.get("phase") in (None, "inference")
+                  and fit_on == {"training_fold"}):
+                ignored = {"fit_on", "imputer_fitted_on", "apply_to", "use_fitted"}
                 settings = {key: value for key, value in parameters.items() if key not in ignored}
                 matching = [
                     fit for fit in fitted if fit["method"] == step["method"] and settings == {
-                        key: value for key, value in fit["parameters"].items() if key not in ignored
+                        key: value for key, value in fit.get("parameters", {}).items() if key not in ignored
                     }
                 ]
                 if len(matching) == 1:
@@ -43,6 +47,7 @@ def bind_imputation_inputs(procedure: dict) -> dict:
                         outputs.append(fitted_output)
                     step["input"].append(fitted_output)
                     parameters["use_fitted"] = True
+                    parameters["fit_on"] = "training_fold"
     return procedure
 
 
