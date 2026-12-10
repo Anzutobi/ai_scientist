@@ -1058,7 +1058,7 @@ class ResearchPlanner:
         """为活跃假设设计 Pilot，并将结果校验为 ExperimentSpec。"""
         entries = list(catalog)
         pilot_sample_fraction = previous.get("pilot_sample_fraction") if previous else PILOT_SAMPLE_FRACTION
-        payload = self._ask(PILOT_SYSTEM + _pilot_guidance(), {
+        context = {
             "experiment_schema": load_schema("experiment"),
             "research_id": research_id,
             "research_question": brief.research_question,
@@ -1075,7 +1075,21 @@ class ResearchPlanner:
             "benchmark_evidence": _compact(benchmark_evidence, 500),
             "dataset_audit": dict(dataset_audit) if dataset_audit is not None else None,
             "user_experiment_spec": dict(user_experiment_spec) if user_experiment_spec is not None else None,
-        })
+        }
+        draft = (protocol_feedback or {}).get("draft")
+        procedure_issues = (protocol_feedback or {}).get("issues", [])
+        procedure_only = (kind == "PILOT" and isinstance(draft, dict) and bool(procedure_issues)
+                          and all(issue["field"].removeprefix("draft.").startswith("experimental_procedure")
+                                  for issue in procedure_issues))
+        if draft is not None and (procedure_only or (protocol_feedback or {}).get("simplification")):
+            response = self._ask(PILOT_SYSTEM + (
+                "\n本轮只返回 {\"experimental_procedure\": {...}}。其余字段由程序保留。"
+                "两臂直接使用独立的 training_fold 和 evaluation_fold；不要添加外层 split 步骤，"
+                "不要用含两折的单一对象作为 fit_estimator 输入。每步引用已有产物，禁止在一步中覆盖旧名称。"
+            ), context)
+            payload = {**draft, "experimental_procedure": response.get("experimental_procedure")}
+        else:
+            payload = self._ask(PILOT_SYSTEM + _pilot_guidance(), context)
         payload.pop("pilot_sample_fraction", None)
         if kind == "PILOT" and pilot_sample_fraction is not None:
             payload["pilot_sample_fraction"] = pilot_sample_fraction

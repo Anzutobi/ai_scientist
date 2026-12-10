@@ -640,14 +640,18 @@ class ExperimentManager:
                     })
                     return None
                 field_path = getattr(exc, "field_path", "experiment")
-                review = {**({"draft": feedback["draft"]} if feedback and "draft" in feedback else {}),
+                prior = feedback or {}
+                review = {**{key: prior[key] for key in ("draft", "path", "version") if key in prior},
                           "kind": "experiment", "verdict": "NEEDS_REVISION", "reason": str(exc),
                           "issues": [{"field": field_path, "reason": str(exc),
                                       "action": "按反馈修订实验协议"}]}
                 feedback = self._revision_feedback(tree, hypothesis, review)
+                if feedback is None and kind == "PILOT":
+                    feedback = self._simplification_feedback(tree, hypothesis, review)
                 if feedback is None:
                     self._mark_protocol_blocked(tree, hypothesis, {
-                        "verdict": "NEEDS_REVISION", "reason": f"Planner 无法生成合规草案，实验协议修订次数已用尽 · {exc}",
+                        **review, "needs_manual_resolution": True,
+                        "reason": f"Planner 无法生成合规草案，实验协议修订次数已用尽 · {exc}",
                     })
                     return None
                 continue
