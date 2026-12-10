@@ -26,6 +26,10 @@ def procedure_problems(procedure: dict) -> list[tuple[str, str]]:
         for index, step in enumerate(plan["steps"]):
             field = f"{path}.steps.{index}"
             op, inputs, output = step["operation"], step["input"], step["output"]
+            weights = step.get("parameters", {}).get("ensemble_weights")
+            if isinstance(weights, list) and len(weights) > 1 and all(weight == weights[0] for weight in weights):
+                if arm == "candidate" and step["method"] == "weighted_ensemble":
+                    problems.append((field, "所有成员使用相同权重，归一化后无法改变相对贡献"))
             if op in {"inject_label_noise", "inject_missingness", "downsample_classes"}:
                 problems.append((field, "配对数据干预必须由控制器在两臂之前统一执行"))
             if output in artifacts or any(name not in artifacts for name in inputs):

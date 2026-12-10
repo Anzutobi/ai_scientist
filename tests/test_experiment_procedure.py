@@ -31,6 +31,14 @@ class ProcedureTests(unittest.TestCase):
         steps.insert(0, _step("inject_label_noise", ["training_labels"], "noisy_targets", "symmetric"))
         self.assertTrue(any("统一执行" in reason for _, reason in procedure_problems(self.procedure)))
 
+    def test_uniform_weights_do_not_change_ensemble(self):
+        """重加权候选必须改变集成成员的相对权重。"""
+        predict = self.procedure["candidate"]["steps"][-1]
+        predict.update(method="weighted_ensemble", parameters={"ensemble_weights": [2, 2, 2]})
+        self.assertTrue(any("相对贡献" in reason for _, reason in procedure_problems(self.procedure)))
+        predict["parameters"]["ensemble_weights"] = [1, 2, 3]
+        self.assertEqual(procedure_problems(self.procedure), [])
+
     def test_common_conditions_use_independent_paired_inputs(self):
         """不同机制各自从相同完整输入开始，重复使用种子可复算掩码。"""
         train = [{"features": {"x": i, "y": i * 2}, "target": i % 2} for i in range(60)]
