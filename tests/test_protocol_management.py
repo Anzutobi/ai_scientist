@@ -697,6 +697,16 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(second["criterion_conflicts"][0]["issue_id"], "pilot-effect")
         self.assertEqual(second["issues"], first["issues"])
 
+    def test_reviewer_can_revise_criterion_when_addressed_step_changes(self):
+        """数组中的步骤变化可作为审稿准则调整的依据。"""
+        from scientist_core.research.protocol_management import field_value
+
+        before = {"experimental_procedure": {"baseline": {"steps": [{"method": "mean"}]}}}
+        after = {"experimental_procedure": {"baseline": {"steps": [{"method": "median"}]}}}
+        self.assertEqual(field_value(before, "experimental_procedure.baseline.steps[0].method"), "mean")
+        self.assertEqual(field_value(after, "experimental_procedure.baseline.steps.0.method"), "median")
+        self.assertIsNone(field_value(after, "experimental_procedure.baseline.steps[-1].method"))
+
     def test_legacy_saved_revision_assessment_remains_readable(self):
         """旧版运行记录中的 REVISE_EXPERIMENT 无请求字段时仍可恢复。"""
         from scientist_core.contracts.loader import validate_artifact

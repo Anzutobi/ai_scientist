@@ -84,12 +84,16 @@ def normalize_change_request(request: dict, requested_by: str, base_version: int
 
 
 def field_value(value: dict, field_path: str):
-    """读取协议草案中的点分字段路径。"""
+    """读取协议字段及数组项，供修改请求与审核连续性检查共用。"""
     current = value
+    field_path = re.sub(r"\[([0-9]+)\]", r".\1", field_path)
     for part in field_path.split("."):
-        if not isinstance(current, dict) or part not in current:
+        if isinstance(current, dict) and part in current:
+            current = current[part]
+        elif isinstance(current, list) and re.fullmatch(r"[0-9]{1,9}", part) and int(part) < len(current):
+            current = current[int(part)]
+        else:
             return None
-        current = current[part]
     return current
 
 
@@ -764,11 +768,10 @@ class ProtocolManagement:
         if kind == "experiment" and context.get("controller_intervention_contract"):
             for item in review["issues"]:
                 text = f"{item['field']} {item['reason']}".casefold()
-                if (item["field"].removeprefix("draft.").startswith("experimental_procedure")
-                        and any(term in text for term in (
-                            "缺失注入", "缺失机制", "注入机制", "预设机制", "missingness injection",
-                            "missingness mechanism", "机制诊断", "injection diagnostic",
-                        ))):
+                # 只归类重复索要诊断的意见。候选的机制定义、数据边界等仍需复核。
+                if (item["field"].removeprefix("draft.") == "experimental_procedure"
+                        and text.endswith("缺失注入没有机制诊断步骤")
+                        and item["action"].strip() == "新增注入机制诊断"):
                     item["category"] = "controller_intervention_proof"
         deferred_categories = set()
         if kind == "evaluation" and context.get("runtime_evaluator", {}).get("validated_metrics"):
