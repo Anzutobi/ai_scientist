@@ -276,6 +276,21 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(runtime["registration_artifact"], "evaluator_registration.json")
         self.assertIn("runtime_evaluator", reviewed[-1]["context"])
 
+        def reviewer_requires_extra_validation(messages):
+            request = json.loads(messages[-1]["content"])
+            if request["protocol_review_kind"] == "charter":
+                return APPROVE
+            return {"verdict": "NEEDS_REVISION", "reason": "要求重复验算评分", "issues": [
+                {"issue_id": "duplicate-fixture", "category": "builtin_metric_validation",
+                 "field": "generated_plan.metrics.macro_f1", "reason": "未提供手算样例", "action": "补手算"},
+            ]}
+
+        deferred = ProtocolManagement(
+            self.root, self.state, self.task, reviewer_requires_extra_validation, "review-fixture-2",
+        ).evaluation(candidate, generated_entry(candidate), [], {})
+        self.assertEqual(deferred["verdict"], "APPROVED")
+        self.assertEqual(deferred["suggestions"][0]["issue_id"], "duplicate-fixture")
+
     def test_project_formula_publication_requires_independent_approval(self):
         """未批准的文献公式不共享，批准后另一研究可复用已核验定义。"""
         from scientist_core.research.generated_evaluator import GeneratedEvaluator
