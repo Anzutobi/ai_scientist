@@ -2,7 +2,7 @@ import unittest
 from copy import deepcopy
 
 from scientist_core.research.experiment_procedure import procedure_problems
-from scientist_core.research.data_intervention import apply_interventions, experiment_pairs
+from scientist_core.research.data_intervention import apply_interventions, experiment_pairs, normalize_interventions
 
 
 def _step(operation, input_names, output, method):
@@ -63,6 +63,19 @@ class ProcedureTests(unittest.TestCase):
                              records[0]["evaluation_mask"]["y"])
             self.assertTrue(all(row["x"] is not None for row in masked_holdout))
         self.assertTrue(all(row["y"] is not None for row in holdout))
+
+    def test_wisconsin_columns_resolve_before_mar_validation(self):
+        """公开字段名绑定实际快照列，MAR 驱动不能同时被掩盖。"""
+        plan = {"dataset": {"source": "builtin:sklearn.breast_cancer"}, "data_interventions": [
+            {"type": "missingness", "mechanism": "MAR", "rate": .2, "scope": "both_folds",
+             "columns": ["mean texture"], "driver_column": "mean radius"},
+        ]}
+        condition = normalize_interventions(plan)["data_interventions"][0]
+        self.assertEqual(condition["columns"], ["feature_1"])
+        self.assertEqual(condition["driver_column"], "feature_0")
+        plan["data_interventions"][0]["columns"].append("feature_0")
+        with self.assertRaisesRegex(ValueError, "必须保持可见"):
+            normalize_interventions(plan)
 
     def test_fitted_group_model_cannot_be_discarded_at_prediction(self):
         steps = self.procedure["candidate"]["steps"]

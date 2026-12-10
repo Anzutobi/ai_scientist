@@ -7,6 +7,38 @@ import random
 from statistics import median
 
 
+BREAST_CANCER_FEATURES = (
+    "mean radius", "mean texture", "mean perimeter", "mean area", "mean smoothness", "mean compactness",
+    "mean concavity", "mean concave points", "mean symmetry", "mean fractal dimension",
+)
+
+
+def normalize_interventions(config: dict) -> dict:
+    """将内置数据的公开列名映射到快照字段，并校验 MAR 驱动列。"""
+    if not config.get("data_interventions"):
+        return config
+    aliases = {}
+    if config["dataset"]["source"] == "builtin:sklearn.breast_cancer":
+        aliases = {name: f"feature_{index}" for index, name in enumerate(BREAST_CANCER_FEATURES)}
+        aliases.update({f"{name[5:]} error": f"feature_{index + 10}"
+                        for index, name in enumerate(BREAST_CANCER_FEATURES)})
+        aliases.update({f"worst {name[5:]}": f"feature_{index + 20}"
+                        for index, name in enumerate(BREAST_CANCER_FEATURES)})
+    interventions = []
+    for entry in config["data_interventions"]:
+        item = dict(entry)
+        columns = item.get("columns")
+        if columns:
+            item["columns"] = [aliases.get(column, column) for column in columns]
+        if driver := item.get("driver_column"):
+            item["driver_column"] = aliases.get(driver, driver)
+        if item["mechanism"] == "MAR" and columns:
+            if not item.get("driver_column") or item["driver_column"] in item["columns"]:
+                raise ValueError("MAR 的 driver_column 必须保持可见，且不能在缺失目标列中")
+        interventions.append(item)
+    return {**config, "data_interventions": interventions}
+
+
 def experiment_pairs(spec: dict):
     """列出预算与执行共用的配对种子及干预条件。"""
     config = spec.get("generated_plan", {})
