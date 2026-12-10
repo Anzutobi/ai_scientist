@@ -60,6 +60,7 @@ def procedure_problems(procedure: dict) -> list[tuple[str, str]]:
         dependencies = {name: set() for name in artifacts}
         models = set()
         used_models = set()
+        diagnostic_models = set()
         for index, step in enumerate(plan["steps"]):
             field = f"{path}.steps.{index}"
             op, inputs, output = step["operation"], step["input"], step["output"]
@@ -99,11 +100,13 @@ def procedure_problems(procedure: dict) -> list[tuple[str, str]]:
                     problems.append((field, "预测必须使用此前步骤拟合的模型"))
                 if "evaluation" in roles:
                     used_models.update(prediction_models)
+            if op in EVALUATOR_OPERATIONS and roles == {"training"}:
+                diagnostic_models.update(upstream & models)
             if op == "custom" and phase == "training" and step.get("parameters", {}).get("produces_model") is True:
                 models.add(output)
             for name in outputs:
                 artifacts[name] = roles
                 dependencies[name] = upstream
-        if not used_models or models - used_models:
-            problems.append((path, "训练的模型须绑定到留出折推理，避免训练分组模型却用全局模型评分"))
+        if not used_models or models - used_models - diagnostic_models:
+            problems.append((path, "训练的模型须用于留出折推理或训练折诊断，避免训练分组模型却用全局模型评分"))
     return problems

@@ -125,6 +125,15 @@ class ProcedureTests(unittest.TestCase):
         steps[-1]["input"] = ["model", "complete_evaluation"]
         self.assertEqual(procedure_problems(self.procedure), [])
 
+    def test_fitted_selector_can_be_used_only_for_training_diagnostics(self):
+        """评分可使用训练折子采样拟合的选择器，分类器仍必须提供留出预测。"""
+        steps = self.procedure["candidate"]["steps"]
+        steps.insert(0, _step("fit_estimator", ["training_fold"], "selectors", "lasso_feature_selection"))
+        steps.insert(1, _step("aggregate", ["selectors"], "training_stability", "jaccard_stability"))
+        self.assertEqual(procedure_problems(self.procedure), [])
+        steps.pop()
+        self.assertTrue(any("留出折推理" in reason for _, reason in procedure_problems(self.procedure)))
+
     def test_training_fitted_imputer_can_transform_evaluation_fold(self):
         """明确标记仅使用训练折拟合统计量时不误判为留出泄漏。"""
         steps = self.procedure["candidate"]["steps"]
