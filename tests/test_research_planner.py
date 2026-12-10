@@ -63,6 +63,7 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(_normalize_import_packages(["scikit-learn", "numpy", "sklearn"]),
                          ["sklearn", "numpy"])
         self.assertEqual(_normalize_import_packages(["imbalanced-learn"]), ["imblearn"])
+        self.assertEqual(_normalize_import_packages(["sklearn.experimental", "sklearn.impute"]), ["sklearn"])
 
     def test_idea_revision_preserves_controller_owned_hypothesis_id(self):
         """修订稿即使重写了对象 ID，Planner 仍保留编排器分配的稳定身份。"""

@@ -1498,6 +1498,8 @@ def _normalize_import_packages(packages: list[str]) -> list[str]:
     for package in packages:
         distribution = package.lower().replace("_", "-")
         module = modules_by_distribution.get(distribution, known_imports.get(distribution, package))
+        if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", module):
+            module = module.split(".", 1)[0]
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", module):
             raise ContractError(f"依赖 {package} 没有可用的 Python 导入名")
         normalized.append(module)
