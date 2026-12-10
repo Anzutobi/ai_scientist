@@ -803,6 +803,23 @@ class PlannerTests(unittest.TestCase):
         with self.assertRaisesRegex(PlannerError, "把基线当作待检验方法"):
             planner.design_pilot(brief, checked, "2026-11-30-001", [generated_entry(checked)], "EXP001-H1", "PILOT")
 
+    def test_endpoint_completion_accepts_unwrapped_and_repairs_wrong_construct(self):
+        """允许直接返回终点对象，错误构念须反馈并重新校验。"""
+        from tests.test_innovation_workflow import innovative_hypothesis
+        idea = innovative_hypothesis("H1")
+        endpoint = {"construct": "classification_performance", "metric": "accuracy",
+                    "direction": "maximize", "measurement": "Fraction of correct predictions"}
+        ids = set(idea["related_evidence_ids"])
+        for initial in (endpoint, {"primary_endpoint": endpoint}):
+            checked = ResearchPlanner(lambda _: initial)._complete_endpoint(idea, ids, self.brief())
+            self.assertEqual(checked["primary_endpoint"], endpoint)
+        replies = iter(({**endpoint, "construct": "feature_selection_stability"}, endpoint))
+        planner = ResearchPlanner(lambda _: next(replies))
+        self.assertEqual(planner._complete_endpoint(idea, ids, self.brief())["primary_endpoint"], endpoint)
+        self.assertEqual(planner.calls, 2)
+        with self.assertRaisesRegex(ContractError, "H1 的主终点补全失败"):
+            ResearchPlanner(lambda _: {})._complete_endpoint(idea, ids, self.brief())
+
     def test_redundant_endpoint_lists_are_resolved_against_evaluator(self):
         """重复的主指标声明不会拦截候选，已提供的辅助指标继续保留。"""
         from tests.test_innovation_workflow import innovative_hypothesis

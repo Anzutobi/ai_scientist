@@ -373,16 +373,7 @@ class ResearchPlanner:
                         item.setdefault("target_phenomenon", item["claim"])
                         item.setdefault("primary_claim", item["claim"])
                         if not item.get("primary_endpoint"):
-                            design = self._ask(
-                                "只补全这个 Idea 的主要终点，不改研究主张或已有指标。返回含 primary_endpoint 的 JSON。"
-                                "按 schema 选择能直接测量该主张的构念，并使用输入中已登记的 metric 与 direction。",
-                                {"idea": item, "primary_endpoint_schema": load_schema("hypothesis")["properties"]["primary_endpoint"],
-                                 "metric_constructs": METRIC_CONSTRUCTS},
-                            )
-                            if not design.get("primary_endpoint"):
-                                raise ContractError("创新 Idea 的主要终点补全失败")
-                            item["primary_endpoint"] = design["primary_endpoint"]
-                            self._validate_hypothesis(item, valid_ids, brief)
+                            item.update(self._complete_endpoint(item, valid_ids, brief))
                         if not item.get("related_evidence_ids"):
                             raise ContractError("创新 Idea 必须引用支持其研究问题或机制的文献证据")
                 return hypotheses
@@ -391,6 +382,22 @@ class ResearchPlanner:
                     raise PlannerError(f"候选假设未通过结构校验 · {exc}") from exc
                 context["format_feedback"] = str(exc)[:1500]
         raise PlannerError("未生成候选假设")
+
+    def _complete_endpoint(self, idea: dict, valid_ids: set, brief: ResearchBrief) -> dict:
+        """补齐当前候选的主终点；格式或科学契约不符时仅重试该候选一次。"""
+        schema = load_schema("hypothesis")["properties"]["primary_endpoint"]
+        context = {"idea": idea, "primary_endpoint_schema": schema, "metric_constructs": METRIC_CONSTRUCTS}
+        for attempt in range(2):
+            response = self._ask(
+                "只补全该候选的主要终点。返回 JSON 对象 primary_endpoint，含 construct、metric、direction、"
+                "measurement 四个字段。构念须直接衡量研究主张，指标和方向使用本候选登记值。", context)
+            endpoint = response.get("primary_endpoint", response)
+            try:
+                return self._validate_hypothesis({**idea, "primary_endpoint": endpoint}, valid_ids, brief)
+            except (ContractError, PlannerError, ValueError) as error:
+                if attempt:
+                    raise ContractError(f"{idea['hypothesis_id']} 的主终点补全失败 · {error}") from error
+                context["validation_error"] = str(error)[:1000]
 
     def resolve_direct_experiment(self, brief: ResearchBrief, catalog: Iterable[Mapping[str, Any]]) -> dict:
         """将用户明确的直接比较映射到登记数据集、方法和指标，不发明额外研究方向。"""
