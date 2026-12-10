@@ -564,6 +564,27 @@ class ProtocolTests(unittest.TestCase):
         self.assertNotIn("status", planner_hypothesis)
         self.assertEqual(tree["protocol_revision_state"], manager.protocol_revision_state)
 
+    def test_identical_pilot_draft_gets_targeted_feedback_then_simplification(self):
+        """连续复用同份审核时保留问题，草案变更或人工恢复后重新审核。"""
+        manager = self.manager(FakePlanner(), lambda _: APPROVE)
+        tree = manager._initialize(self.plan)
+        candidate = tree["hypotheses"][0]
+        review = {"kind": "experiment", "draft": {"experiment_kind": "PILOT"},
+                  "path": "H1/protocols/experiment-v001.json", "version": 1, "input_sha256": "a" * 64,
+                  "issues": [{"issue_id": "threshold", "field": "experimental_procedure.candidate",
+                              "reason": "阈值不明", "action": "给出公式"}]}
+        first = manager._revision_feedback(tree, candidate, review)
+        self.assertNotIn("unchanged_fields", first)
+        second = manager._revision_feedback(tree, candidate, review)
+        self.assertEqual(second["unchanged_fields"], ["experimental_procedure.candidate"])
+        self.assertTrue(tree["events"][-1]["unchanged_draft"])
+        self.assertIsNone(manager._revision_feedback(tree, candidate, review))
+        self.assertEqual(manager.protocol_revision_state["H1"]["experiment:PILOT:threshold"], 2)
+        updated = {**review, "path": "H1/protocols/experiment-v002.json", "input_sha256": "b" * 64}
+        self.assertNotIn("unchanged_fields", manager._revision_feedback(tree, candidate, updated))
+        manager._save(tree, "USER_PROTOCOL_REVIEW_RECORDED", tree["research_id"])
+        self.assertNotIn("unchanged_fields", manager._revision_feedback(tree, candidate, updated))
+
     def test_reviewer_rechecks_previous_issue_on_revised_draft(self):
         """新草案交由独立审稿复核，解决后的问题保留在审查履历中。"""
         problem = {"issue_id": "unshared-mask", "category": "controls", "field": "controls",

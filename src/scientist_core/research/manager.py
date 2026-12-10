@@ -945,6 +945,19 @@ class ExperimentManager:
         eligible = {key: item for key, item in pending.items() if attempts.get(key, 0) < MAX_PROTOCOL_REVISIONS}
         if not eligible:
             return None
+        # 协议缓存复用同一审核记录，说明上轮返回了完全相同的草案。给一次定向修复，
+        # 再次原样返回时让调用方走既有的简化或人工复核，避免把缓存命中当作新版本。
+        unchanged = False
+        path = review.get("path")
+        if path and review.get("input_sha256") and stage == "PILOT":
+            for event in reversed(tree.get("events", [])):
+                if event.get("event") == "USER_PROTOCOL_REVIEW_RECORDED":
+                    break
+                if event.get("id") == hypothesis_id and event.get("event") == "PROTOCOL_REVISION_REQUESTED":
+                    unchanged = event.get("review_path") == path and event.get("review_input_sha256") == review["input_sha256"]
+                    if unchanged and event.get("unchanged_draft"):
+                        return None
+                    break
         for key in eligible:
             attempts[key] = attempts.get(key, 0) + 1
         attempts[round_key] = attempts.get(round_key, 0) + 1
@@ -952,10 +965,14 @@ class ExperimentManager:
         feedback = {**review, "issues": [
             {**item, "attempts": attempts[key]} for key, item in eligible.items()
         ]}
+        if unchanged:
+            feedback["unchanged_fields"] = [item["field"] for item in eligible.values()]
         self._save(tree, "PROTOCOL_REVISION_REQUESTED", hypothesis_id, details={
             "review_stage": stage,
             "review_version": review.get("version"),
             "review_path": review.get("path"),
+            **({"review_input_sha256": review["input_sha256"]} if review.get("input_sha256") else {}),
+            **({"unchanged_draft": True} if unchanged else {}),
             "attempts_by_issue": {item["issue_id"]: attempts[key] for key, item in eligible.items()},
         })
         return feedback

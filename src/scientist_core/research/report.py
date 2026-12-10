@@ -201,6 +201,8 @@ def write_report(root: Path, state: dict, tree: dict | None = None) -> Path:
             attempts = "，".join(f"{_text(issue_id)} 第 {attempt} 次"
                                 for issue_id, attempt in item["attempts_by_issue"].items())
             line += f" · {_label(item['review_stage'])} · {attempts}"
+            if item.get("unchanged_draft"):
+                line += " · 上轮提交与原草案相同"
         lines.append(line)
     if not tree.get("events"):
         lines.append("- 尚未记录实验调度。")

@@ -1085,6 +1085,9 @@ class ResearchPlanner:
             "user_experiment_spec": dict(user_experiment_spec) if user_experiment_spec is not None else None,
         }
         draft = (protocol_feedback or {}).get("draft")
+        retry_instruction = ("\n上一轮提交的完整草案与退修前逐字段相同。请对照 unchanged_fields 和 issues，"
+                             "在返回的草案中实际改动相关算法、步骤或参数。"
+                             if (protocol_feedback or {}).get("unchanged_fields") else "")
         procedure_issues = (protocol_feedback or {}).get("issues", [])
         procedure_only = (kind == "PILOT" and isinstance(draft, dict) and bool(procedure_issues)
                           and all(issue["field"].removeprefix("draft.").startswith("experimental_procedure")
@@ -1099,7 +1102,7 @@ class ResearchPlanner:
                 if all(scoped):
                     editable_arms = sorted(set().union(*scoped))
             context["editable_procedure_arms"] = editable_arms
-            response = self._ask(PILOT_SYSTEM + (
+            response = self._ask(PILOT_SYSTEM + retry_instruction + (
                 "\n本轮只返回 {\"experimental_procedure\": {...}}，只提供 editable_procedure_arms 里的组。"
                 "在每个返回组中保留与问题无关的步骤，补齐被要求的公式、参数和产物。"
                 "各组直接使用独立的 training_fold 和 evaluation_fold；不要添加外层 split 步骤，"
@@ -1113,7 +1116,7 @@ class ResearchPlanner:
                 **existing, **{arm: patch[arm] for arm in editable_arms},
             }}
         else:
-            payload = self._ask(PILOT_SYSTEM + _pilot_guidance(), context)
+            payload = self._ask(PILOT_SYSTEM + retry_instruction + _pilot_guidance(), context)
         payload.pop("pilot_sample_fraction", None)
         if kind == "PILOT" and pilot_sample_fraction is not None:
             payload["pilot_sample_fraction"] = pilot_sample_fraction
