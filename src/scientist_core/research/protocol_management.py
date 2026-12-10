@@ -600,16 +600,24 @@ class ProtocolManagement:
             return previous
         # 历史只参与复核，不影响相同草案的缓存键。
         prior_rule_ids = set()
+        previous_agent_review = None
         if previous:
             prior_rule_ids = {identify_issue(item)["issue_id"] for item in previous.get("rule_issues", [])}
-            preceding = [identify_issue(item) for item in previous.get("issues", [])
-                         if identify_issue(item)["issue_id"] not in prior_rule_ids]
-            preceding.extend(identify_issue(item) for item in previous.get("suggestions", []))
+            previous_agent_review = previous
+            for path in reversed(existing[:-1]):
+                if previous_agent_review.get("agent_reviewed"):
+                    break
+                previous_agent_review = read_json(path)
+            preceding = []
+            if previous_agent_review.get("agent_reviewed"):
+                preceding = [identify_issue(item) for item in previous_agent_review.get("issues", [])]
+                preceding.extend(identify_issue(item) for item in previous_agent_review.get("suggestions", []))
             if preceding:
-                context = {**context, "previous_issues": preceding, "previous_review_version": previous["version"]}
+                context = {**context, "previous_issues": preceding,
+                           "previous_review_version": previous_agent_review["version"]}
         record = self._review(kind, draft, charter["draft"], evidence, problems, context)
-        if record["agent_reviewed"] and previous and context.get("previous_issues"):
-            self._validate_review_continuity(record, previous)
+        if record["agent_reviewed"] and previous_agent_review and context.get("previous_issues"):
+            self._validate_review_continuity(record, previous_agent_review)
         active_rule_ids = {item["issue_id"] for item in record["rule_issues"]}
         # 规则由运行时重算，即使其他规则仍报错也能确认此前的修复。
         record["resolved_rule_issue_ids"] = sorted(prior_rule_ids - active_rule_ids)

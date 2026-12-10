@@ -604,6 +604,32 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(second["verdict"], "APPROVED")
         self.assertEqual(second["resolved_rule_issue_ids"], [first["issues"][0]["issue_id"]])
 
+    def test_rule_failure_preserves_previous_semantic_findings(self):
+        """程序退修夹在两次审稿之间时，仍保留上次审稿的未结问题。"""
+        finding = {"issue_id": "unclear-control", "field": "controls", "reason": "未说明对照",
+                   "action": "说明对照"}
+        calls = []
+
+        def reviewer(messages):
+            request = json.loads(messages[-1]["content"])
+            if request["protocol_review_kind"] == "charter":
+                return APPROVE
+            calls.append(request)
+            if len(calls) == 1:
+                return {**APPROVE, "verdict": "NEEDS_REVISION", "issues": [finding]}
+            self.assertEqual(request["context"]["previous_review_version"], 1)
+            self.assertEqual(request["context"]["previous_issues"][0]["issue_id"], "unclear-control")
+            return APPROVE
+
+        protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
+        hypothesis = self.plan["hypotheses"][0]
+        for version in (1, 2, 3):
+            draft = {"experiment_kind": "PILOT", "controls": {"revision": version}}
+            issues = [{"field": "seeds", "reason": "无效种子", "action": "修正种子"}] if version == 2 else []
+            result = protocol.experiment(draft, hypothesis, {}, [], issues, None, [])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result["resolved_issue_ids"], ["unclear-control"])
+
     def test_controller_intervention_proof_does_not_block_valid_procedure(self):
         """控制器已有的注入与核验无需重复写在任一实验臂中。"""
         def reviewer(messages):
