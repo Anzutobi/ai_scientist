@@ -107,6 +107,26 @@ class ProcedureTests(unittest.TestCase):
                 self.assertEqual(stats["above_threshold"] + stats["at_or_below_threshold"], 200)
                 self.assertEqual(stats["masked_above_threshold"] + stats["masked_at_or_below_threshold"], stats["masked"])
 
+    def test_default_dependency_columns_skip_constant_and_sparse_digits_pixels(self):
+        """训练折确定驱动及同一组目标列，留出折的分布不参与选择。"""
+        rows = [{"corner": 0, "sparse": int(i == 1), "middle": i, "other": 2 * i} for i in range(40)]
+        train = [{"features": row} for row in rows]
+        holdout = [dict(row, corner=i) for i, row in enumerate(rows)]
+        config = task_interventions("设计 MCAR、MAR、MNAR 缺失注入")
+        targets = []
+        for item in config["data_interventions"]:
+            _, _, receipts = apply_interventions([item], train, holdout, 14, [])
+            receipt = receipts[0]
+            targets.append(list(receipt["training_mask"]))
+            if item["mechanism"] == "MAR":
+                self.assertEqual(receipt["driver_column"], "middle")
+                self.assertEqual(receipt["training_diagnostics"]["other"]["above_threshold"], 20)
+                with self.assertRaisesRegex(ValueError, "不能产生依赖"):
+                    apply_interventions([{**item, "driver_column": "corner", "columns": ["other"]}],
+                                        train, holdout, 14, [])
+        self.assertTrue(all(cols == targets[0] for cols in targets))
+        self.assertNotIn("corner", targets[0])
+
     def test_explicit_noise_and_downsampling_are_training_only(self):
         """任务指定的比例与类别写入公共干预，留出输入保持不变。"""
         training = [{"features": {"x": i}, "target": i % 2} for i in range(20)]

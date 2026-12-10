@@ -123,10 +123,21 @@ def apply_interventions(config: list[dict], training: list[dict], evaluation: li
             )]
             driver = item.get("driver_column")
             default_columns = not item.get("columns")
-            if mechanism == "MAR" and driver is None and default_columns:
-                driver = next(iter(numeric), None)
-            # 默认将第一列保留为驱动，让不同机制遮盖相同的目标列。
-            columns = item.get("columns") or [name for name in numeric[1:] if name != driver][:3]
+            if default_columns:
+                # 各机制使用同一训练折规则选列，优先采用中位数两侧均有观测的特征。
+                support = {}
+                for name in numeric:
+                    values = [row[name] for row in original_training]
+                    threshold = median(values)
+                    above = sum(value > threshold for value in values)
+                    support[name] = min(above, len(values) - above)
+                usable = sorted((name for name in numeric if support[name]), key=support.get, reverse=True)
+                reserved = driver or next(iter(usable), None)
+                if mechanism == "MAR":
+                    driver = reserved
+                columns = [name for name in usable if name != reserved][:3]
+            else:
+                columns = item["columns"]
             if not columns:
                 raise ValueError("缺失注入需要至少一个可使用的目标列")
             if mechanism == "MAR" and (not driver or driver in columns
@@ -145,6 +156,8 @@ def apply_interventions(config: list[dict], training: list[dict], evaluation: li
                     if any(type(value) not in (int, float) or not isfinite(value) for value in values):
                         raise ValueError(f"{mechanism} 缺失注入要求有限数值驱动列 · {source}")
                     threshold = median(values)
+                    if max(values) <= threshold:
+                        raise ValueError(f"{mechanism} 驱动列 {source} 在训练折的中位数以上没有样本，不能产生依赖")
                 for name, complete, masked in folds:
                     chosen = []
                     eligible = 0
