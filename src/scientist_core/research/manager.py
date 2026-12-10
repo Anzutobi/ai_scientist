@@ -820,11 +820,18 @@ class ExperimentManager:
     def _mark_protocol_blocked(self, tree: dict, hypothesis: dict, review: dict) -> None:
         """暂缓当前假设并保留退修理由，让其他可执行候选继续。"""
         return_status = "PROMISING" if hypothesis["status"] == "PROMISING" else "QUEUED"
+        attempts = self.protocol_revision_state.get(hypothesis["hypothesis_id"], {})
+        attempts_by_issue = {item["issue_id"]: attempts.get(key, 0)
+                             for key, item in self._revision_issues(review).items()}
         hypothesis.update(status="BLOCKED_PROTOCOL", protocol_review={
             "reason": review["reason"], "verdict": review["verdict"], "path": review.get("path"),
             "return_status": return_status,
             "needs_manual_resolution": bool(review.get("needs_manual_resolution")),
             "issues": review.get("issues", []),
+            "blocking_issue_ids": list(attempts_by_issue),
+            "attempts_by_issue": attempts_by_issue,
+            "exhausted_issue_ids": [key for key, count in attempts_by_issue.items() if count >= MAX_PROTOCOL_REVISIONS],
+            "last_review_version": review.get("version"),
         })
         tree["current_hypothesis_id"] = None
         self._save(tree, "PROTOCOL_BLOCKED", hypothesis["hypothesis_id"])

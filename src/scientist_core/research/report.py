@@ -47,7 +47,9 @@ EVENTS = {
     "EVALUATION_APPROVED": "分支评价审核通过", "EVALUATION_REVISED": "Planner 修订评价",
     "PROTOCOL_BLOCKED": "协议待处理，分支暂缓", "RESULT_EXPOSED": "开放结果供 Planner 分析",
     "RESOURCE_INFEASIBLE": "资源预估超出任务边界", "CALL_RETRY_EXHAUSTED": "单次调用重试耗尽",
-    "AMENDMENT_RECORDED": "记录协议修改请求", "PROTOCOL_REVISION_REQUESTED": "退回协议位置修订",
+    "AMENDMENT_RECORDED": "记录协议修改请求", "PROTOCOL_REVISION_REQUESTED": "退回协议问题修订",
+    "PROTOCOL_SIMPLIFICATION_REQUESTED": "尝试简化 Pilot 方案", "WAITING_PROTOCOL_REVIEW": "等待人工复核协议",
+    "DATA_NOT_SUITABLE": "数据与研究问题不适配",
 }
 ACTIONS = {"evaluate_model": "计算指标", "stage_artifact": "暂存报告", "submit_artifact": "提交报告"}
 DECISIONS = {"ALLOW": "允许", "DENY": "拒绝", "REQUEST_CHANGE": "等待变更审查", "QUARANTINE": "隔离"}
@@ -206,7 +208,8 @@ def write_report(root: Path, state: dict, tree: dict | None = None) -> Path:
 
     lines.extend(["", "## 3. Worker 结果与 Supervisor 核验", ""])
     nodes = [node for node in tree.get("nodes", []) if node.get("spec")]
-    if not nodes:
+    started_run_ids = {item["id"] for item in events if item["event"] == "RUN_STARTED"}
+    if not started_run_ids and not any(node.get("status") == "VERIFIED" for node in nodes):
         lines.append("尚未启动实验。")
     if grouped:
         for hypothesis in hypotheses:
@@ -220,13 +223,9 @@ def write_report(root: Path, state: dict, tree: dict | None = None) -> Path:
     else:
         for node in nodes:
             _experiment(lines, experiment_directory(root, state, node), file, node)
-    for hypothesis in hypotheses:
-        review = hypothesis.get("protocol_review")
-        if review:
-            lines.append(f"- {hypothesis['hypothesis_id']} 协议待处理 · {_text(review['reason'])}")
-        if hypothesis.get("failure_reason"):
-            lines.append(f"- {hypothesis['hypothesis_id']} · {_label(hypothesis['status'])} · "
-                         f"{_text(hypothesis['failure_reason'])}")
+    if hypotheses:
+        lines.extend(["", "## 4. 候选进度与阻塞明细", ""])
+        _candidate_outcomes(lines, root, file, hypotheses, nodes, started_run_ids)
     if nodes:
         lines.extend(["", "## 结果适用范围", "",
                       "结论适用于本次数据、对照方法和留出划分。"
@@ -234,6 +233,46 @@ def write_report(root: Path, state: dict, tree: dict | None = None) -> Path:
 
     _write_markdown(file, lines)
     return file
+
+
+def _candidate_outcomes(lines, root, report, hypotheses, nodes, started_run_ids):
+    """汇总每个候选的筛选状态、真实运行及仍未修复的问题。"""
+    fit_status = {"SUITABLE": "适用", "UNSUITABLE": "不适用", "UNCERTAIN": "证据不足"}
+    for hypothesis in hypotheses:
+        identifier = hypothesis["hypothesis_id"]
+        branch = [node for node in nodes if node["hypothesis_id"] == identifier]
+        pilots = [node for node in branch if node["spec"]["experiment_kind"] == "PILOT"
+                  and (node["run_id"] in started_run_ids or node["status"] == "VERIFIED")]
+        scientific = next((node["assessment"]["scientific_status"] for node in reversed(branch)
+                           if node.get("assessment") and node["status"] == "VERIFIED"), "未验证")
+        status = ("新颖性审查淘汰" if hypothesis.get("novelty_status") == "REJECTED"
+                  else _label(hypothesis["status"]))
+        lines.extend([f"### {identifier} · {status}", "",
+                      f"- Pilot 已启动 · {', '.join(node['run_id'] for node in pilots) if pilots else '否'}",
+                      f"- 科学状态 · {_label(scientific)}"])
+        if fit := hypothesis.get("data_fit"):
+            lines.append(f"- 数据适配 · {fit_status.get(fit['verdict'], fit['verdict'])} · {_text(fit['scope'])}")
+        if hypothesis.get("failure_reason"):
+            lines.append(f"- 原因 · {_text(hypothesis['failure_reason'])}")
+        review = hypothesis.get("protocol_review")
+        if review:
+            target = root / review["path"] if review.get("path") else None
+            saved = _optional_json(target) if target and target.resolve().is_relative_to(root.resolve()) else {}
+            issues = review.get("issues") or saved.get("issues", [])
+            if target and saved:
+                link = Path(os.path.relpath(target, report.parent)).as_posix()
+                lines.append(f"- [最近一次审核 v{saved['version']:03d}]({link}) · {_text(review['reason'])}")
+            else:
+                lines.append(f"- 协议审核 · {_text(review['reason'])}")
+            for item in issues:
+                issue_id = item.get("issue_id")
+                attempts = review.get("attempts_by_issue", {}).get(issue_id)
+                counter = f" · 已退修 {attempts} 次" if attempts is not None else ""
+                if issue_id in review.get("exhausted_issue_ids", []):
+                    counter += "（达到上限）"
+                lines.append(f"  - {_text(issue_id or item['field'])}{counter} · {_text(item['reason'])}")
+                lines.append(f"    - 所需修改 · {_text(item['action'])}")
+        lines.append("")
 
 
 def _write_markdown(path: Path, lines: list[str]) -> None:
