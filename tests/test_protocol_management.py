@@ -585,6 +585,23 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(second, protocol.experiment(revised, candidate, {}, [], [], None, []))
         self.assertEqual(len(reviews), 2)
 
+    def test_corrected_rule_issue_is_rechecked_by_code(self):
+        """已修复的确定性问题留在历史中，避免审稿人沿用旧草案的错误。"""
+        def reviewer(messages):
+            args = json.loads(messages[-1]["content"])
+            self.assertNotIn("previous_issues", args["context"])
+            return APPROVE
+
+        protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
+        candidate = self.plan["hypotheses"][0]
+        draft = {"experiment_kind": "PILOT", "controls": {"same_mask": False}}
+        problem = {"field": "controls", "reason": "未共享掩码", "action": "复用同一份掩码"}
+        first = protocol.experiment(draft, candidate, {}, [], [problem], None, [])
+        revised = {**draft, "controls": {"same_mask": True}}
+        second = protocol.experiment(revised, candidate, {}, [], [], None, [])
+        self.assertEqual(second["verdict"], "APPROVED")
+        self.assertEqual(second["resolved_rule_issue_ids"], [first["issues"][0]["issue_id"]])
+
     def test_confirmation_issue_does_not_block_pilot(self):
         """同一个功效问题在 Pilot 存为建议，到确认阶段仍需解决。"""
         problem = {"issue_id": "stability-power", "category": "statistics", "field": "promotion_conditions",
