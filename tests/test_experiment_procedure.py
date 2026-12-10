@@ -131,6 +131,17 @@ class ProcedureTests(unittest.TestCase):
         steps[-1]["input"] = ["model", "group_models", "evaluation_fold"]
         self.assertEqual(procedure_problems(self.procedure), [])
 
+    def test_custom_model_feedback_names_the_missing_output_declaration(self):
+        """生成器遗漏自定义训练产物类型时，退修意见给出要补的字段。"""
+        steps = self.procedure["candidate"]["steps"]
+        steps[0].update(operation="custom", phase="training")
+        self.assertIn("parameters.produces_model=true", procedure_problems(self.procedure)[0][1])
+        steps[0]["parameters"] = {"produces_model": True}
+        steps[1].update(operation="custom", phase="inference")
+        self.assertIn("parameters.produces_predictions=true", procedure_problems(self.procedure)[0][1])
+        steps[1]["parameters"] = {"produces_predictions": True}
+        self.assertEqual(procedure_problems(self.procedure), [])
+
     def test_fitted_imputer_is_used_indirectly_by_prediction(self):
         """预测通过转换好的特征使用插补器，不必直接接收插补器。"""
         steps = self.procedure["candidate"]["steps"]

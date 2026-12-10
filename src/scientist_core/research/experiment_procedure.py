@@ -66,6 +66,7 @@ def procedure_problems(procedure: dict) -> list[tuple[str, str]]:
         models = set()
         used_models = set()
         diagnostic_models = set()
+        custom_training_outputs = set()
         for index, step in enumerate(plan["steps"]):
             field = f"{path}.steps.{index}"
             op, inputs, output = step["operation"], step["input"], step["output"]
@@ -102,16 +103,26 @@ def procedure_problems(procedure: dict) -> list[tuple[str, str]]:
                                    and step.get("parameters", {}).get("produces_predictions") is True):
                 prediction_models = upstream & models
                 if not prediction_models:
-                    problems.append((field, "预测必须使用此前步骤拟合的模型"))
+                    undeclared = sorted(upstream & custom_training_outputs)
+                    detail = ("若这些自定义训练产物确为模型，在生产步骤设置 parameters.produces_model=true："
+                              + "、".join(undeclared)) if undeclared else "引用 fit_estimator 或自定义模型训练步骤的输出"
+                    problems.append((field + ".input", f"预测必须使用此前步骤拟合的模型。{detail}"))
                 if "evaluation" in roles:
                     used_models.update(prediction_models)
             if op in EVALUATOR_OPERATIONS and roles == {"training"}:
                 diagnostic_models.update(upstream & models)
-            if op == "custom" and phase == "training" and step.get("parameters", {}).get("produces_model") is True:
-                models.add(output)
+            if op == "custom" and phase == "training":
+                if step.get("parameters", {}).get("produces_model") is True:
+                    models.add(output)
+                else:
+                    custom_training_outputs.add(output)
             for name in outputs:
                 artifacts[name] = roles
                 dependencies[name] = upstream
-        if not used_models or models - used_models - diagnostic_models:
-            problems.append((path, "训练的模型须用于留出折推理或训练折诊断，避免训练分组模型却用全局模型评分"))
+        unused = sorted(models - used_models - diagnostic_models)
+        if not used_models or unused:
+            detail = ("未使用的模型产物：" + "、".join(unused)) if used_models else (
+                "留出折输出预测应使用 predict，或在 custom 推理步骤设置 parameters.produces_predictions=true"
+            )
+            problems.append((path, f"训练的模型须用于留出折推理或训练折诊断。{detail}"))
     return problems
