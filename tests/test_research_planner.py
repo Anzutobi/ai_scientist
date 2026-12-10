@@ -716,6 +716,27 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(result["control_ref"], "baseline_with_indicators")
         self.assertIn("control", result["experimental_procedure"])
 
+    def test_missing_indicator_study_rejects_missing_or_reused_baselines(self):
+        """必需的两个基线在候选审查时登记，Pilot 禁止把指示对照当作创新方法。"""
+        from scientist_core.research.resources import generated_entry
+        from tests.test_innovation_workflow import innovative_hypothesis
+
+        brief = ResearchBrief("比较简单填补、带缺失指示变量的方案和候选方法。", "machine-learning", {}, {})
+        candidate = innovative_hypothesis("H1")
+        valid_ids = set(candidate["related_evidence_ids"])
+        with self.assertRaisesRegex(PlannerError, "未登记该对照"):
+            ResearchPlanner._validate_hypothesis(candidate, valid_ids, brief)
+        candidate["baseline_candidates"].append("baseline_with_indicators")
+        candidate["method_candidates"] = ["baseline_with_indicators"]
+        with self.assertRaisesRegex(PlannerError, "与两种填补对照不同"):
+            ResearchPlanner._validate_hypothesis(candidate, valid_ids, brief)
+        candidate["method_candidates"].append("new_candidate")
+        checked = ResearchPlanner._validate_hypothesis(candidate, valid_ids, brief)
+        entry = generated_entry(checked)
+        planner = ResearchPlanner(lambda _: {"method_ref": "baseline_with_indicators"})
+        with self.assertRaisesRegex(PlannerError, "把基线当作待检验方法"):
+            planner.design_pilot(brief, checked, "2026-11-30-001", [entry], "EXP001-H1", "PILOT")
+
     def test_redundant_endpoint_lists_are_resolved_against_evaluator(self):
         """重复的主指标声明不会拦截候选，已提供的辅助指标继续保留。"""
         from tests.test_innovation_workflow import innovative_hypothesis

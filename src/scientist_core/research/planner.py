@@ -606,6 +606,8 @@ class ResearchPlanner:
         validate_artifact("hypothesis", hypothesis, source="Planner hypothesis")
         executor = hypothesis["candidate_experiment_id"]
         if executor == GENERATED:
+            if _requires_missing_indicator_control(brief.research_question):
+                _missing_indicator_control(hypothesis)
             if not isinstance(hypothesis.get("generated_plan"), dict):
                 raise PlannerError("通用实验需要 generated_plan")
             config = normalize_interventions(expand_registered_metrics({
@@ -1106,8 +1108,16 @@ class ResearchPlanner:
             entry = entries[0]
             fixed = ("executor_id", "dataset_ref", "split_ref", "baseline_ref", "evaluator_ref")
             payload.update({key: entry[key] for key in fixed})
-            if payload.get("method_ref") not in entry["method_refs"]:
-                payload["method_ref"] = entry["method_refs"][0]
+            methods = entry["method_refs"]
+            if kind == "PILOT" and not user_experiment_spec and _requires_missing_indicator_control(brief.research_question):
+                control = _missing_indicator_control(hypothesis)
+                baselines = {entry["baseline_ref"], control}
+                methods = [name for name in methods if name not in baselines]
+                if payload.get("method_ref") in baselines:
+                    raise PlannerError("候选步骤把基线当作待检验方法，请实现已登记的独立候选",
+                                       "method_ref")
+            if payload.get("method_ref") not in methods:
+                payload["method_ref"] = methods[0]
             if kind == "PILOT" and not user_experiment_spec:
                 self._bind_pilot_control(payload, hypothesis, brief.research_question)
             self._bind_generated_protocol(payload, entry, kind, previous)
@@ -1230,11 +1240,10 @@ class ResearchPlanner:
         registered = [name for name in hypothesis["baseline_candidates"] if name not in excluded]
         procedure = payload.get("experimental_procedure")
         control = payload.get("control_ref")
-        required = all(term in question for term in ("缺失指示变量", "简单填补", "候选方法"))
+        required = _requires_missing_indicator_control(question)
+        if required:
+            registered = [_missing_indicator_control(hypothesis)]
         if not registered:
-            if required:
-                raise PlannerError("任务要求独立的缺失指示对照，但当前假设未登记该对照",
-                                   "baseline_candidates")
             payload.pop("control_ref", None)
             if isinstance(procedure, dict):
                 payload["experimental_procedure"] = {arm: steps for arm, steps in procedure.items()
@@ -1560,6 +1569,22 @@ def _knowledge_synthesis_issue(payload: Mapping[str, Any], brief: ResearchBrief,
     except ContractError as exc:
         return str(exc)
     return None
+
+
+def _requires_missing_indicator_control(question: str) -> bool:
+    """识别任务明确要求同时比较的简单填补和缺失指示基线。"""
+    return all(term in question for term in ("缺失指示变量", "简单填补", "候选方法"))
+
+
+def _missing_indicator_control(hypothesis: Mapping[str, Any]) -> str:
+    """核对两个基线和创新候选的独立性，从最初登记的第二基线确定额外对照。"""
+    baselines = hypothesis["baseline_candidates"][:2]
+    if len(set(baselines)) != 2:
+        raise PlannerError("任务要求独立的缺失指示对照，但当前假设未登记该对照",
+                           "baseline_candidates")
+    if not set(hypothesis["method_candidates"]).difference(baselines):
+        raise PlannerError("至少登记一个与两种填补对照不同的候选方法", "method_candidates")
+    return baselines[1]
 
 
 def _normalize_endpoints(hypothesis: dict, registered: list[str], primary: str) -> dict:
