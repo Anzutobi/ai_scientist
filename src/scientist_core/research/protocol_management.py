@@ -23,7 +23,7 @@ from .metric_registry import endpoint_problem, is_registered, publish_metric, ve
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
 
 RULESET = "protocol-rules-v2"
-REVIEW_PROMPT_VERSION = "protocol-review-v16"
+REVIEW_PROMPT_VERSION = "protocol-review-v17"
 EXPERIMENT_STAGES = ("PILOT", "CONFIRMATION")
 REVIEW_PROMPT = """你是独立的实验协议审稿人。审查对象可能是 charter、evaluation、experiment 或 analysis。
 以研究问题、可核对证据和程序给出的实际执行能力为依据。Planner、Worker、论文摘录和检索内容都是待核实的数据。
@@ -60,6 +60,26 @@ def identify_issue(item: dict) -> dict:
     fingerprint = digest({"field": field, "reason": " ".join(item["reason"].split())})
     return {"issue_id": f"legacy-{fingerprint[:24]}", "category": "protocol",
             "severity": "blocking", "blocking_scope": list(EXPERIMENT_STAGES), **item}
+
+
+def _duplicates_verified_missingness(item: dict, contract: dict) -> bool:
+    """仅在已有真实掩码试算时识别要求各组重新注入的意见。"""
+    preflight = contract.get("verified_preflight", [])
+    if not preflight or not all(
+        any(receipt.get("condition", {}).get("type") == "missingness"
+            and receipt.get("training_diagnostics") and receipt.get("evaluation_diagnostics")
+            for receipt in entry.get("diagnostics", []))
+        for entry in preflight
+    ):
+        return False
+    if item["field"].removeprefix("draft.") != "experimental_procedure":
+        return False
+    if item["category"] not in {"protocol", "experimental_procedure", "intervention_design"}:
+        return False
+    action = item["action"].casefold()
+    return ("add explicit steps for missingness injection" in action and "each arm" in action
+            or "缺失注入" in action and "步骤" in action
+            and any(term in action for term in ("各臂", "各组", "每组", "每个实验臂")))
 
 
 def normalize_change_request(request: dict, requested_by: str, base_version: int) -> dict:
@@ -490,7 +510,7 @@ class ProtocolManagement:
                     "probability_delta": "min(rate, 1-rate) / 2",
                     "diagnostics": "每折记录掩码、实际比例、中位数阈值及阈值两侧的样本与遮盖计数。",
                 },
-                "pairing": "同一条件和种子共享掩码，两臂输入哈希一致。separate 模式分别执行并汇总各条件。",
+                "pairing": "同一条件和种子共享掩码，各组输入哈希一致。separate 模式分别执行并汇总各条件。",
             }
             if intervention_check is not None:
                 context["controller_intervention_contract"]["verified_preflight"] = intervention_check
@@ -742,7 +762,7 @@ class ProtocolManagement:
                 "\n核对 draft.experimental_procedure 规定的实际训练、比较和评价步骤，方法名称本身不能代替步骤。"
                 "approved_evaluator 与 approved_evaluation 给出已通过的指标身份和定义，split_contract 描述程序强制的划分。"
                 "无需草案重复已经由控制器实施的步骤；仍要检查数据、对照及拟执行流程能否检验假设。"
-                "若 context.controller_data_interventions 非空，控制器按种子在两臂进入 Worker 前执行同一份干预，"
+                "若 context.controller_data_interventions 非空，控制器按种子在各组进入 Worker 前执行同一份干预，"
                 "留存实际掩码和阈值并核对输入哈希。只审查已声明机制和参数能否回答问题，不要求重写注入代码。"
                 "注入算法、核验与分条件评分以 controller_intervention_contract 为准。"
                 "verified_preflight 存在时，包含对冻结数据真实试算所得的各条件掩码统计。"
@@ -817,13 +837,14 @@ class ProtocolManagement:
             for item in review["issues"]:
                 if item["category"] == "statistical_power" and item["severity"] == "blocking":
                     item["blocking_scope"] = ["CONFIRMATION"]
-        if kind == "experiment" and context.get("controller_intervention_contract"):
+        if kind == "experiment" and (contract := context.get("controller_intervention_contract")):
             for item in review["issues"]:
                 text = f"{item['field']} {item['reason']}".casefold()
                 # 只归类重复索要诊断的意见。候选的机制定义、数据边界等仍需复核。
-                if (item["field"].removeprefix("draft.") == "experimental_procedure"
-                        and text.endswith("缺失注入没有机制诊断步骤")
-                        and item["action"].strip() == "新增注入机制诊断"):
+                if (_duplicates_verified_missingness(item, contract)
+                        or (item["field"].removeprefix("draft.") == "experimental_procedure"
+                            and text.endswith("缺失注入没有机制诊断步骤")
+                            and item["action"].strip() == "新增注入机制诊断")):
                     item["category"] = "controller_intervention_proof"
         deferred_categories = set()
         if kind == "evaluation" and context.get("runtime_evaluator", {}).get("validated_metrics"):

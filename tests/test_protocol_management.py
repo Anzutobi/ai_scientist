@@ -707,6 +707,39 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(review["issues"], [])
         self.assertEqual(review["suggestions"][0]["issue_id"], "injection-diagnostic")
 
+    def test_arm_injection_request_needs_preflight_to_be_deferred(self):
+        """有两折掩码试算时降级重复注入，同时保留候选方法的真实阻塞。"""
+        duplicate = {
+            "issue_id": "missing_injection_steps", "category": "experimental_procedure",
+            "field": "experimental_procedure", "reason": "No injection step in the arms.",
+            "action": "Add explicit steps for missingness injection at the beginning of each arm's procedure.",
+        }
+        undefined = {
+            "issue_id": "candidate_method_undefined", "category": "method_definition",
+            "field": "experimental_procedure.candidate", "reason": "The fitted model is underspecified.",
+            "action": "Define how trees route rows with missing features.",
+        }
+
+        def reviewer(messages):
+            if json.loads(messages[-1]["content"])["protocol_review_kind"] == "charter":
+                return APPROVE
+            return {**APPROVE, "verdict": "NEEDS_REVISION", "issues": [duplicate, undefined]}
+
+        protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
+        hypothesis = self.plan["hypotheses"][0]
+        condition = {"type": "missingness", "mechanism": "MCAR", "rate": .2, "scope": "both_folds"}
+        draft = {"experiment_kind": "PILOT", "generated_plan": {"data_interventions": [condition]}}
+        stats = {"feature_0": {"eligible": 10, "masked": 2, "observed_rate": .2}}
+        preflight = [{"condition_index": 1, "seed": 42, "diagnostics": [
+            {"condition": condition, "training_diagnostics": stats, "evaluation_diagnostics": stats},
+        ]}]
+        without = protocol.experiment(draft, hypothesis, {}, [], [], None, [])
+        self.assertEqual(len(without["issues"]), 2)
+        with_preflight = protocol.experiment(draft, hypothesis, {}, [], [], None, [], intervention_check=preflight)
+        self.assertEqual(with_preflight["verdict"], "NEEDS_REVISION")
+        self.assertEqual([item["issue_id"] for item in with_preflight["issues"]], [undefined["issue_id"]])
+        self.assertEqual([item["issue_id"] for item in with_preflight["suggestions"]], [duplicate["issue_id"]])
+
     def test_evaluator_budget_distinguishes_cell_and_total(self):
         """多个干预条件各自占用训练单元，评分上限仍按单元计算。"""
         def reviewer(messages):
