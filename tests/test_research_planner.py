@@ -481,6 +481,15 @@ class PlannerTests(unittest.TestCase):
             self.brief(), {"summary": "Evidence summary."}, [{"evidence_id": "EV_001"}],
         )
         self.assertEqual(frame["candidate_gaps"][0]["evidence_refs"], ["EV_001"])
+        partial = {**response, "evidence_refs": [], "unknowns": [], "candidate_gaps": [
+            *response["candidate_gaps"], {"gap": "This open question needs evidence.", "evidence_refs": []},
+        ]}
+        normalized = ResearchPlanner(lambda _: partial).frame_innovation_question(
+            self.brief(), {}, [{"evidence_id": "EV_001"}],
+        )
+        self.assertEqual(normalized["evidence_refs"], ["EV_001"])
+        self.assertEqual(normalized["candidate_gaps"], response["candidate_gaps"])
+        self.assertEqual(normalized["unknowns"], ["This open question needs evidence."])
         invalid = {**response, "candidate_gaps": [{"gap": "Unsupported claimed gap.",
                                                     "evidence_refs": ["UNKNOWN"]}]}
         with self.assertRaisesRegex(PlannerError, "不存在"):

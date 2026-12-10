@@ -247,6 +247,14 @@ class ResearchPlanner:
         if not refs <= valid_ids or any(not set(item["evidence_refs"]) <= valid_ids
                                         for item in result["candidate_gaps"]):
             raise PlannerError("创新研究框架引用了输入中不存在的文献证据")
+        supported = [item for item in result["candidate_gaps"] if item["evidence_refs"]]
+        if not supported:
+            raise PlannerError("创新研究框架的候选 Gap 缺少可核验文献出处")
+        result["unknowns"].extend(item["gap"] for item in result["candidate_gaps"] if not item["evidence_refs"])
+        result["candidate_gaps"] = supported
+        result["evidence_refs"] = list(dict.fromkeys([
+            *result["evidence_refs"], *(ref for item in supported for ref in item["evidence_refs"]),
+        ]))
         return result
 
     def generate_hypotheses(
