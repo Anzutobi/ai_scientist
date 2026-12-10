@@ -836,6 +836,44 @@ class PlannerTests(unittest.TestCase):
         )
         self.assertEqual(checked["secondary_endpoints"], ["macro_f1"])
 
+    def test_requested_report_metrics_survive_revision_without_replacing_primary_endpoint(self):
+        """医学任务的五个报告指标与创新主终点同时登记，修订遗漏时补回。"""
+        from scientist_core.research.generated_evaluator import validate_metrics
+        from tests.test_innovation_workflow import innovative_hypothesis
+        h = innovative_hypothesis("H1")
+        h["generated_plan"]["dataset"].update(ref="sklearn.iris", source="builtin:sklearn.iris", target="target")
+        h["dataset_candidates"] = ["sklearn.iris"]
+        metrics = {"stability": {"recipe": "selection_stability_jaccard", "direction": "maximize"},
+                   "minority_recall": {"recipe": "class_recall", "positive_label": 0, "direction": "maximize"}}
+        h["generated_plan"]["metrics"] = metrics
+        h["metric_candidates"] = list(metrics)
+        h["primary_endpoint"] = {"construct": "feature_selection_stability", "metric": "stability",
+                                 "direction": "maximize", "measurement": "Mean paired Jaccard score"}
+        brief = ResearchBrief("至少报告 Accuracy、Macro-F1、Balanced Accuracy，并分析少数类 Precision、Recall 和重复划分下的波动。",
+                              "machine-learning", {}, {})
+        checked = ResearchPlanner._validate_hypothesis(h, set(h["related_evidence_ids"]), brief)
+        revised = ResearchPlanner(lambda _: {"metrics": metrics}).revise_evaluation(checked, {}, brief)
+        for item in (checked, {**checked, **revised}):
+            registered = item["generated_plan"]["metrics"]
+            self.assertEqual(set(registered), {"accuracy", "macro_f1", "balanced_accuracy", "minority_recall",
+                                               "class_precision", "stability"})
+            self.assertEqual(item["primary_endpoint"]["metric"], "stability")
+            self.assertEqual(set(item["secondary_endpoints"]), set(registered) - {"stability"})
+            self.assertEqual(registered["class_precision"]["positive_label"], 0)
+            self.assertEqual(set(validate_metrics(registered, "classification")), set(registered))
+
+    def test_reported_balanced_accuracy_does_not_imply_plain_accuracy(self):
+        """明确区分均衡准确率与总体准确率；少数类编码不能猜测。"""
+        from scientist_core.research.planner import _include_reporting_metrics
+        plan = {"task_type": "classification", "metrics": {}}
+        _include_reporting_metrics(plan, "至少报告 Balanced Accuracy。不需要报告 Accuracy。")
+        self.assertEqual(set(plan["metrics"]), {"balanced_accuracy"})
+        plan["metrics"].clear()
+        _include_reporting_metrics(plan, "报告 Macro-F1，但不需要报告 Accuracy。")
+        self.assertEqual(set(plan["metrics"]), {"macro_f1"})
+        with self.assertRaisesRegex(PlannerError, "positive_label"):
+            _include_reporting_metrics(plan, "报告少数类 Recall。")
+
     def test_rejects_analysis_without_approved_supervisor_result(self):
         """Planner 不分析 Worker 自报或隔离的结果。"""
         with self.assertRaisesRegex(PlannerError, "unverified"):

@@ -15,7 +15,7 @@ from ..contracts.loader import ContractError, load_schema, read_json, validate_a
 from .budget import BudgetError
 from .data_intervention import normalize_interventions, task_interventions
 from .experiment_procedure import bind_imputation_inputs
-from .generated_evaluator import validate_metrics
+from .generated_evaluator import DIRECTIONS, validate_metrics
 from .metric_registry import METRIC_CONSTRUCTS, endpoint_problem, expand_registered_metrics, registered_metrics
 from .models import ResearchBrief
 from .resources import (GENERATED, GENERATED_CAPABILITY, generated_entry, validate_dataset_source,
@@ -620,6 +620,7 @@ class ResearchPlanner:
             config = normalize_interventions(expand_registered_metrics({
                 **hypothesis["generated_plan"], **task_interventions(brief.research_question),
             }))
+            _include_reporting_metrics(config, brief.research_question)
             hypothesis["generated_plan"] = config
             config["packages"] = _normalize_import_packages(config.get("packages", []))
             validate_artifact("generated_plan", config, source="Planner resources")
@@ -1239,6 +1240,7 @@ class ResearchPlanner:
         candidate = {**hypothesis, **revised}
         validate_artifact("hypothesis", candidate, source="评价修订")
         config = expand_registered_metrics(candidate["generated_plan"])
+        _include_reporting_metrics(config, brief.research_question)
         original_config = hypothesis["generated_plan"]
         if ({key: value for key, value in config.items() if key != "metrics"}
                 != {key: value for key, value in original_config.items() if key != "metrics"}
@@ -1639,6 +1641,44 @@ def _missing_indicator_control(hypothesis: Mapping[str, Any]) -> str:
     if not any(_imputation_method_key(name) not in baseline_keys for name in hypothesis["method_candidates"]):
         raise PlannerError("至少登记一个与两种填补对照不同的候选方法", "method_candidates")
     return baselines[1]
+
+
+def _include_reporting_metrics(config: dict, question: str) -> None:
+    """在候选与评价修订中补入明确要求报告的分类指标，沿用已声明的类别编码。"""
+    if config["task_type"] != "classification":
+        return
+    definitions = config["metrics"]
+    recipes = {definition["recipe"] for definition in definitions.values()}
+    class_metrics = {"class_precision", "class_recall"}
+    labels = {definition.get("positive_label") for definition in definitions.values()
+              if definition["recipe"] in class_metrics and type(definition.get("positive_label")) is int}
+    # 分开独立指令，但保留同一指标清单中的逗号和顿号。
+    clauses = re.split(r"[。；;.!?\n]|[,，]\s*(?=(?:但|并|且)?(?:不|请|报告|分析)|"
+                       r"(?:but\s+)?(?:do not|don't|no need to|report)\b)", question.casefold())
+    for clause in clauses:
+        request = re.search(r"(?:至少报告|必须报告|请报告|报告|并分析|请分析|\breport\b)\s*[:：]?\s*(.*)", clause)
+        if not request or re.search(r"不(?:必|用|要|需要)?(?:报告|分析)|(?:do not|don't|no need to)\s+report", clause):
+            continue
+        for match in re.finditer(r"(?<![a-z_])(balanced[ _-]+accuracy|macro[ _-]+f1|accuracy|precision|recall)(?![a-z_])",
+                                 request[1]):
+            name = re.sub(r"[ _-]+", "_", match[0])
+            if name in {"precision", "recall"}:
+                if not re.search(r"(?:少数类|minority[ -]class)[\sA-Za-z、,，和及/-]*$",
+                                 request[1][:match.start()], re.I):
+                    continue
+                name = "class_" + name
+            if name in recipes:
+                continue
+            if name in definitions:
+                raise PlannerError(f"任务要求的指标 {name} 与现有同名配方冲突", "generated_plan.metrics")
+            definition = {"recipe": name, "direction": DIRECTIONS[name]}
+            if name in class_metrics:
+                if len(labels) != 1:
+                    raise PlannerError(f"请为任务要求的少数类指标 {name} 登记 positive_label，供数据审计核对",
+                                       "generated_plan.metrics")
+                definition["positive_label"] = next(iter(labels))
+            definitions[name] = definition
+            recipes.add(name)
 
 
 def _normalize_endpoints(hypothesis: dict, registered: list[str], primary: str) -> dict:
