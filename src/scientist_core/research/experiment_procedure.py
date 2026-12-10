@@ -5,6 +5,7 @@ ARMS = ("baseline", "candidate")
 INPUT_ROLES = {
     "training_fold": {"training"}, "training_labels": {"training"},
     "evaluation_fold": {"evaluation"}, "reference_labels": {"reference"},
+    "evaluation_labels": {"reference"},
 }
 TRAINING_OPERATIONS = {"downsample_classes", "inject_label_noise", "sample_training", "fit_estimator"}
 EVALUATOR_OPERATIONS = {"score", "aggregate"}
@@ -33,8 +34,12 @@ def procedure_problems(procedure: dict) -> list[tuple[str, str]]:
                     problems.append((field, "所有成员使用相同权重，归一化后无法改变相对贡献"))
             if op in {"inject_label_noise", "inject_missingness", "downsample_classes"}:
                 problems.append((field, "配对数据干预必须由控制器在两臂之前统一执行"))
-            if output in artifacts or any(name not in artifacts for name in inputs):
-                problems.append((field, "输入必须来自控制器或此前步骤，输出不得覆盖同名输入"))
+            unknown = [name for name in inputs if name not in artifacts]
+            if unknown:
+                problems.append((field, f"输入 {', '.join(unknown)} 未由控制器或此前步骤提供"))
+                continue
+            if output in artifacts:
+                problems.append((field, f"输出 {output} 覆盖已有产物，请给新产物使用新名称"))
                 continue
             roles = set().union(*(artifacts[name] for name in inputs))
             upstream = set(inputs).union(*(dependencies[name] for name in inputs))

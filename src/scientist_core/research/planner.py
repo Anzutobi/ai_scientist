@@ -92,7 +92,7 @@ primary_metric、secondary_metrics、benchmark_context、seeds、
 resource_budget (max_wall_seconds、max_evaluator_calls，每个 cell 的评价次数等于指标数)、
 controls (same_data_split、paired_seed 为 true)、promotion_conditions、stop_conditions。
 通用 Python Pilot 的 experimental_procedure.baseline/candidate 均返回 description 和 steps。每步给出 operation、method、input（输入名数组）、output（产物名）及必要的 parameters。
-控制器输入为 training_fold、training_labels、evaluation_fold；reference_labels 只供独立 score 使用。先用训练折拟合，再在 predict 明确引用模型产物和留出特征。插补、特征选择的留出折应用要引用训练所得产物。复杂算法用 custom，声明数学定义、phase 和诊断输出，不可只写方法名称。
+控制器输入为 training_fold、training_labels、evaluation_fold；reference_labels 只供独立 score 使用。外层划分已完成，直接使用两个折。用 fit_estimator 显式产出模型，再用 predict 引用模型和留出特征。模型前的复杂操作可以用 custom，声明数学定义、phase 和诊断输出。只有自定义训练步骤直接产出模型时设置 parameters.produces_model=true，只有自定义推理步骤产出预测时设置 parameters.produces_predictions=true。
 若候选机制为集成重加权且使用固定权重，在预测步骤声明 method=weighted_ensemble 和 parameters.ensemble_weights。
 干预由 generated_plan.data_interventions 在两臂之前统一应用。输入步骤已经反映公共缺失、标签噪声或下采样，勿在单臂步骤中再次注入。
 含纯监督基线时将伪标签准确率记入分臂辅助审计，配对指标选择两臂均有定义的评分。若研究缺失或噪声，明确注入机制、比例及在哪个划分应用。Pilot 检查可行性，单种子不能检验跨种子显著性。

@@ -23,9 +23,12 @@ class ProcedureTests(unittest.TestCase):
 
     def test_evaluation_labels_cannot_drive_imputation(self):
         steps = self.procedure["candidate"]["steps"]
-        steps.insert(0, _step("impute", ["evaluation_fold", "reference_labels"], "imputed", "class_mean"))
+        steps.insert(0, _step("impute", ["evaluation_fold", "evaluation_labels"], "imputed", "class_mean"))
         self.assertTrue(any(field.endswith(".candidate.steps.0") and "标签" in reason
                             for field, reason in procedure_problems(self.procedure)))
+        steps.pop(0)
+        steps.append(_step("score", ["predictions", "evaluation_labels"], "scores", "accuracy"))
+        self.assertEqual(procedure_problems(self.procedure), [])
 
     def test_label_noise_requires_shared_controlled_inputs(self):
         """单臂自选噪声掩码在生成代码前拦截。"""
