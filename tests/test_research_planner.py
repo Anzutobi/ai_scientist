@@ -294,6 +294,23 @@ class PlannerTests(unittest.TestCase):
         revised = ResearchPlanner(lambda _: {"metrics": metrics}).revise_evaluation(idea, {}, self.brief())
         self.assertEqual(revised["secondary_endpoints"], ["balanced_accuracy"])
 
+    def test_revised_class_label_updates_endpoint_measurement(self):
+        """修正少数类编码后同步正类说明，保留其他数字与原始假设。"""
+        from tests.test_innovation_workflow import innovative_hypothesis
+        idea = innovative_hypothesis("H1")
+        idea["dataset_candidates"] = ["sklearn.iris"]
+        idea["generated_plan"]["dataset"].update(ref="sklearn.iris", source="builtin:sklearn.iris", target="target")
+        old = {"recipe": "class_recall", "direction": "maximize", "positive_label": 1}
+        idea["generated_plan"]["metrics"] = {"class_recall": old}
+        idea["metric_candidates"] = ["class_recall"]
+        original = "Recall for the minority class (positive label 1) computed on 1 test set."
+        idea["primary_endpoint"] = {"construct": "class_recall", "metric": "class_recall",
+                                    "direction": "maximize", "measurement": original}
+        corrected = {"class_recall": {**old, "positive_label": 0}}
+        revised = ResearchPlanner(lambda _: {"metrics": corrected}).revise_evaluation(idea, {}, self.brief())
+        self.assertEqual(revised["primary_endpoint"]["measurement"], original.replace("label 1", "label 0"))
+        self.assertEqual(idea["primary_endpoint"]["measurement"], original)
+
     def test_direct_experiment_freezes_generated_scoring_and_split(self):
         """目录外的概率指标通过直接研究入口保留方法、评价目标与种子。"""
         from tempfile import TemporaryDirectory

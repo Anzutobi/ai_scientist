@@ -1244,6 +1244,19 @@ class ResearchPlanner:
         entry = generated_entry(candidate)
         if endpoint := candidate.get("primary_endpoint"):
             endpoints = _normalize_endpoints(candidate, entry["metrics"], endpoint["metric"])
+            definition = config["metrics"].get(endpoint["metric"], {})
+            old = original_config["metrics"].get(endpoint["metric"], {})
+            if (definition.get("recipe") in {"class_recall", "class_precision"}
+                    and old.get("recipe") == definition["recipe"]
+                    and type(old.get("positive_label")) is int and type(definition.get("positive_label")) is int
+                    and old["positive_label"] != definition["positive_label"]):
+                # 数据审核纠正编码时，仅更新主终点说明中明确标注的旧编码。
+                pattern = (r"(?i)(\bpositive[ _-]+label\b(?:\s+is)?|正类(?:标签|编码))"
+                           rf"(\s*[:=：]?\s*){old['positive_label']}(?!\w|\.\d)")
+                measurement = re.sub(pattern, lambda m: f"{m[1]}{m[2]}{definition['positive_label']}",
+                                     endpoint["measurement"])
+                if measurement != endpoint["measurement"]:
+                    endpoints["primary_endpoint"] = {**endpoint, "measurement": measurement}
             candidate.update(endpoints)
             revised.update(endpoints)
             if problem := endpoint_problem(candidate, entry["metric_directions"]):
