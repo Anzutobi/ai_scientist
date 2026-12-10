@@ -784,6 +784,25 @@ class PlannerTests(unittest.TestCase):
         with self.assertRaisesRegex(PlannerError, "把基线当作待检验方法"):
             planner.design_pilot(brief, checked, "2026-11-30-001", [entry], "EXP001-H1", "PILOT")
 
+    def test_indicator_acronym_does_not_create_a_third_method(self):
+        """原始 H1 的括号缩写仍是同一对照，带不同算法的修订可以继续。"""
+        from scientist_core.research.resources import generated_entry
+        from tests.test_innovation_workflow import innovative_hypothesis
+
+        brief = ResearchBrief("比较简单填补、缺失指示变量和候选方法。", "machine-learning", {}, {})
+        h = innovative_hypothesis("H1")
+        indicator = "简单填补加缺失指示变量"
+        h["baseline_candidates"] = ["简单填补（均值填补）", indicator]
+        h["method_candidates"] = [indicator + "（MIMI）"]
+        evidence = set(h["related_evidence_ids"])
+        with self.assertRaisesRegex(PlannerError, "与两种填补对照不同"):
+            ResearchPlanner._validate_hypothesis(h, evidence, brief)
+        h["method_candidates"].append(indicator + "（模式子模型）")
+        checked = ResearchPlanner._validate_hypothesis(h, evidence, brief)
+        planner = ResearchPlanner(lambda _: {"method_ref": indicator + " (MIMI)"})
+        with self.assertRaisesRegex(PlannerError, "把基线当作待检验方法"):
+            planner.design_pilot(brief, checked, "2026-11-30-001", [generated_entry(checked)], "EXP001-H1", "PILOT")
+
     def test_redundant_endpoint_lists_are_resolved_against_evaluator(self):
         """重复的主指标声明不会拦截候选，已提供的辅助指标继续保留。"""
         from tests.test_innovation_workflow import innovative_hypothesis

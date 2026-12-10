@@ -1130,9 +1130,9 @@ class ResearchPlanner:
             methods = entry["method_refs"]
             if kind == "PILOT" and not user_experiment_spec and _requires_missing_indicator_control(brief.research_question):
                 control = _missing_indicator_control(hypothesis)
-                baselines = {entry["baseline_ref"], control}
-                methods = [name for name in methods if name not in baselines]
-                if payload.get("method_ref") in baselines:
+                baselines = {_imputation_method_key(name) for name in (entry["baseline_ref"], control)}
+                methods = [name for name in methods if _imputation_method_key(name) not in baselines]
+                if _imputation_method_key(payload.get("method_ref")) in baselines:
                     raise PlannerError("候选步骤把基线当作待检验方法，请实现已登记的独立候选",
                                        "method_ref")
             if payload.get("method_ref") not in methods:
@@ -1275,6 +1275,8 @@ class ResearchPlanner:
         required = _requires_missing_indicator_control(question)
         if required:
             registered = [_missing_indicator_control(hypothesis)]
+            if control and _imputation_method_key(control) == _imputation_method_key(registered[0]):
+                control = registered[0]
         if not registered:
             payload.pop("control_ref", None)
             if isinstance(procedure, dict):
@@ -1608,13 +1610,24 @@ def _requires_missing_indicator_control(question: str) -> bool:
     return all(term in question for term in ("缺失指示变量", "简单填补", "候选方法"))
 
 
+def _imputation_method_key(name: object) -> str:
+    """比较缺失实验的登记名称，仅去掉缺失指示方法后重复标注的 MIMI 缩写。"""
+    if not isinstance(name, str):
+        return ""
+    label = " ".join(name.casefold().split())
+    if "缺失指示" in label or "missing indicator" in label or "missingness indicator" in label:
+        return re.sub(r"\s*[(（]\s*mimi\s*[)）]$", "", label).rstrip()
+    return label
+
+
 def _missing_indicator_control(hypothesis: Mapping[str, Any]) -> str:
     """核对两个基线和创新候选的独立性，从最初登记的第二基线确定额外对照。"""
     baselines = hypothesis["baseline_candidates"][:2]
-    if len(set(baselines)) != 2:
+    baseline_keys = {_imputation_method_key(name) for name in baselines}
+    if len(baseline_keys) != 2:
         raise PlannerError("任务要求独立的缺失指示对照，但当前假设未登记该对照",
                            "baseline_candidates")
-    if not set(hypothesis["method_candidates"]).difference(baselines):
+    if not any(_imputation_method_key(name) not in baseline_keys for name in hypothesis["method_candidates"]):
         raise PlannerError("至少登记一个与两种填补对照不同的候选方法", "method_candidates")
     return baselines[1]
 
