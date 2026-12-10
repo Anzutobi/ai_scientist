@@ -628,6 +628,28 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(review["verdict"], "APPROVED")
         self.assertEqual(review["suggestions"][0]["issue_id"], "duplicate-mask-check")
 
+    def test_missing_injection_check_is_deferred_to_controller_audit(self):
+        """审稿意见只要求重复控制器已有的机制诊断时记为建议。"""
+        def reviewer(messages):
+            args = json.loads(messages[-1]["content"])
+            if args["protocol_review_kind"] == "charter":
+                return APPROVE
+            return {"verdict": "NEEDS_REVISION", "reason": "请增加缺失机制诊断", "issues": [
+                {"issue_id": "injection-diagnostic", "category": "protocol",
+                 "field": "experimental_procedure", "reason": "缺失注入没有机制诊断步骤",
+                 "action": "新增注入机制诊断"},
+            ]}
+
+        protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
+        draft = {"experiment_kind": "PILOT", "generated_plan": {
+            "data_interventions": [{"type": "missingness", "mechanism": "MCAR", "rate": .2,
+                                    "scope": "both_folds"}],
+        }}
+        review = protocol.experiment(draft, self.plan["hypotheses"][0], {}, [], [], None, [])
+        self.assertEqual(review["verdict"], "APPROVED")
+        self.assertEqual(review["issues"], [])
+        self.assertEqual(review["suggestions"][0]["issue_id"], "injection-diagnostic")
+
     def test_confirmation_issue_does_not_block_pilot(self):
         """同一个功效问题在 Pilot 存为建议，到确认阶段仍需解决。"""
         problem = {"issue_id": "stability-power", "category": "statistics", "field": "promotion_conditions",

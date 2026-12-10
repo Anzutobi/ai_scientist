@@ -761,6 +761,15 @@ class ProtocolManagement:
             for item in review["issues"]:
                 if item["category"] == "statistical_power" and item["severity"] == "blocking":
                     item["blocking_scope"] = ["CONFIRMATION"]
+        if kind == "experiment" and context.get("controller_intervention_contract"):
+            for item in review["issues"]:
+                text = f"{item['field']} {item['reason']}".casefold()
+                if (item["field"].removeprefix("draft.").startswith("experimental_procedure")
+                        and any(term in text for term in (
+                            "缺失注入", "缺失机制", "注入机制", "预设机制", "missingness injection",
+                            "missingness mechanism", "机制诊断", "injection diagnostic",
+                        ))):
+                    item["category"] = "controller_intervention_proof"
         deferred_categories = set()
         if kind == "evaluation" and context.get("runtime_evaluator", {}).get("validated_metrics"):
             deferred_categories.update({"builtin_metric_validation", "intervention_design"})
