@@ -811,6 +811,10 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(resumed["status"], "RESEARCHING")
         self.assertEqual(resumed["hypotheses"][0]["status"], "QUEUED")
         self.assertEqual(resumed["events"][-1]["previous_attempts"]["H1"]["simplification:PILOT"], 1)
+        feedback = manager._resume_experiment_feedback(resumed["hypotheses"][0], "PILOT")
+        self.assertEqual(feedback["draft"]["hypothesis_id"], "H1")
+        self.assertEqual(feedback["issues"][0]["issue_id"], "mechanism-unspecified")
+        self.assertIsNone(manager._resume_experiment_feedback(resumed["hypotheses"][0], "CONFIRMATION"))
 
     def test_after_result_metrics_require_human_review_even_if_latest_run_failed(self):
         """任何已开放的结果都会约束后续改指标，包括已有失败试验时。"""

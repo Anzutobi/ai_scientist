@@ -70,6 +70,7 @@ def apply_user_research_decision(root: Path, choice: str) -> dict:
             for hypothesis in tree["hypotheses"]:
                 if hypothesis["hypothesis_id"] in pending["hypothesis_ids"]:
                     hypothesis["status"] = hypothesis["protocol_review"]["return_status"]
+                    hypothesis["protocol_review"]["resume_requested"] = True
                     hypothesis_id = hypothesis["hypothesis_id"]
                     prior_attempts[hypothesis_id] = tree.get("protocol_revision_state", {}).pop(hypothesis_id, {})
             tree.update(status="RESEARCHING", termination_reason=None)
@@ -584,7 +585,7 @@ class ExperimentManager:
         if entry is None:
             raise PlannerError("当前假设的实验任务已不在登记表中")
         evidence = self._benchmark_evidence(hypothesis)
-        feedback = None
+        feedback = self._resume_experiment_feedback(hypothesis, kind) if self.protocol and not request else None
         review_previous = previous
         mode = load_research_mode(self.root)
         dataset_audit = None
@@ -763,8 +764,27 @@ class ExperimentManager:
         if kind == "CONFIRMATION":
             node["pilot_run_id"] = previous.get("pilot_run_id", previous["run_id"])
         tree["nodes"].append(node)
+        hypothesis.pop("protocol_review", None)
         self._save(tree, "EXPERIMENT_RESERVED", experiment_id)
         return node
+
+    def _resume_experiment_feedback(self, hypothesis: dict, kind: str) -> dict | None:
+        """人工复核后沿用对应阶段的最后草案与阻断项，仍走全量审核。"""
+        review = hypothesis.get("protocol_review", {})
+        relative = review.get("path")
+        if not review.get("resume_requested") or not relative:
+            return None
+        folder = hypothesis_directory(self.root, hypothesis["hypothesis_id"]) / "protocols"
+        path = (self.root / relative).resolve()
+        if path.parent != folder.resolve() or not path.name.startswith("experiment-v") or path.suffix != ".json":
+            return None
+        record = read_json(path)
+        if (record.get("kind") != "experiment" or record.get("draft", {}).get("experiment_kind") != kind
+                or record["draft"].get("hypothesis_id") != hypothesis["hypothesis_id"]):
+            return None
+        if digest(record["draft"]) != record.get("draft_sha256"):
+            raise ContractError("待复核协议草案的摘要不匹配")
+        return {**record, "reason": review["reason"], "issues": review.get("issues") or record["issues"]}
 
     def _review_evaluation(self, tree: dict, hypothesis: dict, request: dict | None = None, *,
                            audit_statistics: dict | None = None) -> bool:
