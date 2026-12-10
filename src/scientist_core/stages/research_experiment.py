@@ -55,7 +55,7 @@ class ResearchExperimentStage:
         except (ContractError, BudgetError, PlannerError, ExecutionError, OSError) as exc:
             return GateResult(checks=[Check("RESEARCH-EXP", False, detail=str(exc))])
         if tree["status"] == "WAITING_HUMAN":
-            decision = tree.get("pending_decision", {})
+            decision = tree.get("pending_decision") or tree.get("pending_protocol_review", {})
             return GateResult(
                 checks=[Check("RESEARCH-DECISION", False, detail=decision.get("reason", "需要用户决定下一研究路线。"))],
                 artifacts=["research/tree.json", overview_path(ctx.run_dir, ctx.state).relative_to(ctx.run_dir).as_posix()],

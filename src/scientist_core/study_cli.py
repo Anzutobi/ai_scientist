@@ -85,6 +85,8 @@ def start(existing: Path | None = None, *, data: Path | None = None,
                             print(f'批准切换：python -m scientist_core study --resume "{run_dir}" --decision approve')
                         print(f'停止研究：python -m scientist_core study --resume "{run_dir}" --decision stop')
                         return 2
+                    if read_json(tree_path).get("pending_protocol_review"):
+                        return _summarize(run_dir, state)
                 else:
                     from .research.manager import apply_user_research_decision
 
@@ -346,6 +348,9 @@ def _summarize(run_dir: Path, state: dict) -> int:
             print(f"等待研究路线决定  {pending['proposed_action']} · {pending['reason']}")
             if pending["proposed_action"] in {"SWITCH_HYPOTHESIS", "SPAWN_HYPOTHESIS"}:
                 print(f'批准推荐路线  python -m scientist_core study --resume "{run_dir}" --decision approve')
+            print(f'停止研究  python -m scientist_core study --resume "{run_dir}" --decision stop')
+        elif tree.get("pending_protocol_review"):
+            print(f'复核协议后重试  python -m scientist_core study --resume "{run_dir}" --decision protocol-reviewed')
             print(f'停止研究  python -m scientist_core study --resume "{run_dir}" --decision stop')
         elif (request := _budget_request(run_dir, state)) is not None:
             _, values = request

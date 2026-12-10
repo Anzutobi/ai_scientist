@@ -611,6 +611,48 @@ class ProtocolTests(unittest.TestCase):
         }
         validate_artifact("run_assessment", assessment)
 
+    def test_exhausted_protocol_runs_one_simplification_then_awaits_review(self):
+        """修订用尽时保留最小实验草案和剩余问题，且不预扣训练单元。"""
+        from scientist_core.research.manager import apply_user_research_decision
+
+        attempts = []
+
+        class StuckPlanner(FakePlanner):
+            def design_pilot(self, *args, **kwargs):
+                spec = super().design_pilot(*args, **kwargs)
+                feedback = kwargs.get("protocol_feedback", {})
+                simplified = bool(feedback.get("simplification"))
+                attempts.append(simplified)
+                spec["experimental_procedure"] = {
+                    "baseline": "Fit baseline on training data and predict.",
+                    "candidate": f"Fit proposed model on training data, attempt {len(attempts)}.",
+                }
+                if simplified:
+                    spec["min_effect"] = 0.0
+                return spec
+
+        def reviewer(messages):
+            args = json.loads(messages[-1]["content"])
+            if args["protocol_review_kind"] != "experiment":
+                return APPROVE
+            self.assertEqual(args["draft"]["min_effect"], 0.02)
+            return {"verdict": "NEEDS_REVISION", "reason": "缺少复现步骤",
+                    "issues": [{"issue_id": "mechanism-unspecified", "field": "experimental_procedure.candidate",
+                                "reason": "缺少复现步骤", "action": "补明确公式"}]}
+
+        manager = self.manager(StuckPlanner(), reviewer)
+        tree = manager.run()
+        self.assertEqual(attempts.count(True), 2)
+        self.assertEqual(tree["status"], "WAITING_HUMAN")
+        self.assertEqual(tree["budget"]["cells_used"], 0)
+        self.assertEqual(tree["pending_protocol_review"]["hypothesis_ids"], ["H1", "H2"])
+        self.assertEqual(tree["hypotheses"][0]["protocol_review"]["issues"][0]["issue_id"],
+                         "mechanism-unspecified")
+        resumed = apply_user_research_decision(self.root, "protocol-reviewed")
+        self.assertEqual(resumed["status"], "RESEARCHING")
+        self.assertEqual(resumed["hypotheses"][0]["status"], "QUEUED")
+        self.assertEqual(resumed["events"][-1]["previous_attempts"]["H1"]["simplification:PILOT"], 1)
+
     def test_after_result_metrics_require_human_review_even_if_latest_run_failed(self):
         """任何已开放的结果都会约束后续改指标，包括已有失败试验时。"""
         candidate = self.plan["hypotheses"][0]

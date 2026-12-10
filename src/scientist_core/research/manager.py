@@ -38,6 +38,7 @@ TERMINAL = {"FEASIBILITY_COMPLETE", "CONDITIONS_LIMITED", "INCONCLUSIVE", "PROTO
 PAUSED = {"BUDGET_EXHAUSTED", "BUDGET_PAUSED", "COMPONENT_PAUSED"}
 MAX_DERIVED_HYPOTHESES = 3
 MAX_PROTOCOL_REVISIONS = 4
+MAX_PROTOCOL_ROUNDS = 16
 
 
 def _hypothesis_for_planner(hypothesis: dict, *, status: str | None = None) -> dict:
@@ -56,6 +57,26 @@ def apply_user_research_decision(root: Path, choice: str) -> dict:
     """应用用户对待确认 ResearchDecision 的明确批准或停止选择。"""
     tree_path = Path(root) / "research" / "tree.json"
     tree = read_json(tree_path)
+    if tree.get("status") == "WAITING_HUMAN" and tree.get("pending_protocol_review"):
+        if choice not in {"protocol-reviewed", "stop"}:
+            raise PlannerError("协议待人工复核，请使用 protocol-reviewed 或 stop")
+        pending = tree.pop("pending_protocol_review")
+        prior_attempts = {}
+        if choice == "protocol-reviewed":
+            for hypothesis in tree["hypotheses"]:
+                if hypothesis["hypothesis_id"] in pending["hypothesis_ids"]:
+                    hypothesis["status"] = hypothesis["protocol_review"]["return_status"]
+                    hypothesis_id = hypothesis["hypothesis_id"]
+                    prior_attempts[hypothesis_id] = tree.get("protocol_revision_state", {}).pop(hypothesis_id, {})
+            tree.update(status="RESEARCHING", termination_reason=None)
+        else:
+            tree.update(status="INCONCLUSIVE", termination_reason="用户结束待复核的协议研究")
+        tree["updated_at"] = now_iso()
+        tree["events"].append({"at": tree["updated_at"], "event": "USER_PROTOCOL_REVIEW_RECORDED",
+                               "id": tree["research_id"], "previous_attempts": prior_attempts})
+        validate_artifact("research_tree", tree)
+        write_json_atomic(tree_path, tree)
+        return tree
     if tree.get("status") == "SUPERVISION_BLOCKED" and choice == "supervision-reviewed":
         active = next((item for item in tree["hypotheses"]
                        if item.get("hypothesis_id") == tree.get("current_hypothesis_id")), None)
@@ -230,7 +251,7 @@ class ExperimentManager:
                     tree["current_hypothesis_id"] = derived["hypothesis_id"]
                     self._save(tree, "HYPOTHESIS_DERIVED_READY", derived["hypothesis_id"])
                     continue
-                hypothesis = next((h for h in tree["hypotheses"] if h["status"] == "QUEUED"), None)
+                hypothesis = next((h for h in tree["hypotheses"] if h["status"] in {"QUEUED", "PROMISING"}), None)
                 if hypothesis is None:
                     if self._only_budget_limited(tree):
                         reasons = [item.get("failure_reason", "") for item in tree["hypotheses"]
@@ -238,6 +259,15 @@ class ExperimentManager:
                         tree.update(status="BUDGET_PAUSED", current_hypothesis_id=None,
                                     termination_reason="资源预算暂停 · " + "；".join(reasons))
                         self._save(tree, "PAUSED_BUDGET", tree["research_id"])
+                        break
+                    pending = [item["hypothesis_id"] for item in tree["hypotheses"]
+                               if item["status"] == "BLOCKED_PROTOCOL"
+                               and item.get("protocol_review", {}).get("needs_manual_resolution")]
+                    if pending:
+                        reason = f"候选 {'、'.join(pending)} 的协议仍需人工复核，详情见运行总览。"
+                        tree.update(status="WAITING_HUMAN", termination_reason=reason,
+                                    pending_protocol_review={"hypothesis_ids": pending, "reason": reason})
+                        self._save(tree, "WAITING_PROTOCOL_REVIEW", tree["research_id"])
                         break
                     blocked = any(item["status"] == "BLOCKED_PROTOCOL" for item in tree["hypotheses"])
                     if blocked:
@@ -256,7 +286,8 @@ class ExperimentManager:
                     continue
                 tree["current_hypothesis_id"] = hypothesis["hypothesis_id"]
                 self._save(tree, "HYPOTHESIS_SELECTED", hypothesis["hypothesis_id"])
-                hypothesis["status"] = "ACTIVE"
+                if hypothesis["status"] == "QUEUED":
+                    hypothesis["status"] = "ACTIVE"
                 self._save(tree, "HYPOTHESIS_ACTIVATED", hypothesis["hypothesis_id"])
             hypothesis = next(h for h in tree["hypotheses"] if h["hypothesis_id"] == tree["current_hypothesis_id"])
             if hypothesis.get("status") == "CANDIDATE" and hypothesis.get("origin") == "FAILURE_DERIVED":
@@ -583,9 +614,18 @@ class ExperimentManager:
                 spec = self.planner.design_pilot(brief, _hypothesis_for_planner(hypothesis),
                                                  tree["research_id"], [entry], experiment_id,
                                                  kind, previous and previous.get("spec"), **options)
+                if feedback and feedback.get("simplification"):
+                    base = feedback["draft"]
+                    spec = {**base, "experimental_procedure": spec.get("experimental_procedure")}
+                    validate_artifact("experiment", spec, source="简化后的 Pilot 协议")
             except (PlannerError, ContractError) as exc:
                 if not self.protocol:
                     raise
+                if feedback and feedback.get("simplification"):
+                    self._mark_protocol_blocked(tree, hypothesis, {
+                        **feedback, "reason": f"简化修复未生成合规草案 · {exc}", "needs_manual_resolution": True,
+                    })
+                    return None
                 if request:
                     self._mark_protocol_blocked(tree, hypothesis, {
                         "verdict": "NEEDS_REVISION", "reason": f"Planner 无法落实协议变更请求 · {exc}",
@@ -640,7 +680,9 @@ class ExperimentManager:
                 spec["protocol_binding"] = self.protocol.bind(self.protocol.charter(), evaluation, feedback)
                 break
             if feedback["verdict"] == "HUMAN_REVIEW_REQUIRED":
-                self._mark_protocol_blocked(tree, hypothesis, feedback)
+                self._mark_protocol_blocked(tree, hypothesis, {
+                    **feedback, "needs_manual_resolution": bool(options.get("protocol_feedback", {}).get("simplification")),
+                })
                 return None
             if request:
                 revisions = int(request.get("review_revisions", 0))
@@ -667,10 +709,16 @@ class ExperimentManager:
                 request = {**request, "review_revisions": revisions + 1}
                 continue
             latest_review = feedback
+            if options.get("protocol_feedback", {}).get("simplification"):
+                self._mark_protocol_blocked(tree, hypothesis, {**feedback, "needs_manual_resolution": True})
+                return None
             feedback = self._revision_feedback(tree, hypothesis, latest_review)
+            if feedback is None and kind == "PILOT":
+                feedback = self._simplification_feedback(tree, hypothesis, latest_review)
             if feedback is None:
                 self._mark_protocol_blocked(tree, hypothesis, {
                     **latest_review, "reason": f"未解决的问题已达自动修订上限 · {latest_review['reason']}",
+                    "needs_manual_resolution": True,
                 })
                 return None
         if (cells > remaining_cells
@@ -757,8 +805,12 @@ class ExperimentManager:
 
     def _mark_protocol_blocked(self, tree: dict, hypothesis: dict, review: dict) -> None:
         """暂缓当前假设并保留退修理由，让其他可执行候选继续。"""
+        return_status = "PROMISING" if hypothesis["status"] == "PROMISING" else "QUEUED"
         hypothesis.update(status="BLOCKED_PROTOCOL", protocol_review={
             "reason": review["reason"], "verdict": review["verdict"], "path": review.get("path"),
+            "return_status": return_status,
+            "needs_manual_resolution": bool(review.get("needs_manual_resolution")),
+            "issues": review.get("issues", []),
         })
         tree["current_hypothesis_id"] = None
         self._save(tree, "PROTOCOL_BLOCKED", hypothesis["hypothesis_id"])
@@ -824,18 +876,32 @@ class ExperimentManager:
         """仅为当前待修且有余额的问题扣减一次修订。"""
         hypothesis_id = hypothesis["hypothesis_id"]
         attempts = self.protocol_revision_state.setdefault(hypothesis_id, {})
+        stage = review.get("draft", {}).get("experiment_kind") or review.get("kind", "experiment")
+        round_key = f"rounds:{stage}"
+        if attempts.get(round_key, 0) >= MAX_PROTOCOL_ROUNDS:
+            return None
         pending = self._revision_issues(review)
         eligible = {key: item for key, item in pending.items() if attempts.get(key, 0) < MAX_PROTOCOL_REVISIONS}
         if not eligible:
             return None
         for key in eligible:
             attempts[key] = attempts.get(key, 0) + 1
+        attempts[round_key] = attempts.get(round_key, 0) + 1
         tree["protocol_revision_state"] = self.protocol_revision_state
         feedback = {**review, "issues": [
             {**item, "attempts": attempts[key]} for key, item in eligible.items()
         ]}
         self._save(tree, "PROTOCOL_REVISION_REQUESTED", hypothesis["hypothesis_id"])
         return feedback
+
+    def _simplification_feedback(self, tree: dict, hypothesis: dict, review: dict) -> dict | None:
+        """为草案分配一次局部简化，仍由完整门禁重新审核。"""
+        attempts = self.protocol_revision_state[hypothesis["hypothesis_id"]]
+        if attempts.get("simplification:PILOT") or not review.get("draft"):
+            return None
+        attempts["simplification:PILOT"] = 1
+        self._save(tree, "PROTOCOL_SIMPLIFICATION_REQUESTED", hypothesis["hypothesis_id"])
+        return {**review, "simplification": True}
 
     def _load_protocol_revision_state(self, tree: dict) -> None:
         """恢复 Manager 独立修订计数，并迁移旧版写在假设对象里的计数。"""

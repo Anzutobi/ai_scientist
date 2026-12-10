@@ -82,6 +82,7 @@ RECOMMEND_SYSTEM = """你是 Research Planner 的假设评议模式。比较候�
 PILOT_SYSTEM = """你是 Research Planner 的实验设计模式。按输入指定类型设计 Pilot 或确认实验。
 使用输入的实验目录选择 executor_id、dataset_ref、split_ref、baseline_ref、method_ref、evaluator_ref 和指标。
 如有 protocol_feedback，从其中 draft 的上一版步骤逐项修正 issues，保留已解决的细节。注入或抽样应写明频率、对象、随机种子以及两臂是否共享同一份处理结果。保持冻结约束。
+如 protocol_feedback.simplification 为 true，保留原假设与对照，给出能运行的最小算法步骤，移除非必要分支与调参，保持拟检验的核心机制。程序仅采纳 experimental_procedure。
 python.generated.v1 的目录项来自当前假设，沿用其数据引用与算法，generated_plan 由系统注入。
 若输入含 dataset_audit，先按冻结数据的字段和质量统计设计可行的 Pilot，不得使用审计结论未批准的列或标签。class_counts_by_encoded_id 如有则按编码顺序列出类别计数。若研究少数类，应按训练频数选择增强对象，并逐项核对指定正类的指标衡量谁。
 对照组与干预组必须使用同一数据划分、评价器和配对随机种子。Pilot 只提供可行性信号，不能宣称最终证实。

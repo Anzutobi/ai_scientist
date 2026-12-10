@@ -28,7 +28,7 @@ def build_parser() -> argparse.ArgumentParser:
     study_input.add_argument("--resume", type=Path, help="继续或查看已有研究文件夹")
     study_input.add_argument("--from-knowledge", type=Path, help="沿用已完成知识报告的文献建立实证研究")
     study.add_argument("--data", type=Path, help="为新任务选取本机 CSV、JSON 或 JSONL 数据文件")
-    study.add_argument("--decision", choices=("approve", "stop", "supervision-reviewed"),
+    study.add_argument("--decision", choices=("approve", "stop", "supervision-reviewed", "protocol-reviewed"),
                        help="批准备选方向、停止研究，或声明已完成人工 Supervisor/Protocol 复核")
     study.add_argument("--add-minutes", type=float, default=0,
                        help="恢复研究前追加墙钟预算分钟数")
