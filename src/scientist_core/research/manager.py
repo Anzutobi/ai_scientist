@@ -18,7 +18,7 @@ from ..supervisor.analysis_artifact_gate import read_approved_analysis
 from .budget import BudgetError, BudgetExhausted, CallRetryExhausted, remaining_seconds
 from .catalog import experiment_entry
 from .execution import ExecutionError, SupervisorAdapter
-from .experiment_procedure import experiment_arms, procedure_problems
+from .experiment_procedure import experiment_arms, indicator_control_problem, procedure_problems
 from .generated_worker import preflight_interventions
 from .dossier import apply_dossier_decision, write_experiment_dossier
 from .dataset_audit import load_innovation_dataset_audit, prepare_innovation_dataset
@@ -1091,6 +1091,8 @@ class ExperimentManager:
                 spec["executor_id"] != GENERATED or control not in hypothesis["baseline_candidates"]
                 or control in {spec["baseline_ref"], spec["method_ref"]} or not isinstance(control_steps, dict))):
             raise PlannerError("额外对照须使用独立登记方法及结构化步骤", "control_ref")
+        if control and (problem := indicator_control_problem(control, control_steps)):
+            raise PlannerError(problem, "experimental_procedure.control")
         if spec["executor_id"] == GENERATED and spec.get("generated_plan") != hypothesis.get("generated_plan"):
             raise PlannerError("generated_plan 与已审核的评价方案不一致", "generated_plan")
         if problem := endpoint_problem(hypothesis, entry["metric_directions"]):

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import re
 
 ARMS = ("baseline", "candidate")
 INPUT_ROLES = {
@@ -19,6 +20,25 @@ def experiment_arms(spec: dict) -> dict[str, str]:
     if spec.get("control_ref"):
         methods["control"] = spec["control_ref"]
     return methods
+
+
+def indicator_control_problem(method: str, procedure: dict) -> str | None:
+    """冻结对照时核对登记名称和方案标题里明确相反的缺失指示设置。"""
+    def indicator_setting(title: str) -> bool | None:
+        # 只核对方法标题，后文可能在解释它与其他组的区别。
+        title = re.split(r"[:：。;；]", title.casefold(), maxsplit=1)[0]
+        indicator = r"(?:binary\s+)?(?:missing(?:ness)?\s+indicators?|缺失指示(?:变量)?)"
+        if re.search(r"(?:\bwithout\s+|不(?:带|含|使用|添加)|无)" + indicator, title):
+            return False
+        if re.search(r"(?:\bwith\s+|加上?|带(?:有)?|添加|含有?|\+)\s*" + indicator, title):
+            return True
+        return None
+
+    required = indicator_setting(method)
+    described = indicator_setting(procedure.get("description", ""))
+    if required is not None and described is not None and required != described:
+        return f"对照步骤与登记方法 {method} 的缺失指示设置相反，请按登记方法修订对照描述和训练、推理步骤"
+    return None
 
 
 def bind_imputation_inputs(procedure: dict) -> dict:

@@ -2,7 +2,7 @@ import unittest
 from copy import deepcopy
 
 from scientist_core.contracts.loader import ContractError, validate_artifact
-from scientist_core.research.experiment_procedure import bind_imputation_inputs, procedure_problems
+from scientist_core.research.experiment_procedure import bind_imputation_inputs, indicator_control_problem, procedure_problems
 from tests.test_research_manager import experiment
 from scientist_core.research.data_intervention import (
     apply_interventions, experiment_pairs, normalize_interventions, task_interventions,
@@ -31,6 +31,14 @@ class ProcedureTests(unittest.TestCase):
         steps.pop(0)
         steps.append(_step("score", ["predictions", "evaluation_labels"], "scores", "accuracy"))
         self.assertEqual(procedure_problems(self.procedure), [])
+
+    def test_registered_indicator_control_cannot_describe_an_opposite_arm(self):
+        method = "Mean imputation with missingness indicators"
+        bad = {"description": "MICE imputation without missingness indicators: perform MICE imputation"}
+        self.assertIn("设置相反", indicator_control_problem(method, bad))
+        self.assertIn("设置相反", indicator_control_problem("均值填补加缺失指示变量", {"description": "均值填补不带缺失指示变量"}))
+        self.assertIsNone(indicator_control_problem(method, {"description": method + ": compare against MICE without missingness indicators"}))
+        self.assertIsNone(indicator_control_problem(method, {"description": "Fit the registered pipeline"}))
 
     def test_label_noise_requires_shared_controlled_inputs(self):
         """单臂自选噪声掩码在生成代码前拦截。"""
