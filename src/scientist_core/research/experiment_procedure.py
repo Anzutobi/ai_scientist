@@ -21,6 +21,7 @@ def procedure_problems(procedure: dict) -> list[tuple[str, str]]:
                 problems.append((path, "请提供结构化的步骤及其输入输出"))
             continue
         artifacts = dict(INPUT_ROLES)
+        dependencies = {name: set() for name in artifacts}
         models = set()
         used_models = set()
         for index, step in enumerate(plan["steps"]):
@@ -36,6 +37,7 @@ def procedure_problems(procedure: dict) -> list[tuple[str, str]]:
                 problems.append((field, "输入必须来自控制器或此前步骤，输出不得覆盖同名输入"))
                 continue
             roles = set().union(*(artifacts[name] for name in inputs))
+            upstream = set(inputs).union(*(dependencies[name] for name in inputs))
             phase = step.get("phase")
             if "reference" in roles and op not in EVALUATOR_OPERATIONS:
                 problems.append((field, "留出集标签只供独立评分，不能供模型或预处理使用"))
@@ -52,10 +54,11 @@ def procedure_problems(procedure: dict) -> list[tuple[str, str]]:
                 prediction_models = set(inputs) & models
                 if not prediction_models or "evaluation" not in roles:
                     problems.append((field, "预测必须使用已拟合的模型和独立留出折特征"))
-                used_models.update(prediction_models)
+                used_models.update(upstream & models)
             if op == "custom" and phase == "training" and step.get("parameters", {}).get("produces_model") is True:
                 models.add(output)
             artifacts[output] = roles
+            dependencies[output] = upstream
         if not used_models or models - used_models:
             problems.append((path, "训练的模型须绑定到留出折推理，避免训练分组模型却用全局模型评分"))
     return problems

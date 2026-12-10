@@ -94,3 +94,13 @@ class ProcedureTests(unittest.TestCase):
                             for field, reason in procedure_problems(self.procedure)))
         steps[-1]["input"] = ["model", "group_models", "evaluation_fold"]
         self.assertEqual(procedure_problems(self.procedure), [])
+
+    def test_fitted_imputer_is_used_indirectly_by_prediction(self):
+        """预测通过转换好的特征使用插补器，不必直接接收插补器。"""
+        steps = self.procedure["candidate"]["steps"]
+        steps.insert(0, _step("fit_estimator", ["training_fold"], "imputer", "missforest"))
+        steps.insert(1, _step("impute", ["training_fold", "imputer"], "complete_train", "transform"))
+        steps.insert(2, _step("impute", ["evaluation_fold", "imputer"], "complete_evaluation", "transform"))
+        steps[-2]["input"] = ["complete_train", "training_labels"]
+        steps[-1]["input"] = ["model", "complete_evaluation"]
+        self.assertEqual(procedure_problems(self.procedure), [])
