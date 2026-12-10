@@ -393,6 +393,15 @@ def _experiment(lines: list[str], directory: Path, report: Path, node: dict, hea
                       f"基准参考 · {_text(spec.get('benchmark_context') or '实验协议未记录基准可比性。')}",
                       "", "预先登记的晋升条件", "",
                       *[f"- {_text(condition)}" for condition in spec["promotion_conditions"]]])
+        if result.get("condition_metrics"):
+            lines.extend(["", "各干预条件的核验结果", "", "| 干预 | 指标 | 基线均值 ± 标准差 | 候选均值 ± 标准差 |",
+                          "| --- | --- | ---: | ---: |"])
+            for row in result["condition_metrics"]:
+                label = "，".join(f"{item['mechanism']} {item['rate']:.0%}" for item in row["condition"])
+                for metric, stats in row["metrics"].items():
+                    lines.append(f"| {label} | {METRICS.get(metric, metric)} | "
+                                 f"{stats['baseline_mean']:.4f} ± {stats['baseline_sd']:.4f} | "
+                                 f"{stats['candidate_mean']:.4f} ± {stats['candidate_sd']:.4f} |")
     assessment = node.get("assessment")
     if assessment:
         lines.extend(["", f"**Planner · {_label(assessment['recommended_action'])}**",

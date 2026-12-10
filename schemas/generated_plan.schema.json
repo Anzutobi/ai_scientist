@@ -4,6 +4,32 @@
  "if": {"properties": {"task_type": {"const": "clustering"}}},
  "else": {"properties": {"dataset": {"required": ["target"]}}, "not": {"required": ["clustering"]}},
  "properties": {
+  "data_intervention_mode": {"enum": ["separate", "sequence"]},
+  "data_interventions": {
+   "type": "array", "maxItems": 20, "uniqueItems": true,
+   "items": {
+    "type": "object", "additionalProperties": false,
+    "required": ["type", "mechanism", "rate", "scope"],
+    "properties": {
+     "type": {"enum": ["missingness", "label_noise", "class_downsampling"]},
+     "mechanism": {"enum": ["MCAR", "MAR", "MNAR", "symmetric", "stratified"]},
+     "rate": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
+     "scope": {"enum": ["training_fold", "both_folds"]},
+     "columns": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string"}},
+     "driver_column": {"type": "string", "minLength": 1},
+     "class_id": {"type": "integer", "minimum": 0}
+    },
+    "allOf": [
+     {"if": {"properties": {"type": {"const": "missingness"}}},
+      "then": {"properties": {"mechanism": {"enum": ["MCAR", "MAR", "MNAR"]}}}},
+     {"if": {"properties": {"type": {"const": "label_noise"}}},
+      "then": {"properties": {"mechanism": {"const": "symmetric"}, "scope": {"const": "training_fold"}}}},
+     {"if": {"properties": {"type": {"const": "class_downsampling"}}},
+      "then": {"required": ["class_id"],
+        "properties": {"mechanism": {"const": "stratified"}, "scope": {"const": "training_fold"}}}}
+    ]
+   }
+  },
   "task_type": {"enum": ["classification", "regression", "structured", "clustering"]},
   "audit_labeled_fraction": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
   "dataset": {

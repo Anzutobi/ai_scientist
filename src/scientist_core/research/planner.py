@@ -92,6 +92,7 @@ resource_budget (max_wall_seconds、max_evaluator_calls，每个 cell 的评价�
 controls (same_data_split、paired_seed 为 true)、promotion_conditions、stop_conditions。
 通用 Python Pilot 的 experimental_procedure.baseline/candidate 均返回 description 和 steps。每步给出 operation、method、input（输入名数组）、output（产物名）及必要的 parameters。
 控制器输入为 training_fold、training_labels、evaluation_fold；reference_labels 只供独立 score 使用。先用训练折拟合，再在 predict 明确引用模型产物和留出特征。插补、特征选择的留出折应用要引用训练所得产物。复杂算法用 custom，声明数学定义、phase 和诊断输出，不可只写方法名称。
+干预由 generated_plan.data_interventions 在两臂之前统一应用。输入步骤已经反映公共缺失、标签噪声或下采样，勿在单臂步骤中再次注入。
 含纯监督基线时将伪标签准确率记入分臂辅助审计，配对指标选择两臂均有定义的评分。若研究缺失或噪声，明确注入机制、比例及在哪个划分应用。Pilot 检查可行性，单种子不能检验跨种子显著性。
 Pilot 恰用一个种子；确认只需返回 seeds 和 resource_budget，使用 3–5 个不同种子，首个与 Pilot 相同。
 benchmark_context 应说明基准是否与本实验的数据划分、指标及基线可比。缺少可比数值时，写明局限。
@@ -322,6 +323,8 @@ class ResearchPlanner:
                     "dataset 可使用 discover:public、公开直链或内置数据。不得把重新比较已知方法包装成创新。"
                     "dataset.ref 必须逐字出现在同一候选的 dataset_candidates 中。baseline_candidates[0] "
                     "必须与 method_candidates 至少一个条目不同，并且对照和候选都要写明可执行的方法机制。"
+                    "用户要求比较多个合成干预机制或比例时，所有候选复用一致的 data_interventions，"
+                    "配置 data_intervention_mode=separate 分别比较每个条件；不要把多个机制叠到同一批样本。"
                 )
             if attempt:
                 system_prompt += (
@@ -1204,6 +1207,8 @@ class ResearchPlanner:
             {key: cell[key] for key in ("arm", "seed", "metrics", "evaluation_ids", "sample_counts") if key in cell}
             for cell in verified_result.get("cells", [])
         ]
+        if verified_result.get("condition_metrics"):
+            evidence["condition_metrics"] = verified_result["condition_metrics"]
         prompt = ASSESSMENT_SYSTEM + (_pilot_guidance() if experiment["experiment_kind"] == "PILOT" else "")
         if direct_spec:
             prompt += (

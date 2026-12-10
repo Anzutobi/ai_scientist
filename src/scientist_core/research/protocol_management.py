@@ -444,6 +444,7 @@ class ProtocolManagement:
                           "planner_recommendation": (previous.get("assessment") or {}).get("reasoning_summary")}
                           if previous else None,
             "user_experiment_spec": user_spec,
+            "controller_data_interventions": spec.get("generated_plan", {}).get("data_interventions", []),
         }
         known = {row["paper_id"] for row in evidence}
         evidence = [*evidence, *(row for row in evaluation.get("evidence", [])

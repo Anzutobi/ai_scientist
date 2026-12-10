@@ -21,6 +21,7 @@ from .execution import ExecutionError, SupervisorAdapter
 from .experiment_procedure import procedure_problems
 from .dossier import apply_dossier_decision, write_experiment_dossier
 from .dataset_audit import load_innovation_dataset_audit, prepare_innovation_dataset
+from .data_intervention import experiment_pairs
 from .dataset_sources import discover_sources
 from .innovation import _substantive_revision_fields, screen_innovation_novelty
 from .intent import INNOVATION, load_research_mode
@@ -1046,7 +1047,7 @@ class ExperimentManager:
                     raise PlannerError("确认实验必须沿用 Pilot 的方法、数据与指标", field)
             if seeds[0] != pilot["seeds"][0]:
                 raise PlannerError("确认实验首个种子必须沿用 Pilot", "seeds")
-        return len(seeds) * 2
+        return len(list(experiment_pairs(spec))) * 2
 
     def _execute(self, tree: dict, hypothesis: dict, node: dict) -> None:
         """仅将 Supervisor 批准并复核过的结果交给 Planner。"""
@@ -1059,7 +1060,7 @@ class ExperimentManager:
                 if self.protocol:
                     if not spec.get("protocol_binding"):
                         node.update(status="DRAFT_SUPERSEDED", error="旧草案尚未审核，等待重新起草")
-                        tree["budget"]["cells_used"] -= len(spec["seeds"]) * 2
+                        tree["budget"]["cells_used"] -= len(list(experiment_pairs(spec))) * 2
                         hypothesis["status"] = "QUEUED"
                         tree["current_hypothesis_id"] = None
                         self._save(tree, "DRAFT_SUPERSEDED", node["run_id"])

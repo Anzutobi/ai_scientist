@@ -25,6 +25,7 @@ from .backends import GENERATED, ExecutionBackend
 from .catalog import experiment_entry, load_dataset
 from .dataset_audit import DatasetAuditGenerator
 from .generated_evaluator import AUDIT_METRICS, PROBABILITY_METRICS, validate_metrics
+from .data_intervention import experiment_pairs
 from .generated_worker import (DEFAULT_WORKER_REPAIRS, GeneratedWorkerError, WorkerRepairExhausted,
                                audit_evaluator_inputs, prepare_cells, train)
 from .layout import filesystem_path
@@ -36,7 +37,7 @@ from .worker_agent import prepare_implementation
 
 SOURCE_FILES = ("worker.py", "worker_agent.py", "supervisor_bridge.py", "execution.py", "manager.py", "catalog.py")
 
-GENERATED_FILES = ("generated_worker.py", "generated_runner.py", "generated_evaluator.py", "resources.py",
+GENERATED_FILES = ("generated_worker.py", "generated_runner.py", "generated_evaluator.py", "resources.py", "data_intervention.py",
                    "worker_container.py", "backends.py")
 
 
@@ -539,7 +540,8 @@ class SupervisorAdapter:
             registration = directory / "evaluator_registration.json"
         cells = []
         reference = None
-        for index, seed in enumerate(spec["seeds"], 1):
+        pairs = list(experiment_pairs(spec))
+        for index, (condition, seed, interventions) in enumerate(pairs, 1):
             for arm in ("baseline", "candidate"):
                 cell = directory / f"cell-{index:02d}-{arm}"
                 receipt = cell / "receipt.json"
@@ -662,19 +664,24 @@ class SupervisorAdapter:
                 ):
                     raise ExecutionError("FAILED_POLICY", "已核验样本数量与执行划分不一致")
                 pairing = (training["dataset_sha256"], targets, evaluator_input.get("features"), counts)
+                if generated and spec["generated_plan"].get("data_interventions"):
+                    if (not split or split.get("condition_index") != condition
+                            or [item["condition"] for item in split.get("interventions", [])] != interventions):
+                        raise ExecutionError("FAILED_POLICY", "数据干预记录与冻结条件不一致")
+                    pairing += (training["training_sha256"],)
                 if arm == "baseline":
                     reference = pairing, split
                 elif pairing != reference[0] or (split is not None and reference[1] is not None and split != reference[1]):
                     raise ExecutionError("FAILED_POLICY", "配对实验的样本、数据或切分不一致")
-                cells.append({"arm": arm, "seed": seed, **result})
+                cells.append({"arm": arm, "seed": seed, **result,
+                              **({"condition_index": condition, "interventions": interventions} if interventions else {})})
 
         metrics = {"n_seeds": float(len(spec["seeds"]))}
         for metric in (spec["primary_metric"], *spec["secondary_metrics"]):
             deltas = []
-            for seed in spec["seeds"]:
-                pair = {cell["arm"]: cell["metrics"][metric]
-                        for cell in cells if cell["seed"] == seed}
-                deltas.append(pair["candidate"] - pair["baseline"])
+            for position in range(0, len(cells), 2):
+                baseline, candidate = cells[position:position + 2]
+                deltas.append(candidate["metrics"][metric] - baseline["metrics"][metric])
             metrics[f"baseline_{metric}"] = _mean(
                 cell["metrics"][metric] for cell in cells if cell["arm"] == "baseline"
             )
@@ -687,11 +694,26 @@ class SupervisorAdapter:
                 direction = spec["metric_directions"][metric]
                 metrics[f"improvement_{metric}"] = raw_delta if direction == "maximize" else -raw_delta
             metrics[f"delta_{metric}_sd"] = _sample_sd(deltas)
-        return {
+        result = {
             "run_id": directory.name, "verification_status": "VERIFIED", "metrics": metrics,
             "evaluation_ids": [item for cell in cells for item in cell["evaluation_ids"]],
             "cells": cells,
         }
+        if len(pairs) > len(spec["seeds"]):
+            result["condition_metrics"] = []
+            for condition in sorted({item[0] for item in pairs}):
+                selected = [item for item in cells if item.get("condition_index") == condition]
+                per_condition = {"condition": selected[0]["interventions"], "metrics": {}}
+                for metric in (spec["primary_metric"], *spec["secondary_metrics"]):
+                    baseline = [item["metrics"][metric] for item in selected if item["arm"] == "baseline"]
+                    candidate = [item["metrics"][metric] for item in selected if item["arm"] == "candidate"]
+                    per_condition["metrics"][metric] = {
+                        "baseline_mean": _mean(baseline), "baseline_sd": _sample_sd(baseline),
+                        "candidate_mean": _mean(candidate), "candidate_sd": _sample_sd(candidate),
+                        "paired_delta_sd": _sample_sd([b - a for a, b in zip(baseline, candidate)]),
+                    }
+                result["condition_metrics"].append(per_condition)
+        return result
 
     def _compile(self, spec: dict, directory: Path, ranges: dict | None = None) -> None:
         """保存科学方案快照、任务清单和独立的 Supervisor Runtime Protocol。"""

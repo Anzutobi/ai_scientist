@@ -1,0 +1,100 @@
+"""在控制器中生成配对实验共享的数据干预。"""
+from __future__ import annotations
+
+from collections import Counter
+from math import isfinite
+import random
+from statistics import median
+
+
+def experiment_pairs(spec: dict):
+    """列出预算与执行共用的配对种子及干预条件。"""
+    config = spec.get("generated_plan", {})
+    interventions = config.get("data_interventions", [])
+    groups = [[item] for item in interventions] if config.get("data_intervention_mode") == "separate" else []
+    for condition, group in enumerate(groups or [interventions], 1):
+        for seed in spec["seeds"]:
+            yield condition, seed, group
+
+
+def apply_interventions(config: list[dict], training: list[dict], evaluation: list[dict], seed: int,
+                        classes: list[int]) -> tuple[list[dict], list[dict], list[dict]]:
+    """按冻结配置处理每个种子的两份特征，评价真值由调用方保管。"""
+    training = [{**row, "features": dict(row["features"])} for row in training]
+    evaluation = [dict(row) for row in evaluation]
+    original_training = [dict(row["features"]) for row in training]
+    original_evaluation = [dict(row) for row in evaluation]
+    receipts = []
+    for index, item in enumerate(config):
+        rng = random.Random(f"{seed}:intervention:{index}")
+        kind, rate = item["type"], item["rate"]
+        receipt = {"condition": item}
+        if kind == "label_noise":
+            if len(classes) < 2:
+                raise ValueError("标签噪声需要至少两类")
+            labeled = [i for i, row in enumerate(training) if "target" in row]
+            chosen = sorted(rng.sample(labeled, round(len(labeled) * rate)))
+            for i in chosen:
+                row = training[i]
+                row["target"] = rng.choice([label for label in classes if label != row["target"]])
+            receipt["training_positions"] = chosen
+        elif kind == "class_downsampling":
+            group = [i for i, row in enumerate(training) if row.get("target") == item["class_id"]]
+            if len(group) < 2:
+                raise ValueError("下采样目标类至少需要两条训练样本")
+            count = min(len(group) - 1, max(1, round(len(group) * rate)))
+            chosen = sorted(rng.sample(group, count))
+            for i in reversed(chosen):
+                del training[i]
+                del original_training[i]
+            receipt["training_positions"] = chosen
+            receipt["training_class_counts"] = dict(Counter(row["target"] for row in training if "target" in row))
+        else:
+            mechanism = item["mechanism"]
+            numeric = [name for name in original_training[0] if all(
+                type(row.get(name)) in (int, float) and isfinite(row[name]) for row in original_training
+            )]
+            driver = item.get("driver_column")
+            if mechanism == "MAR" and driver is None and not item.get("columns"):
+                driver = next(iter(numeric), None)
+            columns = item.get("columns") or [name for name in numeric if name != driver][:3]
+            if not columns:
+                raise ValueError("缺失注入需要至少一个可使用的目标列")
+            if mechanism == "MAR" and (not driver or driver in columns
+                                       or any(row.get(driver) is None for row in original_training)):
+                raise ValueError("MAR 需要指定始终可见且未被遮盖的驱动列")
+            folds = [("training", original_training, [row["features"] for row in training])]
+            if item["scope"] == "both_folds":
+                folds.append(("evaluation", original_evaluation, evaluation))
+            for column in columns:
+                if column not in original_training[0]:
+                    raise ValueError(f"缺失注入目标列不存在 · {column}")
+                threshold = None
+                source = driver if mechanism == "MAR" else column
+                if mechanism != "MCAR":
+                    values = [row.get(source) for row in original_training]
+                    if any(type(value) not in (int, float) or not isfinite(value) for value in values):
+                        raise ValueError(f"{mechanism} 缺失注入要求有限数值驱动列 · {source}")
+                    threshold = median(values)
+                for name, complete, masked in folds:
+                    chosen = []
+                    for i, (before, after) in enumerate(zip(complete, masked)):
+                        if after[column] is None:
+                            continue
+                        probability = rate
+                        if threshold is not None:
+                            value = before.get(source)
+                            if type(value) not in (int, float) or not isfinite(value):
+                                raise ValueError(f"{mechanism} 留出驱动列不可用 · {source}")
+                            shift = min(rate, 1 - rate) / 2
+                            probability += shift if value > threshold else -shift
+                        if rng.random() < probability:
+                            after[column] = None
+                            chosen.append(i)
+                    receipt.setdefault(name + "_mask", {})[column] = chosen
+                if threshold is not None:
+                    receipt.setdefault("training_thresholds", {})[column] = threshold
+            if driver is not None:
+                receipt["driver_column"] = driver
+        receipts.append(receipt)
+    return training, evaluation, receipts

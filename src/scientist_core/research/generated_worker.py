@@ -17,6 +17,7 @@ import time
 
 from ..contracts.loader import ContractError, read_json, sha256_file, write_json_atomic
 from .backends import ExecutionBackend
+from .data_intervention import apply_interventions, experiment_pairs
 from .generated_evaluator import AUDIT_METRICS, MAX_SILHOUETTE_ROWS, PROBABILITY_METRICS
 from .worker_container import WorkerContainer
 from .protocol_management import ProtocolChangeRequested
@@ -29,6 +30,7 @@ WORKER_PROMPT = """你是科研实验 Worker。针对 arm 写完整 Python 源�
 只能使用控制器实际传入的本折 train_rows 和 test_rows；不要重复加载原始公开数据或自行替代已冻结的外层划分。实现 predict(train_rows, test_rows, seed, resources)。train_rows 的行格式 {"features":{...},"target":...}；
 test_rows 每行只有特征字典。返回与 test_rows 顺序一致的 Python 标量或 JSON 结构列表。分类返回整数标签，回归返回有限数值。
 涉及少数类时逐折统计当前可见训练标签并按实验步骤选类。评分器的正类可能是多数类，禁止默认少数类是 1。
+applied_data_interventions 是控制器已在两臂输入中执行的处理，不得重复运行。
 聚类 train_rows 只有 features，返回每个 test_rows 样本的非负整数簇 ID。仅用训练划分拟合，采用冻结的距离。
 若 data.output_fields 非空，返回 JSON 对象，predictions 为最终预测标签。probabilities 为按编码 0..K-1 排列、每行和为一的概率矩阵，预测类别必须达到该行最大概率。
 当 data.audit_labeled_fraction 存在时，每个训练行有 sample_id，缺少 target 的行为唯一允许使用的无标签池。用带 target 的训练行拟合初始模型。不能使用测试行做任何训练或选阈值。
@@ -205,7 +207,7 @@ def prepare_cells(directory: Path, spec: dict, manifest: dict) -> tuple[dict, di
     assets = {Path(item["path"]).name: item["path"]
               for item in manifest["files"] if item["path"].startswith("assets/")}
     references = {}
-    for index, seed in enumerate(spec["seeds"], 1):
+    for index, (condition, seed, interventions) in enumerate(experiment_pairs(spec), 1):
         train, evaluated = split_rows(
             targets if kind == "classification" else range(len(features)), spec["experiment_kind"],
             seed, kind == "classification", min_evaluation_rows=3 if clustering else 1,
@@ -225,7 +227,23 @@ def prepare_cells(directory: Path, spec: dict, manifest: dict) -> tuple[dict, di
         if needs_features:
             reference.update(features=[list(row.values()) for row in evaluation_features],
                              distance=settings.get("distance", "euclidean"))
+        if interventions:
+            try:
+                training_rows, evaluation_features, intervention_records = apply_interventions(
+                    interventions, training_rows, evaluation_features, seed, list(labels.values()),
+                )
+            except ValueError as error:
+                raise GeneratedWorkerError(f"冻结的数据干预无法执行 · {error}") from error
+            for record in intervention_records:
+                if record["condition"]["type"] == "class_downsampling":
+                    dropped = set(record["training_positions"])
+                    train = [row_id for position, row_id in enumerate(train) if position not in dropped]
+            if counts:
+                counts["train_rows"] = len(train)
         split = {"train_ids": train, "evaluation_ids": evaluated, "seed": seed, "kind": spec["experiment_kind"]}
+        if interventions:
+            split["interventions"] = intervention_records
+            split["condition_index"] = condition
         if "audit_labeled_fraction" in config:
             if kind != "classification":
                 raise GeneratedWorkerError("训练标签审计仅适用于分类实验")
@@ -256,6 +274,8 @@ def prepare_cells(directory: Path, spec: dict, manifest: dict) -> tuple[dict, di
                "class_ids": [] if clustering else list(labels.values()), "dataset_rows": len(features), "assets": list(assets)}
     if output_fields:
         profile["output_fields"] = output_fields
+    if config.get("data_interventions"):
+        profile["applied_data_interventions"] = config["data_interventions"]
     if "audit_labeled_fraction" in config:
         profile["audit_labeled_fraction"] = config["audit_labeled_fraction"]
     if clustering:

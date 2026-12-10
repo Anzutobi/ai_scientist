@@ -26,6 +26,8 @@ def procedure_problems(procedure: dict) -> list[tuple[str, str]]:
         for index, step in enumerate(plan["steps"]):
             field = f"{path}.steps.{index}"
             op, inputs, output = step["operation"], step["input"], step["output"]
+            if op in {"inject_label_noise", "inject_missingness", "downsample_classes"}:
+                problems.append((field, "配对数据干预必须由控制器在两臂之前统一执行"))
             if output in artifacts or any(name not in artifacts for name in inputs):
                 problems.append((field, "输入必须来自控制器或此前步骤，输出不得覆盖同名输入"))
                 continue
