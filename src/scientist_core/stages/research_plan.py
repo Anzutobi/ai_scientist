@@ -319,8 +319,10 @@ def _load_innovative_ideas(planner, brief, synthesis, evidence, plan_dir, *, inn
         ))
         idea.setdefault("target_phenomenon", idea["claim"])
         validate_artifact("hypothesis", idea)
-        if idea["candidate_experiment_id"] != GENERATED or not set(idea["related_evidence_ids"]) <= valid_ids:
-            raise PlannerError(f"{idea.get('hypothesis_id')} 缺少创新执行能力或有效文献引文")
+        invalid_refs = sorted(set(idea["related_evidence_ids"]) - valid_ids)
+        if idea["candidate_experiment_id"] != GENERATED or invalid_refs:
+            detail = f"不可用的 evidence ID：{', '.join(invalid_refs[:8])}" if invalid_refs else "不是通用实验执行器"
+            raise PlannerError(f"{idea.get('hypothesis_id')} 缺少创新执行能力或有效文献引文 · {detail}")
     if len({idea["hypothesis_id"] for idea in hypotheses}) != len(hypotheses):
         raise PlannerError("创新候选的 hypothesis_id 不得重复")
     if not path.exists():

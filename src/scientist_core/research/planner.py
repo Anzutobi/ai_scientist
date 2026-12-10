@@ -628,8 +628,10 @@ class ResearchPlanner:
                 raise PlannerError(problem, "primary_endpoint")
         elif brief.dataset_format and executor != "unsupported":
             raise ValueError("已提供本地数据，使用 python.generated.v1 读取 input:dataset")
-        if not set(hypothesis["related_evidence_ids"]) <= valid_ids:
-            raise PlannerError("hypothesis cited an unknown evidence ID")
+        invalid_refs = sorted(set(hypothesis["related_evidence_ids"]) - valid_ids)
+        if invalid_refs:
+            raise PlannerError(f"hypothesis {hypothesis['hypothesis_id']} 引用了不可用的 evidence ID："
+                               + ", ".join(invalid_refs[:8]))
         boundary_text = " ".join(str(hypothesis.get(field, "")) for field in
                                   ("claim", "mechanism", "novelty_gap", "predictions", "confounders",
                                    "method_candidates"))
