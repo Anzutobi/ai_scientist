@@ -489,8 +489,8 @@ class ProtocolTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "超过两次上限"):
             manager._record_amendment(tree, candidate, request, base, 0)
 
-    def test_protocol_generation_revisions_are_counted_per_field(self):
-        """同一位置允许四次退修，另一个字段有独立额度。"""
+    def test_protocol_generation_revisions_are_counted_per_issue(self):
+        """同一问题沿用额度，同字段的新问题和其他候选独立计数。"""
         from scientist_core.research.manager import _hypothesis_for_planner
 
         manager = self.manager(FakePlanner(), lambda _: APPROVE)
@@ -501,24 +501,54 @@ class ProtocolTests(unittest.TestCase):
         self.assertNotIn("protocol_revision_attempts", candidate)
         self.assertEqual(manager.protocol_revision_state["H1"]["experiment:seeds"], 1)
         review = {"kind": "experiment", "issues": [
-            {"field": "controls", "reason": "缺少配对说明", "action": "补充说明"},
+            {"issue_id": "unpaired-split", "field": "controls", "reason": "缺少配对说明", "action": "补充说明"},
         ]}
         for _ in range(4):
             self.assertIsNotNone(manager._revision_feedback(tree, candidate, review))
-        self.assertIsNone(manager._revision_feedback(tree, candidate, review))
+        moved = {**review, "issues": [{**review["issues"][0], "field": "experimental_procedure",
+                                       "reason": "两臂使用的划分不一致"}]}
+        self.assertIsNone(manager._revision_feedback(tree, candidate, moved))
         other = {"kind": "experiment", "issues": [
-            {"field": "seeds", "reason": "重复次数不足", "action": "修订次数"},
+            {"issue_id": "unshared-mask", "field": "controls", "reason": "缺失掩码不同", "action": "共享掩码"},
         ]}
-        self.assertIsNotNone(manager._revision_feedback(tree, candidate, other))
+        self.assertEqual(manager._revision_feedback(tree, candidate, other)["issues"][0]["attempts"], 1)
         second_hypothesis = tree["hypotheses"][1]
         self.assertIsNotNone(manager._revision_feedback(tree, second_hypothesis, other))
-        self.assertEqual(manager.protocol_revision_state["H1"]["experiment:controls"], 4)
-        self.assertEqual(manager.protocol_revision_state["H2"]["experiment:seeds"], 1)
+        self.assertEqual(manager.protocol_revision_state["H1"]["experiment:unpaired-split"], 4)
+        self.assertEqual(manager.protocol_revision_state["H1"]["experiment:unshared-mask"], 1)
+        self.assertEqual(manager.protocol_revision_state["H2"]["experiment:unshared-mask"], 1)
         self.assertNotIn("protocol_revision_attempts", candidate)
         planner_hypothesis = _hypothesis_for_planner(candidate)
         self.assertNotIn("node_type", planner_hypothesis)
         self.assertNotIn("status", planner_hypothesis)
         self.assertEqual(tree["protocol_revision_state"], manager.protocol_revision_state)
+
+    def test_reviewer_rechecks_previous_issue_on_revised_draft(self):
+        """新草案交由独立审稿复核，解决后的问题保留在审查履历中。"""
+        problem = {"issue_id": "unshared-mask", "category": "controls", "field": "controls",
+                   "reason": "两臂使用不同缺失掩码", "action": "复用同一份掩码"}
+        reviews = []
+
+        def reviewer(messages):
+            args = json.loads(messages[-1]["content"])
+            if args["protocol_review_kind"] == "charter":
+                return APPROVE
+            reviews.append(args)
+            if not args["draft"]["controls"]["same_mask"]:
+                return {"verdict": "NEEDS_REVISION", "reason": problem["reason"], "issues": [problem]}
+            self.assertEqual(args["context"]["previous_issues"], [problem])
+            return APPROVE
+
+        protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
+        candidate = self.plan["hypotheses"][0]
+        draft = {"experiment_kind": "PILOT", "controls": {"same_mask": False}}
+        first = protocol.experiment(draft, candidate, {}, [], [], None, [])
+        self.assertEqual(first["issues"], [problem])
+        revised = {**draft, "controls": {"same_mask": True}}
+        second = protocol.experiment(revised, candidate, {}, [], [], None, [])
+        self.assertEqual(second["resolved_issue_ids"], ["unshared-mask"])
+        self.assertEqual(second, protocol.experiment(revised, candidate, {}, [], [], None, []))
+        self.assertEqual(len(reviews), 2)
 
     def test_legacy_saved_revision_assessment_remains_readable(self):
         """旧版运行记录中的 REVISE_EXPERIMENT 无请求字段时仍可恢复。"""

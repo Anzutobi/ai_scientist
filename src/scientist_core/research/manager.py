@@ -29,7 +29,7 @@ from .models import ResearchBrief
 from .policy import DecisionPolicy, PlannerRecommendationPolicy, TransitionError
 from .planner import PlannerError, ResearchPlanner
 from .protocol_management import (ProtocolChangeRequested, ProtocolManagement, digest, field_value, issue,
-                                 normalize_change_request)
+                                 identify_issue, normalize_change_request)
 from .report import write_report
 from .resources import GENERATED, generated_entry
 
@@ -670,7 +670,7 @@ class ExperimentManager:
             feedback = self._revision_feedback(tree, hypothesis, latest_review)
             if feedback is None:
                 self._mark_protocol_blocked(tree, hypothesis, {
-                    **latest_review, "reason": f"同一位置已退修 {MAX_PROTOCOL_REVISIONS} 次 · {latest_review['reason']}",
+                    **latest_review, "reason": f"未解决的问题已达自动修订上限 · {latest_review['reason']}",
                 })
                 return None
         if (cells > remaining_cells
@@ -812,27 +812,28 @@ class ExperimentManager:
                    for item in hypotheses)
 
     @staticmethod
-    def _revision_keys(review: dict) -> list[str]:
-        """以协议类型和字段位置区分需要修正的独立问题。"""
+    def _revision_issues(review: dict) -> dict[str, dict]:
+        """区分审核阶段；同一阶段按问题标识定位退修。"""
         kind = review.get("kind", "experiment")
-        fields = {".".join(part.strip() for part in item["field"].removeprefix("draft.").split(".") if part.strip())
-                  for item in review.get("issues", []) if isinstance(item.get("field"), str)}
-        return [f"{kind}:{field}" for field in sorted(fields) if field]
+        stage = review.get("draft", {}).get("experiment_kind", "")
+        scope = f"{kind}:{stage}" if kind == "experiment" and stage else kind
+        issues = (identify_issue(item) for item in review.get("issues", []))
+        return {f"{scope}:{item['issue_id']}": item for item in issues}
 
     def _revision_feedback(self, tree: dict, hypothesis: dict, review: dict) -> dict | None:
-        """为当前尚未达到四次上限的问题计入一次 Planner 修订。"""
+        """仅为当前待修且有余额的问题扣减一次修订。"""
         hypothesis_id = hypothesis["hypothesis_id"]
         attempts = self.protocol_revision_state.setdefault(hypothesis_id, {})
-        eligible = [key for key in self._revision_keys(review)
-                    if attempts.get(key, 0) < MAX_PROTOCOL_REVISIONS]
+        pending = self._revision_issues(review)
+        eligible = {key: item for key, item in pending.items() if attempts.get(key, 0) < MAX_PROTOCOL_REVISIONS}
         if not eligible:
             return None
         for key in eligible:
             attempts[key] = attempts.get(key, 0) + 1
         tree["protocol_revision_state"] = self.protocol_revision_state
-        allowed_fields = {key.split(":", 1)[1] for key in eligible}
-        feedback = {**review, "issues": [item for item in review.get("issues", [])
-                                          if item.get("field", "").removeprefix("draft.") in allowed_fields]}
+        feedback = {**review, "issues": [
+            {**item, "attempts": attempts[key]} for key, item in eligible.items()
+        ]}
         self._save(tree, "PROTOCOL_REVISION_REQUESTED", hypothesis["hypothesis_id"])
         return feedback
 
