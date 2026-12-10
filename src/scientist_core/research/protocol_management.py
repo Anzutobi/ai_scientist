@@ -15,7 +15,7 @@ from ..capabilities.skills import load_skill
 from ..contracts.loader import (ContractError, load_task, now_iso, read_json, sha256_file,
                                 validate_artifact, write_json_atomic)
 from .budget import remaining_seconds
-from .generated_evaluator import validate_metrics
+from .generated_evaluator import DIRECTIONS, metric_fixtures, validate_metrics
 from .layout import hypothesis_directory
 from .metric_registry import endpoint_problem, is_registered, publish_metric, verified_metric_source
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
@@ -192,8 +192,8 @@ class ProtocolManagement:
                                  distance=config.get("clustering", {}).get("distance", "euclidean"))
                 sources = {}
                 for name, definition in config["metrics"].items():
-                    if (definition["recipe"].endswith("_formula")
-                            or definition.get("paper_id") or is_registered(name)):
+                    if (definition["recipe"] not in DIRECTIONS
+                            and (definition["recipe"].endswith("_formula") or is_registered(name))):
                         if len({check["expected"] for check in definition.get("checks", [])}) < 2:
                             raise ValueError(f"指标 {name} 至少需要两组预期结果不同的校验样例")
                         sources[name] = verified_metric_source(name, definition, config["task_type"], evidence)
@@ -237,7 +237,12 @@ class ProtocolManagement:
                 "metric_definitions": {key: hypothesis["generated_plan"]["metrics"][key]
                                        for key in entry["metrics"]},
                 "formula_sources": sources if not problems else {},
-                "validation": "recipe compatibility and declared examples checked by validate_metrics",
+                "validation": "内置配方用可信预期样例，论文公式用固定独立输入及来源示例复核",
+                "formula_fixture_inputs": {
+                    name: metric_fixtures(definition["recipe"], config["task_type"], definition.get("positive_label"))
+                    for name, definition in config["metrics"].items()
+                    if definition["recipe"].endswith("_formula")
+                } if not problems else {},
             }
         if entry["executor_id"] == GENERATED and any(
                 definition["recipe"] == "ece" for definition in config["metrics"].values()):

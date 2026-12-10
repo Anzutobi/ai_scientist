@@ -12,6 +12,24 @@ from scientist_core.research.metric_registry import (
 
 
 class MetricRegistrationTests(unittest.TestCase):
+    def test_builtin_metric_ignores_wrong_model_expectation(self):
+        """Macro-F1 使用代码维护的期望，错误的模型样例不进入协议。"""
+        definition = {"recipe": "macro_f1", "direction": "maximize",
+                      "checks": [{"targets": [1, 0], "predictions": [1, 0], "expected": 0}]}
+        raw = {"task_type": "classification", "metrics": {"macro_f1": definition}}
+        self.assertEqual(validate_metrics(raw["metrics"], "classification"), {"macro_f1": [0, 1]})
+        frozen = expand_registered_metrics(raw)
+        self.assertNotIn("checks", frozen["metrics"]["macro_f1"])
+
+    def test_formula_receives_fixed_independent_inputs(self):
+        """只通过手填样例的公式还须在独立输入上产生有限值。"""
+        definition = {"recipe": "mean_formula", "direction": "minimize",
+                      "formula": "1/pred",
+                      "checks": [{"targets": [1], "predictions": [1], "expected": 1},
+                                 {"targets": [2], "predictions": [2], "expected": .5}]}
+        with self.assertRaises(ArithmeticError):
+            validate_metrics({"custom_loss": definition}, "regression")
+
     def test_stability_endpoint_requires_its_own_metric(self):
         """分类正确率无法替代训练折内的特征选择稳定性。"""
         candidate = {

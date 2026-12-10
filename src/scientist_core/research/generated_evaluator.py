@@ -194,18 +194,61 @@ def validate_metrics(definitions, task_type, *, has_targets=True, distance="eucl
                 raise ValueError("论文公式需要至少两个预期值不同的样例")
         if recipe.endswith("_formula") and len(definition.get("checks", [])) < 2:
             raise ValueError("自定义指标至少需要两组预期样例")
-        for check in definition.get("checks", []):
+        checks = metric_fixtures(recipe, task_type, definition.get("positive_label"))
+        if not built_in:
+            checks = [*checks, *definition.get("checks", [])]
+        for check in checks:
             value = score(recipe, check.get("targets"), check.get("predictions"), definition.get("formula"),
                           positive_label=definition.get("positive_label"),
                           features=check.get("features"), distance=distance, probabilities=check.get("probabilities"),
-                          bins=definition.get("bins", 10), pseudo_label_audit=check.get("pseudo_label_audit"))
-            if not math.isclose(value, check["expected"], rel_tol=1e-9, abs_tol=1e-9):
+                          bins=definition.get("bins", 10), pseudo_label_audit=check.get("pseudo_label_audit"),
+                          selection_sets=check.get("selection_sets"))
+            if not math.isfinite(value) or ("expected" in check
+                    and not math.isclose(value, check["expected"], rel_tol=1e-9, abs_tol=1e-9)):
                 raise ValueError(f"指标 {name} 未通过预期样例")
         lower = -1 if recipe in {"ari", "silhouette"} else 0
         ranges[name] = [lower, 1] if built_in == "maximize" else [0, None] if built_in else [None, None]
         if recipe in {"ece", "brier_score"}:
             ranges[name] = [0, 2 if recipe == "brier_score" else 1]
     return ranges
+
+
+def metric_fixtures(recipe, task_type, positive_label=None):
+    """生成固定的已知指标验算样例，以及论文公式的独立边界输入。"""
+    labels = {"targets": [0, 0, 0, 1], "predictions": [0, 0, 1, 1]}
+    expected = {"accuracy": .75, "macro_f1": (4 / 5 + 2 / 3) / 2,
+                "balanced_accuracy": (2 / 3 + 1) / 2}
+    if recipe in expected:
+        return [{**labels, "expected": expected[recipe]}]
+    if recipe == "exact_match":
+        return [{"targets": ["a", "b"], "predictions": ["a", "a"], "expected": .5}]
+    if recipe in {"mae", "rmse", "mean_formula"} and task_type != "classification":
+        sample = {"targets": [1, 3], "predictions": [1, 1]}
+        return ([sample, {"targets": [-1, 0, 2], "predictions": [0, 0, 0]}]
+                if recipe == "mean_formula" else
+                [{**sample, "expected": 1 if recipe == "mae" else math.sqrt(2)}])
+    if recipe in {"class_precision", "class_recall", "confusion_formula"}:
+        other = positive_label + 1
+        sample = {"targets": [positive_label, positive_label, other], "predictions": [positive_label, other, other]}
+        if recipe == "confusion_formula":
+            return [sample, {"targets": [positive_label, other], "predictions": [other, other]}]
+        return [{**sample, "expected": 1 if recipe == "class_precision" else .5}]
+    if recipe in PROBABILITY_METRICS:
+        sample = {"targets": [0, 1], "predictions": [0, 1], "probabilities": [[.75, .25], [.25, .75]]}
+        return ([sample, {"targets": [1], "predictions": [0], "probabilities": [[.5, .5]]}]
+                if recipe == "probability_formula" else
+                [{**sample, "expected": .125 if recipe == "brier_score" else .25}])
+    if recipe in AUDIT_METRICS:
+        sample = {"pseudo_label_audit": {"pool_size": 4, "targets": [0, 1], "predictions": [1, 1]}}
+        return ([sample, {"pseudo_label_audit": {"pool_size": 4, "targets": [], "predictions": []}}]
+                if recipe == "audit_formula" else [{**sample, "expected": .5}])
+    if recipe == "selection_stability_jaccard":
+        return [{"selection_sets": [["a"], ["a", "b"], ["b"]], "expected": 1 / 3}]
+    if recipe in {"ari", "nmi"}:
+        return [{"targets": [0, 0, 1, 1], "predictions": [1, 1, 0, 0], "expected": 1.0}]
+    if recipe == "silhouette":
+        return [{"features": [[0], [0], [2], [2]], "predictions": [0, 0, 1, 1], "expected": 1.0}]
+    return [labels, {"targets": [1, 0], "predictions": [0, 0]}]
 
 
 class GeneratedEvaluator:

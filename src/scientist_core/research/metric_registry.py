@@ -103,6 +103,8 @@ def expand_registered_metrics(config: dict) -> dict:
     for name, definition in definitions.items():
         if not isinstance(definition, dict):
             raise ValueError(f"指标 {name} 的定义必须是对象")
+        if definition.get("recipe") in DIRECTIONS:
+            definitions[name] = {key: value for key, value in definition.items() if key != "checks"}
         if definition.get("recipe") != "registered":
             continue
         if set(definition) != {"recipe", "registration_sha256"}:
