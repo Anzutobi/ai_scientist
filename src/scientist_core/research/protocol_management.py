@@ -645,6 +645,15 @@ class ProtocolManagement:
         old_refs = {row["paper_id"] for row in previous.get("evidence", [])}
         new_refs = set(record["evidence_refs"]) - old_refs
         stage = record["draft"].get("experiment_kind")
+        previous_stage = previous["draft"].get("experiment_kind")
+        previous_suggestions = {item["issue_id"] for item in previous.get("suggestions", [])}
+
+        def blocks_in_current_stage(item):
+            # 已由控制器解决的意见不会因审稿人省略回复再变成当前阶段阻断。
+            still_deferred = item["issue_id"] in previous_suggestions and stage == previous_stage
+            return (not still_deferred and item["severity"] == "blocking"
+                    and (stage is None or stage in item["blocking_scope"]))
+
         conflicts = []
         for collection in ("issues", "suggestions"):
             for item in list(record.get(collection, [])):
@@ -661,7 +670,7 @@ class ProtocolManagement:
                     continue
                 conflicts.append({"issue_id": item["issue_id"], "previous": before, "proposed": item})
                 record[collection].remove(item)
-                blocks = before["severity"] == "blocking" and (stage is None or stage in before["blocking_scope"])
+                blocks = blocks_in_current_stage(before)
                 record["issues" if blocks else "suggestions"].append(before)
         if conflicts:
             record["criterion_conflicts"] = conflicts
@@ -677,7 +686,7 @@ class ProtocolManagement:
             record["unaddressed_issue_ids"] = sorted(missing)
             for issue_id in sorted(missing):
                 item = old_issues[issue_id]
-                blocks = item["severity"] == "blocking" and (stage is None or stage in item["blocking_scope"])
+                blocks = blocks_in_current_stage(item)
                 record["issues" if blocks else "suggestions"].append(item)
             if record["issues"] and record["verdict"] == "APPROVED":
                 record["verdict"] = "NEEDS_REVISION"

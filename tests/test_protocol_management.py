@@ -731,6 +731,30 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(review["verdict"], "APPROVED")
         self.assertEqual(review["suggestions"][0]["issue_id"], "cell-budget")
 
+    def test_omitted_controller_suggestion_stays_nonblocking_in_same_stage(self):
+        """复审漏答控制器已负责的项目时，保留建议及其准入状态。"""
+        finding = {"issue_id": "repeat-mask-check", "category": "controller_intervention_proof",
+                   "field": "experimental_procedure", "reason": "希望在步骤中重复核验掩码",
+                   "action": "重复核验"}
+        responses = iter([{**APPROVE, "verdict": "NEEDS_REVISION", "issues": [finding]}, APPROVE])
+
+        def reviewer(messages):
+            request = json.loads(messages[-1]["content"])
+            return APPROVE if request["protocol_review_kind"] == "charter" else next(responses)
+
+        protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
+        hypothesis = self.plan["hypotheses"][0]
+        draft = {"experiment_kind": "PILOT", "generated_plan": {"data_interventions": [
+            {"type": "missingness", "mechanism": "MCAR", "rate": .2, "scope": "both_folds"},
+        ]}}
+        first = protocol.experiment(draft, hypothesis, {}, [], [], None, [])
+        second = protocol.experiment({**draft, "controls": {"same_data_split": True}},
+                                     hypothesis, {}, [], [], None, [])
+        self.assertEqual(second["verdict"], "APPROVED")
+        self.assertEqual(second["issues"], [])
+        self.assertEqual(second["suggestions"], first["suggestions"])
+        self.assertEqual(second["unaddressed_issue_ids"], ["repeat-mask-check"])
+
     def test_confirmation_issue_does_not_block_pilot(self):
         """同一个功效问题在 Pilot 存为建议，到确认阶段仍需解决。"""
         problem = {"issue_id": "stability-power", "category": "statistics", "field": "promotion_conditions",
