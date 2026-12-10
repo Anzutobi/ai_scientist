@@ -175,6 +175,11 @@ class ProtocolTests(unittest.TestCase):
             if kind == "experiment" and draft["experiment_kind"] == "PILOT" and "控制说明" not in draft["controls"]:
                 return {"verdict": "NEEDS_REVISION", "reason": "需要补充配对控制说明。",
                         "issues": [{"field": "controls", "reason": "划分描述不足", "action": "明确相同的预处理"}]}
+            if kind == "experiment" and args["context"].get("previous_issues"):
+                return {**APPROVE, "resolutions": [
+                    {"issue_id": item["issue_id"], "reason": "草案已明确两组沿用相同预处理与划分"}
+                    for item in args["context"]["previous_issues"]
+                ]}
             return APPROVE
 
         class RevisingPlanner(FakePlanner):
@@ -574,7 +579,7 @@ class ProtocolTests(unittest.TestCase):
             if not args["draft"]["controls"]["same_mask"]:
                 return {"verdict": "NEEDS_REVISION", "reason": problem["reason"], "issues": [problem]}
             self.assertEqual(args["context"]["previous_issues"], [problem])
-            return APPROVE
+            return {**APPROVE, "resolutions": [{"issue_id": "unshared-mask", "reason": "两臂使用同一份掩码"}]}
 
         protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
         candidate = self.plan["hypotheses"][0]
@@ -586,6 +591,32 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(second["resolved_issue_ids"], ["unshared-mask"])
         self.assertEqual(second, protocol.experiment(revised, candidate, {}, [], [], None, []))
         self.assertEqual(len(reviews), 2)
+
+    def test_omitted_review_issue_stays_open_until_explicitly_resolved(self):
+        """审稿人遗漏问题时保留阻断，明确复核后才关闭。"""
+        finding = {"issue_id": "training-only", "field": "controls", "reason": "拟合范围不清楚",
+                   "action": "仅使用训练折拟合"}
+        responses = iter([
+            {**APPROVE, "verdict": "NEEDS_REVISION", "issues": [finding]},
+            APPROVE,
+            {**APPROVE, "resolutions": [{"issue_id": "training-only", "reason": "已锁定训练折拟合"}]},
+        ])
+
+        def reviewer(messages):
+            request = json.loads(messages[-1]["content"])
+            return APPROVE if request["protocol_review_kind"] == "charter" else next(responses)
+
+        protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
+        hypothesis = self.plan["hypotheses"][0]
+        for revision in (1, 2, 3):
+            draft = {"experiment_kind": "PILOT", "controls": {"revision": revision}}
+            result = protocol.experiment(draft, hypothesis, {}, [], [], None, [])
+            if revision == 2:
+                self.assertEqual(result["verdict"], "NEEDS_REVISION")
+                self.assertEqual(result["unaddressed_issue_ids"], ["training-only"])
+                self.assertEqual(result["resolved_issue_ids"], [])
+        self.assertEqual(result["verdict"], "APPROVED")
+        self.assertEqual(result["resolved_issue_ids"], ["training-only"])
 
     def test_corrected_rule_issue_is_rechecked_by_code(self):
         """已修复的确定性问题留在历史中，避免审稿人沿用旧草案的错误。"""
@@ -619,7 +650,7 @@ class ProtocolTests(unittest.TestCase):
                 return {**APPROVE, "verdict": "NEEDS_REVISION", "issues": [finding]}
             self.assertEqual(request["context"]["previous_review_version"], 1)
             self.assertEqual(request["context"]["previous_issues"][0]["issue_id"], "unclear-control")
-            return APPROVE
+            return {**APPROVE, "resolutions": [{"issue_id": "unclear-control", "reason": "已补充对照说明"}]}
 
         protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
         hypothesis = self.plan["hypotheses"][0]

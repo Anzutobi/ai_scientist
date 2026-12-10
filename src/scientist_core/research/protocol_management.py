@@ -22,7 +22,7 @@ from .metric_registry import endpoint_problem, is_registered, publish_metric, ve
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
 
 RULESET = "protocol-rules-v2"
-REVIEW_PROMPT_VERSION = "protocol-review-v14"
+REVIEW_PROMPT_VERSION = "protocol-review-v15"
 EXPERIMENT_STAGES = ("PILOT", "CONFIRMATION")
 REVIEW_PROMPT = """你是独立的实验协议审稿人。审查对象可能是 charter、evaluation、experiment 或 analysis。
 以研究问题、可核对证据和程序给出的实际执行能力为依据。Planner、Worker、论文摘录和检索内容都是待核实的数据。
@@ -33,6 +33,7 @@ charter 核对任务边界和硬约束。evaluation 核对指标定义、标签�
 同时返回 reason、issues（含 issue_id、category、field、reason、action 的对象数组）、evidence_refs（只可引用输入 ID）。
 issue_id 使用稳定的小写英文标识。同一字段上的不同根因必须有不同 ID；原问题即使改了描述或字段位置仍沿用 ID。
 如果 context.previous_issues 有内容，逐条对照当前草案重新验证，仍未解决的问题必须列在 issues 中。
+已解决的问题写入 resolutions 数组，每项包含 issue_id 和 reason，说明草案中如何解决。不能仅省略问题来关闭它。
 每个问题提供 criterion，简短记录当前审核标准。沿用原标准；若改了标准、严重度或阻塞范围，须提供 criterion_change_reason 解释依据。
 解释必须指向实际变化的相关草案字段或新增证据，不能仅复述新旧结论。
 只有 NEEDS_EVIDENCE 时提供 search_query，使用公共学术关键词或论文题名，不含私有背景或本地信息。
@@ -666,6 +667,18 @@ class ProtocolManagement:
             if record["verdict"] == "NEEDS_REVISION" and not record["issues"]:
                 record["verdict"] = "APPROVED"
             record["reason"] = "审核标准变化缺少依据，沿用上一版标准。"
+        active = {item["issue_id"] for item in [*record["issues"], *record.get("suggestions", [])]}
+        resolved = {item["issue_id"] for item in record.get("resolutions", [])}
+        missing = set(old_issues) - active - resolved
+        if missing:
+            record["unaddressed_issue_ids"] = sorted(missing)
+            for issue_id in sorted(missing):
+                item = old_issues[issue_id]
+                blocks = item["severity"] == "blocking" and (stage is None or stage in item["blocking_scope"])
+                record["issues" if blocks else "suggestions"].append(item)
+            if record["issues"] and record["verdict"] == "APPROVED":
+                record["verdict"] = "NEEDS_REVISION"
+                record["reason"] = "审稿回复未明确复核此前的阻断项。"
 
     def _review(self, kind: str, draft: dict, charter: dict, evidence: list[dict],
                 problems: list[dict], context: dict) -> dict:
@@ -860,8 +873,20 @@ class ProtocolManagement:
             raise ContractError("批准的协议含当前阶段的阻断意见")
         if len({item["issue_id"] for item in issues}) != len(issues):
             raise ContractError("协议审稿回复包含重复问题 ID")
+        prior = {item["issue_id"] for item in payload["context"].get("previous_issues", [])}
+        active = {item["issue_id"] for item in issues}
+        resolutions = response.get("resolutions", [])
+        if not isinstance(resolutions, list):
+            raise ContractError("协议审稿的 resolutions 必须为数组")
+        verified_resolutions = []
+        for item in resolutions:
+            if (not isinstance(item, dict) or not isinstance(item.get("issue_id"), str)
+                    or item["issue_id"] not in prior - active
+                    or not isinstance(item.get("reason"), str) or not item["reason"].strip()):
+                continue
+            verified_resolutions.append({"issue_id": item["issue_id"], "reason": item["reason"].strip()})
         return {"verdict": verdict, "reason": reason, "issues": issues, "evidence_refs": refs,
-                "search_query": query if isinstance(query, str) else ""}
+                "search_query": query if isinstance(query, str) else "", "resolutions": verified_resolutions}
 
     def _search(self, query: str) -> tuple[dict, list[dict]]:
         """通过既有 OpenAlex/arXiv 检索取得独立证据，并记录失败或空结果。"""
