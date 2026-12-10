@@ -40,6 +40,46 @@ def spec(kind):
 class AuditTests(unittest.TestCase):
     """用可手算的二分类输出检查独立评分、训练池分割和恢复核验。"""
 
+    def test_missingness_conditions_are_verified_and_reported_separately(self):
+        """执行真实 Worker 子进程并核验各条件的配对输入、成绩和重复次数。"""
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "binary.csv").write_text(
+                "x,z,y\n" + "".join(f"{i},{i*i},{i % 2}\n" for i in range(120)), encoding="utf-8",
+            )
+            planned = spec("PILOT")
+            config = planned["generated_plan"]
+            del config["audit_labeled_fraction"]
+            config.update(data_intervention_mode="separate", data_interventions=[
+                {"type": "missingness", "mechanism": mechanism, "rate": .3, "scope": "both_folds",
+                 "columns": ["z"], **({"driver_column": "x"} if mechanism == "MAR" else {})}
+                for mechanism in ("MCAR", "MAR", "MNAR")
+            ], metrics={"accuracy": {"recipe": "accuracy", "direction": "maximize"}})
+            planned.update(primary_metric="accuracy", secondary_metrics=[], metric_directions={"accuracy": "maximize"},
+                           resource_budget={"max_wall_seconds": 120, "max_evaluator_calls": 1})
+            confirmed = {**planned, "experiment_kind": "CONFIRMATION", "seeds": [42, 43, 44]}
+            source = "def predict(train_rows, test_rows, seed, resources):\n    return [0] * len(test_rows)\n"
+            adapter = SupervisorAdapter(BUNDLED_SUPERVISOR, trusted_generated=True, offline=True,
+                                        generated_chat=lambda *args, **kwargs: {"source": source})
+            with patch.dict(os.environ, {"SCIENTIST_RESOURCE_ROOT": temporary}):
+                pilot = adapter.execute("conditions", planned, root / "pilot")
+                result = adapter.execute("conditions", confirmed, root / "confirmed", pilot_directory=root / "pilot")
+
+            self.assertEqual(len(pilot["cells"]), 6)
+            self.assertEqual(len(result["cells"]), 18)
+            self.assertEqual(result["verification_status"], "VERIFIED")
+            self.assertEqual(result["metrics"]["n_seeds"], 3)
+            self.assertEqual([row["condition"][0]["mechanism"] for row in result["condition_metrics"]],
+                             ["MCAR", "MAR", "MNAR"])
+            for condition in result["condition_metrics"]:
+                self.assertEqual(condition["metrics"]["accuracy"]["paired_delta_sd"], 0.0)
+            for index in range(1, 10):
+                baseline, candidate = (root / "confirmed" / f"cell-{index:02d}-{arm}"
+                                       for arm in ("baseline", "candidate"))
+                self.assertEqual(read_json(baseline / "split.json"), read_json(candidate / "split.json"))
+                self.assertEqual(read_json(baseline / "worker/training_data.json"),
+                                 read_json(candidate / "worker/training_data.json"))
+
     def test_worker_cannot_reload_the_full_benchmark(self):
         """实际生成过重载 Wine 全集的代码；应在训练前退回而非计算错误划分的分数。"""
         from scientist_core.research.generated_worker import GeneratedWorkerError, _validate_source
