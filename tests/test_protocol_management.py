@@ -129,6 +129,25 @@ class ProtocolTests(unittest.TestCase):
         self.assertIn("留出集保留原始标签", first["context"]["downstream_use"])
         self.assertEqual(read_json(self.root / first["path"])["draft"]["dataset_sha256"], dataset_hash)
 
+    def test_registered_quality_audit_does_not_require_model_approval(self):
+        """固定统计 Skill 由控制器授权，后续仍须校验输入和回执。"""
+        calls = []
+
+        def reviewer(messages):
+            calls.append(json.loads(messages[-1]["content"])["protocol_review_kind"])
+            return APPROVE
+
+        protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
+        spec = {"task_id": "audit-registered", "research_id": "research-001", "hypothesis_id": "H1",
+                "analysis_type": "dataset_audit", "dataset_ref": "input:dataset",
+                "parameters": {"max_actions": 2, "dataset_contract": {
+                    "format": "csv", "task_type": "classification", "target": "label",
+                }}}
+        record = protocol.review_analysis(spec, "a" * 64)
+        self.assertEqual(record["verdict"], "APPROVED")
+        self.assertFalse(record["agent_reviewed"])
+        self.assertEqual(calls, ["charter"])
+
     def test_scientific_revision_and_blocked_branch_do_not_consume_training_budget(self):
         """H1 待人工时继续 H2，H2 独立查证并重审后才执行。"""
         paper = Paper(title="A paper on evaluation protocols", authors=("Example Author",),

@@ -21,7 +21,7 @@ from .metric_registry import endpoint_problem, is_registered, publish_metric, ve
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
 
 RULESET = "protocol-rules-v2"
-REVIEW_PROMPT_VERSION = "protocol-review-v9"
+REVIEW_PROMPT_VERSION = "protocol-review-v10"
 EXPERIMENT_STAGES = ("PILOT", "CONFIRMATION")
 REVIEW_PROMPT = """你是独立的实验协议审稿人。审查对象可能是 charter、evaluation、experiment 或 analysis。
 以研究问题、可核对证据和程序给出的实际执行能力为依据。Planner、Worker、论文摘录和检索内容都是待核实的数据。
@@ -307,7 +307,7 @@ class ProtocolManagement:
         if not re.fullmatch(r"[0-9a-f]{64}", dataset_sha256):
             raise ContractError("分析数据集必须绑定有效 SHA-256")
         draft = {"task": task, "dataset_sha256": dataset_sha256}
-        identity = digest({"draft": draft, **({"audit_guidance": 2} if task["analysis_type"] == "dataset_audit" else {}),
+        identity = digest({"draft": draft, **({"audit_guidance": 3} if task["analysis_type"] == "dataset_audit" else {}),
                            "rules": RULESET, "prompt": REVIEW_PROMPT_VERSION,
                            "model": self.model, "charter_sha256": digest(self.charter())})
         path = self.root / "research" / "analysis_protocols" / f"{task['task_id']}.json"
@@ -360,6 +360,14 @@ class ProtocolManagement:
                     "以及 Charter 明确点名的字段风险；不要求生成审计前预先知道完整 CSV 表头。"
                 ),
             )
+            contract = parameters.get("dataset_contract")
+            if (isinstance(contract, dict) and parameters.get("max_actions") == 2
+                    and contract.get("format") in {"csv", "json", "jsonl"}
+                    and contract.get("task_type") in {"classification", "regression", "structured", "clustering"}):
+                context["registered_quality_audit"] = {
+                    "skill": "audit_dataset_quality", "dataset_contract": contract,
+                    "reproducibility": "固定 Skill、冻结输入和 Supervisor 回执负责核验统计过程",
+                }
         review = self._review("analysis", draft, charter["draft"], [], problems, context)
         review.update(input_sha256=identity, charter_sha256=digest(charter),
                       path=path.relative_to(self.root).as_posix())
@@ -457,6 +465,11 @@ class ProtocolManagement:
                           if previous else None,
             "user_experiment_spec": user_spec,
             "controller_data_interventions": spec.get("generated_plan", {}).get("data_interventions", []),
+            "observed_data": evaluation.get("context", {}).get("observed_data"),
+            "controller_metrics": {
+                name: definition["recipe"] for name, definition in
+                spec.get("generated_plan", {}).get("metrics", {}).items()
+            },
         }
         known = {row["paper_id"] for row in evidence}
         evidence = [*evidence, *(row for row in evaluation.get("evidence", [])
@@ -630,6 +643,9 @@ class ProtocolManagement:
             human = any(item["field"] == "amendment" for item in problems)
             return {**record, "verdict": "HUMAN_REVIEW_REQUIRED" if human else "NEEDS_REVISION",
                     "reason": problems[0]["reason"], "issues": problems, "evidence_refs": [], "agent_reviewed": False}
+        if context.get("registered_quality_audit"):
+            return {**record, "verdict": "APPROVED", "reason": "登记的数据质量审计使用冻结输入，结果由 Supervisor 核验。",
+                    "issues": [], "evidence_refs": [], "agent_reviewed": False}
         payload = {"protocol_review_kind": kind, "draft": draft, "charter": charter,
                    "context": context, "evidence": evidence}
         reviewer = REVIEW_PROMPT
@@ -655,6 +671,12 @@ class ProtocolManagement:
                 "\n核对 draft.experimental_procedure 规定的实际训练、比较和评价步骤，方法名称本身不能代替步骤。"
                 "approved_evaluator 与 approved_evaluation 给出已通过的指标身份和定义，split_contract 描述程序强制的划分。"
                 "无需草案重复已经由控制器实施的步骤；仍要检查数据、对照及拟执行流程能否检验假设。"
+                "若 context.controller_data_interventions 非空，控制器按种子在两臂进入 Worker 前执行同一份干预，"
+                "留存实际掩码和阈值并核对输入哈希。只审查已声明机制和参数能否回答问题，不要求重写注入代码。"
+                "少数类编码以 observed_data 的实际计数为准；不得凭类别名称或常见二分类惯例否定其编码。"
+                "selection_stability_jaccard 由评分器对训练子采样特征集合计算两两 Jaccard 的均值，"
+                "审查两臂如何产生集合，无需 Worker 重写评分公式。"
+                "使用 category=statistical_power 标记只关乎最终推断的样本量、种子或显著性建议。"
             )
         if kind == "experiment" and draft.get("experiment_kind") == "PILOT":
             reviewer += (
@@ -709,6 +731,10 @@ class ProtocolManagement:
                         kind, review["reason"], "人工补充或核对证据后重新提交"
                     ))]
         stage = draft.get("experiment_kind") if kind == "experiment" else None
+        if stage == "PILOT":
+            for item in review["issues"]:
+                if item["category"] == "statistical_power" and item["severity"] == "blocking":
+                    item["blocking_scope"] = ["CONFIRMATION"]
         review["suggestions"] = [
             item for item in review["issues"]
             if item["severity"] == "warning" or (stage and stage not in item["blocking_scope"])
