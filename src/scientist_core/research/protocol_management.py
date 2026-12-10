@@ -223,6 +223,18 @@ class ProtocolManagement:
                 "rows_checked", "sample_truncated", "target_distinct", "class_counts_by_encoded_id",
                 "class_counts_range", "column_count",
             ) if key in audit_statistics}
+            counts = audit_statistics.get("class_counts_by_encoded_id") or []
+            subject = re.split(r"第一阶段|请开展", self.task["question"], maxsplit=1)[0].lower()
+            if (entry["executor_id"] == GENERATED and len(counts) >= 2
+                    and not audit_statistics.get("sample_truncated")
+                    and re.search(r"少数类|minority.class", subject)):
+                for name, metric in config["metrics"].items():
+                    label = metric.get("positive_label")
+                    if metric["recipe"] in {"class_precision", "class_recall"} and (
+                        type(label) is not int or not 0 <= label < len(counts) or counts[label] == max(counts)
+                    ) and not any(row["type"] == "class_downsampling" for row in config.get("data_interventions", [])):
+                        problems.append(issue(f"generated_plan.metrics.{name}.positive_label",
+                                              "指定标签不是数据审计识别出的少数类", "根据各编码标签实际频数选择少数类"))
         if previous_reply:
             context["planner_reply"] = previous_reply
         if entry["evaluator_ref"] == "generated.metrics.v1":

@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 
 from scientist_core.contracts.loader import now_iso, read_json, sha256_file, validate_artifact, write_json_atomic
 from scientist_core.research.dataset_audit import (
-    DataAnalysisError, load_innovation_dataset_audit,
+    DataAnalysisError, load_innovation_dataset_audit, research_data_fit,
     prepare_innovation_dataset,
 )
 from scientist_core.research.innovation import (
@@ -870,6 +870,23 @@ class DatasetReadinessPlanner:
 
 
 class DatasetReadinessTests(unittest.TestCase):
+    def test_digits_scope_and_balanced_source(self):
+        """同一数据可用于受控缺失实验，但临床及少数类任务有额外条件。"""
+        idea = innovative_hypothesis("H1")
+        stats = {"rows_checked": 1797, "class_counts_by_encoded_id": [178, 182, 177]}
+        resource = {"source": "builtin:sklearn.digits"}
+        clinical = ResearchBrief("研究临床表格数据的缺失机制。", "ML", {}, {})
+        missing = ResearchBrief("研究小样本表格数据的缺失机制。", "ML", {}, {})
+        minority = ResearchBrief("研究小样本分类的少数类增强。", "ML", {}, {})
+        self.assertEqual(research_data_fit(clinical, idea, stats, resource)["verdict"], "UNSUITABLE")
+        self.assertEqual(research_data_fit(missing, idea, stats, resource)["verdict"], "PENDING_SEMANTIC_REVIEW")
+        self.assertEqual(research_data_fit(minority, idea, stats, resource)["verdict"], "UNSUITABLE")
+        idea["generated_plan"]["data_interventions"] = [
+            {"type": "class_downsampling", "mechanism": "stratified", "class_id": 1,
+             "rate": .6, "scope": "training_fold"},
+        ]
+        self.assertEqual(research_data_fit(minority, idea, stats, resource)["verdict"], "PENDING_SEMANTIC_REVIEW")
+
     def test_data_is_downloaded_audited_and_reused_before_pilot_planning(self):
         """确认 DA Worker 统计经 Supervisor 封存，并绑定冻结的数据契约。"""
         with TemporaryDirectory() as temporary:

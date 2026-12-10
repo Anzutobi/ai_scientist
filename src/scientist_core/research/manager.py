@@ -48,7 +48,8 @@ def _hypothesis_for_planner(hypothesis: dict, *, status: str | None = None) -> d
     """给 Planner 传入符合 Hypothesis Schema 的业务数据副本，不暴露 Manager 状态。"""
     payload = copy.deepcopy(hypothesis)
     for field in ("node_type", "parent_id", "status", "evaluation_review", "protocol_review",
-                  "failure_reason", "protocol_revision_attempts", "protocol_change_history", "required_cells", "required_seconds"):
+                  "failure_reason", "data_fit", "protocol_revision_attempts", "protocol_change_history",
+                  "required_cells", "required_seconds"):
         payload.pop(field, None)
     if status is not None:
         payload["status"] = status
@@ -331,8 +332,12 @@ class ExperimentManager:
             self._mark_protocol_blocked(tree, hypothesis, {"verdict": "NEEDS_REVISION", "reason": str(error)})
             return None
         assessment = bundle["audit"]["feasibility"]
+        if bundle["audit"].get("research_data_fit"):
+            hypothesis["data_fit"] = bundle["audit"]["research_data_fit"]
         if assessment["verdict"] != "SUITABLE":
-            self._mark_resource_infeasible(tree, hypothesis, assessment["reason"])
+            hypothesis.update(status="UNVIABLE", failure_reason="数据不适用 · " + assessment["reason"])
+            tree["current_hypothesis_id"] = None
+            self._save(tree, "DATA_NOT_SUITABLE", hypothesis["hypothesis_id"])
             return None
         self.supervisor.preflight_resources = audit_root
         return bundle["statistics"]

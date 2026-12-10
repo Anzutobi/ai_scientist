@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 import shutil
 import time
@@ -42,6 +43,35 @@ class DatasetAuditGenerator:
             raise DataAnalysisError("DA Worker 数据质量报告缺少必需字段")
         return da_worker.AnswerAction("提交数据质量统计供 Supervisor 审核",
                                       json.dumps(stats, ensure_ascii=False, sort_keys=True))
+
+
+def research_data_fit(brief, hypothesis: dict, stats: dict, resource: dict) -> dict:
+    """在质量审核之后，核对可从任务和冻结数据直接判断的适配约束。"""
+    text = f"{brief.research_question}\n{brief.background}".lower()
+    subject = text.split("第一阶段", 1)[0].split("请开展", 1)[0]
+    source = resource.get("source", "")
+    config = hypothesis["generated_plan"]
+    interventions = config.get("data_interventions", [])
+    medical_required = bool(re.search(r"医学表格|临床表格|临床数据|clinical tabular|medical tabular", subject))
+    nonmedical_builtin = source in {"builtin:sklearn.digits", "builtin:sklearn.iris", "builtin:sklearn.wine"}
+    counts = stats.get("class_counts_by_encoded_id") or []
+    balanced = len(counts) >= 2 and min(counts) >= .8 * max(counts) and not stats.get("sample_truncated")
+    minority_required = bool(re.search(r"少数类|minority.class|class imbalance", subject))
+    constructs_imbalance = any(row["type"] == "class_downsampling" for row in interventions)
+    blockers = []
+    if medical_required and nonmedical_builtin:
+        blockers.append("研究对象要求医学或临床数据，所选内置数据的研究对象不符。")
+    if minority_required and balanced and not constructs_imbalance:
+        blockers.append("类别近乎均衡，须先冻结目标类别及训练折内的不平衡构造。")
+    if config["task_type"] == "classification" and not stats.get("sample_truncated") and counts and min(counts) < 3:
+        blockers.append("至少一个类别不足三条样本，无法可靠建立训练、Pilot 与确认留出。")
+    return {"verdict": "UNSUITABLE" if blockers else "PENDING_SEMANTIC_REVIEW",
+            "reason": " ".join(blockers) or "可执行约束通过，交由 Planner 核对研究语义。",
+            "dimensions": {"medical_required": medical_required, "source": source,
+                           "minority_required": minority_required, "class_counts": counts,
+                           "synthetic_conditions": interventions, "rows_checked": stats.get("rows_checked")},
+            "scope": "合成干预结果适用于已冻结的数据和机制设定。" if interventions else
+                     "结论仅覆盖已审数据所代表的对象、标签与实验条件。"}
 
 
 def prepare_innovation_dataset(
@@ -117,15 +147,22 @@ def prepare_innovation_dataset(
         record, receipt = result["record"], result["receipt"]
         stats = read_json(result["answer_path"])
 
-    assessment = planner.assess_innovation_dataset(brief, hypothesis, stats, resource)
-    if stats.get("blockers") and assessment["verdict"] != "UNSUITABLE":
-        assessment = {"verdict": "UNSUITABLE", "reason": "；".join(stats["blockers"])}
+    quality = {"verdict": "FAILED" if stats.get("blockers") else "PASSED", "blockers": stats.get("blockers", [])}
+    fit = research_data_fit(brief, hypothesis, stats, resource)
+    if quality["blockers"]:
+        assessment = {"verdict": "UNSUITABLE", "reason": "；".join(quality["blockers"])}
+    elif fit["verdict"] == "UNSUITABLE":
+        assessment = {key: fit[key] for key in ("verdict", "reason")}
+    else:
+        assessment = planner.assess_innovation_dataset(brief, hypothesis, stats, resource)
+        fit.update(assessment)
     audit = {
         "scope": "research", "directory": f"analysis/dataset_audit/{task_spec.task_id}",
         "task_id": task_spec.task_id, "record_sha256": sha256_file(folder / "analysis_record.json"),
         "hypothesis_id": hypothesis["hypothesis_id"],
         "artifact_receipt_sha256": sha256_file(folder / "supervisor" / "artifact_receipt.json"),
-        "artifact_state": receipt["artifact_state"], "feasibility": assessment,
+        "artifact_state": receipt["artifact_state"], "quality": quality, "research_data_fit": fit,
+        "feasibility": assessment,
     }
     if research_root is not None and root != Path(research_root).resolve():
         audit["preflight_root"] = root.relative_to(Path(research_root).resolve()).as_posix()
