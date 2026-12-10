@@ -107,6 +107,22 @@ class ProcedureTests(unittest.TestCase):
                 self.assertEqual(stats["above_threshold"] + stats["at_or_below_threshold"], 200)
                 self.assertEqual(stats["masked_above_threshold"] + stats["masked_at_or_below_threshold"], stats["masked"])
 
+    def test_explicit_noise_and_downsampling_are_training_only(self):
+        """任务指定的比例与类别写入公共干预，留出输入保持不变。"""
+        training = [{"features": {"x": i}, "target": i % 2} for i in range(20)]
+        evaluation = [{"x": 100}]
+        noise = task_interventions("比较不同方法在 40% 对称标签噪声下的效果。")
+        self.assertEqual(noise["data_interventions"], [
+            {"type": "label_noise", "mechanism": "symmetric", "rate": .4, "scope": "training_fold"},
+        ])
+        noisy, held_out, _ = apply_interventions(noise["data_interventions"], training, evaluation, 42, [0, 1])
+        self.assertEqual(sum(a["target"] != b["target"] for a, b in zip(training, noisy)), 8)
+        self.assertEqual(held_out, evaluation)
+        undersampling = task_interventions("对类别 1 下采样 40%，再比较少数类召回率。")
+        reduced, held_out, _ = apply_interventions(undersampling["data_interventions"], training, evaluation, 42, [0, 1])
+        self.assertEqual(sum(row["target"] == 1 for row in reduced), 6)
+        self.assertEqual(held_out, evaluation)
+
     def test_fitted_group_model_cannot_be_discarded_at_prediction(self):
         steps = self.procedure["candidate"]["steps"]
         steps.insert(1, _step("fit_estimator", ["training_fold", "training_labels"], "group_models", "per_group"))

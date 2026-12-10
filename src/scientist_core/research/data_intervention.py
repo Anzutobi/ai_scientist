@@ -15,20 +15,37 @@ BREAST_CANCER_FEATURES = (
 
 
 def task_interventions(question: str) -> dict:
-    """从明确要求对照三种缺失机制的任务冻结公共条件。"""
+    """从明确指定的合成干预中提取跨候选共用的实验条件。"""
+    noise = re.search(
+        r"(?:对称标签噪声|对称噪声|symmetric label noise)[^。；;.!?\n]{0,40}?"
+        r"(\d+(?:\.\d+)?)\s*[%％]|"
+        r"(\d+(?:\.\d+)?)\s*[%％]\s*(?:的\s*)?(?:对称标签噪声|对称噪声|symmetric label noise)",
+        question, re.IGNORECASE,
+    )
+    downsample = re.search(
+        r"(?:类别|编码)\s*(\d+)\s*[^。；;.!?\n]{0,18}?"
+        r"(?:下采样|移除)\s*(\d+(?:\.\d+)?)\s*[%％]", question,
+    )
+    shared = []
+    if noise and 0 < (rate := float(noise.group(1) or noise.group(2)) / 100) < 1:
+        shared.append({"type": "label_noise", "mechanism": "symmetric", "rate": rate, "scope": "training_fold"})
+    if downsample and 0 < (rate := float(downsample.group(2)) / 100) < 1:
+        shared.append({"type": "class_downsampling", "mechanism": "stratified", "rate": rate,
+                       "class_id": int(downsample.group(1)), "scope": "training_fold"})
     upper = question.upper()
     mechanisms = ("MCAR", "MAR", "MNAR")
-    if not all(re.search(rf"\b{mechanism}\b", upper) for mechanism in mechanisms):
-        return {}
-    if not re.search(r"(?:模拟|注入|合成|inject|simulat|amputat)", question, re.IGNORECASE):
-        return {}
+    if not all(re.search(rf"\b{mechanism}\b", upper) for mechanism in mechanisms) or not re.search(
+        r"(?:模拟|注入|合成|inject|simulat|amputat)", question, re.IGNORECASE
+    ):
+        return {"data_intervention_mode": "sequence", "data_interventions": shared} if shared else {}
     requests = re.findall(r"(\d+(?:\.\d+)?)\s*[%％]", question)
     rates = list(dict.fromkeys(float(rate) / 100 for rate in requests if 0 < float(rate) < 100))
     rates = rates or ([.15, .30] if re.search(r"不同缺失比例|varying missing|different missing", question, re.I) else [.30])
-    return {"data_intervention_mode": "separate", "data_interventions": [
+    missingness = [
         {"type": "missingness", "mechanism": mechanism, "rate": rate, "scope": "both_folds"}
         for mechanism in mechanisms for rate in rates
-    ]}
+    ]
+    return {"data_intervention_mode": "separate", "data_interventions": [*shared, *missingness]}
 
 
 def normalize_interventions(config: dict) -> dict:
