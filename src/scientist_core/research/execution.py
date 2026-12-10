@@ -641,12 +641,13 @@ class SupervisorAdapter:
                 if generated and spec["task_type"] == "classification":
                     required = {spec["generated_plan"]["metrics"][m]["recipe"] for m in report["metrics"]}
                     audit_pool = "audit_labeled_fraction" in spec["generated_plan"]
-                    if audit_pool or required & (PROBABILITY_METRICS | AUDIT_METRICS):
+                    if audit_pool or required & (PROBABILITY_METRICS | AUDIT_METRICS | {"selection_stability_jaccard"}):
                         if prediction is None or split is None or evaluator_reference is None:
                             raise ExecutionError("FAILED_POLICY", "分类审计产物缺失，无法复算")
                         data = read_json(cell / "worker/training_data.json")
                         audit_inputs = audit_evaluator_inputs(prediction, data, evaluator_reference, split)
                         if ((required & PROBABILITY_METRICS and "probabilities" not in audit_inputs)
+                                or ("selection_stability_jaccard" in required and "selection_sets" not in audit_inputs)
                                 or ((audit_pool or required & AUDIT_METRICS) and "pseudo_label_audit" not in audit_inputs)
                                 or any(evaluator_input.get(k) != v for k, v in audit_inputs.items())):
                             raise ExecutionError("FAILED_POLICY", "监督评分与概率或伪标签审计输入不一致")

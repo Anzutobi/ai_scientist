@@ -44,7 +44,7 @@
    "additionalProperties": {
     "type": "object", "additionalProperties": false, "required": ["recipe", "direction"],
     "properties": {
-     "recipe": {"enum": ["accuracy", "macro_f1", "balanced_accuracy", "class_precision", "class_recall", "probability_formula", "audit_formula", "brier_score", "ece", "pseudo_label_accuracy", "pseudo_label_coverage", "mae", "rmse", "exact_match", "mean_formula", "confusion_formula", "ari", "nmi", "silhouette"]},
+     "recipe": {"enum": ["accuracy", "macro_f1", "balanced_accuracy", "class_precision", "class_recall", "probability_formula", "audit_formula", "brier_score", "ece", "pseudo_label_accuracy", "pseudo_label_coverage", "selection_stability_jaccard", "mae", "rmse", "exact_match", "mean_formula", "confusion_formula", "ari", "nmi", "silhouette"]},
      "direction": {"enum": ["maximize", "minimize"]},
      "description": {"type": "string", "minLength": 1, "maxLength": 500},
      "paper_id": {"type": "string", "minLength": 1, "maxLength": 300},

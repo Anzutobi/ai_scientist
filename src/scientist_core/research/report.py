@@ -375,13 +375,19 @@ def _experiment(lines: list[str], directory: Path, report: Path, node: dict, hea
         metrics = result["metrics"]
         lines.extend(["", "已核验的实验结果", "",
                       "| 指标 | 基线 | 候选 | 改善量 |", "| --- | ---: | ---: | ---: |"])
+        endpoint = spec.get("primary_endpoint")
+        if endpoint:
+            lines.extend([f"主要终点 · {_text(endpoint['measurement'])}", ""])
         for metric in (spec["primary_metric"], *spec["secondary_metrics"]):
             delta = metrics[f"delta_{metric}"]
             direction = spec.get("metric_directions", {}).get(metric)
             if direction is None and metric in {"mae", "rmse"}:
                 direction = "minimize"
             improvement = metrics.get(f"improvement_{metric}", -delta if direction == "minimize" else delta)
-            lines.append(f"| {METRICS.get(metric, metric)} | {metrics[f'baseline_{metric}']:.4f} "
+            label = METRICS.get(metric, metric)
+            if endpoint:
+                label += "（主要）" if metric == spec["primary_metric"] else "（辅助）"
+            lines.append(f"| {label} | {metrics[f'baseline_{metric}']:.4f} "
                          f"| {metrics[f'candidate_{metric}']:.4f} | {improvement:+.4f} |")
         lines.extend(["", "改善量为正表示表现改善。", "",
                       f"基准参考 · {_text(spec.get('benchmark_context') or '实验协议未记录基准可比性。')}",

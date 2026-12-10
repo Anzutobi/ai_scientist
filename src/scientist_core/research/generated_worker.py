@@ -33,6 +33,7 @@ test_rows 每行只有特征字典。返回与 test_rows 顺序一致的 Python 
 若 data.output_fields 非空，返回 JSON 对象，predictions 为最终预测标签。probabilities 为按编码 0..K-1 排列、每行和为一的概率矩阵，预测类别必须达到该行最大概率。
 当 data.audit_labeled_fraction 存在时，每个训练行有 sample_id，缺少 target 的行为唯一允许使用的无标签池。用带 target 的训练行拟合初始模型。不能使用测试行做任何训练或选阈值。
 如要求 pseudo_labels，请返回最终接受的训练伪标签列表 [{"sample_id":训练行ID,"label":编码标签}]；每个 ID 只报一次，完全未使用伪标签的臂返回 []。勿上报真实标签或汇总分数。
+如要求 selection_sets，按协议重复训练折内子采样，每次返回一个非空且无重复项的特征名数组。两臂沿用相同子采样计划，评分端计算两两 Jaccard。
 控制器已按 feature_scaling 准备输入，两个方法使用相同特征空间。训练声明的簇数选择规则必须在训练划分上执行。
 训练代码可自行定义训练算法、函数和类，使用标准库及声明过的已安装依赖。使用明确指定的输入特征。内部交叉验证、调参或概率校准时，把标准化、填补和特征选择放入每个内部训练折的 Pipeline。禁止下载、安装依赖、执行 shell 或读取参考标签。
 resources 是文件名到本地路径的映射。需要预训练权重或 tokenizer 时，从这些冻结文件加载，使用本地模式。
@@ -117,6 +118,14 @@ def _prediction_valid(payload: dict, data: dict, kind: str) -> bool:
                         or type(record["label"]) is not int or record["label"] not in classes):
                     return False
                 pool.remove(record["sample_id"])
+        if "selection_sets" in payload:
+            selected = payload["selection_sets"]
+            features = set(data["training_rows"][0]["features"])
+            if (not isinstance(selected, list) or not 2 <= len(selected) <= 100
+                    or any(not isinstance(row, list) or not row
+                           or any(not isinstance(name, str) or name not in features for name in row)
+                           or len(set(row)) != len(row) for row in selected)):
+                return False
         return True
     if kind == "clustering":
         return all(type(value) is int and 0 <= value < 2**31 for value in values)
@@ -150,6 +159,8 @@ def audit_evaluator_inputs(prediction, training, reference, split):
     result = {}
     if "probabilities" in prediction:
         result["probabilities"] = prediction["probabilities"]
+    if "selection_sets" in prediction:
+        result["selection_sets"] = prediction["selection_sets"]
     if "pseudo_labels" in prediction:
         ids = reference["audit_ids"]
         targets = reference["audit_targets"]
@@ -185,6 +196,8 @@ def prepare_cells(directory: Path, spec: dict, manifest: dict) -> tuple[dict, di
     output_fields = []
     if recipes & PROBABILITY_METRICS:
         output_fields.append("probabilities")
+    if "selection_stability_jaccard" in recipes:
+        output_fields.append("selection_sets")
     if "audit_labeled_fraction" in config:
         output_fields.append("pseudo_labels")
     elif recipes & AUDIT_METRICS:

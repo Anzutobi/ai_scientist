@@ -7,11 +7,37 @@ from unittest.mock import patch
 from scientist_core.contracts.loader import validate_artifact
 from scientist_core.research.generated_evaluator import score, validate_metrics
 from scientist_core.research.metric_registry import (
-    expand_registered_metrics, publish_metric, registered_metrics, verified_metric_source,
+    endpoint_problem, expand_registered_metrics, publish_metric, registered_metrics, verified_metric_source,
 )
 
 
 class MetricRegistrationTests(unittest.TestCase):
+    def test_stability_endpoint_requires_its_own_metric(self):
+        """分类正确率无法替代训练折内的特征选择稳定性。"""
+        candidate = {
+            "metric_candidates": ["balanced_accuracy", "selection_stability_jaccard"],
+            "primary_endpoint": {
+                "construct": "feature_selection_stability", "metric": "balanced_accuracy",
+                "direction": "maximize", "measurement": "Mean pairwise feature-set Jaccard similarity.",
+            },
+        }
+        directions = dict.fromkeys(candidate["metric_candidates"], "maximize")
+        self.assertIn("不能测量", endpoint_problem(candidate, directions))
+        candidate["primary_endpoint"]["metric"] = "selection_stability_jaccard"
+        self.assertIsNone(endpoint_problem(candidate, directions))
+        self.assertAlmostEqual(score("selection_stability_jaccard", None, None,
+                                     selection_sets=[["a"], ["a", "b"], ["b"]]), 1 / 3)
+
+    def test_mean_probability_error_cannot_masquerade_as_coverage_or_ranking(self):
+        """逐样本概率损失无法计算集合覆盖率或错误排序。"""
+        candidate = {"metric_candidates": ["mean_error"],
+                     "generated_plan": {"metrics": {"mean_error": {"recipe": "probability_formula"}}},
+                     "primary_endpoint": {"metric": "mean_error", "direction": "minimize"}}
+        for construct in ("prediction_set_coverage", "error_ranking"):
+            with self.subTest(construct=construct):
+                candidate["primary_endpoint"]["construct"] = construct
+                self.assertIn("不能测量", endpoint_problem(candidate, {"mean_error": "minimize"}))
+
     def test_publish_reuse_and_reject_conflicts(self):
         """并发提交同一经核验定义只发布一次，另一任务可按摘要读取。"""
         quote = "Sensitivity is the proportion of correctly detected positives."

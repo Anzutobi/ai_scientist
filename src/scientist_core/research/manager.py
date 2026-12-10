@@ -26,6 +26,7 @@ from .innovation import _substantive_revision_fields, screen_innovation_novelty
 from .intent import INNOVATION, load_research_mode
 from .layout import experiment_directory, hypothesis_directory
 from .literature_refs import benchmark_rows
+from .metric_registry import endpoint_problem
 from .models import ResearchBrief
 from .policy import DecisionPolicy, PlannerRecommendationPolicy, TransitionError
 from .planner import PlannerError, ResearchPlanner
@@ -1000,6 +1001,12 @@ class ExperimentManager:
             raise PlannerError("基线未列入假设候选", "baseline_ref")
         if spec["executor_id"] == GENERATED and spec.get("generated_plan") != hypothesis.get("generated_plan"):
             raise PlannerError("generated_plan 与已审核的评价方案不一致", "generated_plan")
+        if problem := endpoint_problem(hypothesis, entry["metric_directions"]):
+            raise PlannerError(problem, "primary_endpoint")
+        endpoint = hypothesis.get("primary_endpoint")
+        if endpoint and (spec.get("primary_endpoint") != endpoint or spec["primary_metric"] != endpoint["metric"]
+                         or spec["secondary_metrics"] != hypothesis.get("secondary_endpoints", spec["secondary_metrics"])):
+            raise PlannerError("实验须沿用假设登记的主要终点与辅助终点", "primary_endpoint")
         metrics = [spec["primary_metric"], *spec["secondary_metrics"]]
         seeds = spec["seeds"]
         policy = spec["resource_budget"]

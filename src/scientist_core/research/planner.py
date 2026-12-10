@@ -14,7 +14,7 @@ from ..capabilities.skills import load_skill
 from ..contracts.loader import ContractError, load_schema, read_json, validate_artifact
 from .budget import BudgetError
 from .generated_evaluator import validate_metrics
-from .metric_registry import expand_registered_metrics, registered_metrics
+from .metric_registry import METRIC_CONSTRUCTS, endpoint_problem, expand_registered_metrics, registered_metrics
 from .models import ResearchBrief
 from .resources import (GENERATED, GENERATED_CAPABILITY, generated_entry, validate_dataset_source,
                         validate_local_sources)
@@ -263,6 +263,7 @@ class ResearchPlanner:
         context = {
             "generated_experiment_capability": GENERATED_CAPABILITY,
             "registered_metrics": registered_metrics(),
+            "metric_constructs": METRIC_CONSTRUCTS,
             "metric_sources": [{"paper_id": row["paper_id"], "metrics": row.get("fields", {}).get("metrics", [])[:3]}
                                for row in evidence_rows if row.get("paper_id") and row.get("fields", {}).get("metrics")][:8],
             "generated_plan_schema": load_schema("generated_plan"),
@@ -314,6 +315,8 @@ class ResearchPlanner:
                 system_prompt += (
                     INNOVATION_GUIDANCE + "\n本次是创新探索。先围绕 innovation_research_frame 中有证据引用的 Gap 提出候选，"
                     "每项 Idea 明确写出聚焦、可检验的 research_question，并区分 target_phenomenon 与假设 claim。"
+                    "提供 primary_claim、primary_endpoint 和 secondary_endpoints；主终点的 construct 须与 metric_constructs 对应，"
+                    "并直接衡量核心主张。例如特征集合稳定性不能用 Balanced Accuracy 代测。"
                     "候选必须有不同的核心机制，不能仅靠换分类器、数据集、指标或调参形成差异。"
                     "每个候选都必须使用 python.generated.v1，明确具体机制与可证伪预测，"
                     "dataset 可使用 discover:public、公开直链或内置数据。不得把重新比较已知方法包装成创新。"
@@ -350,6 +353,8 @@ class ResearchPlanner:
                             "research_question", brief.research_question,
                         ))
                         item.setdefault("target_phenomenon", item["claim"])
+                        if not item.get("primary_claim") or not item.get("primary_endpoint"):
+                            raise ContractError("创新 Idea 须显式声明 primary_claim 和 primary_endpoint")
                         if not item.get("related_evidence_ids"):
                             raise ContractError("创新 Idea 必须引用支持其研究问题或机制的文献证据")
                 return hypotheses
@@ -581,7 +586,9 @@ class ResearchPlanner:
             validate_artifact("generated_plan", config, source="Planner resources")
             validate_dataset_source(config["dataset"], brief.dataset_format, pending=True)
             validate_local_sources(config, brief.background)
-            generated_entry(hypothesis)
+            entry = generated_entry(hypothesis)
+            if problem := endpoint_problem(hypothesis, entry["metric_directions"]):
+                raise PlannerError(problem, "primary_endpoint")
         elif brief.dataset_format and executor != "unsupported":
             raise ValueError("已提供本地数据，使用 python.generated.v1 读取 input:dataset")
         if not set(hypothesis["related_evidence_ids"]) <= valid_ids:
@@ -1094,6 +1101,15 @@ class ResearchPlanner:
             }
         if payload.get("executor_id") == GENERATED:
             payload["generated_plan"] = hypothesis["generated_plan"]
+        if endpoint := hypothesis.get("primary_endpoint"):
+            payload["primary_endpoint"] = dict(endpoint)
+            payload["primary_metric"] = endpoint["metric"]
+            payload["secondary_metrics"] = list(hypothesis.get("secondary_endpoints", payload["secondary_metrics"]))
+            payload["metric_directions"] = {
+                name: entry["metric_directions"][name]
+                for name in (payload["primary_metric"], *payload["secondary_metrics"])
+            }
+            payload["resource_budget"]["max_evaluator_calls"] = 1 + len(payload["secondary_metrics"])
         payload.update(schema_version=1, hypothesis_id=hypothesis["hypothesis_id"],
                        source_plan_version="RP_v1", experiment_id=experiment_id,
                        experiment_kind=kind, research_question=brief.research_question)

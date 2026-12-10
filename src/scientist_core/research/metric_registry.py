@@ -9,7 +9,46 @@ import re
 from tempfile import NamedTemporaryFile
 
 from ..contracts.loader import read_json
-from .generated_evaluator import validate_metrics
+from .generated_evaluator import DIRECTIONS, validate_metrics
+
+METRIC_CONSTRUCTS = {
+    "accuracy": ("classification_performance",),
+    "macro_f1": ("balanced_classification", "classification_performance"),
+    "balanced_accuracy": ("balanced_classification", "classification_performance"),
+    "class_precision": ("class_precision",),
+    "class_recall": ("class_recall",),
+    "ece": ("probability_calibration",),
+    "brier_score": ("probability_quality", "probability_calibration"),
+    "selection_stability_jaccard": ("feature_selection_stability",),
+    "pseudo_label_accuracy": ("pseudo_label_accuracy",),
+    "pseudo_label_coverage": ("pseudo_label_coverage",),
+    "mae": ("regression_error",),
+    "rmse": ("regression_error",),
+    "ari": ("clustering_quality",),
+    "nmi": ("clustering_quality",),
+    "silhouette": ("clustering_quality",),
+    "exact_match": ("exact_match", "classification_performance"),
+}
+
+
+def endpoint_problem(hypothesis: dict, directions: dict) -> str | None:
+    """在评价或调度时校验主终点与登记配方、方向和构念一致。"""
+    endpoint = hypothesis.get("primary_endpoint")
+    if endpoint is None:
+        return None
+    metric, construct = endpoint["metric"], endpoint["construct"]
+    if directions.get(metric) != endpoint["direction"] or metric not in hypothesis["metric_candidates"]:
+        return "主要终点必须使用候选登记且方向一致的可计算指标"
+    config = hypothesis.get("generated_plan", {})
+    definition = config.get("metrics", {}).get(metric, {})
+    recipe = definition.get("recipe", metric)
+    known = METRIC_CONSTRUCTS.get(recipe, ())
+    if construct not in known and not (construct == "research_specific" and recipe not in DIRECTIONS):
+        return f"指标 {metric} 的配方 {recipe} 不能测量所选构念 {construct}"
+    secondary = hypothesis.get("secondary_endpoints", [])
+    if metric in secondary or set(secondary) - (set(directions) & set(hypothesis["metric_candidates"])):
+        return "辅助终点必须使用不同于主终点的登记指标"
+    return None
 
 
 def _directory() -> Path:

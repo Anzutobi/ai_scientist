@@ -17,7 +17,7 @@ from ..contracts.loader import (ContractError, load_task, now_iso, read_json, sh
 from .budget import remaining_seconds
 from .generated_evaluator import validate_metrics
 from .layout import hypothesis_directory
-from .metric_registry import is_registered, publish_metric, verified_metric_source
+from .metric_registry import endpoint_problem, is_registered, publish_metric, verified_metric_source
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
 
 RULESET = "protocol-rules-v2"
@@ -205,7 +205,10 @@ class ProtocolManagement:
             if not evaluator or not set(entry["metrics"]) <= set(evaluator.get("supported_metrics", [])):
                 problems.append(issue("evaluator_ref", "Supervisor 注册表未批准评价器或指标",
                                       "选择受支持且适合假设的评价器"))
+        if problem := endpoint_problem(hypothesis, entry["metric_directions"]):
+            problems.append(issue("primary_endpoint", problem, "选择能直接测量主要主张的可计算指标"))
         context = {"review_scope": "本轮审核指标、数据划分及评价器能否公平衡量假设。训练数据如何注入噪声、缺失概率及增强参数在下一轮实验步骤中冻结并独立审查。仅当问题影响评分本身时才在本轮要求退修。",
+                   "primary_claim": hypothesis.get("primary_claim"), "primary_endpoint": hypothesis.get("primary_endpoint"),
                    "claim": hypothesis["claim"], "predictions": hypothesis["predictions"],
                    "falsification_criteria": hypothesis["falsification_criteria"],
                    "backend": "同一数据划分上的 baseline/candidate 配对实验，每次只运行一对方法",

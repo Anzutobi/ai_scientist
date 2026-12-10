@@ -6,6 +6,7 @@ from collections import Counter
 import json
 import math
 from pathlib import Path
+from itertools import combinations
 from statistics import fmean
 
 DIRECTIONS = {"accuracy": "maximize", "macro_f1": "maximize", "balanced_accuracy": "maximize",
@@ -13,7 +14,8 @@ DIRECTIONS = {"accuracy": "maximize", "macro_f1": "maximize", "balanced_accuracy
               "ari": "maximize", "nmi": "maximize", "silhouette": "maximize",
               "class_precision": "maximize", "class_recall": "maximize",
               "brier_score": "minimize", "ece": "minimize",
-              "pseudo_label_coverage": "maximize", "pseudo_label_accuracy": "maximize"}
+              "pseudo_label_coverage": "maximize", "pseudo_label_accuracy": "maximize",
+              "selection_stability_jaccard": "maximize"}
 
 PROBABILITY_METRICS = {"brier_score", "ece", "probability_formula"}
 AUDIT_METRICS = {"pseudo_label_accuracy", "pseudo_label_coverage", "audit_formula"}
@@ -94,12 +96,20 @@ def _audit_score(recipe, audit, formula):
 
 
 def score(recipe, targets, predictions, formula=None, *, positive_label=None, features=None, distance="euclidean",
-          probabilities=None, bins=10, pseudo_label_audit=None):
+          probabilities=None, bins=10, pseudo_label_audit=None, selection_sets=None):
     """对独立参考目标和 Worker 预测计算指定指标。"""
     if recipe in PROBABILITY_METRICS:
         return _probability_score(recipe, targets, predictions, probabilities, bins, formula)
     if recipe in AUDIT_METRICS:
         return _audit_score(recipe, pseudo_label_audit, formula)
+    if recipe == "selection_stability_jaccard":
+        if not isinstance(selection_sets, list) or not 2 <= len(selection_sets) <= 100:
+            raise ValueError("特征稳定性评分需要至少两次训练子采样的特征集合")
+        if any(not isinstance(row, list) or not row or any(not isinstance(name, str) for name in row)
+               or len(row) != len(set(row)) for row in selection_sets):
+            raise ValueError("特征集合必须包含唯一的特征名")
+        sets = [set(row) for row in selection_sets]
+        return fmean(len(left & right) / len(left | right) for left, right in combinations(sets, 2))
     if recipe == "silhouette":
         from sklearn.metrics import silhouette_score
 
@@ -156,7 +166,8 @@ def validate_metrics(definitions, task_type, *, has_targets=True, distance="eucl
     """核对指标与数据契约及冻结的预期样例，返回运行时合法分数范围。"""
     compatible = {
         "classification": {"accuracy", "exact_match", "macro_f1", "balanced_accuracy", "class_precision",
-                           "class_recall", "mean_formula", "confusion_formula"} | PROBABILITY_METRICS | AUDIT_METRICS,
+                           "class_recall", "mean_formula", "confusion_formula",
+                           "selection_stability_jaccard"} | PROBABILITY_METRICS | AUDIT_METRICS,
         "regression": {"mae", "rmse", "mean_formula", "exact_match"},
         "structured": {"exact_match"},
         "clustering": CLUSTER_RECIPES if has_targets else {"silhouette"},
@@ -209,6 +220,7 @@ class GeneratedEvaluator:
         self.definitions = payload["metric_definitions"]
         self.probabilities = payload.get("probabilities")
         self.audit = payload.get("pseudo_label_audit")
+        self.selection_sets = payload.get("selection_sets")
         self.supported_metrics = tuple(self.definitions)
 
     def score(self, metric):
@@ -217,7 +229,8 @@ class GeneratedEvaluator:
         value = score(definition["recipe"], self.targets, self.predictions, definition.get("formula"),
                       positive_label=definition.get("positive_label"),
                       features=self.features, distance=self.distance, probabilities=self.probabilities,
-                      bins=definition.get("bins", 10), pseudo_label_audit=self.audit)
+                      bins=definition.get("bins", 10), pseudo_label_audit=self.audit,
+                      selection_sets=self.selection_sets)
         if not math.isfinite(value):
             raise ValueError("指标输出必须是有限数值")
         return value

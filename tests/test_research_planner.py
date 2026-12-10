@@ -498,6 +498,10 @@ class PlannerTests(unittest.TestCase):
                                      "evidence_refs": ["EV_001"]}],
                  "unknowns": [], "evidence_refs": ["EV_001"]}
         payload = {"hypotheses": [innovative_hypothesis(f"H{index}") for index in range(1, 4)]}
+        for candidate in payload["hypotheses"]:
+            candidate.update(primary_claim="The candidate improves classification accuracy.",
+                             primary_endpoint={"construct": "classification_performance", "metric": "accuracy",
+                                               "direction": "maximize", "measurement": "Fraction of correct predictions."})
         ideas = ResearchPlanner(lambda _: payload).generate_innovative_ideas(
             self.brief(), {"summary": "Evidence summary."},
             [{"evidence_id": "EV_001"}, {"evidence_id": "EV_002"}],
