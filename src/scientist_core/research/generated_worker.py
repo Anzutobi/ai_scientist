@@ -52,6 +52,17 @@ class WorkerRepairExhausted(GeneratedWorkerError):
     """同一训练代码经过允许的五次修复后仍无法运行。"""
 
 
+def _repair_hint(failures: list[str]) -> str:
+    """针对辅助输出缺失的失败明确重申 predictions 和附加字段契约。"""
+    if failures and "输出契约错误" in failures[-1]:
+        return (
+            "\n上次失败是输出契约错误。当前 data.output_fields 已要求辅助字段，"
+            "predict 必须返回一个字典，键集合恰好为 predictions 加 data.output_fields。"
+            "predictions 必须是与 test_rows 等长的最终预测列表，不能省略。"
+        )
+    return ""
+
+
 def _environment() -> dict:
     """只把运行 Python 所需环境传给训练进程，省略各服务凭据。"""
     allowed = {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR", "COMSPEC",
@@ -357,8 +368,9 @@ print(json.dumps({"python": sys.version.split()[0], "versions": versions, "missi
             arm_profile["first_fold_labeled_counts"] = dict(Counter(row["target"] for row in rows if "target" in row))
         for attempt in range(1, (1 if pilot else max_repairs + 1) + 1):
             if not pilot:
+                repair_hint = _repair_hint(failures)
                 reply = chat([
-                    {"role": "system", "content": WORKER_PROMPT},
+                    {"role": "system", "content": WORKER_PROMPT + repair_hint},
                     {"role": "user", "content": json.dumps({
                         "arm": arm, "method": method, "task_type": spec["task_type"],
                         "experimental_procedure": spec.get("experimental_procedure", {}).get(arm),

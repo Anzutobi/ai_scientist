@@ -125,6 +125,16 @@ class ProcedureTests(unittest.TestCase):
         steps[-1]["input"] = ["model", "complete_evaluation"]
         self.assertEqual(procedure_problems(self.procedure), [])
 
+    def test_training_fitted_imputer_can_transform_evaluation_fold(self):
+        """明确标记仅使用训练折拟合统计量时不误判为留出泄漏。"""
+        steps = self.procedure["candidate"]["steps"]
+        steps.insert(0, _step("impute", ["training_fold"], "imputation_means", "fit_mean"))
+        steps.insert(2, {**_step("impute", ["evaluation_fold", "imputation_means"], "imputed_evaluation",
+                                 "transform_mean"),
+                         "parameters": {"fit_on": "training_fold", "use_fitted": True}})
+        steps[-1]["input"] = ["model", "imputed_evaluation"]
+        self.assertEqual(procedure_problems(self.procedure), [])
+
     def test_training_pool_predictions_can_feed_final_fit(self):
         """训练池预测允许供采样或伪标签使用，最终模型仍须在留出折评分。"""
         steps = self.procedure["candidate"]["steps"]

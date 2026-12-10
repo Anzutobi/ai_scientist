@@ -10,6 +10,7 @@ from unittest.mock import patch
 from scientist_core.contracts.loader import now_iso, read_json, write_json_atomic
 from scientist_core.research.execution import SupervisorAdapter
 from scientist_core.research.generated_evaluator import validate_metrics
+from scientist_core.research.generated_worker import _repair_hint
 from scientist_core.research.manager import ExperimentManager
 from scientist_core.research.models import ResearchBrief
 from scientist_core.research.planner import ResearchPlanner
@@ -218,6 +219,13 @@ class GeneratedExperimentTests(unittest.TestCase):
 
 class GeneratedMetricTests(unittest.TestCase):
     """检查结构化指标和错误公式的评分边界。"""
+
+    def test_output_contract_repair_requires_predictions_and_auxiliary_fields(self):
+        """辅助稳定性输出失败后，修复提示不能遗漏最终预测。"""
+        hint = _repair_hint(["输出契约错误：predict 必须返回字典"])
+        self.assertIn("predictions", hint)
+        self.assertIn("data.output_fields", hint)
+        self.assertEqual(_repair_hint(["SyntaxError"]), "")
 
     def test_custom_formula_rejects_python_attributes(self):
         """通用评价公式只能表述算术，不能访问 Python 对象字段。"""

@@ -22,7 +22,10 @@ def main():
     fields = data.get("output_fields", [])
     if fields:
         if not isinstance(value, dict) or set(value) != {"predictions", *fields}:
-            raise ValueError(f"训练代码应返回 predictions 和 {fields}")
+            raise ValueError(
+                f"输出契约错误：predict 必须返回字典，键集合恰好为 predictions 和 {fields}，"
+                f"当前键为 {sorted(value) if isinstance(value, dict) else type(value).__name__}"
+            )
         output = value
     else:
         output = {"predictions": list(value)}

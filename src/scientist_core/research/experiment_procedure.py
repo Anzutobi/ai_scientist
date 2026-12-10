@@ -49,10 +49,17 @@ def procedure_problems(procedure: dict) -> list[tuple[str, str]]:
                 problems.append((field, "留出集标签只供独立评分，不能供模型或预处理使用"))
             if (op in TRAINING_OPERATIONS or phase == "training") and roles & {"evaluation", "reference"}:
                 problems.append((field, "训练步骤只能访问训练折及由训练折得到的产物"))
-            if op in {"impute", "select_features"} and "evaluation" in roles and not any(
-                "training" in artifacts[name] and "evaluation" not in artifacts[name] for name in inputs
-            ):
-                problems.append((field, "留出折只能应用训练折已拟合的插补器或选择器"))
+            if op in {"impute", "select_features"} and "evaluation" in roles:
+                fitted_on_training = any(
+                    "training" in artifacts[name] and "evaluation" not in artifacts[name] for name in inputs
+                )
+                controller_fit = (
+                    op == "impute"
+                    and step.get("parameters", {}).get("fit_on") == "training_fold"
+                    and step.get("parameters", {}).get("use_fitted") is True
+                )
+                if not fitted_on_training and not controller_fit:
+                    problems.append((field, "留出折只能应用训练折已拟合的插补器或选择器"))
             if op == "fit_estimator":
                 models.add(output)
             if op == "predict" or (op == "custom" and phase == "inference"
