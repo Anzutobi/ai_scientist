@@ -97,7 +97,8 @@ class ResearchResultAdapter:
         expected_seeds = tuple(seed for _, seed in pairs)
         multiple_conditions = len(pairs) != len(spec["seeds"])
         cells = result.get("cells")
-        if not isinstance(cells, list) or len(cells) != len(expected_seeds) * 2:
+        arms = {"baseline", "candidate", *(("control",) if spec.get("control_ref") else ())}
+        if not isinstance(cells, list) or len(cells) != len(expected_seeds) * len(arms):
             raise ResearchResultError("Supervisor result is missing paired seed cells")
         paired: dict[tuple[int, int], dict[str, dict[str, float]]] = {pair: {} for pair in pairs}
         cell_by_pair_arm: dict[tuple[tuple[int, int], str], dict] = {}
@@ -105,7 +106,7 @@ class ResearchResultAdapter:
         for cell in cells:
             seed, arm = cell.get("seed"), cell.get("arm")
             pair = (cell.get("condition_index", 1), seed)
-            if pair not in paired or arm not in {"baseline", "candidate"} or (pair, arm) in cell_by_pair_arm:
+            if pair not in paired or arm not in arms or (pair, arm) in cell_by_pair_arm:
                 raise ResearchResultError("Supervisor result contains an unknown or duplicate seed cell")
             cell_id = f"cell-{pair_indexes[pair]:02d}-{arm}"
             folder = directory / cell_id
@@ -148,8 +149,8 @@ class ResearchResultAdapter:
                 raise ResearchResultError("verified cell is missing its metric values")
             paired[pair][arm] = {metric: _finite(values.get(metric), f"{cell.get('run_id')}/{metric}")
                                  for metric in metric_names}
-        if any(set(arms) != {"baseline", "candidate"} for arms in paired.values()):
-            raise ResearchResultError("each seed must have one baseline and one candidate result")
+        if any(set(values) != arms for values in paired.values()):
+            raise ResearchResultError("each seed must have every planned experiment arm")
 
         supervisor_ids = [cell.get("run_id") for cell in cells]
         if manifest.get("supervisor_run_ids") != supervisor_ids:
@@ -162,7 +163,15 @@ class ResearchResultAdapter:
                            for metric in metric_names}
         candidate_values = {metric: tuple(paired[pair]["candidate"][metric] for pair in pairs)
                             for metric in metric_names}
-        self._verify_summary(result.get("metrics", {}), baseline_values, candidate_values, metric_names)
+        summary = result.get("metrics", {})
+        self._verify_summary(summary, baseline_values, candidate_values, metric_names)
+        if "control" in arms:
+            for metric in metric_names:
+                control = sum(paired[pair]["control"][metric] for pair in pairs) / len(pairs)
+                delta = sum(candidate_values[metric]) / len(pairs) - control
+                for name, expected in ((f"control_{metric}", control), (f"delta_control_{metric}", delta)):
+                    if not math.isclose(_finite(summary.get(name), name), expected, rel_tol=1e-12, abs_tol=1e-12):
+                        raise ResearchResultError(f"verified summary differs from control cells for {name}")
         directions = dict(spec.get("metric_directions", {}))
         for metric in metric_names:
             directions.setdefault(metric, "minimize" if metric in {"mae", "rmse"} else "maximize")

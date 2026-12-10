@@ -322,6 +322,8 @@ def _experiment(lines: list[str], directory: Path, report: Path, node: dict, hea
                   f"- 比较 · {spec['baseline_ref']} → {spec['method_ref']}",
                   f"- 评价器 · {spec['evaluator_ref']}　种子 · {', '.join(map(str, spec['seeds']))}"])
     result_cells = (node.get("result") or {}).get("cells", [])
+    if spec.get("control_ref"):
+        lines.append(f"- 额外对照 · {_text(spec['control_ref'])}")
     counts = result_cells[0].get("sample_counts") if result_cells else None
     if counts:
         lines.append(f"- 每组训练 {counts['train_rows']} 条，评价 {counts['evaluation_rows']} 条")
@@ -433,19 +435,30 @@ def _experiment(lines: list[str], directory: Path, report: Path, node: dict, hea
                 label += "（主要）" if metric == spec["primary_metric"] else "（辅助）"
             lines.append(f"| {label} | {metrics[f'baseline_{metric}']:.4f} "
                          f"| {metrics[f'candidate_{metric}']:.4f} | {improvement:+.4f} |")
+        if spec.get("control_ref"):
+            lines.extend(["", "| 指标 | 额外对照 | 候选 − 额外对照 |", "| --- | ---: | ---: |"])
+            for metric in (spec["primary_metric"], *spec["secondary_metrics"]):
+                lines.append(f"| {METRICS.get(metric, metric)} | {metrics[f'control_{metric}']:.4f} | "
+                             f"{metrics[f'delta_control_{metric}']:+.4f} |")
         lines.extend(["", "改善量为正表示表现改善。", "",
                       f"基准参考 · {_text(spec.get('benchmark_context') or '实验协议未记录基准可比性。')}",
                       "", "预先登记的确认实验判定条件" if spec.get("pilot_feasibility") else "预先登记的晋升条件", "",
                       *[f"- {_text(condition)}" for condition in spec["promotion_conditions"]]])
         if result.get("condition_metrics"):
-            lines.extend(["", "各干预条件的核验结果", "", "| 干预 | 指标 | 基线均值 ± 标准差 | 候选均值 ± 标准差 |",
-                          "| --- | --- | ---: | ---: |"])
+            control_header = " 额外对照均值 ± 标准差 |" if spec.get("control_ref") else ""
+            control_align = " ---: |" if spec.get("control_ref") else ""
+            lines.extend(["", "各干预条件的核验结果", "",
+                          f"| 干预 | 指标 | 基线均值 ± 标准差 | 候选均值 ± 标准差 |{control_header}",
+                          f"| --- | --- | ---: | ---: |{control_align}"])
             for row in result["condition_metrics"]:
                 label = "，".join(f"{item['mechanism']} {item['rate']:.0%}" for item in row["condition"])
                 for metric, stats in row["metrics"].items():
-                    lines.append(f"| {label} | {METRICS.get(metric, metric)} | "
+                    line = (f"| {label} | {METRICS.get(metric, metric)} | "
                                  f"{stats['baseline_mean']:.4f} ± {stats['baseline_sd']:.4f} | "
                                  f"{stats['candidate_mean']:.4f} ± {stats['candidate_sd']:.4f} |")
+                    if "control_mean" in stats:
+                        line += f" {stats['control_mean']:.4f} ± {stats['control_sd']:.4f} |"
+                    lines.append(line)
     assessment = node.get("assessment")
     if assessment:
         lines.extend(["", f"**Planner · {_label(assessment['recommended_action'])}**",

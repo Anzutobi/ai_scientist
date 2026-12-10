@@ -13,10 +13,18 @@ TRAINING_OPERATIONS = {"downsample_classes", "inject_label_noise", "sample_train
 EVALUATOR_OPERATIONS = {"score", "aggregate"}
 
 
+def experiment_arms(spec: dict) -> dict[str, str]:
+    """按固定顺序列出共享数据的实验组及各组登记方法。"""
+    methods = {"baseline": spec["baseline_ref"], "candidate": spec["method_ref"]}
+    if spec.get("control_ref"):
+        methods["control"] = spec["control_ref"]
+    return methods
+
+
 def bind_imputation_inputs(procedure: dict) -> dict:
     """把明确声明了训练折拟合的插补步骤绑定到唯一的训练产物。"""
     procedure = deepcopy(procedure)
-    for arm in ARMS:
+    for arm in (*ARMS, "control"):
         plan = procedure.get(arm)
         if not isinstance(plan, dict):
             continue
@@ -54,7 +62,7 @@ def bind_imputation_inputs(procedure: dict) -> dict:
 def procedure_problems(procedure: dict) -> list[tuple[str, str]]:
     """核对两臂的操作流，将具体问题交回实验协议审核。"""
     problems = []
-    for arm in ARMS:
+    for arm in (*ARMS, *(("control",) if "control" in procedure else ())):
         path = f"experimental_procedure.{arm}"
         plan = procedure.get(arm)
         if not isinstance(plan, dict):

@@ -93,6 +93,7 @@ primary_metric、secondary_metrics、benchmark_context、seeds、
 resource_budget (max_wall_seconds、max_evaluator_calls，每个 cell 的评价次数等于指标数)、
 controls (same_data_split、paired_seed 为 true)、promotion_conditions、stop_conditions。
 通用 Python Pilot 的 experimental_procedure.baseline/candidate 均返回 description 和 steps。每步给出 operation、method、input（输入名数组）、output（产物名）及必要的 parameters。
+当假设明确要求第二种对照时，从 baseline_candidates 选择额外方法作为 control_ref，并在 experimental_procedure.control 写完整步骤。所有组使用相同划分和条件。若任务要求比较简单填补、缺失指示和候选方法，两个对照使用同一分类器，各自完整实现简单填补与简单填补加指示。
 如果一步产生多个供后续使用的产物，用 additional_outputs 列出其余产物名，例如子采样特征集合。diagnostics 只声明要记录的检查内容。
 控制器输入为 training_fold、training_labels、evaluation_fold；reference_labels 只供独立 score 使用。外层划分已完成，直接使用两个折。用 fit_estimator 显式产出模型，再用 predict 引用模型和留出特征。模型前的复杂操作可以用 custom，声明数学定义、phase 和诊断输出。只有自定义训练步骤直接产出模型时设置 parameters.produces_model=true，只有自定义推理步骤产出预测时设置 parameters.produces_predictions=true。
 若候选机制为集成重加权且使用固定权重，在预测步骤声明 method=weighted_ensemble 和 parameters.ensemble_weights。
@@ -338,6 +339,7 @@ class ResearchPlanner:
                     "用户要求比较多个合成干预机制或比例时，所有候选复用一致的 data_interventions，"
                     "配置 data_intervention_mode=separate 分别比较每个条件；不要把多个机制叠到同一批样本。"
                     "MAR 的 driver_column 必须保持可见，不得同时出现在 columns。"
+                    "若任务要求比较简单填补、带缺失指示变量和最终候选，baseline_candidates 的前两项必须分别登记简单填补、简单填补加缺失指示变量，分类器控制一致。"
                 )
             if attempt:
                 system_prompt += (
@@ -1106,6 +1108,19 @@ class ResearchPlanner:
             payload.update({key: entry[key] for key in fixed})
             if payload.get("method_ref") not in entry["method_refs"]:
                 payload["method_ref"] = entry["method_refs"][0]
+            if kind == "PILOT" and not user_experiment_spec:
+                procedure = payload.get("experimental_procedure") or {}
+                question = brief.research_question.casefold()
+                requires_missing_control = (
+                    "缺失指示变量" in question and "简单填补" in question and "候选方法" in question
+                )
+                if requires_missing_control and not payload.get("control_ref"):
+                    payload["control_ref"] = next((name for name in hypothesis["baseline_candidates"][1:]
+                                                   if name not in {entry["baseline_ref"], payload["method_ref"]}), None)
+                if (requires_missing_control or payload.get("control_ref")) and (
+                        not payload.get("control_ref") or not isinstance(procedure.get("control"), dict)):
+                    raise PlannerError("请登记独立的 control_ref，并提供对应的结构化对照步骤",
+                                       "experimental_procedure.control")
             self._bind_generated_protocol(payload, entry, kind, previous)
         else:
             entry = next((item for item in entries if item["executor_id"] == payload.get("executor_id")),

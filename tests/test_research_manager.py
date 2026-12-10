@@ -195,6 +195,12 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(len([node for node in tree["nodes"] if node.get("spec")]), 1)
         self.assertEqual(tree["hypotheses"][0]["status"], "INFEASIBLE_RESOURCE")
         self.assertIn("至少需要 6 个实验单元", tree["hypotheses"][0]["failure_reason"])
+        self.task["budget"]["max_experiment_cells"] = 8
+        manager.budget = self.task["budget"]
+        resumed = manager.run()
+        self.assertEqual([node["spec"]["experiment_kind"] for node in resumed["nodes"] if node.get("spec")],
+                         ["PILOT", "CONFIRMATION"])
+        self.assertEqual(resumed["status"], "FEASIBILITY_COMPLETE")
 
     def test_estimated_cost_over_remaining_budget_pauses_until_budget_increases(self):
         """API 费用预算不足时保存候选检查点以便明确追加预算后恢复。"""

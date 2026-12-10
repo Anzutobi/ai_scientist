@@ -57,17 +57,31 @@ class AuditTests(unittest.TestCase):
                  "columns": ["z"], **({"driver_column": "x"} if mechanism == "MAR" else {})}
                 for mechanism in ("MCAR", "MAR", "MNAR")
             ], metrics={"accuracy": {"recipe": "accuracy", "direction": "maximize"}})
+            procedure = {"description": "Fixed prediction fixture", "steps": [
+                {"operation": "fit_estimator", "method": "constant", "input": ["training_fold"], "output": "model"},
+                {"operation": "predict", "method": "constant", "input": ["model", "evaluation_fold"],
+                 "output": "predictions"},
+            ]}
             planned.update(primary_metric="accuracy", secondary_metrics=[], metric_directions={"accuracy": "maximize"},
+                           control_ref="simple imputation with indicators",
+                           experimental_procedure=dict.fromkeys(("baseline", "candidate", "control"), procedure),
                            resource_budget={"max_wall_seconds": 120, "max_evaluator_calls": 1})
             confirmed = {**planned, "experiment_kind": "CONFIRMATION", "seeds": [42, 43, 44]}
             source = "def predict(train_rows, test_rows, seed, resources):\n    return [0] * len(test_rows)\n"
+            control_source = ("def predict(train_rows, test_rows, seed, resources):\n"
+                              "    return [int(row['x']) % 2 for row in test_rows]\n")
+
+            def respond(messages, **kwargs):
+                arm = json.loads(messages[-1]["content"])["arm"]
+                return {"source": control_source if arm == "control" else source}
+
             adapter = SupervisorAdapter(BUNDLED_SUPERVISOR, trusted_generated=True, offline=True,
-                                        generated_chat=lambda *args, **kwargs: {"source": source})
+                                        generated_chat=respond)
             with patch.dict(os.environ, {"SCIENTIST_RESOURCE_ROOT": temporary}):
                 pilot = adapter.execute("conditions", planned, root / "pilot")
                 result = adapter.execute("conditions", confirmed, root / "confirmed", pilot_directory=root / "pilot")
 
-            self.assertEqual(len(pilot["cells"]), 6)
+            self.assertEqual(len(pilot["cells"]), 9)
             preflight = preflight_interventions(root / "pilot", planned)
             self.assertEqual(len(preflight), 3)
             for index, check in enumerate(preflight, 1):
@@ -76,9 +90,10 @@ class AuditTests(unittest.TestCase):
                 self.assertNotIn("evaluation_mask", preview)
                 self.assertEqual(preview["training_diagnostics"], split["interventions"][0]["training_diagnostics"])
                 self.assertEqual(preview["evaluation_diagnostics"], split["interventions"][0]["evaluation_diagnostics"])
-            self.assertEqual(len(result["cells"]), 18)
+            self.assertEqual(len(result["cells"]), 27)
             self.assertEqual(result["verification_status"], "VERIFIED")
             self.assertEqual(result["metrics"]["n_seeds"], 3)
+            self.assertEqual(result["metrics"]["control_accuracy"], 1.0)
             from scientist_core.analysis.error_analysis import ErrorAnalysisService
 
             diagnostics = ErrorAnalysisService().analyze(root / "confirmed", {
@@ -93,12 +108,16 @@ class AuditTests(unittest.TestCase):
                              ["MCAR", "MAR", "MNAR"])
             for condition in result["condition_metrics"]:
                 self.assertEqual(condition["metrics"]["accuracy"]["paired_delta_sd"], 0.0)
+                scores = condition["metrics"]["accuracy"]
+                self.assertEqual(scores["control_mean"], 1.0)
+                self.assertAlmostEqual(scores["delta_control_mean"], scores["candidate_mean"] - 1.0)
             for index in range(1, 10):
-                baseline, candidate = (root / "confirmed" / f"cell-{index:02d}-{arm}"
-                                       for arm in ("baseline", "candidate"))
-                self.assertEqual(read_json(baseline / "split.json"), read_json(candidate / "split.json"))
-                self.assertEqual(read_json(baseline / "worker/training_data.json"),
-                                 read_json(candidate / "worker/training_data.json"))
+                baseline = root / "confirmed" / f"cell-{index:02d}-baseline"
+                for arm in ("candidate", "control"):
+                    comparison = root / "confirmed" / f"cell-{index:02d}-{arm}"
+                    self.assertEqual(read_json(baseline / "split.json"), read_json(comparison / "split.json"))
+                    self.assertEqual(read_json(baseline / "worker/training_data.json"),
+                                     read_json(comparison / "worker/training_data.json"))
 
     def test_worker_cannot_reload_the_full_benchmark(self):
         """实际生成过重载 Wine 全集的代码；应在训练前退回而非计算错误划分的分数。"""

@@ -26,6 +26,7 @@ from .catalog import experiment_entry, load_dataset
 from .dataset_audit import DatasetAuditGenerator
 from .generated_evaluator import AUDIT_METRICS, PROBABILITY_METRICS, validate_metrics
 from .data_intervention import experiment_pairs
+from .experiment_procedure import experiment_arms
 from .generated_worker import (DEFAULT_WORKER_REPAIRS, GeneratedWorkerError, WorkerRepairExhausted,
                                audit_evaluator_inputs, prepare_cells, train)
 from .layout import filesystem_path
@@ -37,8 +38,8 @@ from .worker_agent import prepare_implementation
 
 SOURCE_FILES = ("worker.py", "worker_agent.py", "supervisor_bridge.py", "execution.py", "manager.py", "catalog.py")
 
-GENERATED_FILES = ("generated_worker.py", "generated_runner.py", "generated_evaluator.py", "resources.py", "data_intervention.py",
-                   "worker_container.py", "backends.py")
+GENERATED_FILES = ("generated_worker.py", "generated_runner.py", "generated_evaluator.py", "resources.py",
+                   "data_intervention.py", "experiment_procedure.py", "worker_container.py", "backends.py")
 
 
 class ExecutionError(RuntimeError):
@@ -210,6 +211,11 @@ class SupervisorAdapter:
                 or len(set(metrics)) != len(metrics) or spec["baseline_ref"] == spec["method_ref"]
                 or spec.get("metric_directions") != {key: config["metrics"][key]["direction"] for key in metrics}):
             raise ExecutionError("FAILED_POLICY", "通用实验协议与资源或指标定义不匹配")
+        methods = experiment_arms(spec)
+        control_steps = spec.get("experimental_procedure", {}).get("control")
+        if (len(set(methods.values())) != len(methods) or bool(spec.get("control_ref")) != bool(control_steps)
+                or spec.get("control_ref") and not isinstance(control_steps, dict)):
+            raise ExecutionError("FAILED_POLICY", "额外对照须绑定不同的方法及训练步骤")
         definitions = {key: config["metrics"][key] for key in metrics}
         deadline = time.monotonic() + spec["resource_budget"]["max_wall_seconds"]
         if pilot:
@@ -217,6 +223,7 @@ class SupervisorAdapter:
             keys = ("generated_plan", "task_type", "dataset_ref", "baseline_ref", "method_ref",
                     "primary_metric", "secondary_metrics")
             if (any(spec[key] != pilot_spec[key] for key in keys)
+                    or spec.get("control_ref") != pilot_spec.get("control_ref")
                     or spec.get("experimental_procedure") != pilot_spec.get("experimental_procedure")):
                 raise ExecutionError("FAILED_POLICY", "确认实验更改了预实验的资源或方法")
             self.collect(pilot, pilot_spec)
@@ -505,10 +512,10 @@ class SupervisorAdapter:
             if not snapshot.is_file() or sha256_file(snapshot) != source_hashes.get(name):
                 raise ExecutionError("FAILED_POLICY", f"实验执行代码与快照不同：{name}")
         implementation = read_json(directory / "worker_implementation.json")
-        for arm in ("baseline", "candidate"):
+        methods = experiment_arms(spec)
+        for arm, method in methods.items():
             source = directory / "code" / f"worker_{arm}.py"
             recorded = implementation.get("arms", {}).get(arm, {})
-            method = spec["baseline_ref"] if arm == "baseline" else spec["method_ref"]
             source_hash = implementation["source_hashes"][arm]
             if (sha256_file(source) != source_hash or recorded.get("implementation_ref", source_hash) != source_hash
                     or recorded.get("method_id", method) != method):
@@ -542,7 +549,7 @@ class SupervisorAdapter:
         reference = None
         pairs = list(experiment_pairs(spec))
         for index, (condition, seed, interventions) in enumerate(pairs, 1):
-            for arm in ("baseline", "candidate"):
+            for arm, method in methods.items():
                 cell = directory / f"cell-{index:02d}-{arm}"
                 receipt = cell / "receipt.json"
                 if not (cell / "verified.json").is_file():
@@ -611,7 +618,6 @@ class SupervisorAdapter:
                 evaluator_input = read_json(evaluator_input_path)
                 if sha256_file(evaluator_input_path) != report["input_hash"]:
                     raise ExecutionError("FAILED_POLICY", "监督评价输入与批准记录不一致")
-                method = spec["baseline_ref"] if arm == "baseline" else spec["method_ref"]
                 worker_log_hash = training.get("log_sha256")
                 if worker_log_hash and worker_log_hash != sha256_file(
                     cell / "worker" / f"attempt-{int(training['attempt'])}.log"
@@ -679,7 +685,7 @@ class SupervisorAdapter:
         metrics = {"n_seeds": float(len(spec["seeds"]))}
         for metric in (spec["primary_metric"], *spec["secondary_metrics"]):
             deltas = []
-            for position in range(0, len(cells), 2):
+            for position in range(0, len(cells), len(methods)):
                 baseline, candidate = cells[position:position + 2]
                 deltas.append(candidate["metrics"][metric] - baseline["metrics"][metric])
             metrics[f"baseline_{metric}"] = _mean(
@@ -694,6 +700,11 @@ class SupervisorAdapter:
                 direction = spec["metric_directions"][metric]
                 metrics[f"improvement_{metric}"] = raw_delta if direction == "maximize" else -raw_delta
             metrics[f"delta_{metric}_sd"] = _sample_sd(deltas)
+            if "control" in methods:
+                metrics[f"control_{metric}"] = _mean(
+                    cell["metrics"][metric] for cell in cells if cell["arm"] == "control"
+                )
+                metrics[f"delta_control_{metric}"] = metrics[f"candidate_{metric}"] - metrics[f"control_{metric}"]
         result = {
             "run_id": directory.name, "verification_status": "VERIFIED", "metrics": metrics,
             "evaluation_ids": [item for cell in cells for item in cell["evaluation_ids"]],
@@ -712,6 +723,13 @@ class SupervisorAdapter:
                         "candidate_mean": _mean(candidate), "candidate_sd": _sample_sd(candidate),
                         "paired_delta_sd": _sample_sd([b - a for a, b in zip(baseline, candidate)]),
                     }
+                    if "control" in methods:
+                        control = [item["metrics"][metric] for item in selected if item["arm"] == "control"]
+                        differences = [cand - base for cand, base in zip(candidate, control)]
+                        per_condition["metrics"][metric].update(
+                            control_mean=_mean(control), control_sd=_sample_sd(control),
+                            delta_control_mean=_mean(differences), delta_control_sd=_sample_sd(differences),
+                        )
                 result["condition_metrics"].append(per_condition)
         return result
 

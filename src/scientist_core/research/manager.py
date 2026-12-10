@@ -18,7 +18,7 @@ from ..supervisor.analysis_artifact_gate import read_approved_analysis
 from .budget import BudgetError, BudgetExhausted, CallRetryExhausted, remaining_seconds
 from .catalog import experiment_entry
 from .execution import ExecutionError, SupervisorAdapter
-from .experiment_procedure import procedure_problems
+from .experiment_procedure import experiment_arms, procedure_problems
 from .generated_worker import preflight_interventions
 from .dossier import apply_dossier_decision, write_experiment_dossier
 from .dataset_audit import load_innovation_dataset_audit, prepare_innovation_dataset
@@ -50,7 +50,7 @@ def _hypothesis_for_planner(hypothesis: dict, *, status: str | None = None) -> d
     payload = copy.deepcopy(hypothesis)
     for field in ("node_type", "parent_id", "status", "evaluation_review", "protocol_review",
                   "failure_reason", "data_fit", "protocol_revision_attempts", "protocol_change_history",
-                  "required_cells", "required_seconds"):
+                  "required_cells", "required_seconds", "resource_return_status"):
         payload.pop(field, None)
     if status is not None:
         payload["status"] = status
@@ -201,7 +201,7 @@ class ExperimentManager:
                 for hypothesis in tree["hypotheses"]:
                     if (hypothesis.get("status") == "INFEASIBLE_RESOURCE"
                             and _budget_limited_hypothesis(hypothesis)):
-                        hypothesis["status"] = "QUEUED"
+                        hypothesis["status"] = hypothesis.pop("resource_return_status", "QUEUED")
                         hypothesis.pop("failure_reason", None)
                         hypothesis.pop("required_seconds", None)
                         hypothesis.pop("required_cells", None)
@@ -876,7 +876,9 @@ class ExperimentManager:
 
     def _mark_resource_infeasible(self, tree: dict, hypothesis: dict, reason: str) -> None:
         """将预算不可行记录为假设方向的终止条件，而不反驳科学主张。"""
-        hypothesis.update(status="INFEASIBLE_RESOURCE", failure_reason="资源约束 · " + reason)
+        resume_status = "PROMISING" if hypothesis["status"] == "PROMISING" else "QUEUED"
+        hypothesis.update(status="INFEASIBLE_RESOURCE", failure_reason="资源约束 · " + reason,
+                          resource_return_status=resume_status)
         tree["current_hypothesis_id"] = None
         self._save(tree, "RESOURCE_INFEASIBLE", hypothesis["hypothesis_id"])
 
@@ -1055,6 +1057,12 @@ class ExperimentManager:
             raise PlannerError("数据集未列入假设候选", "dataset_ref")
         if spec["baseline_ref"] not in hypothesis.get("baseline_candidates", []):
             raise PlannerError("基线未列入假设候选", "baseline_ref")
+        control = spec.get("control_ref")
+        control_steps = spec.get("experimental_procedure", {}).get("control")
+        if (bool(control) != bool(control_steps) or control and (
+                spec["executor_id"] != GENERATED or control not in hypothesis["baseline_candidates"]
+                or control in {spec["baseline_ref"], spec["method_ref"]} or not isinstance(control_steps, dict))):
+            raise PlannerError("额外对照须使用独立登记方法及结构化步骤", "control_ref")
         if spec["executor_id"] == GENERATED and spec.get("generated_plan") != hypothesis.get("generated_plan"):
             raise PlannerError("generated_plan 与已审核的评价方案不一致", "generated_plan")
         if problem := endpoint_problem(hypothesis, entry["metric_directions"]):
@@ -1096,13 +1104,13 @@ class ExperimentManager:
             comparable = ("dataset_ref", "split_ref", "baseline_ref", "evaluator_ref",
                           "method_ref", "primary_metric", "secondary_metrics", "min_effect",
                           "promotion_conditions", "benchmark_context", "generated_plan", "pilot_sample_fraction",
-                          "experimental_procedure", "pilot_feasibility")
+                          "experimental_procedure", "pilot_feasibility", "control_ref")
             for field in comparable:
                 if spec.get(field) != pilot.get(field):
                     raise PlannerError("确认实验必须沿用 Pilot 的方法、数据与指标", field)
             if seeds[0] != pilot["seeds"][0]:
                 raise PlannerError("确认实验首个种子必须沿用 Pilot", "seeds")
-        return len(list(experiment_pairs(spec))) * 2
+        return len(list(experiment_pairs(spec))) * len(experiment_arms(spec))
 
     def _execute(self, tree: dict, hypothesis: dict, node: dict) -> None:
         """仅将 Supervisor 批准并复核过的结果交给 Planner。"""
@@ -1115,7 +1123,7 @@ class ExperimentManager:
                 if self.protocol:
                     if not spec.get("protocol_binding"):
                         node.update(status="DRAFT_SUPERSEDED", error="旧草案尚未审核，等待重新起草")
-                        tree["budget"]["cells_used"] -= len(list(experiment_pairs(spec))) * 2
+                        tree["budget"]["cells_used"] -= len(list(experiment_pairs(spec))) * len(experiment_arms(spec))
                         hypothesis["status"] = "QUEUED"
                         tree["current_hypothesis_id"] = None
                         self._save(tree, "DRAFT_SUPERSEDED", node["run_id"])

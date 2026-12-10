@@ -16,6 +16,7 @@ from ..contracts.loader import (ContractError, load_task, now_iso, read_json, sh
                                 validate_artifact, write_json_atomic)
 from .budget import remaining_seconds
 from .data_intervention import experiment_pairs
+from .experiment_procedure import experiment_arms
 from .generated_evaluator import DIRECTIONS, metric_fixtures, validate_metrics
 from .layout import hypothesis_directory
 from .metric_registry import endpoint_problem, is_registered, publish_metric, verified_metric_source
@@ -441,7 +442,7 @@ class ProtocolManagement:
                     "按请求中的建议值修订，或提交说明差异的新请求",
                 )]
         last_observed = observed[-1]["spec"] if observed else {}
-        guarded = {"primary_metric", "secondary_metrics", "metric_directions", "evaluator_ref", "dataset_ref",
+        guarded = {"primary_metric", "secondary_metrics", "metric_directions", "evaluator_ref", "dataset_ref", "control_ref",
                    "split_ref", "min_effect", "promotion_conditions", "stop_conditions", "generated_plan",
                    "experimental_procedure", "pilot_sample_fraction", "pilot_feasibility"}
         if observed and any(last_observed.get(key) != spec.get(key) for key in guarded):
@@ -456,10 +457,10 @@ class ProtocolManagement:
                                    ("registered_evaluator", "runtime_evaluator")
                                    if evaluation.get("context", {}).get(key)},
             "approved_evaluation_evidence_refs": evaluation.get("evidence_refs", []),
-            "backend": "一次最多执行 baseline 与 candidate 两组，确认沿用预实验源码及独立留出数据",
+            "backend": "执行 baseline、candidate 及可选独立对照 control，各组配对，确认沿用预实验源码及独立留出数据",
             "split_contract": (
                 "固定的确认集从训练和预实验评估中隔离。每个 seed 从开发集划出训练折及预实验留出折；"
-                "同一 seed 两个实验臂共享训练样本、评估样本及顺序。分类按类别分层；"
+                "同一 seed 各实验组共享训练样本、评估样本及顺序。分类按类别分层；"
                 "不同确认种子复用同一确认集并改变训练折，不能当成相互独立的测试集。"
             ),
             "amendment": {"base_run": previous.get("run_id"), "base_version":
@@ -494,7 +495,7 @@ class ProtocolManagement:
             if intervention_check is not None:
                 context["controller_intervention_contract"]["verified_preflight"] = intervention_check
         if spec.get("executor_id") == GENERATED and not problems:
-            paired_cells = 2 * sum(1 for _ in experiment_pairs(spec))
+            paired_cells = len(experiment_arms(spec)) * sum(1 for _ in experiment_pairs(spec))
             calls_per_cell = spec["resource_budget"]["max_evaluator_calls"]
             context["controller_evaluator_budget"] = {
                 "calls_per_cell": calls_per_cell,

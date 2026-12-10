@@ -18,6 +18,7 @@ import time
 from ..contracts.loader import ContractError, read_json, sha256_file, write_json_atomic
 from .backends import ExecutionBackend
 from .data_intervention import apply_interventions, experiment_pairs
+from .experiment_procedure import experiment_arms
 from .generated_evaluator import AUDIT_METRICS, MAX_SILHOUETTE_ROWS, PROBABILITY_METRICS
 from .worker_container import WorkerContainer
 from .protocol_management import ProtocolChangeRequested
@@ -303,7 +304,7 @@ def prepare_cells(directory: Path, spec: dict, manifest: dict) -> tuple[dict, di
             split["audit_ids"] = ids
         if counts:
             split["sample_counts"] = counts
-        for arm, method in (("baseline", spec["baseline_ref"]), ("candidate", spec["method_ref"])):
+        for arm, method in experiment_arms(spec).items():
             cell = directory / f"cell-{index:02d}-{arm}"
             folder = cell / "worker"
             folder.mkdir(parents=True)
@@ -393,7 +394,7 @@ print(json.dumps({"python": sys.version.split()[0], "versions": versions, "missi
     hashes, arms, progress = {}, {}, {}
     progress_path = directory / "worker_progress.json"
     baseline_source = ""
-    for arm, method in (("baseline", spec["baseline_ref"]), ("candidate", spec["method_ref"])):
+    for arm, method in experiment_arms(spec).items():
         source = (pilot / "code" / f"worker_{arm}.py").read_text(encoding="utf-8") if pilot else ""
         failures = []
         cells = sorted(directory.glob(f"cell-*-{arm}"))
