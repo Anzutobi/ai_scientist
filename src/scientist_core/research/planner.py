@@ -359,8 +359,18 @@ class ResearchPlanner:
                             "research_question", brief.research_question,
                         ))
                         item.setdefault("target_phenomenon", item["claim"])
-                        if not item.get("primary_claim") or not item.get("primary_endpoint"):
-                            raise ContractError("创新 Idea 须显式声明 primary_claim 和 primary_endpoint")
+                        item.setdefault("primary_claim", item["claim"])
+                        if not item.get("primary_endpoint"):
+                            design = self._ask(
+                                "只补全这个 Idea 的主要终点，不改研究主张或已有指标。返回含 primary_endpoint 的 JSON。"
+                                "按 schema 选择能直接测量该主张的构念，并使用输入中已登记的 metric 与 direction。",
+                                {"idea": item, "primary_endpoint_schema": load_schema("hypothesis")["properties"]["primary_endpoint"],
+                                 "metric_constructs": METRIC_CONSTRUCTS},
+                            )
+                            if not design.get("primary_endpoint"):
+                                raise ContractError("创新 Idea 的主要终点补全失败")
+                            item["primary_endpoint"] = design["primary_endpoint"]
+                            self._validate_hypothesis(item, valid_ids, brief)
                         if not item.get("related_evidence_ids"):
                             raise ContractError("创新 Idea 必须引用支持其研究问题或机制的文献证据")
                 return hypotheses
