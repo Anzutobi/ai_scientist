@@ -1,0 +1,55 @@
+"""在实验审稿前核对结构化步骤的输入来源和训练、推理关系。"""
+from __future__ import annotations
+
+ARMS = ("baseline", "candidate")
+INPUT_ROLES = {
+    "training_fold": {"training"}, "training_labels": {"training"},
+    "evaluation_fold": {"evaluation"}, "reference_labels": {"reference"},
+}
+TRAINING_OPERATIONS = {"downsample_classes", "inject_label_noise", "sample_training", "fit_estimator"}
+EVALUATOR_OPERATIONS = {"score", "aggregate"}
+
+
+def procedure_problems(procedure: dict) -> list[tuple[str, str]]:
+    """核对两臂的操作流，将具体问题交回实验协议审核。"""
+    problems = []
+    for arm in ARMS:
+        path = f"experimental_procedure.{arm}"
+        plan = procedure.get(arm)
+        if not isinstance(plan, dict):
+            if any(isinstance(procedure.get(name), dict) for name in ARMS):
+                problems.append((path, "请提供结构化的步骤及其输入输出"))
+            continue
+        artifacts = dict(INPUT_ROLES)
+        models = set()
+        used_models = set()
+        for index, step in enumerate(plan["steps"]):
+            field = f"{path}.steps.{index}"
+            op, inputs, output = step["operation"], step["input"], step["output"]
+            if output in artifacts or any(name not in artifacts for name in inputs):
+                problems.append((field, "输入必须来自控制器或此前步骤，输出不得覆盖同名输入"))
+                continue
+            roles = set().union(*(artifacts[name] for name in inputs))
+            phase = step.get("phase")
+            if "reference" in roles and op not in EVALUATOR_OPERATIONS:
+                problems.append((field, "留出集标签只供独立评分，不能供模型或预处理使用"))
+            if (op in TRAINING_OPERATIONS or phase == "training") and roles & {"evaluation", "reference"}:
+                problems.append((field, "训练步骤只能访问训练折及由训练折得到的产物"))
+            if op in {"impute", "select_features"} and "evaluation" in roles and not any(
+                "training" in artifacts[name] and "evaluation" not in artifacts[name] for name in inputs
+            ):
+                problems.append((field, "留出折只能应用训练折已拟合的插补器或选择器"))
+            if op == "fit_estimator":
+                models.add(output)
+            if op == "predict" or (op == "custom" and phase == "inference"
+                                   and step.get("parameters", {}).get("produces_predictions") is True):
+                prediction_models = set(inputs) & models
+                if not prediction_models or "evaluation" not in roles:
+                    problems.append((field, "预测必须使用已拟合的模型和独立留出折特征"))
+                used_models.update(prediction_models)
+            if op == "custom" and phase == "training" and step.get("parameters", {}).get("produces_model") is True:
+                models.add(output)
+            artifacts[output] = roles
+        if not used_models or models - used_models:
+            problems.append((path, "训练的模型须绑定到留出折推理，避免训练分组模型却用全局模型评分"))
+    return problems

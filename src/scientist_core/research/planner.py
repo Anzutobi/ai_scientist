@@ -90,7 +90,9 @@ python.generated.v1 的目录项来自当前假设，沿用其数据引用与算
 primary_metric、secondary_metrics、benchmark_context、seeds、
 resource_budget (max_wall_seconds、max_evaluator_calls，每个 cell 的评价次数等于指标数)、
 controls (same_data_split、paired_seed 为 true)、promotion_conditions、stop_conditions。
-通用 Python 实验在 experimental_procedure 对象的 baseline 和 candidate 中分别写可执行步骤、训练数据范围、关键超参数与停止条件，供 Worker 照做。含纯监督基线时将伪标签准确率记入分臂辅助审计，配对指标选择两臂均有定义的评分。若研究缺失或噪声，明确注入机制、比例及在哪个划分应用。Pilot 检查可行性，单种子不能检验跨种子显著性。
+通用 Python Pilot 的 experimental_procedure.baseline/candidate 均返回 description 和 steps。每步给出 operation、method、input（输入名数组）、output（产物名）及必要的 parameters。
+控制器输入为 training_fold、training_labels、evaluation_fold；reference_labels 只供独立 score 使用。先用训练折拟合，再在 predict 明确引用模型产物和留出特征。插补、特征选择的留出折应用要引用训练所得产物。复杂算法用 custom，声明数学定义、phase 和诊断输出，不可只写方法名称。
+含纯监督基线时将伪标签准确率记入分臂辅助审计，配对指标选择两臂均有定义的评分。若研究缺失或噪声，明确注入机制、比例及在哪个划分应用。Pilot 检查可行性，单种子不能检验跨种子显著性。
 Pilot 恰用一个种子；确认只需返回 seeds 和 resource_budget，使用 3–5 个不同种子，首个与 Pilot 相同。
 benchmark_context 应说明基准是否与本实验的数据划分、指标及基线可比。缺少可比数值时，写明局限。
 在 promotion_conditions 内分别说明预实验续跑的可行性要求和确认实验的科学判定条件。resource_budget.max_wall_seconds 填该次运行实际需要的秒数，依据 expected_cost 与 remaining_wall_seconds，勿填整个研究的时间上限。
@@ -1096,6 +1098,10 @@ class ResearchPlanner:
                        source_plan_version="RP_v1", experiment_id=experiment_id,
                        experiment_kind=kind, research_question=brief.research_question)
         validate_artifact("experiment", payload, source="Planner PilotSpec")
+        if (kind == "PILOT" and payload["executor_id"] == GENERATED
+                and not all(isinstance(payload.get("experimental_procedure", {}).get(arm), dict)
+                            for arm in ("baseline", "candidate"))):
+            raise PlannerError("通用 Python Pilot 的两臂均须提供结构化算法步骤", "experimental_procedure")
         return payload
 
     def revise_evaluation(self, hypothesis: dict, feedback: dict, brief: ResearchBrief) -> dict:

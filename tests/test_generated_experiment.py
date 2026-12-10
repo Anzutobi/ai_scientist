@@ -130,6 +130,7 @@ class GeneratedExperimentTests(unittest.TestCase):
                 payload = json.loads(messages[-1]["content"])
                 requested.append(payload)
                 self.assertNotIn("training_examples", payload["data"])
+                self.assertEqual(payload["experimental_procedure"]["steps"][-1]["operation"], "predict")
                 refs = list(root.glob("H1/runs/*/cell-*/evaluator/reference.json"))
                 self.assertFalse(refs)
                 if payload["arm"] == "baseline":
@@ -164,12 +165,22 @@ class GeneratedExperimentTests(unittest.TestCase):
                             "required_checks": [], "user_approval_required": False}
                 entry = generated_entry(args["hypothesis"])
                 kind = args["experiment_kind"]
+                procedure = {
+                    arm: {"description": method, "steps": [
+                        {"operation": "fit_estimator", "method": method,
+                         "input": ["training_fold"], "output": "model"},
+                        {"operation": "predict", "method": "predict",
+                         "input": ["evaluation_fold", "model"], "output": "predictions"},
+                    ]}
+                    for arm, method in (("baseline", "mean"), ("candidate", "warm-start linear"))
+                }
                 return {
                     **{key: entry[key] for key in ("executor_id", "dataset_ref", "split_ref", "baseline_ref", "evaluator_ref")},
                     "method_ref": "warm-start linear", "primary_metric": "custom_error", "secondary_metrics": [],
                     "seeds": [9] if kind == "PILOT" else [9, 10, 11],
                     "controls": {"same_data_split": True, "paired_seed": True},
                     "resource_budget": {"max_wall_seconds": 90, "max_evaluator_calls": 1},
+                    "experimental_procedure": procedure,
                     "promotion_conditions": ["Lower error on paired holdout."], "stop_conditions": ["Budget exhausted."],
                 }
 

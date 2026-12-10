@@ -18,6 +18,7 @@ from ..supervisor.analysis_artifact_gate import read_approved_analysis
 from .budget import BudgetError, BudgetExhausted, CallRetryExhausted, remaining_seconds
 from .catalog import experiment_entry
 from .execution import ExecutionError, SupervisorAdapter
+from .experiment_procedure import procedure_problems
 from .dossier import apply_dossier_decision, write_experiment_dossier
 from .dataset_audit import load_innovation_dataset_audit, prepare_innovation_dataset
 from .dataset_sources import discover_sources
@@ -645,6 +646,10 @@ class ExperimentManager:
                 continue
             if not self.protocol:
                 cells = self._validate_spec(spec, hypothesis, previous)
+                structural_problems = procedure_problems(spec.get("experimental_procedure", {}))
+                if structural_problems:
+                    field, reason = structural_problems[0]
+                    raise PlannerError(reason, field)
                 break
             problems = []
             cells = 0
@@ -653,6 +658,8 @@ class ExperimentManager:
             except (ValueError, KeyError, PlannerError) as exc:
                 problems.append(issue(getattr(exc, "field_path", "experiment"), str(exc),
                                       "按当前假设、配对约束和已审评价规范修订"))
+            problems.extend(issue(field, reason, "补齐步骤间的输入输出和数据边界")
+                            for field, reason in procedure_problems(spec.get("experimental_procedure", {})))
             if (not problems and (cells > remaining_cells
                                   or spec["resource_budget"]["max_wall_seconds"]
                                   > remaining_seconds(self.state, self.task))):
@@ -1025,7 +1032,8 @@ class ExperimentManager:
             pilot = previous["spec"]
             comparable = ("dataset_ref", "split_ref", "baseline_ref", "evaluator_ref",
                           "method_ref", "primary_metric", "secondary_metrics", "min_effect",
-                          "promotion_conditions", "benchmark_context", "generated_plan", "pilot_sample_fraction")
+                          "promotion_conditions", "benchmark_context", "generated_plan", "pilot_sample_fraction",
+                          "experimental_procedure")
             for field in comparable:
                 if spec.get(field) != pilot.get(field):
                     raise PlannerError("确认实验必须沿用 Pilot 的方法、数据与指标", field)
