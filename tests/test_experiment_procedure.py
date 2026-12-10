@@ -90,6 +90,21 @@ class ProcedureTests(unittest.TestCase):
         self.assertEqual({row["rate"] for row in config["data_interventions"]}, {.15, .30})
         self.assertEqual(task_interventions("综述 MCAR、MAR 和 MNAR"), {})
 
+    def test_default_missingness_targets_match_and_mask_diagnostics_are_recorded(self):
+        """三个机制比较相同列，审计保留实际比例和条件频数。"""
+        config = task_interventions("设计 MCAR、MAR、MNAR 缺失注入")
+        features = [{"driver": i, "target": 2 * i} for i in range(200)]
+        training = [{"features": row} for row in features]
+        for condition in config["data_interventions"]:
+            _, _, receipts = apply_interventions([condition], training, features, 14, [])
+            receipt = receipts[0]
+            self.assertEqual(set(receipt["training_mask"]), {"target"})
+            stats = receipt["training_diagnostics"]["target"]
+            self.assertEqual(stats["observed_rate"], len(receipt["training_mask"]["target"]) / 200)
+            if condition["mechanism"] != "MCAR":
+                self.assertEqual(stats["above_threshold"] + stats["at_or_below_threshold"], 200)
+                self.assertEqual(stats["masked_above_threshold"] + stats["masked_at_or_below_threshold"], stats["masked"])
+
     def test_fitted_group_model_cannot_be_discarded_at_prediction(self):
         steps = self.procedure["candidate"]["steps"]
         steps.insert(1, _step("fit_estimator", ["training_fold", "training_labels"], "group_models", "per_group"))

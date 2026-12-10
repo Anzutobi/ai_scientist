@@ -105,9 +105,11 @@ def apply_interventions(config: list[dict], training: list[dict], evaluation: li
                 type(row.get(name)) in (int, float) and isfinite(row[name]) for row in original_training
             )]
             driver = item.get("driver_column")
-            if mechanism == "MAR" and driver is None and not item.get("columns"):
+            default_columns = not item.get("columns")
+            if mechanism == "MAR" and driver is None and default_columns:
                 driver = next(iter(numeric), None)
-            columns = item.get("columns") or [name for name in numeric if name != driver][:3]
+            # 默认将第一列保留为驱动，让不同机制遮盖相同的目标列。
+            columns = item.get("columns") or [name for name in numeric[1:] if name != driver][:3]
             if not columns:
                 raise ValueError("缺失注入需要至少一个可使用的目标列")
             if mechanism == "MAR" and (not driver or driver in columns
@@ -128,20 +130,35 @@ def apply_interventions(config: list[dict], training: list[dict], evaluation: li
                     threshold = median(values)
                 for name, complete, masked in folds:
                     chosen = []
+                    eligible = 0
+                    above = masked_above = 0
                     for i, (before, after) in enumerate(zip(complete, masked)):
-                        if after[column] is None:
+                        if after.get(column) is None:
                             continue
+                        eligible += 1
                         probability = rate
+                        above_threshold = False
                         if threshold is not None:
                             value = before.get(source)
                             if type(value) not in (int, float) or not isfinite(value):
                                 raise ValueError(f"{mechanism} 留出驱动列不可用 · {source}")
                             shift = min(rate, 1 - rate) / 2
-                            probability += shift if value > threshold else -shift
+                            above_threshold = value > threshold
+                            above += int(above_threshold)
+                            probability += shift if above_threshold else -shift
                         if rng.random() < probability:
                             after[column] = None
                             chosen.append(i)
+                            masked_above += int(above_threshold)
                     receipt.setdefault(name + "_mask", {})[column] = chosen
+                    receipt.setdefault(name + "_diagnostics", {})[column] = {
+                        "eligible": eligible, "masked": len(chosen),
+                        "observed_rate": len(chosen) / eligible if eligible else None,
+                        **({"above_threshold": above, "masked_above_threshold": masked_above,
+                            "at_or_below_threshold": eligible - above,
+                            "masked_at_or_below_threshold": len(chosen) - masked_above}
+                           if threshold is not None else {}),
+                    }
                 if threshold is not None:
                     receipt.setdefault("training_thresholds", {})[column] = threshold
             if driver is not None:
