@@ -1,6 +1,8 @@
 """在实验审稿前核对结构化步骤的输入来源和训练、推理关系。"""
 from __future__ import annotations
 
+from copy import deepcopy
+
 ARMS = ("baseline", "candidate")
 INPUT_ROLES = {
     "training_fold": {"training"}, "training_labels": {"training"},
@@ -9,6 +11,39 @@ INPUT_ROLES = {
 }
 TRAINING_OPERATIONS = {"downsample_classes", "inject_label_noise", "sample_training", "fit_estimator"}
 EVALUATOR_OPERATIONS = {"score", "aggregate"}
+
+
+def bind_imputation_inputs(procedure: dict) -> dict:
+    """把明确声明了训练折拟合的插补步骤绑定到唯一的训练产物。"""
+    procedure = deepcopy(procedure)
+    for arm in ARMS:
+        plan = procedure.get(arm)
+        if not isinstance(plan, dict):
+            continue
+        fitted = []
+        for step in plan["steps"]:
+            parameters = step.get("parameters", {})
+            if step["operation"] != "impute" or parameters.get("fit_on") != "training_fold":
+                continue
+            if step["input"] == ["training_fold"] and step.get("phase") in (None, "training"):
+                fitted.append(step)
+            elif step["input"] == ["evaluation_fold"] and step.get("phase") in (None, "inference"):
+                ignored = {"fit_on", "apply_to", "use_fitted"}
+                settings = {key: value for key, value in parameters.items() if key not in ignored}
+                matching = [
+                    fit for fit in fitted if fit["method"] == step["method"] and settings == {
+                        key: value for key, value in fit["parameters"].items() if key not in ignored
+                    }
+                ]
+                if len(matching) == 1:
+                    fit = matching[0]
+                    fitted_output = f"{fit['output']}_fitted_imputer"
+                    outputs = fit.setdefault("additional_outputs", [])
+                    if fitted_output not in outputs:
+                        outputs.append(fitted_output)
+                    step["input"].append(fitted_output)
+                    parameters["use_fitted"] = True
+    return procedure
 
 
 def procedure_problems(procedure: dict) -> list[tuple[str, str]]:
@@ -53,12 +88,7 @@ def procedure_problems(procedure: dict) -> list[tuple[str, str]]:
                 fitted_on_training = any(
                     "training" in artifacts[name] and "evaluation" not in artifacts[name] for name in inputs
                 )
-                controller_fit = (
-                    op == "impute"
-                    and step.get("parameters", {}).get("fit_on") == "training_fold"
-                    and step.get("parameters", {}).get("use_fitted") is True
-                )
-                if not fitted_on_training and not controller_fit:
+                if not fitted_on_training:
                     problems.append((field, "留出折只能应用训练折已拟合的插补器或选择器"))
             if op == "fit_estimator":
                 models.add(output)

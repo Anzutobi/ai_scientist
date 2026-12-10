@@ -14,6 +14,7 @@ from ..capabilities.skills import load_skill
 from ..contracts.loader import ContractError, load_schema, read_json, validate_artifact
 from .budget import BudgetError
 from .data_intervention import normalize_interventions, task_interventions
+from .experiment_procedure import bind_imputation_inputs
 from .generated_evaluator import validate_metrics
 from .metric_registry import METRIC_CONSTRUCTS, endpoint_problem, expand_registered_metrics, registered_metrics
 from .models import ResearchBrief
@@ -1162,6 +1163,8 @@ class ResearchPlanner:
                        experiment_kind=kind, research_question=brief.research_question)
         payload.pop("protocol_binding", None)
         validate_artifact("experiment", payload, source="Planner PilotSpec")
+        if kind == "PILOT" and payload.get("experimental_procedure"):
+            payload["experimental_procedure"] = bind_imputation_inputs(payload["experimental_procedure"])
         if (kind == "PILOT" and payload["executor_id"] == GENERATED
                 and not all(isinstance(payload.get("experimental_procedure", {}).get(arm), dict)
                             for arm in ("baseline", "candidate"))):

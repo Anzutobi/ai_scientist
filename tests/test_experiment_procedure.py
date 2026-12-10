@@ -2,7 +2,7 @@ import unittest
 from copy import deepcopy
 
 from scientist_core.contracts.loader import ContractError, validate_artifact
-from scientist_core.research.experiment_procedure import procedure_problems
+from scientist_core.research.experiment_procedure import bind_imputation_inputs, procedure_problems
 from tests.test_research_manager import experiment
 from scientist_core.research.data_intervention import (
     apply_interventions, experiment_pairs, normalize_interventions, task_interventions,
@@ -134,6 +134,24 @@ class ProcedureTests(unittest.TestCase):
                          "parameters": {"fit_on": "training_fold", "use_fitted": True}})
         steps[-1]["input"] = ["model", "imputed_evaluation"]
         self.assertEqual(procedure_problems(self.procedure), [])
+
+    def test_imputation_binding_requires_matching_training_step(self):
+        """复测中的成对均值插补步骤可自动关联，单独的留出折声明仍被拒绝。"""
+        steps = self.procedure["candidate"]["steps"]
+        steps.insert(0, {**_step("impute", ["training_fold"], "imputed_training", "mean_imputation"),
+                         "parameters": {"fit_on": "training_fold", "strategy": "mean"}})
+        steps.insert(2, {**_step("impute", ["evaluation_fold"], "imputed_evaluation", "mean_imputation"),
+                         "parameters": {"fit_on": "training_fold", "strategy": "mean"}})
+        steps[-1]["input"] = ["model", "imputed_evaluation"]
+        bound = bind_imputation_inputs(self.procedure)
+        fixed = bound["candidate"]["steps"]
+        self.assertEqual(fixed[2]["input"], ["evaluation_fold", "imputed_training_fitted_imputer"])
+        self.assertEqual(procedure_problems(bound), [])
+        self.assertEqual(steps[2]["input"], ["evaluation_fold"])
+        steps[0]["parameters"]["strategy"] = "median"
+        steps[2]["parameters"]["use_fitted"] = True
+        self.assertTrue(any("插补器" in reason
+                            for _, reason in procedure_problems(bind_imputation_inputs(self.procedure))))
 
     def test_training_pool_predictions_can_feed_final_fit(self):
         """训练池预测允许供采样或伪标签使用，最终模型仍须在留出折评分。"""
