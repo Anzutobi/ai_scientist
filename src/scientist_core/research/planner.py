@@ -1090,12 +1090,28 @@ class ResearchPlanner:
                           and all(issue["field"].removeprefix("draft.").startswith("experimental_procedure")
                                   for issue in procedure_issues))
         if draft is not None and (procedure_only or (protocol_feedback or {}).get("simplification")):
+            existing = draft.get("experimental_procedure") or {}
+            editable_arms = list(dict.fromkeys(("baseline", "candidate", *existing)))
+            if procedure_only and not protocol_feedback.get("simplification"):
+                fields = [item["field"] for item in procedure_issues]
+                scoped = [set(re.findall(r"experimental_procedure\.(baseline|candidate|control)\b", field))
+                          for field in fields]
+                if all(scoped):
+                    editable_arms = sorted(set().union(*scoped))
+            context["editable_procedure_arms"] = editable_arms
             response = self._ask(PILOT_SYSTEM + (
-                "\n本轮只返回 {\"experimental_procedure\": {...}}。其余字段由程序保留。"
-                "两臂直接使用独立的 training_fold 和 evaluation_fold；不要添加外层 split 步骤，"
+                "\n本轮只返回 {\"experimental_procedure\": {...}}，只提供 editable_procedure_arms 里的组。"
+                "在每个返回组中保留与问题无关的步骤，补齐被要求的公式、参数和产物。"
+                "各组直接使用独立的 training_fold 和 evaluation_fold；不要添加外层 split 步骤，"
+                "留出标签只供 Supervisor，Worker 步骤只导出已登记评分器需要的产物。"
                 "不要用含两折的单一对象作为 fit_estimator 输入。每步引用已有产物，禁止在一步中覆盖旧名称。"
             ), context)
-            payload = {**draft, "experimental_procedure": response.get("experimental_procedure")}
+            patch = response.get("experimental_procedure")
+            if not isinstance(patch, dict) or any(arm not in patch for arm in editable_arms):
+                raise PlannerError("修订缺少待修改组的实验步骤", "experimental_procedure")
+            payload = {**draft, "experimental_procedure": {
+                **existing, **{arm: patch[arm] for arm in editable_arms},
+            }}
         else:
             payload = self._ask(PILOT_SYSTEM + _pilot_guidance(), context)
         payload.pop("pilot_sample_fraction", None)

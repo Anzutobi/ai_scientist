@@ -716,6 +716,36 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(result["control_ref"], "baseline_with_indicators")
         self.assertIn("control", result["experimental_procedure"])
 
+    def test_pilot_procedure_repair_only_merges_affected_arms(self):
+        """修订候选步骤时，即使模型同时返回基线，也应保留已审核的基线和实验条件。"""
+        import json
+        from scientist_core.research.resources import generated_entry
+        from tests.test_innovation_workflow import innovative_hypothesis
+
+        candidate = innovative_hypothesis("H1")
+        entry = generated_entry(candidate)
+        baseline = {"description": "Original baseline", "steps": [
+            {"operation": "fit_estimator", "method": "classifier", "input": ["training_fold"],
+             "output": "model"},
+            {"operation": "predict", "method": "classifier", "input": ["model", "evaluation_fold"],
+             "output": "predictions"},
+        ]}
+        revised = {**baseline, "description": "Corrected candidate"}
+        draft = {"experimental_procedure": {"baseline": baseline, "candidate": baseline},
+                 "promotion_conditions": ["Report confirmation effect."], "stop_conditions": ["Invalid input."]}
+        repair = {"draft": draft, "issues": [{"field": "draft.experimental_procedure.candidate.steps.0"}]}
+
+        def reply(messages):
+            self.assertEqual(json.loads(messages[-1]["content"])["editable_procedure_arms"], ["candidate"])
+            return {"experimental_procedure": {"baseline": revised, "candidate": revised},
+                    "promotion_conditions": ["New condition."]}
+
+        spec = ResearchPlanner(reply).design_pilot(
+            self.brief(), candidate, "2026-11-30-001", [entry], "EXP001-H1", "PILOT", protocol_feedback=repair,
+        )
+        self.assertEqual(spec["experimental_procedure"], {"baseline": baseline, "candidate": revised})
+        self.assertEqual(spec["promotion_conditions"], draft["promotion_conditions"])
+
     def test_missing_indicator_study_rejects_missing_or_reused_baselines(self):
         """必需的两个基线在候选审查时登记，Pilot 禁止把指示对照当作创新方法。"""
         from scientist_core.research.resources import generated_entry
