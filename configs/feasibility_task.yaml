@@ -24,7 +24,7 @@ budget:
   max_deep_reads: 5
   max_deep_read_rounds: 2
   max_papers: 30
-  max_experiment_cells: 48
+  max_experiment_cells: 1024
 model:
   id: shared-planner-endpoint
   temperature: 0.1
