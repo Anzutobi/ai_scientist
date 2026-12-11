@@ -12,7 +12,7 @@ from ..capabilities.deep_read import deep_read
 from ..capabilities.paper_enrichment import build_paper_evidence
 from ..capabilities.search import Paper, SearchError, search_all, search_crossref
 from ..capabilities.skills import load_skill
-from ..contracts.loader import (ContractError, load_task, now_iso, read_json, sha256_file,
+from ..contracts.loader import (ContractError, load_schema, load_task, now_iso, read_json, sha256_file,
                                 validate_artifact, write_json_atomic)
 from .budget import remaining_seconds
 from .data_intervention import experiment_pairs
@@ -21,6 +21,7 @@ from .generated_evaluator import DIRECTIONS, metric_fixtures, validate_metrics
 from .layout import hypothesis_directory
 from .metric_registry import endpoint_problem, is_registered, publish_metric, verified_metric_source
 from .protocol_compiler import compile_protocol, protocol_issues
+from .human_constraints import explicit_assignments, validate_assignment_contracts
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
 
 RULESET = "protocol-rules-v2"
@@ -229,12 +230,18 @@ class ProtocolManagement:
             {"role": "system", "content": "你是协议 Reviewer。理解研究者逐字段意见，将其规范化为可核验的实验设计要求。"
              "只返回 JSON 对象 decisions_by_issue，键为原问题编号，值为一条或多条要求的数组。"
              "每条填写 target_field、instruction、reason。target_field 指明实际涉及的协议位置，可跨字段。"
-             "例如一个答复涉及指标和步骤，可分别写 primary_metric、secondary_metrics 和 experimental_procedure。"
+             "凡人工意见明确要求将某 JSON 字段设为具体字面值，instruction 必须逐字记录完整路径和引号值，例如"
+             "Set primary_endpoint.metric to 'class_recall' and primary_endpoint.construct to 'class_recall'."
+             "不要把字段赋值改写成泛泛的摘要；路径和值必须符合输入 Schema。"
              "instruction 写明确的值或操作要求，reason 说明怎样理解用户原话；有歧义时保留待澄清内容，禁止替用户补写。"
              "不要声称已批准或改写冻结协议，后续独立复审负责科学与执行有效性。"},
             {"role": "user", "content": json.dumps({
                 "submission": submission, "hypothesis": hypothesis, "draft": record.get("draft"),
                 "context": record.get("context"), "charter": self.charter()["draft"],
+                "allowed_field_schemas": {
+                    "hypothesis": load_schema("hypothesis")["properties"],
+                    "experiment": load_schema("experiment")["properties"],
+                },
             }, ensure_ascii=False)},
         ]
         errors = []
@@ -242,6 +249,8 @@ class ProtocolManagement:
             response = self.chat(messages)
             try:
                 decisions = self._normalize_human_decisions(response, questions)
+                assignments = explicit_assignments(decisions)
+                validate_assignment_contracts(assignments)
             except ContractError as exc:
                 errors.append(str(exc))
                 messages = [*messages[:2], {"role": "user", "content": json.dumps({
@@ -249,7 +258,8 @@ class ProtocolManagement:
                     "previous_response": response,
                 }, ensure_ascii=False)}]
             else:
-                return {"submission": submission, "decisions": decisions, "format_errors": errors}
+                return {"submission": submission, "decisions": decisions,
+                        "field_constraints": assignments, "format_errors": errors}
         raise ContractError("Reviewer 规范化三次失败 · " + "；".join(errors))
 
     @staticmethod

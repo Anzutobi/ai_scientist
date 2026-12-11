@@ -478,6 +478,46 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual([item["target_field"] for item in result["decisions"]],
                          ["primary_metric", "experimental_procedure"])
 
+    def test_human_field_assignment_is_preserved_and_schema_checked(self):
+        """Reviewer 的字段赋值保留确切值，拒绝不存在的终点构念枚举。"""
+        responses = iter([
+            {"decisions_by_issue": {"endpoint": [{
+                "target_field": "primary_endpoint",
+                "instruction": "Set primary_endpoint.metric to 'class_recall' and primary_endpoint.construct to 'class_recall'.",
+                "reason": "依照研究者意见直接使用少数类召回率。",
+            }]}},
+            {"decisions_by_issue": {"endpoint": [{
+                "target_field": "primary_endpoint",
+                "instruction": "Set primary_endpoint.construct to 'minority_class_recall'.",
+                "reason": "构念按审稿建议填写。",
+            }]}},
+            {"decisions_by_issue": {"endpoint": [{
+                "target_field": "primary_endpoint",
+                "instruction": "Set primary_endpoint.construct to 'class_recall'.",
+                "reason": "构念值已更正为合法枚举。",
+            }]}},
+        ])
+        calls = []
+
+        def reviewer(messages):
+            calls.append(messages)
+            if json.loads(messages[-1]["content"]).get("protocol_review_kind") == "charter":
+                return APPROVE
+            return next(responses)
+
+        protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
+        submission = {"candidate": {"questions": [{"issue_id": "endpoint", "field": "primary_endpoint"}]},
+                      "answers": {"endpoint": {"value": "class_recall", "source": "user"}}}
+        valid = protocol.interpret_human_review(submission, self.plan["hypotheses"][0], {})
+        self.assertEqual(valid["field_constraints"], [
+            {"path": "primary_endpoint.metric", "expected_value": "class_recall", "issue_id": "endpoint"},
+            {"path": "primary_endpoint.construct", "expected_value": "class_recall", "issue_id": "endpoint"},
+        ])
+
+        corrected = protocol.interpret_human_review(submission, self.plan["hypotheses"][0], {})
+        self.assertEqual(corrected["field_constraints"][0]["expected_value"], "class_recall")
+        self.assertIn("Schema", corrected["format_errors"][0])
+
     def test_failed_normalization_does_not_block_next_candidate(self):
         """三次规范化失败仅关闭当前候选，仍解释和排序其余候选。"""
         failures = []

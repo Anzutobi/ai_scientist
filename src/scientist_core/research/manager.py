@@ -21,6 +21,7 @@ from .execution import ExecutionError, SupervisorAdapter
 from .experiment_procedure import experiment_arms, indicator_control_problem
 from .generated_worker import preflight_interventions
 from .human_review import review_record
+from .human_constraints import explicit_assignments, validate_assignment_contracts
 from .dossier import apply_dossier_decision, write_experiment_dossier
 from .dataset_audit import load_innovation_dataset_audit, prepare_innovation_dataset
 from .data_intervention import experiment_pairs
@@ -342,7 +343,14 @@ class ExperimentManager:
                 continue
             review = hypothesis.get("protocol_review") or {}
             submission = review.get("human_submission")
-            if submission and not review.get("human_review"):
+            invalid_normalization = False
+            if submission and review.get("human_review"):
+                try:
+                    validate_assignment_contracts(
+                        explicit_assignments(review["human_review"].get("decisions", [])))
+                except ValueError:
+                    invalid_normalization = True
+            if submission and (not review.get("human_review") or invalid_normalization):
                 try:
                     record = review_record(self.root, hypothesis)
                     if record.get("draft_sha256") != submission["candidate"].get("draft_sha256"):

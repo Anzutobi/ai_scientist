@@ -317,6 +317,42 @@ class PlannerTests(unittest.TestCase):
             else:
                 self.assertEqual(revised["review_reply"], response["review_reply"])
 
+    def test_human_field_constraints_override_stale_planner_endpoint(self):
+        """人工明确的主终点赋值必须覆盖模型沿用的旧端点。"""
+        from tests.test_innovation_workflow import innovative_hypothesis
+
+        idea = innovative_hypothesis("H1")
+        idea["dataset_candidates"] = ["sklearn.iris"]
+        idea["generated_plan"]["dataset"].update(
+            ref="sklearn.iris", source="builtin:sklearn.iris", target="target",
+        )
+        idea["generated_plan"]["metrics"] = {
+            "macro_f1": {"recipe": "macro_f1", "direction": "maximize"},
+            "class_recall": {"recipe": "class_recall", "direction": "maximize", "positive_label": 0},
+        }
+        idea["metric_candidates"] = ["macro_f1", "class_recall"]
+        idea["primary_endpoint"] = {
+            "construct": "balanced_classification", "metric": "macro_f1",
+            "direction": "maximize", "measurement": "Macro-F1 on the held-out evaluation fold.",
+        }
+        human_review = {"decisions": [
+            {"issue_id": "primary_metric_misalignment", "field": "primary_metric",
+             "target_field": "primary_metric", "instruction": "Set primary_metric to 'class_recall'.",
+             "reason": "研究者指定少数类召回率为主要终点。"},
+            {"issue_id": "primary_metric_misalignment", "field": "primary_metric",
+             "target_field": "primary_endpoint", "instruction":
+             "Set primary_endpoint.metric to 'class_recall' and primary_endpoint.construct to 'class_recall'.",
+             "reason": "主终点构念与指标采用 class_recall。"},
+        ]}
+        revised = ResearchPlanner(lambda _: {"metrics": idea["generated_plan"]["metrics"]}).revise_evaluation(
+            idea, {"human_review": human_review}, self.brief(),
+        )
+
+        self.assertEqual(revised["primary_endpoint"]["metric"], "class_recall")
+        self.assertEqual(revised["primary_endpoint"]["construct"], "class_recall")
+        self.assertEqual(revised["generated_plan"]["metrics"]["class_recall"]["positive_label"], 0)
+        self.assertEqual(idea["primary_endpoint"]["metric"], "macro_f1")
+
     def test_metric_revision_reconciles_secondary_endpoints(self):
         """评价修订后，辅助终点与实际登记的评分表保持一致。"""
         from tests.test_innovation_workflow import innovative_hypothesis

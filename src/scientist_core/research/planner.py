@@ -17,6 +17,8 @@ from .data_intervention import normalize_interventions, task_interventions
 from .experiment_procedure import bind_imputation_inputs
 from .generated_evaluator import DIRECTIONS, validate_metrics
 from .metric_registry import METRIC_CONSTRUCTS, endpoint_problem, expand_registered_metrics, registered_metrics
+from .human_constraints import (apply_explicit_assignments, explicit_assignments,
+                                validate_assignment_contracts)
 from .models import ResearchBrief
 from .resources import (GENERATED, GENERATED_CAPABILITY, generated_entry, validate_dataset_source,
                         validate_local_sources)
@@ -1300,6 +1302,11 @@ class ResearchPlanner:
         payload.update(schema_version=1, hypothesis_id=hypothesis["hypothesis_id"],
                        source_plan_version="RP_v1", experiment_id=experiment_id,
                        experiment_kind=kind, research_question=brief.research_question)
+        human_review = (protocol_feedback or {}).get("human_review") or {}
+        assignments = human_review.get("field_constraints") or explicit_assignments(
+            human_review.get("decisions", []))
+        validate_assignment_contracts(assignments)
+        payload = apply_explicit_assignments(payload, assignments)
         payload.pop("protocol_binding", None)
         validate_artifact("experiment", payload, source="Planner PilotSpec")
         if kind == "PILOT" and payload.get("experimental_procedure"):
@@ -1320,7 +1327,8 @@ class ResearchPlanner:
             "沿用已有登记引用；未登记指标按论文定义编写公式与测试，引用原文。只选实际输入能复算的指标。不能修正时返回空 JSON 对象。"
             "指标修改只返回 metrics 对象，包含全部保留的指标和定义，metric_candidates 若有则为指标名称的字符串数组。无需重写数据来源。"
             "也可用 review_reply 回应审查理由，解释哪些要求由后续实验协议落实，或为何当前设计符合题目，由审稿人重新裁决。"
-            "若有 human_review，遵照其中人工原话及规范化决定，明确回应不能实现的部分。" + REVISION_REPLY,
+            "若有 human_review，遵照其中人工原话及规范化决定，明确回应不能实现的部分。"
+            "对 decisions 里明确写出的字段赋值，必须在修订对象中落实对应值；不能以 review_reply 代替字段修改。" + REVISION_REPLY,
             {"hypothesis": hypothesis, "review": feedback, "research_question": brief.research_question,
              "background": brief.background, "limits": dict(brief.hard_constraints),
              "allowed_revision_fields": sorted(fields),
@@ -1340,6 +1348,14 @@ class ResearchPlanner:
             revised["generated_plan"] = {**hypothesis["generated_plan"], "metrics": metrics}
             revised.setdefault("metric_candidates", list(metrics))
         candidate = {**hypothesis, **revised}
+        if human_review := feedback.get("human_review"):
+            assignments = human_review.get("field_constraints") or explicit_assignments(
+                human_review.get("decisions", []))
+            validate_assignment_contracts(assignments)
+            candidate = apply_explicit_assignments(candidate, assignments)
+            revised.update({key: candidate[key] for key in ("primary_endpoint", "secondary_endpoints",
+                                                            "metric_candidates", "generated_plan")
+                            if key in candidate})
         validate_artifact("hypothesis", candidate, source="评价修订")
         config = expand_registered_metrics(candidate["generated_plan"])
         _include_reporting_metrics(config, brief.research_question)
