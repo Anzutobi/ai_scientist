@@ -41,6 +41,27 @@ def compile_protocol(spec: dict, hypothesis: dict, metric_directions: dict) -> d
     if isinstance(plan, dict) and plan.get("comparator") == "control" and not spec.get("control_ref"):
         statistics.append(("statistical_plan.comparator", "比较对象须在实验组中登记"))
     procedure = spec.get("experimental_procedure", {})
+    generated_plan = spec.get("generated_plan", {})
+    registered_inputs = {}
+    if (spec.get("executor_id") == "python.generated.v1"
+            and isinstance(generated_plan.get("audit_labeled_fraction"), (int, float))
+            and 0 < generated_plan["audit_labeled_fraction"] < 1):
+        # Worker exposes the training-fold partition only when a prior protocol step does not create it.
+        produced = {name for arm in procedure.values() if isinstance(arm, dict)
+                    for step in arm.get("steps", []) if isinstance(step, dict)
+                    for name in [step.get("output"), *step.get("additional_outputs", [])] if name}
+        external_unlabeled_pool = any(
+            "unlabeled_pool" in step.get("input", [])
+            for arm in procedure.values() if isinstance(arm, dict)
+            for step in arm.get("steps", []) if isinstance(step, dict)
+        ) and "unlabeled_pool" not in produced
+        registered_inputs = {
+            **({"unlabeled_pool": {"training"}} if external_unlabeled_pool else {}),
+            **({"audit_subset": {"training"}} if "audit_subset" not in produced else {}),
+            **({"audit_labels": {"reference"}} if "audit_labels" not in produced else {}),
+            **({"labeled_subset": {"training"}} if "labeled_subset" not in produced else {}),
+            **({"labeled_subset_labels": {"training"}} if "labeled_subset_labels" not in produced else {}),
+        }
     steps = {arm: body["steps"] for arm, body in procedure.items() if isinstance(body, dict)}
     mechanism = []
     if steps and isinstance(plan, dict):
@@ -58,11 +79,12 @@ def compile_protocol(spec: dict, hypothesis: dict, metric_directions: dict) -> d
                        "issues": [{"field": field, "reason": detail} for field, detail in problems]})
     record("primary_endpoint", [("primary_endpoint", endpoint)] if endpoint else [], hypothesis.get("primary_endpoint"))
     record("paired_design", design, spec.get("controls"))
-    record("data_lineage", procedure_problems(procedure), steps)
+    record("data_lineage", procedure_problems(procedure, registered_inputs=registered_inputs), steps)
     record("mechanism", mechanism, steps and plan)
     record("statistical_plan", statistics, plan)
     return {"schema_version": 1, "status": "FAILED" if any(c["issues"] for c in checks) else "PASSED",
-            "checks": checks, "step_outputs": outputs, "declared_diagnostics": diagnostics}
+            "checks": checks, "step_outputs": outputs, "declared_diagnostics": diagnostics,
+            "registered_inputs": {name: sorted(roles) for name, roles in registered_inputs.items()}}
 
 
 def protocol_issues(compilation: dict) -> list[dict]:

@@ -12,6 +12,19 @@ INPUT_ROLES = {
 }
 TRAINING_OPERATIONS = {"downsample_classes", "inject_label_noise", "sample_training", "fit_estimator"}
 EVALUATOR_OPERATIONS = {"score", "aggregate"}
+EVALUATION_SOURCE = re.compile(
+    r"\b(?:evaluation[_ -]fold|evaluation[_ -]set|held[- ]out(?:\s+(?:fold|set|samples?))?|test[_ -]set|test[_ -]fold)\b",
+    re.IGNORECASE,
+)
+TRAINING_USE = re.compile(r"\b(?:train(?:ing)?|fit(?:ting)?|pseudo[- ]label(?:ing)?|self[- ]train(?:ing)?|"
+                          r"add(?:ed|ing)?\s+(?:samples?|rows?)|training\s+pool)\b", re.IGNORECASE)
+EXPLICIT_EXCLUSION = re.compile(
+    r"\b(?:never|do not|don't|must not|exclude|excluded|without using|not use)\b"
+    r"[^.!?;]{0,100}\b(?:evaluation[_ -]fold|evaluation[_ -]set|held[- ]out|test[_ -]fold|test[_ -]set)\b|"
+    r"\b(?:evaluation[_ -]fold|evaluation[_ -]set|held[- ]out|test[_ -]fold|test[_ -]set)\b"
+    r"[^.!?;]{0,100}\b(?:never|do not|don't|must not|exclude|excluded|not used|not use)\b",
+    re.IGNORECASE,
+)
 
 
 def experiment_arms(spec: dict) -> dict[str, str]:
@@ -79,9 +92,10 @@ def bind_imputation_inputs(procedure: dict) -> dict:
     return procedure
 
 
-def procedure_problems(procedure: dict) -> list[tuple[str, str]]:
+def procedure_problems(procedure: dict, *, registered_inputs: dict[str, set[str]] | None = None) -> list[tuple[str, str]]:
     """核对两臂的操作流，将具体问题交回实验协议审核。"""
     problems = []
+    registered_inputs = registered_inputs or {}
     for arm in (*ARMS, *(("control",) if "control" in procedure else ())):
         path = f"experimental_procedure.{arm}"
         plan = procedure.get(arm)
@@ -90,6 +104,7 @@ def procedure_problems(procedure: dict) -> list[tuple[str, str]]:
                 problems.append((path, "请提供结构化的步骤及其输入输出"))
             continue
         artifacts = dict(INPUT_ROLES)
+        artifacts.update({name: set(roles) for name, roles in registered_inputs.items()})
         dependencies = {name: set() for name in artifacts}
         models = set()
         used_models = set()
@@ -115,6 +130,12 @@ def procedure_problems(procedure: dict) -> list[tuple[str, str]]:
             roles = set().union(*(artifacts[name] for name in inputs))
             upstream = set(inputs).union(*(dependencies[name] for name in inputs))
             phase = step.get("phase")
+            definition = step.get("definition", "")
+            if (phase == "training" and isinstance(definition, str)
+                    and EVALUATION_SOURCE.search(definition) and TRAINING_USE.search(definition)
+                    and not EXPLICIT_EXCLUSION.search(definition)):
+                problems.append((field + ".definition",
+                                 "训练机制的文字定义涉及评估折或测试集；训练、伪标签与阈值选择只能使用当前训练折数据"))
             if "reference" in roles and op not in EVALUATOR_OPERATIONS:
                 problems.append((field, "留出集标签只供独立评分，不能供模型或预处理使用"))
             if (op in TRAINING_OPERATIONS or phase == "training") and roles & {"evaluation", "reference"}:

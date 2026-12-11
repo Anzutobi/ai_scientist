@@ -234,6 +234,26 @@ class ProcedureTests(unittest.TestCase):
         steps[1]["input"] = ["initial_model", "evaluation_fold"]
         self.assertTrue(any("训练步骤只能" in reason for _, reason in procedure_problems(self.procedure)))
 
+    def test_training_definition_cannot_silently_use_evaluation_fold_as_unlabeled_pool(self):
+        """即使输入列表未列出评估折，训练机制正文也不能暗中把它当伪标签池。"""
+        steps = self.procedure["candidate"]["steps"]
+        steps.insert(0, {
+            **_step("custom", ["training_fold", "training_labels"], "model", "self_training"),
+            "phase": "training", "definition": (
+                "Train on labeled rows and pseudo-label the unlabeled pool "
+                "(evaluation_fold features without labels)."
+            ), "parameters": {"produces_model": True}, "diagnostics": ["Record pseudo-label count."],
+        })
+        problems = procedure_problems(self.procedure)
+        self.assertTrue(any(field.endswith("definition") and "评估折" in reason
+                            for field, reason in problems))
+
+        steps[0]["definition"] = (
+            "Train with an unlabeled pool created inside the training_fold. "
+            "Never use evaluation_fold samples for training."
+        )
+        self.assertFalse(any(field.endswith("definition") for field, _ in procedure_problems(self.procedure)))
+
     def test_selector_can_emit_features_and_resample_sets(self):
         """复现医学候选同时产出最终特征和稳定性评分输入的步骤。"""
         steps = self.procedure["candidate"]["steps"]
