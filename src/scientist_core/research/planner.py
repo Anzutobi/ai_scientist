@@ -1122,6 +1122,9 @@ class ResearchPlanner:
         procedure_issues = (protocol_feedback or {}).get("issues", [])
         if procedure_issues:
             retry_instruction += "\n" + REVISION_REPLY
+        if (protocol_feedback or {}).get("human_review"):
+            retry_instruction += ("\n落实 human_review 中研究者的原话和 Reviewer 规范化决定。若无法在冻结边界内实现，"
+                                  "在 revision_responses 说明具体冲突，不能擅自替换用户选择。")
         procedure_only = (kind == "PILOT" and isinstance(draft, dict) and bool(procedure_issues)
                           and all(issue["field"].removeprefix("draft.").startswith("experimental_procedure")
                                   for issue in procedure_issues))
@@ -1246,13 +1249,17 @@ class ResearchPlanner:
     def revise_evaluation(self, hypothesis: dict, feedback: dict, brief: ResearchBrief) -> dict:
         """在保持假设内容不变的前提下，根据审核意见修订分支评价候选。"""
         fields = {"metrics", "generated_plan", "dataset_candidates", "metric_candidates", "review_reply"}
+        if feedback.get("allow_primary_endpoint_revision") and feedback.get("human_review"):
+            fields.add("primary_endpoint")
         revised = self._ask(
             "根据独立协议审核所列问题仅修订评价方案。保持假设、方法、任务类型、数据及已审核资源不变；不得更换数据集来迎合评分要求。"
             "沿用已有登记引用；未登记指标按论文定义编写公式与测试，引用原文。只选实际输入能复算的指标。不能修正时返回空 JSON 对象。"
             "指标修改只返回 metrics 对象，包含全部保留的指标和定义，metric_candidates 若有则为指标名称的字符串数组。无需重写数据来源。"
-            "也可用 review_reply 回应审查理由，解释哪些要求由后续实验协议落实，或为何当前设计符合题目，由审稿人重新裁决。" + REVISION_REPLY,
+            "也可用 review_reply 回应审查理由，解释哪些要求由后续实验协议落实，或为何当前设计符合题目，由审稿人重新裁决。"
+            "若有 human_review，遵照其中人工原话及规范化决定，明确回应不能实现的部分。" + REVISION_REPLY,
             {"hypothesis": hypothesis, "review": feedback, "research_question": brief.research_question,
              "background": brief.background, "limits": dict(brief.hard_constraints),
+             "allowed_revision_fields": sorted(fields),
              "generated_plan_schema": load_schema("generated_plan"),
              "registered_metrics": registered_metrics(), "capability": GENERATED_CAPABILITY},
         )

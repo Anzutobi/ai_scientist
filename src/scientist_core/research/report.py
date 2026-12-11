@@ -19,6 +19,7 @@ OUTCOMES = {
     "INCONCLUSIVE": "证据不足以确认", "BUDGET_EXHAUSTED": "实验或调用预算已用尽",
 }
 LABELS = {
+    "USER_TERMINATED": "研究者已终止该候选",
     "LIT": "文献检索", "PLAN": "研究计划", "EXP": "实验与核验", "CREATED": "任务建档",
     "PASS": "通过", "WARN": "已完成（有提示）", "FAIL": "失败",
     "SKIPPED_NOT_REQUIRED": "无需执行", "DIAG": "实验诊断", "WRITE": "知识报告",
@@ -39,6 +40,9 @@ LABELS = {
     "REPAIR_AND_RETRY": "建议修复并重试",
 }
 EVENTS = {
+    "USER_PROTOCOL_REVIEW_SUBMITTED": "研究者提交逐字段复核意见",
+    "USER_PROTOCOL_REVIEW_INTERPRETED": "Reviewer 已规范化人工意见",
+    "USER_PROTOCOL_REVIEW_PRIORITIZED": "Reviewer 已重新排列候选优先级",
     "RESEARCH_INITIALIZED": "建立研究树", "HYPOTHESIS_ACTIVATED": "启动假设",
     "EXPERIMENT_RESERVED": "预留实验资源", "RUN_STARTED": "进入执行与核验",
     "RUN_VERIFIED": "收到 Supervisor 核验结果", "ASSESSMENT_APPLIED": "应用 Planner 建议",
@@ -188,6 +192,9 @@ def write_report(root: Path, state: dict, tree: dict | None = None) -> Path:
     if phases:
         lines.extend(["阶段记录 · " + " → ".join(phases), ""])
     active = tree.get("current_hypothesis_id")
+    if tree.get("pending_protocol_review"):
+        lines.extend(["请在交互终端逐字段填写复核意见，或终止指定候选。输入会自动保存到研究树。",
+                      "", f'`python -m scientist_core study --resume "{root.resolve()}"`', ""])
     if active:
         lines.append(f"- 当前活跃假设 · {active}")
     events = tree.get("events", [])

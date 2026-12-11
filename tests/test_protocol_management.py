@@ -429,9 +429,72 @@ class ProtocolTests(unittest.TestCase):
                     "issues": [{"field": "metrics", "reason": "标签未定义", "action": "人工确认标签"}]}
 
         tree = self.manager(FakePlanner(), reviewer).run()
-        self.assertEqual(tree["status"], "PROTOCOL_BLOCKED")
+        self.assertEqual(tree["status"], "WAITING_HUMAN")
+        self.assertEqual(set(tree["pending_protocol_review"]["hypothesis_ids"]), {"H1", "H2"})
         self.assertEqual(tree["budget"]["cells_used"], 0)
         self.assertFalse(self.supervisor.runs)
+
+    def test_only_one_terminal_edits_each_review_form(self):
+        from scientist_core.research.human_review import review_form_session
+        (self.root / "research").mkdir(exist_ok=True)
+        with review_form_session(self.root):
+            with self.assertRaisesRegex(ContractError, "另一个终端"):
+                with review_form_session(self.root):
+                    self.fail("同一表单不应由两个会话同时编辑")
+        with review_form_session(self.root):
+            self.assertTrue((self.root / "research/tree.json").exists() or (self.root / "research").is_dir())
+
+    def test_terminal_field_review_pause_resume_stop_and_interpret(self):
+        """同批表单逐字段续填，终止的候选不进入解释、排序或实验。"""
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from scientist_core.study_cli import _protocol_form_dialog
+        from scientist_core.research.human_review import load_review_form, validate_review_answers
+        def reviewer(messages):
+            data = json.loads(messages[-1]["content"])
+            if "submission" in data:
+                sub = data["submission"]
+                return {"decisions": [{"issue_id": q["issue_id"], "field": q["field"],
+                                       "instruction": sub["answers"][q["issue_id"]]["value"], "reason": "依据人工意见"}
+                                      for q in sub["candidate"]["questions"]]}
+            if "candidates" in data:
+                self.assertEqual([c["hypothesis_id"] for c in data["candidates"]], ["H1"])
+                return {"order": ["H1"], "reason": "研究者保留该候选"}
+            return APPROVE
+        manager = self.manager(FakePlanner(), reviewer)
+        tree = manager._initialize(self.plan)
+        for h in tree["hypotheses"]:
+            h.update(status="BLOCKED_PROTOCOL", protocol_review={"return_status": "QUEUED",
+                     "kind": "experiment", "reason": "需要选择", "issues": [
+                         {"issue_id": "metric", "field": "primary_metric", "reason": "需选择目标",
+                          "action": "选择主指标", "revision_example": "总体准确率"},
+                         {"issue_id": "fold", "field": "experimental_procedure", "reason": "折数待定",
+                          "action": "确定折数", "human_input": {"question": "使用几折？", "description": "控制重采样",
+                          "required": False, "recommended_value": "5 折"}}]})
+        tree.update(status="WAITING_HUMAN", pending_protocol_review={"hypothesis_ids": ["H1", "H2"], "reason": "待复核"})
+        write_json_atomic(manager.path, tree)
+        with patch("sys.stdin.isatty", return_value=True), redirect_stdout(StringIO()) as output:
+            with patch("builtins.input", side_effect=["c", "", "以召回率为主", "/pause"]):
+                self.assertFalse(_protocol_form_dialog(self.root))
+            self.assertIn("此项需要研究者明确作答", output.getvalue())
+            _, form = load_review_form(self.root)
+            self.assertEqual(form["answers"]["H1"]["fields"]["metric"]["source"], "user")
+            with self.assertRaises(ContractError):
+                validate_review_answers(form)
+            with patch("builtins.input", side_effect=["", "x", "y"]):
+                self.assertTrue(_protocol_form_dialog(self.root))
+        resumed = read_json(manager.path)
+        first, stopped = resumed["hypotheses"]
+        self.assertEqual(stopped["status"], "USER_TERMINATED")
+        self.assertEqual(first["protocol_review"]["human_submission"]["answers"]["fold"]["source"], "recommended")
+        manager._interpret_pending_human_reviews(resumed)
+        human = first["protocol_review"]["human_review"]
+        self.assertEqual([d["instruction"] for d in human["decisions"]], ["以召回率为主", "5 折"])
+        self.assertEqual(resumed["events"][-1]["order"], ["H1"])
+        self.assertEqual(manager._resume_experiment_feedback(first, "PILOT")["human_review"], human)
+        record = manager.protocol.experiment(experiment("PILOT", [42]), first, {}, [], [], None, [], human_review=human)
+        self.assertEqual(record["context"]["human_review"], human)
+        self.assertNotIn("human_submission", stopped["protocol_review"])
 
     def test_legacy_exhausted_evaluation_waits_for_its_own_review(self):
         """旧名单的确认仅影响已列候选；耗尽的评价候选在后续调度时单列。"""

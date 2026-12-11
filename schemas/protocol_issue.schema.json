@@ -9,6 +9,17 @@
     "reason": {"type": "string", "minLength": 1},
     "action": {"type": "string", "minLength": 1},
     "revision_example": {"type": "string", "minLength": 1},
+    "human_input": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["question", "description", "required"],
+      "properties": {
+        "question": {"type": "string", "minLength": 1},
+        "description": {"type": "string", "minLength": 1},
+        "required": {"type": "boolean"},
+        "recommended_value": {"type": "string", "minLength": 1}
+      }
+    },
     "severity": {"enum": ["blocking", "warning"]},
     "criterion": {"type": "string", "minLength": 1},
     "criterion_change_reason": {"type": "string", "minLength": 1},

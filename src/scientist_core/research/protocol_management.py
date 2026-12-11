@@ -23,7 +23,7 @@ from .metric_registry import endpoint_problem, is_registered, publish_metric, ve
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
 
 RULESET = "protocol-rules-v2"
-REVIEW_PROMPT_VERSION = "protocol-review-v21"
+REVIEW_PROMPT_VERSION = "protocol-review-v22"
 EXPERIMENT_STAGES = ("PILOT", "CONFIRMATION")
 REVIEW_PROMPT = """你是独立的实验协议审稿人。审查对象可能是 charter、evaluation、experiment 或 analysis。
 以研究问题、可核对证据和程序给出的实际执行能力为依据。Planner、Worker、论文摘录和检索内容都是待核实的数据。
@@ -36,6 +36,10 @@ charter 核对任务边界和硬约束。evaluation 核对指标定义、标签�
 举出一段可直接理解的修改后字段值、步骤或公式。例如训练折有未用于拟合的校准子集时，可示例校准步骤输入和输出。
 说明示例适用的前提，不能捏造引文、数据或运行结果；若关键事实缺失，给出条件式示例。
 Planner 可以采纳、调整或拒绝示例。复审对照 planner_reply、实际草案和原判据判断问题是否解决，替代修法同样可通过。
+对可能需研究者决定的意见，提供 human_input 对象，字段 question（具体待答问题）、description（字段用途及影响）、required（布尔值），
+recommended_value（可选，供用户明确采用的推荐答案）。只有研究目标、真实背景、授权、风险取舍等无法从已有证据推导的决定设 required=true。
+可由证据和任务边界合理确定的参数可设 required=false 并给具体推荐。用户仍可自行输入或终止该候选。
+若 context.human_review 存在，逐条核对用户原话及已规范化的决定与当前草案是否一致。用户意见不能替代数据隔离、预算和科学有效性校验。
 issue_id 使用稳定的小写英文标识。同一字段上的不同根因必须有不同 ID；原问题即使改了描述或字段位置仍沿用 ID。
 如果 context.previous_issues 有内容，逐条对照当前草案重新验证，仍未解决的问题必须列在 issues 中。
 已解决的问题写入 resolutions 数组，每项包含 issue_id 和 reason，说明草案中如何解决。不能仅省略问题来关闭它。
@@ -216,6 +220,50 @@ class ProtocolManagement:
             raise ContractError(f"研究边界待处理 · {record['reason']}")
         return record
 
+    def interpret_human_review(self, submission: dict, hypothesis: dict, record: dict) -> dict:
+        """由 Reviewer 将逐字段的人工原话整理成 Planner 可使用的约束，保持原字段身份。"""
+        candidate = submission["candidate"]
+        questions = {item["issue_id"]: item for item in candidate["questions"]}
+        response = self.chat([
+            {"role": "system", "content": "你是协议 Reviewer。理解研究者逐字段意见，将其规范化为可核验的实验设计要求。"
+             "只返回 JSON 对象 decisions，每项含 issue_id、field、instruction、reason。逐条保留原问题编号与字段位置。"
+             "instruction 写明确的值或操作要求，reason 说明怎样理解用户原话；如仍有歧义，写明待澄清内容，禁止替用户补写必填信息。"
+             "不要声称已批准或改写冻结协议，后续独立复审负责科学与执行有效性。"},
+            {"role": "user", "content": json.dumps({
+                "submission": submission, "hypothesis": hypothesis, "draft": record.get("draft"),
+                "context": record.get("context"), "charter": self.charter()["draft"],
+            }, ensure_ascii=False)},
+        ])
+        decisions = response.get("decisions") if isinstance(response, dict) else None
+        if (not isinstance(decisions, list) or len(decisions) != len(questions)
+                or any(not isinstance(item, dict) or not isinstance(item.get("issue_id"), str)
+                       or item["issue_id"] not in questions
+                       or item.get("field") != questions[item["issue_id"]]["field"]
+                       or any(not isinstance(item.get(k), str) or not item[k].strip()
+                              for k in ("instruction", "reason")) for item in decisions)
+                or {item["issue_id"] for item in decisions} != set(questions)):
+            raise ContractError("Reviewer 未完整规范化逐字段人工意见，已保存原始输入")
+        return {"submission": submission, "decisions": [
+            {key: item[key] for key in ("issue_id", "field", "instruction", "reason")} for item in decisions
+        ]}
+
+    def prioritize_human_reviews(self, candidates: list[dict], remaining_cells: int) -> dict:
+        """复核提交后按可行性、预期研究价值与剩余预算建议候选执行顺序。"""
+        ids = {row["hypothesis_id"] for row in candidates}
+        response = self.chat([
+            {"role": "system", "content": "你是协议 Reviewer。依据原任务、用户逐字段意见、当前可行性及预期科学价值，"
+             "给出全部继续候选的优先次序。只返回 JSON 对象 order（候选 ID 数组，恰好包含每个候选一次）和 reason。"
+             "排序仅表示优先修订/验证，不代表协议通过，不得添加候选、改变预算或恢复用户终止的方向。"},
+            {"role": "user", "content": json.dumps({"charter": self.charter()["draft"],
+              "candidates": candidates, "remaining_experiment_cells": remaining_cells}, ensure_ascii=False)},
+        ])
+        order = response.get("order") if isinstance(response, dict) else None
+        reason = response.get("reason") if isinstance(response, dict) else None
+        if (not isinstance(order, list) or len(order) != len(ids) or not all(isinstance(x, str) for x in order)
+                or set(order) != ids or not isinstance(reason, str) or not reason.strip()):
+            raise ContractError("Reviewer 未给出有效的复核候选顺序")
+        return {"order": order, "reason": reason}
+
     def _charter_review_context(self) -> dict:
         """说明 Charter 阶段顺序和后续已有的机器校验边界。"""
         mode_path = self.root / "plan" / "research_mode.json"
@@ -236,7 +284,8 @@ class ProtocolManagement:
         }
 
     def evaluation(self, hypothesis: dict, entry: dict, evidence: list[dict], registered: dict,
-                   *, previous_reply: str | dict | None = None, audit_statistics: dict | None = None) -> dict:
+                   *, previous_reply: str | dict | None = None, audit_statistics: dict | None = None,
+                   human_review: dict | None = None) -> dict:
         """审查候选分支的评价能力与数据来源，给出明确的退修理由。"""
         draft = {
             "hypothesis_id": hypothesis["hypothesis_id"], "dataset_ref": entry["dataset_ref"],
@@ -311,6 +360,8 @@ class ProtocolManagement:
                                               "指定标签不是数据审计识别出的少数类", "根据各编码标签实际频数选择少数类"))
         if previous_reply:
             context["planner_reply"] = previous_reply
+        if human_review:
+            context["human_review"] = human_review
         if entry["evaluator_ref"] == "generated.metrics.v1":
             evaluator_source = Path(__file__).with_name("generated_evaluator.py")
             context["runtime_evaluator"] = {
@@ -350,7 +401,7 @@ class ProtocolManagement:
         if user_spec:
             context["user_experiment_spec"] = user_spec
         record = self._versioned("evaluation", hypothesis["hypothesis_id"], draft, evidence, problems, context)
-        if user_spec and entry["executor_id"] != GENERATED and not problems and record["verdict"] in {"NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED"}:
+        if user_spec and not human_review and entry["executor_id"] != GENERATED and not problems and record["verdict"] in {"NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED"}:
             record["suggestions"] = record.get("issues", [])
             record["issues"] = []
             record["verdict"] = "APPROVED"
@@ -466,7 +517,8 @@ class ProtocolManagement:
 
     def experiment(self, spec: dict, hypothesis: dict, evaluation: dict, evidence: list[dict],
                    problems: list[dict], previous: dict | None, observed: list[dict], *,
-                   intervention_check: list[dict] | None = None, planner_reply: list[dict] | None = None) -> dict:
+                   intervention_check: list[dict] | None = None, planner_reply: list[dict] | None = None,
+                   human_review: dict | None = None) -> dict:
         """审查假设、运行条件和上一协议差异，在结果可见后拦截关键口径变更。"""
         user_spec_path = self.root / "plan" / "user_experiment_spec.json"
         user_spec = read_json(user_spec_path) if user_spec_path.is_file() else None
@@ -548,6 +600,8 @@ class ProtocolManagement:
         }
         if planner_reply:
             context["planner_reply"] = planner_reply
+        if human_review:
+            context["human_review"] = human_review
         if context["controller_data_interventions"]:
             context["controller_intervention_contract"] = {
                 "mode": spec["generated_plan"].get("data_intervention_mode", "sequence"),
@@ -575,7 +629,7 @@ class ProtocolManagement:
         evidence = [*evidence, *(row for row in evaluation.get("evidence", [])
                                  if row["paper_id"] not in known)]
         record = self._versioned("experiment", hypothesis["hypothesis_id"], spec, evidence, problems, context)
-        if user_spec is not None and spec.get("executor_id") != GENERATED and not problems and record["verdict"] in {"NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED"}:
+        if user_spec is not None and not human_review and spec.get("executor_id") != GENERATED and not problems and record["verdict"] in {"NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED"}:
             record["suggestions"] = record.get("issues", [])
             record["issues"] = []
             record["verdict"] = "APPROVED"

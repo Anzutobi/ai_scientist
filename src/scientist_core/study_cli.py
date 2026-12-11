@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import json
 import re
 from pathlib import Path
 import shutil
@@ -19,6 +20,7 @@ from .research.knowledge import MARKDOWN_PATH, REPORT_PATH, load_knowledge_repor
 from .research.layout import overview_path
 from .research.naming import study_title
 from .research.report import write_report
+from .research.human_review import load_review_form, review_form_session, save_review_form, submit_review_form
 
 PROJECT = Path(__file__).resolve().parents[2]
 STAGES = {"LIT": "查找并阅读文献", "PLAN": "整理证据与研究意图",
@@ -78,7 +80,10 @@ def start(existing: Path | None = None, *, data: Path | None = None,
             elif decision == "supervision-reviewed":
                 raise ContractError("当前研究没有待复核的 Supervisor 阻断")
             elif tree_path.is_file() and read_json(tree_path).get("status") == "WAITING_HUMAN":
-                if decision is None:
+                if read_json(tree_path).get("pending_protocol_review") and decision in (None, "protocol-reviewed"):
+                    if not _protocol_form_dialog(run_dir):
+                        return _summarize(run_dir, state)
+                elif decision is None:
                     pending = read_json(tree_path).get("pending_decision", {})
                     if pending:
                         print(f"研究等待用户决定：{pending.get('reason', '请检查 Research Tree。')}")
@@ -86,8 +91,6 @@ def start(existing: Path | None = None, *, data: Path | None = None,
                             print(f'批准切换：python -m scientist_core study --resume "{run_dir}" --decision approve')
                         print(f'停止研究：python -m scientist_core study --resume "{run_dir}" --decision stop')
                         return 2
-                    if read_json(tree_path).get("pending_protocol_review"):
-                        return _summarize(run_dir, state)
                 else:
                     from .research.manager import apply_user_research_decision
 
@@ -97,7 +100,7 @@ def start(existing: Path | None = None, *, data: Path | None = None,
             if state["status"] == "WAITING_HUMAN":
                 if not (additional_wall_minutes or additional_cost_usd or additional_experiment_cells):
                     if _budget_request(run_dir, state):
-                        return _summarize(run_dir, _budget_dialog(run_dir, state))
+                        return _summarize(run_dir, _checkpoint_dialog(run_dir, state))
                 orchestrator.resume(run_dir, additional_wall_minutes=additional_wall_minutes,
                                     additional_cost_usd=additional_cost_usd,
                                     additional_experiment_cells=additional_experiment_cells)
@@ -105,7 +108,7 @@ def start(existing: Path | None = None, *, data: Path | None = None,
                 write_report(run_dir, state)
                 return _summarize(run_dir, state)
         state = orchestrator.run(run_dir, research=True, on_event=_progress)
-        state = _budget_dialog(run_dir, state)
+        state = _checkpoint_dialog(run_dir, state)
         return _summarize(run_dir, state)
     except (EOFError, KeyboardInterrupt):
         print("\n已停止。")
@@ -301,6 +304,93 @@ def _budget_request(run_dir: Path, state: dict) -> tuple[str, dict] | None:
                     "additional_experiment_cells": cells}
 
 
+def _protocol_form_dialog(run_dir: Path) -> bool:
+    """展示所有候选并逐项保存用户输入；非交互终端只显示恢复方法。"""
+    with review_form_session(run_dir):
+        while True:
+            submitted = _edit_protocol_form(run_dir)
+            if submitted is not None:
+                return submitted
+
+
+def _edit_protocol_form(run_dir: Path) -> bool | None:
+    """在独占的复核会话内填写；重新编辑某个候选时从已保存草稿刷新。"""
+    tree, form = load_review_form(run_dir)
+    print("\n协议人工复核 · " + "、".join(row["hypothesis_id"] for row in form["candidates"]))
+    for row in form["candidates"]:
+        print(f"  {row['hypothesis_id']}  {row['claim']}（{len(row['questions'])} 项）")
+    print("意见直接填在终端，草稿保存在 research/tree.json。输入 /pause 可保存并退出。")
+    if not sys.stdin.isatty():
+        return False
+
+    def ask(prompt):
+        value = input(prompt + "\n> ").strip()
+        if value == "/pause":
+            raise EOFError
+        return value
+
+    try:
+        for row in form["candidates"]:
+            identifier = row["hypothesis_id"]
+            answer = form["answers"].setdefault(identifier, {})
+            print(f"\n{identifier} · {row['reason']}")
+            while not answer.get("decision"):
+                choice = ask("输入 c 填写本候选，输入 x 终止本候选的后续研究").casefold()
+                if choice in {"c", "x"}:
+                    answer.update(decision="continue" if choice == "c" else "stop", fields={})
+                    save_review_form(run_dir, tree)
+            if answer["decision"] == "stop":
+                print(f"{identifier} 已选择终止，提交后生效。")
+                continue
+            for q in row["questions"]:
+                key = q["issue_id"]
+                if key in answer["fields"]:
+                    print(f"  已保存 {q['field']} · {answer['fields'][key]['value']}")
+                    continue
+                print(f"  字段  {q['field']}（{key}）\n  用途  {q['description']}\n  待解决  {q['reason']}")
+                if q["current_value"] is not None:
+                    print("  当前值  " + json.dumps(q["current_value"], ensure_ascii=False)[:350])
+                print("  推荐  " + (q["recommended_value"] or "暂无可用推荐"))
+                while True:
+                    hint = "必填，请输入你的意见" if q["required"] else "可输入自己的意见，回车采用推荐"
+                    value = ask(f"  {q['question']}（{hint}）")
+                    if value or not q["required"]:
+                        break
+                    print("此项需要研究者明确作答。")
+                answer["fields"][key] = {"value": value or q["recommended_value"],
+                                         "source": "user" if value else "recommended"}
+                save_review_form(run_dir, tree)
+        while True:
+            print("\n待提交：" + "，".join(f"{key} {'终止' if val['decision']=='stop' else '继续'}"
+                                       for key, val in form["answers"].items()))
+            choice = ask("输入 y 提交给 Reviewer，或输入候选编号重新填写；回车保存退出")
+            if choice.casefold() == "y":
+                submit_review_form(run_dir)
+                return True
+            if not choice:
+                return False
+            if choice.upper() in form["answers"]:
+                del form["answers"][choice.upper()]
+                save_review_form(run_dir, tree)
+                return None
+    except (EOFError, KeyboardInterrupt):
+        print("\n人工复核草稿已保留。")
+        return False
+
+
+def _checkpoint_dialog(run_dir: Path, state: dict) -> dict:
+    """交互运行跨越多次预算或协议暂停，每次继续都从原检查点推进。"""
+    while state.get("status") == "WAITING_HUMAN":
+        state = _budget_dialog(run_dir, state)
+        path = run_dir / "research/tree.json"
+        if (state.get("status") != "WAITING_HUMAN" or not path.is_file()
+                or not read_json(path).get("pending_protocol_review") or not _protocol_form_dialog(run_dir)):
+            break
+        orchestrator.resume(run_dir)
+        state = orchestrator.run(run_dir, research=True, on_event=_progress)
+    return state
+
+
 def _budget_dialog(run_dir: Path, state: dict) -> dict:
     """交互环境逐次确认预算缺口；批处理和输入中断保留暂停记录。"""
     while (request := _budget_request(run_dir, state)) is not None:
@@ -351,7 +441,7 @@ def _summarize(run_dir: Path, state: dict) -> int:
                 print(f'批准推荐路线  python -m scientist_core study --resume "{run_dir}" --decision approve')
             print(f'停止研究  python -m scientist_core study --resume "{run_dir}" --decision stop')
         elif tree.get("pending_protocol_review"):
-            print(f'复核协议后重试  python -m scientist_core study --resume "{run_dir}" --decision protocol-reviewed')
+            print(f'在交互终端继续填写协议复核表单  python -m scientist_core study --resume "{run_dir}"')
             print(f'停止研究  python -m scientist_core study --resume "{run_dir}" --decision stop')
         elif (request := _budget_request(run_dir, state)) is not None:
             _, values = request
