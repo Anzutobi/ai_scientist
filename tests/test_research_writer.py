@@ -402,6 +402,65 @@ class ResearchWriterTests(unittest.TestCase):
             self.assertNotIn("95.0%", paper)
             self.assertTrue(any(claim["evidence"][0]["ref"] == dossier["dossier_path"] for claim in claims))
 
+    def test_writer_fallback_does_not_copy_numbered_task_prompt_or_example_methods(self):
+        """降级报告沿用当前研究快照，不把任务清单数字当作实验数值。"""
+        from scientist_core.research.writer import (
+            _load_sources, _numbers_in, _numeric_prose, _reportable_result_numbers,
+            _verified_result_report,
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root, _ = self._research(Path(temporary))
+            task = yaml.safe_load((root / "task.yaml").read_text(encoding="utf-8"))
+            task["question"] = (
+                "Assess a training-fold feature selection mechanism. Tasks 1 through 15 prescribe "
+                "100 bootstrap samples, a 95 percent confidence interval, and separate pilot and confirmation studies."
+            )
+            (root / "task.yaml").write_text(yaml.safe_dump(task, allow_unicode=True), encoding="utf-8")
+            tree = read_json(root / "research/tree.json")
+            tree["research_question"] = task["question"]
+            write_json_atomic(root / "research/tree.json", tree)
+            package = build_writer_input(root)["input"]
+            sources = _load_sources(root, package)
+
+            fallback = _verified_result_report(package, sources)
+            reportable = _reportable_result_numbers(sources, package)
+            verified = set(reportable)
+            verified.update(format(float(value) * 100, ".12g") for value in reportable
+                            if abs(float(value)) <= 1)
+            for claim in fallback["claims"]:
+                self.assertLessEqual(_numbers_in(_numeric_prose(claim["text"])), verified)
+            self.assertNotIn("Iris KNN", fallback["title"])
+            self.assertNotIn("StandardScaler", fallback["title"])
+            self.assertFalse(any("100 bootstrap samples" in claim["text"] for claim in fallback["claims"]))
+
+    def test_writer_negative_gate_ignores_failed_unselected_hypotheses(self):
+        """所选候选的报告不要求收录其他候选分支的负结果。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root, _ = self._research(Path(temporary))
+            tree = read_json(root / "research/tree.json")
+            tree["hypotheses"].append({"hypothesis_id": "H2", "status": "FAILED_CONDITIONS"})
+            write_json_atomic(root / "research/tree.json", tree)
+            package = build_writer_input(root)["input"]
+            dossier = package["experiment_dossiers"][0]
+            claim_text = "The selected candidate has a bounded verified comparison."
+            body = "\n\n".join(f"## {section}\n{claim_text}"
+                                for section in ("1. Introduction", "2. Related Work", "3. Method",
+                                                "4. Experimental Setup", "5. Results", "6. Analysis",
+                                                "7. Limitations", "8. Reproducibility", "9. Appendix"))
+            invalid = {
+                "title": "A verified scoped comparison", "abstract": claim_text + " The improvement was 95.0%.",
+                "body": body, "claims": [{"claim_id": "claim-001", "text": claim_text,
+                    "claim_type": "confirmatory", "supports": ["H1"],
+                    "evidence": [{"kind": "dossier", "ref": dossier["dossier_path"]}],
+                    "uncertainty": "One registered dataset and split limit generalization.", "section": "Results"}],
+            }
+            result = write_research_report(root, lambda _: invalid)
+            self.assertIsNotNone(result["paper"])
+            self.assertTrue((root / result["paper"]).is_file())
+            claims = [json.loads(line) for line in (root / result["claims"]).read_text(encoding="utf-8").splitlines()]
+            self.assertFalse(any(claim["claim_type"] == "negative_result" for claim in claims))
+
     def test_writer_refuses_traversing_source_paths(self):
         """Writer 输入白名单拒绝越出研究目录的相对路径。"""
         with tempfile.TemporaryDirectory() as temporary:
