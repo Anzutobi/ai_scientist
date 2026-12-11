@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
 import sys
 from pathlib import Path
 import unittest
@@ -36,6 +37,40 @@ def hypothesis(identifier: str = "H1") -> dict:
         "discovery_value": {"score": 0.7, "reason": "Tests a controlled preprocessing factor."},
         "candidate_experiment_id": "iris_knn",
     }
+
+
+def forecasting_hypothesis(
+    identifier: str, *, recipe: str = "mean_formula", construct: str = "prediction_set_coverage",
+    check_count: int = 2,
+) -> dict:
+    """构造用于验证回归指标与创新终点契约的候选。"""
+    item = hypothesis(identifier)
+    metric_name = "coverage" if recipe == "mean_formula" else "mae"
+    metric = {"recipe": recipe, "direction": "maximize" if recipe == "mean_formula" else "minimize"}
+    if recipe == "mean_formula":
+        metric["formula"] = "abs(pred - target)"
+        metric["checks"] = [
+            {"targets": [1], "predictions": [1], "expected": 0},
+            {"targets": [1], "predictions": [0], "expected": 1},
+        ][:check_count]
+    item.update(
+        claim="A rolling forecast adaptation improves short-horizon prediction stability.",
+        candidate_experiment_id="python.generated.v1",
+        dataset_candidates=["demo.timeseries"],
+        baseline_candidates=["naive_forecast"],
+        method_candidates=["rolling_mean_forecast"],
+        metric_candidates=[metric_name],
+        generated_plan={
+            "task_type": "regression",
+            "dataset": {"ref": "demo.timeseries", "source": "discover:public", "format": "csv", "target": "value"},
+            "metrics": {metric_name: metric},
+        },
+        primary_endpoint={
+            "construct": construct, "metric": metric_name, "direction": metric["direction"],
+            "measurement": "Average error over chronological forecast windows.",
+        },
+    )
+    return item
 
 
 class PlannerTests(unittest.TestCase):
@@ -471,6 +506,38 @@ class PlannerTests(unittest.TestCase):
                 self.assertEqual(len(result), valid)
                 self.assertEqual(len(requests), 2)
                 self.assertIn("3–5 个候选假设", requests[1][-1]["content"])
+
+    def test_repairs_multiple_candidate_metric_validation_errors_with_prior_draft(self):
+        """对样例数量和指标构念错误分别退修，第三次通过后才接受候选池。"""
+        evidence = [{"evidence_id": "EV_001"}, {"evidence_id": "EV_002"}]
+        short_checks = {"hypotheses": [forecasting_hypothesis(f"H{n}", check_count=1) for n in range(1, 4)]}
+        wrong_construct = {"hypotheses": [forecasting_hypothesis(f"H{n}") for n in range(1, 4)]}
+        valid = {"hypotheses": [forecasting_hypothesis(f"H{n}", recipe="mae", construct="regression_error")
+                                for n in range(1, 4)]}
+        responses = iter((short_checks, wrong_construct, valid))
+        requests = []
+
+        def chat(messages):
+            """按顺序返回两个无效候选池和一个修复后的候选池。"""
+            requests.append(messages)
+            return next(responses)
+
+        planner = ResearchPlanner(chat)
+        planner.validation_feedback = "上次 PLAN 校验错误：coverage 的配方不能测量 prediction_set_coverage。"
+        result = planner.generate_hypotheses(
+            self.brief(), {}, evidence, [], innovative=True,
+            innovation_frame={"research_question": "Can short-horizon forecasts remain stable?"},
+        )
+
+        self.assertEqual([item["hypothesis_id"] for item in result], ["H1", "H2", "H3"])
+        self.assertEqual(planner.calls, 3)
+        first_repair = json.loads(requests[1][1]["content"])
+        self.assertIn("previous_plan_validation_feedback", first_repair)
+        self.assertIn("too short", first_repair["format_feedback"])
+        self.assertEqual(first_repair["invalid_hypotheses"], short_checks["hypotheses"])
+        second_repair = json.loads(requests[2][1]["content"])
+        self.assertIn("prediction_set_coverage", second_repair["format_feedback"])
+        self.assertEqual(second_repair["invalid_hypotheses"], wrong_construct["hypotheses"])
 
     def test_invalid_hypothesis_fails_schema_validation(self):
         """假设必须包含可执行的预测和证伪条件。"""

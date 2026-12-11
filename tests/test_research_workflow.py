@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from scientist_core.contracts.loader import now_iso, write_json_atomic, write_jsonl_atomic
 from scientist_core.research.manager import ExperimentManager
 from scientist_core.stages.base import StageContext
-from scientist_core.stages.research_plan import ResearchPlanStage
+from scientist_core.stages.research_plan import ResearchPlanStage, _previous_plan_validation_feedback
 from tests.test_research_manager import FakePlanner, FakeSupervisor, manager_state, plan_fixture
 from tests.test_research_planner import hypothesis
 
@@ -85,6 +85,28 @@ class StubPlanner:
 
 class WorkflowTests(unittest.TestCase):
     """验证全链路交接使用持久化 JSON 文件而不是共享模型记忆。"""
+
+    def test_plan_retry_reads_the_previous_gate_diagnostic(self):
+        """恢复或自动重试 PLAN 时，读取上次失败的确定性校验反馈。"""
+        with tempfile.TemporaryDirectory(prefix="ai-scientist-plan-retry-") as directory:
+            root = Path(directory)
+            gates = root / "gates"
+            gates.mkdir()
+            gate = {
+                "stage": "PLAN", "verdict": "FAIL",
+                "checks": [{"id": "RESEARCH-PLAN", "ok": False,
+                            "detail": "coverage 配方不能测量 prediction_set_coverage"}],
+            }
+            write_json_atomic(gates / "02_plan.json", gate)
+            context = StageContext(root, {}, {"stage": "PLAN"})
+
+            self.assertEqual(
+                _previous_plan_validation_feedback(context),
+                "RESEARCH-PLAN: coverage 配方不能测量 prediction_set_coverage",
+            )
+
+            write_json_atomic(gates / "02_plan.json", {**gate, "verdict": "PASS"})
+            self.assertIsNone(_previous_plan_validation_feedback(context))
 
     def test_full_offline_agent_handoff_reaches_supervised_feasibility(self):
         """LLM stub 只替换科学文本生成，实验由真实本地 Supervisor 交付物替身推进。"""

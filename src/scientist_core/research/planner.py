@@ -22,6 +22,7 @@ from .resources import (GENERATED, GENERATED_CAPABILITY, generated_entry, valida
                         validate_local_sources)
 
 ChatJson = Callable[[List[Dict[str, str]]], Dict[str, Any]]
+HYPOTHESIS_VALIDATION_REPAIRS = 2
 PILOT_SAMPLE_FRACTION = 0.2
 _INNOVATION_SKILL = Path(__file__).resolve().parents[3] / "skills" / "innovation-discovery" / "SKILL.md"
 try:
@@ -173,6 +174,7 @@ class ResearchPlanner:
         """创建 Planner；测试可注入确定性 JSON 生成器。"""
         self._chat_json = chat_json or (lambda messages: llm.chat_json(messages, enable_thinking=False))
         self.calls = 0
+        self.validation_feedback: str | None = None
 
     def classify_intent(self, brief: ResearchBrief) -> dict:
         """根据用户期望的交付物选择研究模式。"""
@@ -318,7 +320,9 @@ class ResearchPlanner:
             "innovation_research_frame": dict(innovation_frame) if innovation_frame else None,
             "innovation_evidence_ids": sorted(str(item) for item in valid_ids if item),
         }
-        for attempt in range(2):
+        if self.validation_feedback:
+            context["previous_plan_validation_feedback"] = self.validation_feedback[:2000]
+        for attempt in range(HYPOTHESIS_VALIDATION_REPAIRS + 1):
             system_prompt = HYPOTHESIS_SYSTEM
             if direct_experiment:
                 system_prompt = (
@@ -352,7 +356,8 @@ class ResearchPlanner:
                     INNOVATION_GUIDANCE + "\n本次是创新探索。先围绕 innovation_research_frame 中有证据引用的 Gap 提出候选，"
                     "每项 Idea 明确写出聚焦、可检验的 research_question，并区分 target_phenomenon 与假设 claim。"
                     "提供 primary_claim、primary_endpoint 和 secondary_endpoints；主终点的 construct 须与 metric_constructs 对应，"
-                    "并直接衡量核心主张。例如特征集合稳定性不能用 Balanced Accuracy 代测。"
+                    "并直接衡量核心主张。主终点的构念与指标配方必须来自 metric_constructs 明确支持的组合，并经当前执行器验证。"
+                    "JSON Schema 的枚举只定义字段可接受值。点预测误差配方用于对应的误差构念；prediction_set_coverage 和特征集合稳定性须使用各自明确登记的配方。"
                     "候选必须有不同的核心机制，不能仅靠换分类器、数据集、指标或调参形成差异。"
                     "每个候选都必须使用 python.generated.v1，明确具体机制与可证伪预测，"
                     "dataset 可使用 discover:public、公开直链或内置数据。不得把重新比较已知方法包装成创新。"
@@ -363,10 +368,16 @@ class ResearchPlanner:
                     "MAR 的 driver_column 必须保持可见，不得同时出现在 columns。"
                     "若任务要求比较简单填补、带缺失指示变量和最终候选，baseline_candidates 的前两项必须分别登记简单填补、简单填补加缺失指示变量，分类器控制一致。"
                 )
+            if self.validation_feedback:
+                system_prompt += (
+                    "\n上一轮 PLAN 阶段因确定性校验未通过。请先检查输入中的 "
+                    "previous_plan_validation_feedback，避免重复同一错误。只修正结构、资源或指标定义中不符合契约的字段，"
+                    "保持用户研究问题、候选核心主张、目标现象、机制、数据边界及时间顺序约束。"
+                )
             if attempt:
                 system_prompt += (
-                    "上一轮候选未通过校验。严格按输入 format_feedback 修改所有候选后重新返回完整 JSON，"
-                    "不要保留导致校验失败的数据引用或重复的基线/候选方法。"
+                    "上一轮候选未通过校验。严格按输入 format_feedback 修正，并参考 invalid_hypotheses 中的原始候选，"
+                    "保留 hypothesis_id 及有效的研究内容后返回完整 JSON。不得通过删除预测、伪造指标或改变用户研究边界来绕过校验。"
                 )
             payload = self._ask(system_prompt, context)
             try:
@@ -400,9 +411,12 @@ class ResearchPlanner:
                             raise ContractError("创新 Idea 必须引用支持其研究问题或机制的文献证据")
                 return hypotheses
             except (ContractError, PlannerError, KeyError, TypeError, ValueError) as exc:
-                if attempt:
+                if attempt >= HYPOTHESIS_VALIDATION_REPAIRS:
                     raise PlannerError(f"候选假设未通过结构校验 · {exc}") from exc
                 context["format_feedback"] = str(exc)[:1500]
+                invalid_hypotheses = payload.get("hypotheses")
+                if isinstance(invalid_hypotheses, list):
+                    context["invalid_hypotheses"] = _compact(invalid_hypotheses, 1500)
         raise PlannerError("未生成候选假设")
 
     def _complete_endpoint(self, idea: dict, valid_ids: set, brief: ResearchBrief) -> dict:

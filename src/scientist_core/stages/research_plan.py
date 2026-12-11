@@ -149,6 +149,7 @@ class ResearchPlanStage:
                 protocol = ProtocolManagement(ctx.run_dir, dict(ctx.state), dict(ctx.task), chat, chat.config.model)
                 protocol.charter()
             planner = ResearchPlanner(chat)
+            planner.validation_feedback = _previous_plan_validation_feedback(ctx)
             synthesis = _load_synthesis(planner, brief, evidence, enrichments, plan_dir)
             if missing:
                 caveat = "全文暂缺以下字段，实验资源需要在规划中独立确认 · " + ", ".join(sorted(missing))
@@ -328,6 +329,21 @@ def _load_innovative_ideas(planner, brief, synthesis, evidence, plan_dir, *, inn
     if not path.exists():
         write_jsonl_atomic(path, hypotheses)
     return hypotheses
+
+
+def _previous_plan_validation_feedback(ctx: StageContext) -> str | None:
+    """PLAN 自动重试或恢复时，把上次失败门禁的诊断交回 Planner。"""
+    path = ctx.path("gates", "02_plan.json")
+    if not path.is_file():
+        return None
+    gate = read_json(path)
+    if gate.get("stage") != "PLAN" or gate.get("verdict") != "FAIL":
+        return None
+    failures = [f"{check.get('id', 'PLAN')}: {check['detail']}"
+                for check in gate.get("checks", [])
+                if isinstance(check, dict) and check.get("ok") is False and check.get("detail")]
+    feedback = "\n".join(failures).strip()
+    return feedback[:2000] or None
 
 
 def _innovation_plan(ctx, plan_dir, brief, planner, protocol, supervisor_root, evidence, enrichments,
