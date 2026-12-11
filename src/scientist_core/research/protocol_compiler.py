@@ -36,7 +36,8 @@ def compile_protocol(spec: dict, hypothesis: dict, metric_directions: dict) -> d
             if spec["controls"].get(key) is not True:
                 design.append((f"controls.{key}", "当前执行器按同一划分和种子配对比较"))
     plan = spec.get("statistical_plan")
-    statistics = validate_statistical_plan(plan) if "statistical_plan" in spec else []
+    statistics = (validate_statistical_plan(plan)
+                  if spec.get("experiment_kind") == "CONFIRMATION" or "statistical_plan" in spec else [])
     if isinstance(plan, dict) and plan.get("comparator") == "control" and not spec.get("control_ref"):
         statistics.append(("statistical_plan.comparator", "比较对象须在实验组中登记"))
     procedure = spec.get("experimental_procedure", {})

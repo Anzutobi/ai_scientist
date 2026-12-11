@@ -73,7 +73,7 @@ candidate_experiment_id 可以使用登记目录、python.generated.v1 或 unsup
 提供 generated_plan；packages 填 Python 导入名，例如 scikit-learn 的导入名为 sklearn。baseline_candidates 和 method_candidates 使用独立于执行后端的科学方法标识。
 若提供了 task_dataset_input，可执行实验必须使用它。研究问题或背景若明确点名数据集、Hub 仓库、文件链接或目标列，该来源与字段要求是硬约束，禁止替换成名称相似的内置数据。只有用户未指定具体来源时才可自行选择公开文件或内置数据。
 例如 sklearn.digits 的 dataset 可写 {"ref":"sklearn.digits","source":"builtin:sklearn.digits","format":"csv","target":"target"}，并且 dataset_candidates 必须包含完全相同的 "sklearn.digits"。baseline_candidates[0] 与 method_candidates 中至少一项必须是不同方法标识，二者都须是 worker 已知能力中可实现的不同机制，不可重复填写同一方法。
-如果已有证据不足，明确把缺项写入 novelty_gap 和 confounders，不要把未知内容写成事实。
+如果已有证据不足，明确把缺项写入 novelty_gap 和 confounders，不要把未知内容写成事实。自定义指标仅能使用 generated_plan_schema 登记的 recipe；逐样本均值公式必须提供至少两组可独立核算且 expected 不同的 checks。
 只返回 JSON 对象，格式为 {"hypotheses": [...]}。
 """
 
@@ -161,9 +161,11 @@ def _pilot_guidance() -> str:
 class PlannerError(RuntimeError):
     """Planner 缺少 API 配置或模型输出未通过契约校验。"""
 
-    def __init__(self, message: str, field_path: str = "experiment") -> None:
+    def __init__(self, message: str, field_path: str = "experiment",
+                 diagnostics: dict | None = None) -> None:
         """保留可供 Validator 与字段级修订计数使用的问题位置。"""
         self.field_path = field_path
+        self.diagnostics = diagnostics or {}
         super().__init__(message)
 
 
@@ -322,6 +324,7 @@ class ResearchPlanner:
         }
         if self.validation_feedback:
             context["previous_plan_validation_feedback"] = self.validation_feedback[:2000]
+        validation_history = []
         for attempt in range(HYPOTHESIS_VALIDATION_REPAIRS + 1):
             system_prompt = HYPOTHESIS_SYSTEM
             if direct_experiment:
@@ -411,12 +414,48 @@ class ResearchPlanner:
                             raise ContractError("创新 Idea 必须引用支持其研究问题或机制的文献证据")
                 return hypotheses
             except (ContractError, PlannerError, KeyError, TypeError, ValueError) as exc:
-                if attempt >= HYPOTHESIS_VALIDATION_REPAIRS:
-                    raise PlannerError(f"候选假设未通过结构校验 · {exc}") from exc
-                context["format_feedback"] = str(exc)[:1500]
+                validation_error = str(exc)
+                validation_history.append({
+                    "attempt": attempt + 1,
+                    "error": validation_error[:1000],
+                    "field_path": getattr(exc, "field_path", None),
+                    "candidate_ids": [item.get("hypothesis_id") for item in payload.get("hypotheses", [])
+                                      if isinstance(item, dict) and item.get("hypothesis_id")],
+                })
+                if "数据泄漏" in validation_error:
+                    context["format_feedback"] = (
+                        "候选机制把评估折或测试折样本用于模型拟合、筛选、伪标签或阈值选择。"
+                        "只保留科学机制，将数据来源改为当前训练折内划出的无标签或带噪声子集；"
+                        "所有评估折样本仅用于独立评分。该限制来自任务的冻结数据边界，不能通过更换术语绕过。"
+                    )
+                elif ("'checks'" in validation_error
+                      or (getattr(exc, "field_path", None) or "").endswith(".checks")):
+                    context["format_feedback"] = (
+                        validation_error + " 自定义逐样本均值公式在 metrics 对应定义中必须填写 checks 数组，"
+                        "至少包含两组不同的 expected，并使每组预测、目标及公式可独立复算；不能只在文章中描述样例。"
+                    )
+                elif "'audit_labeled_fraction' is a required property" in validation_error:
+                    context["format_feedback"] = (
+                        validation_error + " 伪标签准确率、覆盖率或自定义审计配方需要在 generated_plan 根级登记"
+                        " audit_labeled_fraction，用于从每个训练折冻结审计无标签池；比例必须在 0 和 1 之间。"
+                        "评估折与测试集保持隔离，不得混入审计池。"
+                    )
+                elif getattr(exc, "field_path", None):
+                    context["validation_field_path"] = exc.field_path
+                    context["format_feedback"] = (
+                        validation_error + f" 请修订字段 {exc.field_path}，补齐用户明确要求且本执行器支持的对照或候选方法，"
+                        "保持假设机制、指标、数据范围及其他合规字段。"
+                    )
+                else:
+                    context["format_feedback"] = validation_error[:1500]
                 invalid_hypotheses = payload.get("hypotheses")
                 if isinstance(invalid_hypotheses, list):
                     context["invalid_hypotheses"] = _compact(invalid_hypotheses, 1500)
+                if attempt >= HYPOTHESIS_VALIDATION_REPAIRS:
+                    diagnostics = {"validation_history": validation_history,
+                                   "last_candidates": context.get("invalid_hypotheses", [])}
+                    raise PlannerError(f"候选假设未通过结构校验 · {exc}",
+                                       diagnostics=diagnostics) from exc
         raise PlannerError("未生成候选假设")
 
     def _complete_endpoint(self, idea: dict, valid_ids: set, brief: ResearchBrief) -> dict:
@@ -1768,11 +1807,16 @@ def _normalize_import_packages(packages: list[str]) -> list[str]:
         for module, names in packages_distributions().items()
         for distribution in names
     }
-    known_imports = {"imbalanced-learn": "imblearn"}
+    known_imports = {
+        "beautifulsoup4": "bs4", "imbalanced-learn": "imblearn", "pillow": "PIL",
+        "pyyaml": "yaml", "scikit-learn": "sklearn", "sentence-transformers": "sentence_transformers",
+    }
     normalized = []
     for package in packages:
         distribution = package.lower().replace("_", "-")
-        module = modules_by_distribution.get(distribution, known_imports.get(distribution, package))
+        module = modules_by_distribution.get(
+            distribution, known_imports.get(distribution, package.replace("-", "_")),
+        )
         if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", module):
             module = module.split(".", 1)[0]
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", module):

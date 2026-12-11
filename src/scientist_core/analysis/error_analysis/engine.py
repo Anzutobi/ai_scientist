@@ -1,6 +1,9 @@
 """基于核验结果和实验前登记计划，生成可追溯的统计证据。"""
 from __future__ import annotations
 
+import hashlib
+import json
+import random
 from typing import Any
 from statistics import mean
 

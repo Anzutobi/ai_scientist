@@ -219,6 +219,15 @@ class ResearchPlanStage:
             ])
         except (BudgetError, PlannerError, ContractError, DataAnalysisError, ExecutionError,
                 OSError, ValueError) as exc:
+            diagnostics = getattr(exc, "diagnostics", None)
+            if diagnostics:
+                write_json_atomic(plan_dir / "hypothesis_validation.json", {
+                    "schema_version": 1,
+                    "research_id": ctx.state["run_id"],
+                    "error": str(exc),
+                    **diagnostics,
+                    "created_at": now_iso(),
+                })
             return GateResult(checks=[Check("RESEARCH-PLAN", False, detail=str(exc))])
 
 
@@ -343,6 +352,14 @@ def _previous_plan_validation_feedback(ctx: StageContext) -> str | None:
                 for check in gate.get("checks", [])
                 if isinstance(check, dict) and check.get("ok") is False and check.get("detail")]
     feedback = "\n".join(failures).strip()
+    diagnostic_path = ctx.path("plan", "hypothesis_validation.json")
+    if diagnostic_path.is_file():
+        diagnostic = read_json(diagnostic_path)
+        history = diagnostic.get("validation_history", [])
+        details = [f"{row.get('candidate_ids', [])} · {row.get('error', '')}"
+                   for row in history if isinstance(row, dict)]
+        if details:
+            feedback = "\n".join([feedback, *details[-3:]]).strip()
     return feedback[:2000] or None
 
 

@@ -1069,7 +1069,12 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(pilot["verdict"], "APPROVED")
         self.assertEqual(pilot["issues"], [])
         self.assertEqual(pilot["suggestions"], [problem])
-        confirmation = protocol.experiment({"experiment_kind": "CONFIRMATION"}, candidate, {}, [], [], None, [])
+        confirmation_spec = {"experiment_kind": "CONFIRMATION",
+                             "statistical_plan": {"analysis_unit": "paired_seed", "test": "paired_t_test",
+                                                  "alternative": "two-sided", "alpha": 0.05,
+                                                  "confidence_level": 0.95, "effect_size": "cohen_dz",
+                                                  "multiplicity_correction": "none"}}
+        confirmation = protocol.experiment(confirmation_spec, candidate, {}, [], [], None, [])
         self.assertEqual(confirmation["verdict"], "NEEDS_REVISION")
         self.assertEqual(confirmation["issues"], [problem])
         self.assertEqual(confirmation["resolved_issue_ids"], [])

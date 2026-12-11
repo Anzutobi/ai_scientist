@@ -98,6 +98,8 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(_normalize_import_packages(["scikit-learn", "numpy", "sklearn"]),
                          ["sklearn", "numpy"])
         self.assertEqual(_normalize_import_packages(["imbalanced-learn"]), ["imblearn"])
+        self.assertEqual(_normalize_import_packages(["sentence-transformers"]), ["sentence_transformers"])
+        self.assertEqual(_normalize_import_packages(["beautifulsoup4", "PyYAML"]), ["bs4", "yaml"])
         self.assertEqual(_normalize_import_packages(["sklearn.experimental", "sklearn.impute"]), ["sklearn"])
 
     def test_idea_revision_preserves_controller_owned_hypothesis_id(self):
@@ -538,6 +540,86 @@ class PlannerTests(unittest.TestCase):
         second_repair = json.loads(requests[2][1]["content"])
         self.assertIn("prediction_set_coverage", second_repair["format_feedback"])
         self.assertEqual(second_repair["invalid_hypotheses"], wrong_construct["hypotheses"])
+
+    def test_innovation_leakage_repair_names_the_boundary_and_retains_diagnostics(self):
+        """伪标签泄漏退修须说明训练折边界，耗尽重试时保留失败证据。"""
+        evidence = [{"evidence_id": "EV_001"}, {"evidence_id": "EV_002"}]
+        invalid = [forecasting_hypothesis(f"H{n}", recipe="mae", construct="regression_error")
+                   for n in range(1, 4)]
+        for item in invalid:
+            item["mechanism"] = "Train on the held-out evaluation pool using pseudo-labels."
+        valid = [forecasting_hypothesis(f"H{n}", recipe="mae", construct="regression_error")
+                 for n in range(1, 4)]
+        requests = []
+
+        def chat(messages):
+            requests.append(messages)
+            return {"hypotheses": invalid if len(requests) == 1 else valid}
+
+        result = ResearchPlanner(chat).generate_hypotheses(
+            self.brief(), {}, evidence, [], innovative=True,
+            innovation_frame={"research_question": "Can short-horizon forecasts remain stable?"},
+        )
+        self.assertEqual([item["hypothesis_id"] for item in result], ["H1", "H2", "H3"])
+        repair_context = json.loads(requests[1][-1]["content"])
+        self.assertIn("评估折", repair_context["format_feedback"])
+        self.assertIn("当前训练折内", repair_context["format_feedback"])
+
+        exhausted = ResearchPlanner(lambda _: {"hypotheses": invalid})
+        with self.assertRaises(PlannerError) as caught:
+            exhausted.generate_hypotheses(
+                self.brief(), {}, evidence, [], innovative=True,
+                innovation_frame={"research_question": "Can short-horizon forecasts remain stable?"},
+            )
+        self.assertEqual(len(caught.exception.diagnostics["validation_history"]), 3)
+        self.assertEqual(caught.exception.diagnostics["last_candidates"][0]["hypothesis_id"], "H1")
+
+    def test_innovation_retry_targets_the_invalid_control_field(self):
+        """退修反馈定位缺失的对照字段，让后续草案落实用户要求的比较组。"""
+        brief = ResearchBrief("研究含缺失指示变量的简单填补与候选方法。", "machine-learning",
+                              {"max_wall_minutes": 20}, {})
+        evidence = [{"evidence_id": "EV_001"}, {"evidence_id": "EV_002"}]
+        invalid = [forecasting_hypothesis(f"H{n}", recipe="mae", construct="regression_error")
+                   for n in range(1, 4)]
+        valid = [forecasting_hypothesis(f"H{n}", recipe="mae", construct="regression_error")
+                 for n in range(1, 4)]
+        for item in (*invalid, *valid):
+            item["baseline_candidates"] = ["均值填补"]
+            item["method_candidates"] = ["机制候选方法"]
+        for item in valid:
+            item["baseline_candidates"].append("均值填补与缺失指示变量")
+        requests = []
+        responses = iter((invalid, valid))
+        planner = ResearchPlanner(lambda messages: requests.append(messages) or {"hypotheses": next(responses)})
+
+        result = planner.generate_hypotheses(
+            brief, {}, evidence, [], innovative=True,
+            innovation_frame={"research_question": "比较缺失指示变量和填补方法"},
+        )
+
+        self.assertEqual(len(result), 3)
+        repair_context = json.loads(requests[1][-1]["content"])
+        self.assertEqual(repair_context["validation_field_path"], "baseline_candidates")
+        self.assertIn("baseline_candidates", repair_context["format_feedback"])
+
+    def test_custom_metric_repair_includes_executable_check_examples(self):
+        """修复自定义均值公式时要求完整的独立可核算样例。"""
+        evidence = [{"evidence_id": "EV_001"}, {"evidence_id": "EV_002"}]
+        invalid = [forecasting_hypothesis(f"H{n}", construct="research_specific", check_count=0)
+                   for n in range(1, 4)]
+        valid = [forecasting_hypothesis(f"H{n}", construct="research_specific") for n in range(1, 4)]
+        requests = []
+        responses = iter((invalid, valid))
+        planner = ResearchPlanner(lambda messages: requests.append(messages) or {"hypotheses": next(responses)})
+
+        planner.generate_hypotheses(
+            self.brief(), {}, evidence, [], innovative=True,
+            innovation_frame={"research_question": "Can short-horizon forecasts remain stable?"},
+        )
+
+        repair_context = json.loads(requests[1][-1]["content"])
+        self.assertIn("自定义逐样本均值公式", repair_context["format_feedback"])
+        self.assertIn("expected", repair_context["format_feedback"])
 
     def test_invalid_hypothesis_fails_schema_validation(self):
         """假设必须包含可执行的预测和证伪条件。"""

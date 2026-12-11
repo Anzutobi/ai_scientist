@@ -262,7 +262,7 @@ def _candidate_outcomes(lines, root, report, hypotheses, nodes, started_run_ids)
         scientific = next((node["assessment"]["scientific_status"] for node in reversed(branch)
                            if node.get("assessment") and node["status"] == "VERIFIED"), "未验证")
         status = ("新颖性审查淘汰" if hypothesis.get("novelty_status") == "REJECTED"
-                  else _label(hypothesis["status"]))
+                  else _label(hypothesis.get("status", "CANDIDATE")))
         lines.extend([f"### {identifier} · {status}", "",
                       f"- Pilot 已启动 · {', '.join(node['run_id'] for node in pilots) if pilots else '否'}",
                       f"- 科学状态 · {_label(scientific)}"])

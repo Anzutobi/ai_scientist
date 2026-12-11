@@ -222,7 +222,7 @@ def signed_rank_test(differences: Sequence[float], alternative: str) -> dict:
 
     nonzero = [v for v in differences if v]
     if not nonzero:
-        return {"test": "wilcoxon_signed_rank", "p_value": 1.0, "rank_biserial": 0.0, "usable": False}
+        return {"test": "wilcoxon_signed_rank", "p_value": 1.0, "rank_biserial": 0.0, "usable": True}
     ranks = rankdata([abs(v) for v in nonzero])
     positive = sum(rank for rank, value in zip(ranks, nonzero) if value > 0)
     return {"test": "wilcoxon_signed_rank", "usable": True,
@@ -235,7 +235,7 @@ def sign_test(diffs: Sequence[float], alternative: str = "two-sided") -> Dict[st
     nonzero = [d for d in diffs if d != 0]
     n = len(nonzero)
     if n == 0:
-        return {"test": "sign test", "n": 0, "positive": 0, "p_value": 1.0, "usable": False}
+        return {"test": "sign test", "n": 0, "positive": 0, "p_value": 1.0, "usable": True}
     positive = sum(1 for d in nonzero if d > 0)
     lower = sum(math.comb(n, i) for i in range(positive + 1)) / (2 ** n)
     upper = sum(math.comb(n, i) for i in range(positive, n + 1)) / (2 ** n)
