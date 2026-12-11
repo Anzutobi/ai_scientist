@@ -215,9 +215,9 @@ def _write_analysis_tables(directory: Path, results: list[dict]) -> list[str]:
             raise ContractError(f"Approved ErrorAnalysis lost its verified source binding: {item['dossier_ref']['run_id']}")
         run_id = item["dossier_ref"]["run_id"]
         for metric, values in analysis.get("metric_diagnostics", {}).get("metrics", {}).items():
-            delta = values.get("paired_delta", {})
+            delta = values.get("paired_improvement", values.get("paired_delta", {}))
             test = values.get("test", {})
-            interval = test.get("ci95")
+            interval = test.get("confidence_interval", test.get("ci95"))
             if (type(delta.get("mean")) not in (int, float)
                     or not math.isfinite(float(delta["mean"]))
                     or not isinstance(interval, list) or len(interval) != 2
@@ -239,7 +239,7 @@ def _write_analysis_tables(directory: Path, results: list[dict]) -> list[str]:
     if diagnostics:
         paths.append(_write_table(
             directory / "error_analysis.tex",
-            ["Run", "Metric", "Mean delta", "CI lower", "CI upper", "Adjusted p", "Interpretation"],
+            ["Run", "Metric", "Mean improvement", "CI lower", "CI upper", "Adjusted p", "Interpretation"],
             diagnostics,
             column_spec=r"L{.22\linewidth}L{.11\linewidth}rrrrL{.15\linewidth}",
         ))

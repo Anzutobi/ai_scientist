@@ -57,6 +57,7 @@ class AnalysisInput:
     result_sha256: str
     source_sha256: str
     condition_indexes: tuple[int, ...] = ()
+    statistical_plan: dict | None = None
 
     @property
     def sample_level_available(self) -> bool:
@@ -201,7 +202,9 @@ class ResearchResultAdapter:
             metrics=metric_names,
             directions=directions,
             task_type=task_type,
-            paired_values={metric: {"baseline": baseline_values[metric], "candidate": candidate_values[metric]}
+            paired_values={metric: {"baseline": baseline_values[metric], "candidate": candidate_values[metric],
+                                    **({"control": tuple(paired[p]["control"][metric] for p in pairs)}
+                                       if "control" in arms else {})}
                            for metric in metric_names},
             seeds=expected_seeds,
             candidate_samples=samples,
@@ -209,6 +212,7 @@ class ResearchResultAdapter:
             protocol_sha256=sha256_file(protocol_path),
             result_sha256=result_hash,
             source_sha256=source_hash,
+            statistical_plan=(dict(spec["statistical_plan"]) if isinstance(spec.get("statistical_plan"), dict) else None),
             condition_indexes=tuple(condition for condition, _ in pairs) if multiple_conditions else (),
         )
 

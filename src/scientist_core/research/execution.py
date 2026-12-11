@@ -724,7 +724,7 @@ class SupervisorAdapter:
             "cells": cells,
         }
         if confirmation:
-            from scipy.stats import wilcoxon, rankdata
+            from ..analysis.error_analysis.statistics import signed_rank_test
 
             if len(split_keys) != confirmation["paired_splits"]:
                 raise ExecutionError("FAILED_POLICY", "不同种子没有生成足够的不同配对划分")
@@ -732,18 +732,15 @@ class SupervisorAdapter:
             recall = {arm: [cell["metrics"][primary] for cell in cells if cell["arm"] == arm]
                       for arm in ("baseline", "candidate")}
             differences = [round(b - a, 12) for a, b in zip(recall["baseline"], recall["candidate"])]
-            nonzero = [d for d in differences if d]
-            ranks = rankdata([abs(d) for d in nonzero]).tolist()
-            positive = sum(rank for rank, d in zip(ranks, nonzero) if d > 0)
-            total = sum(ranks)
+            test = signed_rank_test(differences, "greater")
             baseline_sd = _sample_sd(f1_by_arm["baseline"])
             candidate_sd = _sample_sd(f1_by_arm["candidate"])
             relative = (baseline_sd - candidate_sd) / baseline_sd if baseline_sd else None
-            p_value = float(wilcoxon(differences, alternative="greater", method="auto").pvalue) if nonzero else 1.0
+            p_value = test["p_value"]
             result["confirmation_analysis"] = {
                 "paired_splits": len(split_keys), "shared_holdout": True, "recall_by_arm": recall,
                 "recall_differences": differences, "mean_recall_gain": _mean(differences),
-                "one_sided_wilcoxon_p": p_value, "rank_biserial": (2 * positive - total) / total if total else 0.0,
+                "one_sided_wilcoxon_p": p_value, "rank_biserial": test["rank_biserial"],
                 "baseline_minority_f1_sd": baseline_sd, "candidate_minority_f1_sd": candidate_sd,
                 "minority_f1_by_arm": f1_by_arm, "relative_minority_f1_sd_reduction": relative,
                 "meets_registered_thresholds": (p_value < confirmation["alpha"]

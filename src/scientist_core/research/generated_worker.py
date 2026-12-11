@@ -181,7 +181,12 @@ def audit_evaluator_inputs(prediction, training, reference, split):
     if "pseudo_labels" in prediction:
         ids = reference["audit_ids"]
         targets = reference["audit_targets"]
-        hidden = {row["sample_id"] for row in training["training_rows"] if "target" not in row}
+        rows = training["training_rows"]
+        hidden = {row["sample_id"] for row in rows if "target" not in row}
+        labeled = {row["sample_id"] for row in rows if "target" in row}
+        if (hidden & labeled or len(hidden) + len(labeled) != len(rows)
+                or hidden | labeled != set(split["train_ids"])):
+            raise ValueError("训练行身份须唯一，已标注和未标注集合须互斥并覆盖冻结训练折")
         if (not ids or len(ids) != len(targets) or len(set(ids)) != len(ids) or set(ids) != hidden
                 or not hidden.issubset(split["train_ids"]) or hidden.intersection(split["evaluation_ids"])
                 or ids != split["audit_ids"] or any(y not in training["classes"] for y in targets)):

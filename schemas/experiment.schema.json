@@ -54,6 +54,21 @@
         "control": {"$ref": "#/definitions/procedure"}
       }
     },
+    "statistical_plan": {
+      "type": "object", "additionalProperties": false,
+      "required": ["analysis_unit", "test", "alternative", "alpha", "confidence_level",
+        "effect_size", "multiplicity_correction"],
+      "properties": {
+        "analysis_unit": {"const": "paired_seed"},
+        "comparator": {"enum": ["baseline", "control"]},
+        "test": {"enum": ["paired_t_test", "sign_test", "wilcoxon_signed_rank", "descriptive_only"]},
+        "alternative": {"enum": ["two-sided", "greater", "less"]},
+        "alpha": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
+        "confidence_level": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1},
+        "effect_size": {"const": "cohen_dz"},
+        "multiplicity_correction": {"enum": ["none", "holm", "bh"]}
+      }
+    },
     "pilot_sample_fraction": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
     "benchmark_context": {"type": "string", "minLength": 1},
     "secondary_metrics": {"type": "array", "items": {"type": "string"}},

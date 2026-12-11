@@ -160,7 +160,8 @@ def t_critical(df: float, alpha: float = 0.05) -> float:
     return (low + high) / 2.0
 
 
-def paired_t_test(diffs: Sequence[float], alpha: float = 0.05) -> Dict[str, object]:
+def paired_t_test(diffs: Sequence[float], alpha: float = 0.05, alternative: str = "two-sided",
+                  confidence_level: float | None = None) -> Dict[str, object]:
     """配对 t 检验；n<2 或方差为 0 时返回不可用标记。"""
     n = len(diffs)
     mu = mean(diffs)
@@ -183,7 +184,19 @@ def paired_t_test(diffs: Sequence[float], alpha: float = 0.05) -> Dict[str, obje
     se = sd / math.sqrt(n)
     t = mu / se
     df = n - 1
-    crit = t_critical(df, alpha)
+    confidence_level = 1 - alpha if confidence_level is None else confidence_level
+    if confidence_level <= 0 or confidence_level >= 1:
+        raise ValueError("confidence_level must be between 0 and 1")
+    crit = t_critical(df, 1 - confidence_level)
+    interval = [mu - crit * se, mu + crit * se]
+    if alternative == "greater":
+        p_value = 1.0 - t_cdf(t, df)
+    elif alternative == "less":
+        p_value = t_cdf(t, df)
+    elif alternative == "two-sided":
+        p_value = t_two_sided_p(t, df)
+    else:
+        raise ValueError("alternative must be two-sided, greater, or less")
     return {
         "test": "paired t-test",
         "n": n,
@@ -192,28 +205,54 @@ def paired_t_test(diffs: Sequence[float], alpha: float = 0.05) -> Dict[str, obje
         "se": se,
         "t": t,
         "df": df,
-        "p_value": t_two_sided_p(t, df),
-        "ci95": [mu - crit * se, mu + crit * se],
+        "p_value": p_value,
+        "confidence_interval": interval,
+        "ci95": interval if confidence_level == 0.95 else None,
+        "confidence_level": confidence_level,
+        "alternative": alternative,
         "effect_size": cohen_dz(diffs),
         "usable": True,
         "reason": "",
     }
 
 
-def sign_test(diffs: Sequence[float]) -> Dict[str, object]:
-    """双侧符号检验（精确二项），用作小样本/零方差回退。"""
+def signed_rank_test(differences: Sequence[float], alternative: str) -> dict:
+    """按登记方向检验配对改变量，并返回秩二列相关效应量。"""
+    from scipy.stats import rankdata, wilcoxon
+
+    nonzero = [v for v in differences if v]
+    if not nonzero:
+        return {"test": "wilcoxon_signed_rank", "p_value": 1.0, "rank_biserial": 0.0, "usable": False}
+    ranks = rankdata([abs(v) for v in nonzero])
+    positive = sum(rank for rank, value in zip(ranks, nonzero) if value > 0)
+    return {"test": "wilcoxon_signed_rank", "usable": True,
+            "p_value": float(wilcoxon(differences, alternative=alternative, method="auto").pvalue),
+            "rank_biserial": float(2 * positive / sum(ranks) - 1)}
+
+
+def sign_test(diffs: Sequence[float], alternative: str = "two-sided") -> Dict[str, object]:
+    """按预先登记的方向执行精确符号检验。"""
     nonzero = [d for d in diffs if d != 0]
     n = len(nonzero)
     if n == 0:
         return {"test": "sign test", "n": 0, "positive": 0, "p_value": 1.0, "usable": False}
     positive = sum(1 for d in nonzero if d > 0)
-    k = min(positive, n - positive)
-    tail = sum(math.comb(n, i) for i in range(k + 1)) / (2 ** n)
+    lower = sum(math.comb(n, i) for i in range(positive + 1)) / (2 ** n)
+    upper = sum(math.comb(n, i) for i in range(positive, n + 1)) / (2 ** n)
+    if alternative == "greater":
+        p_value = upper
+    elif alternative == "less":
+        p_value = lower
+    elif alternative == "two-sided":
+        p_value = min(1.0, 2.0 * min(lower, upper))
+    else:
+        raise ValueError("alternative must be two-sided, greater, or less")
     return {
         "test": "sign test",
         "n": n,
         "positive": positive,
-        "p_value": min(1.0, 2.0 * tail),
+        "alternative": alternative,
+        "p_value": p_value,
         "usable": True,
     }
 

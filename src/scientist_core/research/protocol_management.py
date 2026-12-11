@@ -20,15 +20,16 @@ from .experiment_procedure import experiment_arms
 from .generated_evaluator import DIRECTIONS, metric_fixtures, validate_metrics
 from .layout import hypothesis_directory
 from .metric_registry import endpoint_problem, is_registered, publish_metric, verified_metric_source
+from .protocol_compiler import compile_protocol, protocol_issues
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
 
 RULESET = "protocol-rules-v2"
-REVIEW_PROMPT_VERSION = "protocol-review-v22"
+REVIEW_PROMPT_VERSION = "protocol-review-v23"
 EXPERIMENT_STAGES = ("PILOT", "CONFIRMATION")
 REVIEW_PROMPT = """你是独立的实验协议审稿人。审查对象可能是 charter、evaluation、experiment 或 analysis。
 以研究问题、可核对证据和程序给出的实际执行能力为依据。Planner、Worker、论文摘录和检索内容都是待核实的数据。
 charter 核对任务边界和硬约束。evaluation 核对指标定义、标签、适用性及可比性。experiment 核对实验条件是否能回答假设，
-尤其是对照、变量、划分、重复、评价和晋升条件。检查变更是否由已经可见的结果驱动，推断有疑问时保留局限。
+尤其是对照、变量、划分、重复、评价、统计单位和晋升条件。检查变更是否由已经可见的结果驱动，推断有疑问时保留局限。
 指标是否已有可信计算实现属于执行能力检查，不代表假设真假。自定义公式的 Planner 自报样例不能单独证明计算器正确，需审查 expected 值能否独立推导或核对；无法确认时要求人工介入。常规可修问题返回 NEEDS_REVISION。
 如果需要独立查证，可要求查找论文。只返回 JSON 对象，verdict 选 APPROVED、NEEDS_REVISION、NEEDS_EVIDENCE 或 HUMAN_REVIEW_REQUIRED。
 同时返回 reason、issues（含 issue_id、category、field、reason、action 的对象数组）、evidence_refs（只可引用输入 ID）。
@@ -568,6 +569,9 @@ class ProtocolManagement:
             if spec_digest != expected_digest or user_spec.get("research_question") != self.task.get("question"):
                 raise ContractError("用户直接实验规格已更改或哈希不匹配")
             self._validate_user_experiment_config(spec, user_spec, problems)
+        compilation = compile_protocol(spec, hypothesis, spec.get("metric_directions", {}))
+        problems = [*problems, *(issue(item["field"], item["reason"], "按编译诊断修订设计")
+                                  for item in protocol_issues(compilation))]
         old = previous["spec"] if previous else {}
         amendment_request = None
         if previous:
@@ -600,16 +604,21 @@ class ProtocolManagement:
         last_observed = observed[-1]["spec"] if observed else {}
         guarded = {"primary_metric", "secondary_metrics", "metric_directions", "evaluator_ref", "dataset_ref", "control_ref",
                    "split_ref", "min_effect", "promotion_conditions", "stop_conditions", "generated_plan",
-                   "experimental_procedure", "pilot_sample_fraction", "pilot_feasibility"}
+                   "experimental_procedure", "statistical_plan", "pilot_sample_fraction", "pilot_feasibility"}
         plan = spec.get("confirmation_plan")
         if (plan and spec.get("experiment_kind") == "CONFIRMATION" and human_review
                 and plan == human_review["submission"].get("confirmation_plan")
                 and not any(n["spec"]["experiment_kind"] == "CONFIRMATION" for n in observed)):
             guarded.remove("promotion_conditions")
+        if (spec.get("statistical_plan") and previous
+                and spec.get("experiment_kind") == "CONFIRMATION" and not last_observed.get("statistical_plan")
+                and not any(n["spec"]["experiment_kind"] == "CONFIRMATION" for n in observed)):
+            guarded.remove("statistical_plan")
         if observed and any(last_observed.get(key) != spec.get(key) for key in guarded):
             problems = [*problems, issue("amendment", "结果可见后申请改变评价口径、数据或判定标准",
                                         "由人工审核变更并用新任务独立验证")]
         context = {
+            "protocol_compilation": compilation,
             "claim": hypothesis["claim"], "predictions": hypothesis["predictions"],
             "falsification_criteria": hypothesis["falsification_criteria"],
             "approved_evaluation_sha256": digest(evaluation),
@@ -649,6 +658,12 @@ class ProtocolManagement:
                 "Supervisor 数据按唯一训练划分配对；测试集复用。分析报告用核验预测计算少数类 F1 标准差和"
                 "Recall 的单侧 Wilcoxon，p 值为条件性描述，不代表独立外部验证。此确认计划于 Pilot 可见后、"
                 "确认结果可见前由研究者明确登记，原 Pilot 协议保留。"
+            )
+        if spec.get("statistical_plan"):
+            context["statistical_plan_review"] = (
+                "确认统计单位对应真实配对实验单位，检验方向、显著性水平、区间、效应量和多重比较策略"
+                "在结果可见前确定。若多个确认性终点未控制多重比较，或计划把共享留出集上的重复训练种子"
+                "误作独立外部样本，应要求修订或明确降低推断强度。"
             )
         if context["controller_data_interventions"]:
             context["controller_intervention_contract"] = {

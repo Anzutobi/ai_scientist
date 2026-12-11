@@ -9,12 +9,11 @@ from typing import Any
 from ...contracts.loader import (now_iso, sha256_file, validate_artifact, write_json_atomic,
                                  write_jsonl_atomic)
 from ..models import AnalysisTaskSpec
+from .engine import StatisticalAnalysisEngine
 from ..research_result_adapter import (AnalysisInput, ResearchResultAdapter, SamplePredictions,
                                        verified_prediction_jsonl)
-from .statistics import adjust_pvalues, describe, paired_t_test, sign_test
 
 CASE_LIMIT = 3
-ALPHA = 0.05
 
 
 class ErrorAnalysisService:
@@ -49,7 +48,7 @@ class ErrorAnalysisService:
         analysis_dir.mkdir(parents=True, exist_ok=True)
         write_json_atomic(analysis_dir / "analysis_task.json", task.to_dict())
 
-        statistics = self._statistics(verified)
+        statistics = StatisticalAnalysisEngine().analyze(verified)
         cases = _cases(verified) if verified.experiment_kind == "CONFIRMATION" else []
         issues = _issues(verified, statistics)
         questions = _exploration_questions(verified, statistics)
@@ -103,106 +102,6 @@ class ErrorAnalysisService:
         validate_artifact("analysis_record", record)
         write_json_atomic(analysis_dir / "analysis_record.json", record)
         return record
-
-
-    @staticmethod
-    def _statistics(verified: AnalysisInput) -> dict:
-        metrics = {}
-        p_values = []
-        p_metric_names = []
-        pilot = verified.experiment_kind == "PILOT"
-        descriptive = pilot or bool(verified.condition_indexes)
-        for name in verified.metrics:
-            pair = verified.paired_values[name]
-            baseline = pair["baseline"]
-            candidate = pair["candidate"]
-            raw_differences = [right - left for left, right in zip(baseline, candidate)]
-            sign = 1.0 if verified.directions[name] == "maximize" else -1.0
-            improvements = [sign * value for value in raw_differences]
-            test = (paired_t_test(improvements, ALPHA) if not descriptive else {
-                "test": "not_run_descriptive_only" if verified.condition_indexes else "not_run_pilot_descriptive_only",
-                "n": len(improvements),
-                "mean_diff": sum(improvements) / len(improvements) if improvements else 0.0,
-                "p_value": None,
-                "ci95": None,
-                "effect_size": None,
-                "usable": False,
-                "reason": ("Conditions reuse seeds; pooled pairs are not independent replicates."
-                           if verified.condition_indexes else "Pilot is a feasibility signal and does not estimate statistical significance."),
-            })
-            fallback = None
-            if not descriptive and not test["usable"] and len(improvements) >= 2:
-                fallback = sign_test(improvements)
-            p_value = (test["p_value"] if test["usable"] else
-                       fallback.get("p_value") if fallback and fallback.get("usable") else None)
-            p_adjusted = None
-            if p_value is not None:
-                p_values.append(float(p_value))
-                p_metric_names.append(name)
-            metrics[name] = {
-                "direction": verified.directions[name],
-                "baseline": describe(baseline),
-                "candidate": describe(candidate),
-                "paired_delta": describe(raw_differences),
-                "paired_improvement": describe(improvements),
-                "paired_by_seed": [
-                    {"seed": seed, "baseline": base, "candidate": cand, "improvement": gain,
-                     **({"condition_index": verified.condition_indexes[index]} if verified.condition_indexes else {})}
-                    for index, (seed, base, cand, gain) in enumerate(zip(verified.seeds, baseline, candidate, improvements))
-                ],
-                "test": test,
-                "fallback_test": fallback,
-                "p_value": p_value,
-                "p_adjusted": p_adjusted,
-                "ci95": test["ci95"] if test["usable"] else None,
-                "effect_size": test["effect_size"] if test["usable"] else None,
-                "sensitivity_leave_one_seed_out": (_sensitivity(improvements) if not descriptive else
-                                                      _sensitivity([])),
-            }
-        adjusted, used = adjust_pvalues(p_values, "holm") if len(p_values) > 1 else (p_values, "none")
-        for metric, value in zip(p_metric_names, adjusted):
-            metrics[metric]["p_adjusted"] = value
-        limitations = []
-        if len(set(verified.seeds)) < 2:
-            limitations.append("Fewer than two paired seeds prevent an uncertainty interval and a seed-level significance test.")
-        if verified.condition_indexes:
-            limitations.append("Pooled metrics are descriptive; consult the condition-level Supervisor summaries.")
-        elif not pilot:
-            limitations.append("Few seeds and a potentially shared holdout limit inference; seed-level intervals do not measure population generalization.")
-            limitations.append("The active experiment protocol has no registered statistical plan, so tests are diagnostic and exploratory.")
-        return {
-            "schema_version": 1,
-            "run_id": verified.run_id,
-            "research_id": verified.research_id,
-            "hypothesis_id": verified.hypothesis_id,
-            "experiment_id": verified.experiment_id,
-            "experiment_kind": verified.experiment_kind,
-            "primary_metric": verified.primary_metric,
-            "seed_count": len(set(verified.seeds)),
-            "sample_level_available": verified.sample_level_available,
-            "features_available": any(cell.features is not None for cell in verified.candidate_samples),
-            "analysis_plan": {
-                "test": "descriptive_only" if descriptive else "paired_t_test",
-                "fallback": None if descriptive else "sign_test_when_t_test_is_unusable",
-                "alpha": None if descriptive else ALPHA,
-                "p_adjustment": used,
-                "preregistered": False,
-                "interpretation": "feasibility_signal_only" if pilot else "diagnostic_only",
-            },
-            "metrics": metrics,
-            "limitations": limitations,
-            "generated_at": now_iso(),
-        }
-
-
-def _sensitivity(values: list[float]) -> dict:
-    if len(values) < 2:
-        return {"available": False, "leave_one_seed_out_means": [], "direction_stable": None}
-    means = [(sum(values[:index] + values[index + 1:]) / (len(values) - 1))
-             for index in range(len(values))]
-    overall = sum(values) / len(values)
-    stable = all((value >= 0) == (overall >= 0) for value in means)
-    return {"available": True, "leave_one_seed_out_means": means, "direction_stable": stable}
 
 
 def _cases(verified: AnalysisInput) -> list[dict]:
@@ -342,15 +241,16 @@ def _render_report(verified: AnalysisInput, statistics: dict, cases: list[dict],
         "",
         ("Pilot is a feasibility signal. Statistical significance and confidence intervals are not estimated."
          if verified.experiment_kind == "PILOT" else
+         "Conditional inference follows the registered analysis plan." if verified.statistical_plan else
          "Statistical tests are diagnostic only because the active experiment protocol has no registered statistical plan."),
         "",
         "## Metric summaries",
         "",
-        "| Metric | Baseline mean | Candidate mean | Mean improvement | 95% CI | p | Holm-adjusted p |",
+        f"| Metric | {statistics['analysis_plan']['comparator'].title()} mean | Candidate mean | Mean improvement | {statistics['analysis_plan']['confidence_level']:.0%} CI | p | Adjusted p |",
         "| --- | ---: | ---: | ---: | --- | ---: | ---: |",
     ]
     for metric, item in statistics["metrics"].items():
-        interval = item["ci95"]
+        interval = item["confidence_interval"]
         ci = "not estimable" if interval is None else f"[{interval[0]:.4g}, {interval[1]:.4g}]"
         p_value = "not tested" if item["p_value"] is None else f"{item['p_value']:.4g}"
         p_adjusted = "not tested" if item["p_adjusted"] is None else f"{item['p_adjusted']:.4g}"

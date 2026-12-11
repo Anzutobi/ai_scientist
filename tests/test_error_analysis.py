@@ -10,6 +10,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from scientist_core.research.protocol_compiler import default_statistical_plan, compile_protocol
 from scientist_core.analysis.error_analysis import ErrorAnalysisService
 from scientist_core.analysis.research_result_adapter import ResearchResultAdapter, ResearchResultError
 from scientist_core.contracts.loader import read_json, sha256_file, validate_artifact, validate_jsonl, write_json_atomic
@@ -99,6 +100,32 @@ def verified_run(root: Path, seeds: tuple[int, ...] = (42, 43, 44)) -> tuple[Pat
 
 
 class ErrorAnalysisTests(unittest.TestCase):
+    def test_registered_sign_analysis_uses_frozen_direction_and_confidence(self):
+        """同一组留出样本的三次配对重复，按确认前登记的方向和区间分析。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            directory, node = verified_run(Path(temporary))
+            spec = node["spec"]
+            spec["statistical_plan"] = {**default_statistical_plan(spec), "test": "sign_test",
+                                        "alternative": "greater", "confidence_level": 0.90}
+            path = directory / "experiment_spec.json"
+            write_json_atomic(path, spec)
+            manifest = read_json(directory / "manifest.json")
+            write_json_atomic(directory / "manifest.json", {**manifest, "experiment_sha256": sha256_file(path)})
+            ErrorAnalysisService().analyze(directory, node)
+            stats = read_json(directory / "analysis/error_analysis/stats.json")
+            self.assertTrue(stats["analysis_plan"]["preregistered"])
+            primary = stats["metrics"]["accuracy"]
+            self.assertEqual(primary["p_value"], 1 / 8)
+            self.assertEqual(primary["p_adjusted"], 1 / 4)
+            self.assertIsNone(primary["ci95"])
+            self.assertEqual(len(primary["confidence_interval"]), 2)
+            self.assertGreater(primary["effect_size"], 0)
+            self.assertIn("90% CI", (directory / "analysis/error_analysis/report.md").read_text(encoding="utf8"))
+            spec["statistical_plan"]["analysis_unit"] = "independent_dataset"
+            self.assertEqual(compile_protocol(spec, {}, {})["status"], "FAILED")
+            with self.assertRaises(ResearchResultError):
+                ErrorAnalysisService().analyze(directory, node)
+
     def test_verified_paired_run_writes_statistics_cases_and_record(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory, node = verified_run(Path(temporary))

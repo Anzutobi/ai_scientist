@@ -18,7 +18,7 @@ from ..supervisor.analysis_artifact_gate import read_approved_analysis
 from .budget import BudgetError, BudgetExhausted, CallRetryExhausted, remaining_seconds
 from .catalog import experiment_entry
 from .execution import ExecutionError, SupervisorAdapter
-from .experiment_procedure import experiment_arms, indicator_control_problem, procedure_problems
+from .experiment_procedure import experiment_arms, indicator_control_problem
 from .generated_worker import preflight_interventions
 from .human_review import review_record
 from .dossier import apply_dossier_decision, write_experiment_dossier
@@ -35,6 +35,7 @@ from .policy import DecisionPolicy, PlannerRecommendationPolicy, TransitionError
 from .planner import PlannerError, ResearchPlanner
 from .protocol_management import (ProtocolChangeRequested, ProtocolManagement, digest, field_value, issue,
                                  identify_issue, normalize_change_request)
+from .protocol_compiler import compile_protocol, default_statistical_plan, protocol_issues
 from .report import write_report
 from .resources import GENERATED, generated_entry
 
@@ -705,6 +706,9 @@ class ExperimentManager:
                                                  kind, previous and previous.get("spec"), **options)
                 # 草案不能继承上一轮的批准凭证。当前凭证只由本轮审核生成。
                 spec = {key: value for key, value in spec.items() if key != "protocol_binding"}
+                if "statistical_plan" not in spec:
+                    prior_plan = previous["spec"].get("statistical_plan") if previous else None
+                    spec["statistical_plan"] = prior_plan or default_statistical_plan(spec)
                 if feedback and feedback.get("simplification"):
                     base = {key: value for key, value in feedback["draft"].items() if key != "protocol_binding"}
                     spec = {**base, "experimental_procedure": spec.get("experimental_procedure")}
@@ -740,7 +744,9 @@ class ExperimentManager:
                 continue
             if not self.protocol:
                 cells = self._validate_spec(spec, hypothesis, previous)
-                structural_problems = procedure_problems(spec.get("experimental_procedure", {}))
+                compilation = compile_protocol(spec, hypothesis, spec.get("metric_directions", {}))
+                structural_problems = [(item["field"], item["reason"])
+                                       for item in protocol_issues(compilation)]
                 if structural_problems:
                     field, reason = structural_problems[0]
                     raise PlannerError(reason, field)
@@ -752,8 +758,6 @@ class ExperimentManager:
             except (ValueError, KeyError, PlannerError) as exc:
                 problems.append(issue(getattr(exc, "field_path", None) or "experiment", str(exc),
                                       "按当前假设、配对约束和已审评价规范修订"))
-            problems.extend(issue(field, reason, "补齐步骤间的输入输出和数据边界")
-                            for field, reason in procedure_problems(spec.get("experimental_procedure", {})))
             if (not problems and (cells > remaining_cells
                                   or spec["resource_budget"]["max_wall_seconds"]
                                   > remaining_seconds(self.state, self.task))):
@@ -1121,7 +1125,7 @@ class ExperimentManager:
         editable = {"dataset_ref", "split_ref", "baseline_ref", "method_ref", "evaluator_ref",
                     "primary_metric", "secondary_metrics", "metric_directions", "seeds", "resource_budget",
                     "controls", "min_effect", "promotion_conditions", "stop_conditions", "benchmark_context",
-                    "generated_plan", "experimental_procedure"}
+                    "generated_plan", "experimental_procedure", "statistical_plan"}
         if normalized["field_path"].split(".", 1)[0] not in editable:
             raise ContractError("协议变更请求定位到不可修改的协议字段")
         before = field_value(base_spec, normalized["field_path"])

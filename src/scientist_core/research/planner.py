@@ -88,7 +88,7 @@ PILOT_SYSTEM = """你是 Research Planner 的实验设计模式。按输入指�
 如 protocol_feedback.simplification 为 true，保留原假设与对照，给出能运行的最小算法步骤，移除非必要分支与调参，保持拟检验的核心机制。程序仅采纳 experimental_procedure。
 python.generated.v1 的目录项来自当前假设，沿用其数据引用与算法，generated_plan 由系统注入。
 若输入含 dataset_audit，先按冻结数据的字段和质量统计设计可行的 Pilot，不得使用审计结论未批准的列或标签。class_counts_by_encoded_id 如有则按编码顺序列出类别计数。若研究少数类，应按训练频数选择增强对象，并逐项核对指定正类的指标衡量谁。
-对照组与干预组必须使用同一数据划分、评价器和配对随机种子。Pilot 只提供可行性信号，不能宣称最终证实。
+对照组与干预组必须使用同一数据划分、评价器和配对随机种子。Pilot 只提供可行性信号，不能宣称最终证实。在首次 Pilot 草案里预登记确认实验的 statistical_plan，字段包括 analysis_unit=paired_seed、test、alternative、alpha、confidence_level、effect_size=cohen_dz 和 multiplicity_correction。可按 schema 选择配对均值、符号、符号秩检验或描述性分析。可选 comparator 指定 baseline 或 control。均值区间按配对改变量构建，greater 指朝指标更优方向。选择与假设方向和终点数量相符的计划，不得根据确认结果挑选检验。
 返回 executor_id、dataset_ref、split_ref、baseline_ref、method_ref、evaluator_ref、
 primary_metric、secondary_metrics、benchmark_context、seeds、
 resource_budget (max_wall_seconds、max_evaluator_calls，每个 cell 的评价次数等于指标数)、
@@ -107,7 +107,7 @@ promotion_conditions 只登记确认实验判定科学结论的标准。stop_con
 """
 
 ASSESSMENT_SYSTEM = """你是 Research Planner 的实验评价模式。只能基于已通过 Supervisor 核验的 EvaluationRecord 和实验协议作判断。
-Pilot 结果只允许标为 PRELIMINARY_SUPPORT、CONTRADICTED 或 INCONCLUSIVE，不写成最终科学结论。
+结合 research_context.error_analysis 中登记的比较组、平均改善、区间、校正后 p 值和重复单位判断证据。共享测试集只支持条件性推断。Pilot 结果只允许标为 PRELIMINARY_SUPPORT、CONTRADICTED 或 INCONCLUSIVE，不写成最终科学结论。
 推荐动作只能是 RUN_CONFIRMATION（仅 Pilot）、PROMOTE_TO_FEASIBILITY（确认实验支持结论）、REVISE_EXPERIMENT、SWITCH_HYPOTHESIS、TERMINATE_INCONCLUSIVE 或 REPAIR_AND_RETRY。修订与重试建议只用于 Pilot。
 只返回 scientific_status、recommended_action、supporting_evidence_ids、contradicting_evidence_ids、
  limitations、reasoning_summary，以及可选 protocol_change_request 和 pilot_evidence_ids。
