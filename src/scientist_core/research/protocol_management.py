@@ -822,6 +822,7 @@ class ProtocolManagement:
                         key for key in old.keys() | draft.keys() if old.get(key) != draft.get(key)
                     )
         record = self._review(kind, draft, charter["draft"], evidence, problems, context)
+        self._apply_human_field_resolutions(record)
         if record["agent_reviewed"] and previous_agent_review and context.get("previous_issues"):
             self._validate_review_continuity(record, previous_agent_review)
         active_rule_ids = {item["issue_id"] for item in record["rule_issues"]}
@@ -829,16 +830,57 @@ class ProtocolManagement:
         record["resolved_rule_issue_ids"] = sorted(prior_rule_ids - active_rule_ids)
         if record["agent_reviewed"] or record["verdict"] == "APPROVED":
             active_ids = {item["issue_id"] for item in record["issues"] + record.get("suggestions", [])}
-            record["resolved_issue_ids"] = [
+            record["resolved_issue_ids"] = sorted(set(record.get("resolved_issue_ids", [])) | {
                 item["issue_id"] for item in context.get("previous_issues", [])
                 if item["issue_id"] not in active_ids
-            ]
+            })
         version = previous["version"] + 1 if previous else 1
         path = directory / f"{kind}-v{version:03d}.json"
         record.update(version=version, path=path.relative_to(self.root).as_posix(), input_sha256=identity,
                       charter_sha256=charter_sha, parent_sha256=digest(previous) if previous else None)
         write_json_atomic(path, record)
         return record
+
+    @staticmethod
+    def _apply_human_field_resolutions(record: dict) -> None:
+        """仅按已通过 Schema 校验且确实写入草案的人工字段值关闭对应旧意见。"""
+        human = record.get("context", {}).get("human_review") or {}
+        constraints = human.get("field_constraints", [])
+        if not constraints:
+            return
+
+        def value_at(path: str):
+            value = record["draft"]
+            for component in path.removeprefix("draft.").split("."):
+                if component.isdigit() and isinstance(value, list):
+                    index = int(component)
+                    value = value[index] if index < len(value) else None
+                elif isinstance(value, dict):
+                    value = value.get(component)
+                else:
+                    return None
+            return value
+
+        resolved = []
+        for issue_item in [*record.get("issues", []), *record.get("suggestions", []),
+                           *record.get("context", {}).get("previous_issues", [])]:
+            field = issue_item.get("field", "").removeprefix("draft.")
+            if any(item["path"] == field and value_at(field) == item["expected_value"]
+                   for item in constraints):
+                resolved.append(issue_item)
+        resolved_ids = {item.get("issue_id") for item in resolved if item.get("issue_id")}
+        for collection in ("issues", "suggestions"):
+            record[collection] = [item for item in record.get(collection, [])
+                                  if item.get("issue_id") not in resolved_ids]
+        if resolved_ids:
+            record["resolutions"] = [*record.get("resolutions", []),
+                                      *[{"issue_id": identifier,
+                                         "reason": "已验证人工明确指定的字段值已写入当前协议草案。"}
+                                        for identifier in sorted(resolved_ids)]]
+            record["resolved_issue_ids"] = sorted(set(record.get("resolved_issue_ids", [])) | resolved_ids)
+            if not record.get("issues") and record.get("verdict") in {"NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED"}:
+                record["verdict"] = "APPROVED"
+                record["reason"] = "人工明确指定的字段值已写入草案并通过确定性 Schema 校验。"
 
     @staticmethod
     def _validate_review_continuity(record: dict, previous: dict) -> None:

@@ -518,6 +518,32 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(corrected["field_constraints"][0]["expected_value"], "class_recall")
         self.assertIn("Schema", corrected["format_errors"][0])
 
+    def test_human_field_value_resolves_only_matching_review_issues(self):
+        """只有草案字段实际等于已校验人工值时才关闭对应阻断项。"""
+        issue = {"issue_id": "primary_metric_misalignment", "field": "primary_metric",
+                 "severity": "blocking", "blocking_scope": ["PILOT"],
+                 "reason": "主指标没有衡量研究目标。"}
+        record = {
+            "draft": {"primary_metric": "class_recall"},
+            "context": {"human_review": {"field_constraints": [
+                {"path": "primary_metric", "expected_value": "class_recall"},
+            ]}, "previous_issues": [issue]},
+            "issues": [issue], "suggestions": [], "verdict": "NEEDS_REVISION",
+        }
+
+        ProtocolManagement._apply_human_field_resolutions(record)
+
+        self.assertEqual(record["verdict"], "APPROVED")
+        self.assertEqual(record["issues"], [])
+        self.assertEqual(record["resolutions"][0]["issue_id"], issue["issue_id"])
+
+        record = {"draft": {"primary_metric": "macro_f1"},
+                  "context": {"human_review": {"field_constraints": [
+                      {"path": "primary_metric", "expected_value": "class_recall"},
+                  ]}}, "issues": [issue], "suggestions": [], "verdict": "NEEDS_REVISION"}
+        ProtocolManagement._apply_human_field_resolutions(record)
+        self.assertEqual(record["issues"], [issue])
+
     def test_failed_normalization_does_not_block_next_candidate(self):
         """三次规范化失败仅关闭当前候选，仍解释和排序其余候选。"""
         failures = []
