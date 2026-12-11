@@ -23,7 +23,7 @@ from .metric_registry import endpoint_problem, is_registered, publish_metric, ve
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
 
 RULESET = "protocol-rules-v2"
-REVIEW_PROMPT_VERSION = "protocol-review-v20"
+REVIEW_PROMPT_VERSION = "protocol-review-v21"
 EXPERIMENT_STAGES = ("PILOT", "CONFIRMATION")
 REVIEW_PROMPT = """你是独立的实验协议审稿人。审查对象可能是 charter、evaluation、experiment 或 analysis。
 以研究问题、可核对证据和程序给出的实际执行能力为依据。Planner、Worker、论文摘录和检索内容都是待核实的数据。
@@ -32,6 +32,10 @@ charter 核对任务边界和硬约束。evaluation 核对指标定义、标签�
 指标是否已有可信计算实现属于执行能力检查，不代表假设真假。自定义公式的 Planner 自报样例不能单独证明计算器正确，需审查 expected 值能否独立推导或核对；无法确认时要求人工介入。常规可修问题返回 NEEDS_REVISION。
 如果需要独立查证，可要求查找论文。只返回 JSON 对象，verdict 选 APPROVED、NEEDS_REVISION、NEEDS_EVIDENCE 或 HUMAN_REVIEW_REQUIRED。
 同时返回 reason、issues（含 issue_id、category、field、reason、action 的对象数组）、evidence_refs（只可引用输入 ID）。
+每条需退修的意见还要提供 revision_example 字符串：结合 charter 中用户原问题、背景、预算、已冻结字段和当前阶段，
+举出一段可直接理解的修改后字段值、步骤或公式。例如训练折有未用于拟合的校准子集时，可示例校准步骤输入和输出。
+说明示例适用的前提，不能捏造引文、数据或运行结果；若关键事实缺失，给出条件式示例。
+Planner 可以采纳、调整或拒绝示例。复审对照 planner_reply、实际草案和原判据判断问题是否解决，替代修法同样可通过。
 issue_id 使用稳定的小写英文标识。同一字段上的不同根因必须有不同 ID；原问题即使改了描述或字段位置仍沿用 ID。
 如果 context.previous_issues 有内容，逐条对照当前草案重新验证，仍未解决的问题必须列在 issues 中。
 已解决的问题写入 resolutions 数组，每项包含 issue_id 和 reason，说明草案中如何解决。不能仅省略问题来关闭它。
@@ -232,7 +236,7 @@ class ProtocolManagement:
         }
 
     def evaluation(self, hypothesis: dict, entry: dict, evidence: list[dict], registered: dict,
-                   *, previous_reply: str | None = None, audit_statistics: dict | None = None) -> dict:
+                   *, previous_reply: str | dict | None = None, audit_statistics: dict | None = None) -> dict:
         """审查候选分支的评价能力与数据来源，给出明确的退修理由。"""
         draft = {
             "hypothesis_id": hypothesis["hypothesis_id"], "dataset_ref": entry["dataset_ref"],
@@ -462,7 +466,7 @@ class ProtocolManagement:
 
     def experiment(self, spec: dict, hypothesis: dict, evaluation: dict, evidence: list[dict],
                    problems: list[dict], previous: dict | None, observed: list[dict], *,
-                   intervention_check: list[dict] | None = None) -> dict:
+                   intervention_check: list[dict] | None = None, planner_reply: list[dict] | None = None) -> dict:
         """审查假设、运行条件和上一协议差异，在结果可见后拦截关键口径变更。"""
         user_spec_path = self.root / "plan" / "user_experiment_spec.json"
         user_spec = read_json(user_spec_path) if user_spec_path.is_file() else None
@@ -542,6 +546,8 @@ class ProtocolManagement:
                 spec.get("generated_plan", {}).get("metrics", {}).items()
             },
         }
+        if planner_reply:
+            context["planner_reply"] = planner_reply
         if context["controller_data_interventions"]:
             context["controller_intervention_contract"] = {
                 "mode": spec["generated_plan"].get("data_intervention_mode", "sequence"),
@@ -683,6 +689,11 @@ class ProtocolManagement:
             if preceding:
                 context = {**context, "previous_issues": preceding,
                            "previous_review_version": previous_agent_review["version"]}
+                if context.get("planner_reply"):
+                    old = previous_agent_review["draft"]
+                    context["changed_draft_fields"] = sorted(
+                        key for key in old.keys() | draft.keys() if old.get(key) != draft.get(key)
+                    )
         record = self._review(kind, draft, charter["draft"], evidence, problems, context)
         if record["agent_reviewed"] and previous_agent_review and context.get("previous_issues"):
             self._validate_review_continuity(record, previous_agent_review)

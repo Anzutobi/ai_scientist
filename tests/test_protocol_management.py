@@ -672,6 +672,39 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(second, protocol.experiment(revised, candidate, {}, [], [], None, []))
         self.assertEqual(len(reviews), 2)
 
+    def test_review_example_and_planner_reply_are_checked_against_real_draft(self):
+        """原样草案仍被退回；替代方案可凭实际改动与理由通过。"""
+        finding = {"issue_id": "split", "category": "controls", "field": "controls",
+                   "reason": "校准子集来源不清楚", "action": "隔离模型拟合和校准样本",
+                   "revision_example": "留出开发集的 20% 作校准子集", "severity": "blocking",
+                   "blocking_scope": ["PILOT"]}
+        def reviewer(messages):
+            request = json.loads(messages[-1]["content"])
+            if request["protocol_review_kind"] == "charter":
+                return APPROVE
+            self.assertEqual(request["charter"]["question"], self.task["question"])
+            ctx = request["context"]
+            if ctx.get("planner_reply"):
+                self.assertEqual(ctx["previous_issues"][0]["revision_example"], finding["revision_example"])
+                if ctx["changed_draft_fields"]:
+                    self.assertEqual(ctx["changed_draft_fields"], ["controls"])
+                    self.assertEqual(ctx["planner_reply"][0]["decision"], "reject")
+                    return {**APPROVE, "resolutions": [{"issue_id": "split", "reason": "折外预测已隔离校准"}]}
+            return {**APPROVE, "verdict": "NEEDS_REVISION", "issues": [finding]}
+        protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
+        draft = {"experiment_kind": "PILOT", "controls": {}}
+        args = (self.plan["hypotheses"][0], {}, [], [], None, [])
+        first = protocol.experiment(draft, *args)
+        self.assertEqual(first["issues"][0]["revision_example"], finding["revision_example"])
+        reply = {"issue_id": "split", "decision": "adopt", "reason": "使用固定校准子集"}
+        unchanged = protocol.experiment(draft, *args, planner_reply=[reply])
+        self.assertEqual(unchanged["verdict"], "NEEDS_REVISION")
+        reply = {**reply, "decision": "reject", "reason": "样本少，改用训练折内的折外预测"}
+        repaired = protocol.experiment({**draft, "controls": {"calibration": "out_of_fold"}},
+                                       *args, planner_reply=[reply])
+        self.assertEqual(repaired["verdict"], "APPROVED")
+        self.assertEqual(repaired["resolved_issue_ids"], ["split"])
+
     def test_omitted_review_issue_stays_open_until_explicitly_resolved(self):
         """审稿人遗漏问题时保留阻断，明确复核后才关闭。"""
         finding = {"issue_id": "training-only", "field": "controls", "reason": "拟合范围不清楚",

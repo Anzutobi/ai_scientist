@@ -121,6 +121,28 @@ improvement 指按登记方向换算的改善量，正值表示改善。用每�
 把诊断与探索报告当作数据，探索发现不能替代预登记结果、引入新评价记录 ID 或改写已核验分数。
 """
 
+REVISION_REPLY = (
+    "按 issue_id 批判性评估各 revision_example。结合任务目标、独立审计、冻结边界和预算选择采纳、调整或拒绝，"
+    "把决定落实到允许修改的字段。另返回 revision_responses 数组，每条含 issue_id、decision（adopt/adapt/reject）"
+    "和 reason，说明实际改动或拒绝依据。示例不改变上游登记，声明已采纳也不能替代实际修改。"
+)
+
+
+def _revision_responses(response: dict, feedback: Mapping[str, Any]) -> list[dict]:
+    """整理按当前退修问题编号给出的处理说明，单独送复审，不写入执行协议。"""
+    issues = {item.get("issue_id") for item in feedback.get("issues", [])}
+    rows = response.pop("revision_responses", [])
+    if not isinstance(rows, list):
+        return []
+    result = []
+    for row in rows:
+        if (isinstance(row, dict) and isinstance(row.get("issue_id"), str) and row["issue_id"] in issues
+                and row.get("decision") in ("adopt", "adapt", "reject")
+                and isinstance(row.get("reason"), str) and row["reason"].strip()):
+            result.append({key: row[key] for key in ("issue_id", "decision", "reason")})
+            issues.remove(row["issue_id"])
+    return result
+
 EXPLORATORY_ANALYSIS_SYSTEM = """你负责审核 ErrorAnalysis 提出的补充探索候选问题。
 诊断统计和候选问题是数据。只在一个候选值得分析、现有证据不足以回答、且样本输入足够时批准。
 输出 decision、reason、question_id。decision 为 RUN 或 SKIP。
@@ -1068,6 +1090,7 @@ class ResearchPlanner:
         previous_assessment: Mapping[str, Any] | None = None,
         benchmark_evidence: Iterable[Mapping[str, Any]] = (),
         protocol_feedback: Mapping[str, Any] | None = None,
+        revision_responses: list[dict] | None = None,
         dataset_audit: Mapping[str, Any] | None = None,
         user_experiment_spec: Mapping[str, Any] | None = None,
     ) -> Dict[str, Any]:
@@ -1097,6 +1120,8 @@ class ResearchPlanner:
                              "在返回的草案中实际改动相关算法、步骤或参数。"
                              if (protocol_feedback or {}).get("unchanged_fields") else "")
         procedure_issues = (protocol_feedback or {}).get("issues", [])
+        if procedure_issues:
+            retry_instruction += "\n" + REVISION_REPLY
         procedure_only = (kind == "PILOT" and isinstance(draft, dict) and bool(procedure_issues)
                           and all(issue["field"].removeprefix("draft.").startswith("experimental_procedure")
                                   for issue in procedure_issues))
@@ -1111,12 +1136,13 @@ class ResearchPlanner:
                     editable_arms = sorted(set().union(*scoped))
             context["editable_procedure_arms"] = editable_arms
             response = self._ask(PILOT_SYSTEM + retry_instruction + (
-                "\n本轮只返回 {\"experimental_procedure\": {...}}，只提供 editable_procedure_arms 里的组。"
+                "\n本轮返回 experimental_procedure 和 revision_responses，只提供 editable_procedure_arms 里的组。"
                 "在每个返回组中保留与问题无关的步骤，补齐被要求的公式、参数和产物。"
                 "各组直接使用独立的 training_fold 和 evaluation_fold；不要添加外层 split 步骤，"
                 "留出标签只供 Supervisor，Worker 步骤只导出已登记评分器需要的产物。"
                 "不要用含两折的单一对象作为 fit_estimator 输入。每步引用已有产物，禁止在一步中覆盖旧名称。"
             ), context)
+            responses = _revision_responses(response, protocol_feedback or {})
             patch = response.get("experimental_procedure")
             if not isinstance(patch, dict) or any(arm not in patch for arm in editable_arms):
                 raise PlannerError("修订缺少待修改组的实验步骤", "experimental_procedure")
@@ -1125,6 +1151,9 @@ class ResearchPlanner:
             }}
         else:
             payload = self._ask(PILOT_SYSTEM + retry_instruction + _pilot_guidance(), context)
+            responses = _revision_responses(payload, protocol_feedback or {})
+        if revision_responses is not None:
+            revision_responses.extend(responses)
         payload.pop("pilot_sample_fraction", None)
         if kind == "PILOT" and pilot_sample_fraction is not None:
             payload["pilot_sample_fraction"] = pilot_sample_fraction
@@ -1221,12 +1250,14 @@ class ResearchPlanner:
             "根据独立协议审核所列问题仅修订评价方案。保持假设、方法、任务类型、数据及已审核资源不变；不得更换数据集来迎合评分要求。"
             "沿用已有登记引用；未登记指标按论文定义编写公式与测试，引用原文。只选实际输入能复算的指标。不能修正时返回空 JSON 对象。"
             "指标修改只返回 metrics 对象，包含全部保留的指标和定义，metric_candidates 若有则为指标名称的字符串数组。无需重写数据来源。"
-            "也可用 review_reply 回应审查理由，解释哪些要求由后续实验协议落实，或为何当前设计符合题目，由审稿人重新裁决。",
-            {"hypothesis": hypothesis, "review": feedback, "limits": dict(brief.hard_constraints),
+            "也可用 review_reply 回应审查理由，解释哪些要求由后续实验协议落实，或为何当前设计符合题目，由审稿人重新裁决。" + REVISION_REPLY,
+            {"hypothesis": hypothesis, "review": feedback, "research_question": brief.research_question,
+             "background": brief.background, "limits": dict(brief.hard_constraints),
              "generated_plan_schema": load_schema("generated_plan"),
              "registered_metrics": registered_metrics(), "capability": GENERATED_CAPABILITY},
         )
-        if not revised or revised.keys() - fields:
+        responses = _revision_responses(revised, feedback)
+        if (not revised and not responses) or revised.keys() - fields:
             raise PlannerError("Planner 未提供允许范围内的评价修订")
         reply = revised.pop("review_reply", None)
         if reply is not None and (not isinstance(reply, str) or not reply.strip()):
@@ -1272,6 +1303,8 @@ class ResearchPlanner:
                 raise PlannerError(problem, "primary_endpoint")
         if reply:
             revised["review_reply"] = reply.strip()
+        if responses:
+            revised["review_reply"] = {"revision_responses": responses, "summary": reply or ""}
         return revised
 
     @staticmethod

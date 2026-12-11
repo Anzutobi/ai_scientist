@@ -8,6 +8,7 @@
     "field": {"type": "string", "minLength": 1},
     "reason": {"type": "string", "minLength": 1},
     "action": {"type": "string", "minLength": 1},
+    "revision_example": {"type": "string", "minLength": 1},
     "severity": {"enum": ["blocking", "warning"]},
     "criterion": {"type": "string", "minLength": 1},
     "criterion_change_reason": {"type": "string", "minLength": 1},

@@ -750,16 +750,22 @@ class PlannerTests(unittest.TestCase):
         revised = {**baseline, "description": "Corrected candidate"}
         draft = {"experimental_procedure": {"baseline": baseline, "candidate": baseline},
                  "promotion_conditions": ["Report confirmation effect."], "stop_conditions": ["Invalid input."]}
-        repair = {"draft": draft, "issues": [{"field": "draft.experimental_procedure.candidate.steps.0"}]}
+        repair = {"draft": draft, "issues": [{"issue_id": "method", "field": "draft.experimental_procedure.candidate.steps.0",
+                                             "revision_example": "使用预先登记的分类器和参数"}]}
+        decision = {"issue_id": "method", "decision": "adapt", "reason": "保留既有基线，仅澄清候选算法"}
+        responses = []
 
         def reply(messages):
             self.assertEqual(json.loads(messages[-1]["content"])["editable_procedure_arms"], ["candidate"])
-            return {"experimental_procedure": {"baseline": revised, "candidate": revised},
+            return {"experimental_procedure": {"baseline": revised, "candidate": revised}, "revision_responses": [decision],
                     "promotion_conditions": ["New condition."]}
 
         spec = ResearchPlanner(reply).design_pilot(
             self.brief(), candidate, "2026-11-30-001", [entry], "EXP001-H1", "PILOT", protocol_feedback=repair,
+            revision_responses=responses,
         )
+        self.assertEqual(responses, [decision])
+        self.assertNotIn("revision_responses", spec)
         self.assertEqual(spec["experimental_procedure"], {"baseline": baseline, "candidate": revised})
         self.assertEqual(spec["promotion_conditions"], draft["promotion_conditions"])
 

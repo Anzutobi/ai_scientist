@@ -279,6 +279,8 @@ def _candidate_outcomes(lines, root, report, hypotheses, nodes, started_run_ids)
                     counter += "（达到上限）"
                 lines.append(f"  - {_text(issue_id or item['field'])}{counter} · {_text(item['reason'])}")
                 lines.append(f"    - 所需修改 · {_text(item['action'])}")
+                if item.get("revision_example"):
+                    lines.append(f"    - 审稿修改示例 · {_text(item['revision_example'])}")
         lines.append("")
 
 

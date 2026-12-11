@@ -613,10 +613,12 @@ class ExperimentManager:
         while True:
             options = {"previous_assessment": previous and previous.get("assessment"),
                        "benchmark_evidence": evidence, "dataset_audit": dataset_audit}
+            revision_responses = []
             user_spec_path = self.root / "plan" / "user_experiment_spec.json"
             if user_spec_path.is_file():
                 options["user_experiment_spec"] = read_json(user_spec_path)
             if self.protocol and (feedback or request):
+                options["revision_responses"] = revision_responses
                 options["protocol_feedback"] = feedback or {
                     "change_request": request,
                     **({"worker_request": request} if request["requested_by"] == "worker" else {}),
@@ -708,7 +710,8 @@ class ExperimentManager:
                     problems.append(issue("generated_plan.data_interventions", str(exc),
                                           "检查冻结数据是否能执行已登记的干预条件"))
             feedback = self.protocol.experiment(spec, hypothesis, evaluation, evidence, problems,
-                                                review_previous, observed, intervention_check=intervention_check)
+                                                review_previous, observed, intervention_check=intervention_check,
+                                                planner_reply=revision_responses)
             if feedback["verdict"] == "APPROVED":
                 spec["protocol_binding"] = self.protocol.bind(self.protocol.charter(), evaluation, feedback)
                 break
