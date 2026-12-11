@@ -170,3 +170,27 @@ def submit_review_form(root: Path) -> dict:
     tree.update(status="RESEARCHING", termination_reason=None, current_hypothesis_id=None)
     save_review_form(root, tree)
     return tree
+
+
+def record_confirmation_plan(root: Path, identifier: str, plan: dict, clarification: str) -> None:
+    """在确认运行前保存研究者补充的定量计划，保留表单原文和 Pilot。"""
+    tree = read_json(root / "research/tree.json")
+    if tree["status"] not in {"WAITING_HUMAN", "COMPONENT_PAUSED"} or not clarification.strip():
+        raise ContractError("只能在研究检查点记录明确的确认方案补充")
+    candidate = next((h for h in tree["hypotheses"] if h["hypothesis_id"] == identifier), None)
+    review = (candidate or {}).get("protocol_review") or {}
+    submission = review.get("human_submission")
+    if not submission or candidate["status"] != "PROMISING":
+        raise ContractError("该候选没有已提交的确认实验复核")
+    runs = [n for n in tree["nodes"] if n.get("hypothesis_id") == identifier and n.get("spec")]
+    if (not runs or runs[-1]["status"] != "VERIFIED"
+            or any(n["spec"]["experiment_kind"] != "PILOT" for n in runs)):
+        raise ContractError("候选须有已核验的 Pilot，且尚未启动确认实验")
+    validate_artifact("experiment", {**runs[-1]["spec"], "confirmation_plan": plan}, source="人工确认计划")
+    submission["confirmation_plan"] = plan
+    submission["clarification"] = clarification
+    review.pop("human_review", None)
+    review.pop("human_priority_recorded", None)
+    tree["events"].append({"at": now_iso(), "event": "USER_CONFIRMATION_PLAN_RECORDED", "id": identifier,
+                           "plan": plan, "clarification": clarification})
+    save_review_form(root, tree)

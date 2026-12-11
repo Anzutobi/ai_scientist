@@ -40,8 +40,10 @@ LABELS = {
     "REPAIR_AND_RETRY": "建议修复并重试",
 }
 EVENTS = {
+    "USER_CONFIRMATION_PLAN_RECORDED": "研究者登记确认实验方案",
     "USER_PROTOCOL_REVIEW_SUBMITTED": "研究者提交逐字段复核意见",
     "USER_PROTOCOL_REVIEW_INTERPRETED": "Reviewer 已规范化人工意见",
+    "USER_PROTOCOL_REVIEW_FAILED": "候选的人工意见规范化失败",
     "USER_PROTOCOL_REVIEW_PRIORITIZED": "Reviewer 已重新排列候选优先级",
     "RESEARCH_INITIALIZED": "建立研究树", "HYPOTHESIS_ACTIVATED": "启动假设",
     "EXPERIMENT_RESERVED": "预留实验资源", "RUN_STARTED": "进入执行与核验",
@@ -333,6 +335,16 @@ def _experiment(lines: list[str], directory: Path, report: Path, node: dict, hea
                   f"- 比较 · {spec['baseline_ref']} → {spec['method_ref']}",
                   f"- 评价器 · {spec['evaluator_ref']}　种子 · {', '.join(map(str, spec['seeds']))}"])
     result_cells = (node.get("result") or {}).get("cells", [])
+    if analysis := (node.get("result") or {}).get("confirmation_analysis"):
+        reduction = analysis["relative_minority_f1_sd_reduction"]
+        lines.append(f"- 确认统计 · {analysis['paired_splits']} 组配对训练划分，复用同一独立测试集")
+        lines.append(f"- 少数类 Recall 平均提升 {analysis['mean_recall_gain']:+.2%}，"
+                     f"Wilcoxon 单侧 p={analysis['one_sided_wilcoxon_p']:.6g}（条件性参考），"
+                     f"秩二列相关 {analysis['rank_biserial']:.4g}")
+        lines.append(f"- 少数类 F1 标准差：基线 {analysis['baseline_minority_f1_sd']:.4g}，"
+                     f"候选 {analysis['candidate_minority_f1_sd']:.4g}，相对降幅 "
+                     + (f"{reduction:.2%}" if reduction is not None else "未定义（基线标准差为零）"))
+        lines.append("- 登记门槛 · " + ("全部达到" if analysis["meets_registered_thresholds"] else "未全部达到"))
     if spec.get("control_ref"):
         lines.append(f"- 额外对照 · {_text(spec['control_ref'])}")
     counts = result_cells[0].get("sample_counts") if result_cells else None

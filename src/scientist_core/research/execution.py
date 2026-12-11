@@ -548,6 +548,9 @@ class SupervisorAdapter:
         cells = []
         reference = None
         pairs = list(experiment_pairs(spec))
+        confirmation = spec.get("confirmation_plan")
+        split_keys = set()
+        f1_by_arm = {arm: [] for arm in methods}
         for index, (condition, seed, interventions) in enumerate(pairs, 1):
             for arm, method in methods.items():
                 cell = directory / f"cell-{index:02d}-{arm}"
@@ -677,8 +680,18 @@ class SupervisorAdapter:
                     pairing += (training["training_sha256"],)
                 if arm == "baseline":
                     reference = pairing, split
+                    if confirmation:
+                        if split is None:
+                            raise ExecutionError("FAILED_POLICY", "确认实验缺少可核验的配对划分")
+                        split_keys.add((tuple(split["train_ids"]), tuple(split["evaluation_ids"])))
                 elif pairing != reference[0] or (split is not None and reference[1] is not None and split != reference[1]):
                     raise ExecutionError("FAILED_POLICY", "配对实验的样本、数据或切分不一致")
+                if confirmation:
+                    label = confirmation["positive_label"]
+                    predictions = evaluator_input["predictions"]
+                    true_positive = sum(a == b == label for a, b in zip(targets, predictions))
+                    denominator = targets.count(label) + predictions.count(label)
+                    f1_by_arm[arm].append(2 * true_positive / denominator if denominator else 0.0)
                 cells.append({"arm": arm, "seed": seed, **result,
                               **({"condition_index": condition, "interventions": interventions} if interventions else {})})
 
@@ -710,6 +723,33 @@ class SupervisorAdapter:
             "evaluation_ids": [item for cell in cells for item in cell["evaluation_ids"]],
             "cells": cells,
         }
+        if confirmation:
+            from scipy.stats import wilcoxon, rankdata
+
+            if len(split_keys) != confirmation["paired_splits"]:
+                raise ExecutionError("FAILED_POLICY", "不同种子没有生成足够的不同配对划分")
+            primary = spec["primary_metric"]
+            recall = {arm: [cell["metrics"][primary] for cell in cells if cell["arm"] == arm]
+                      for arm in ("baseline", "candidate")}
+            differences = [round(b - a, 12) for a, b in zip(recall["baseline"], recall["candidate"])]
+            nonzero = [d for d in differences if d]
+            ranks = rankdata([abs(d) for d in nonzero]).tolist()
+            positive = sum(rank for rank, d in zip(ranks, nonzero) if d > 0)
+            total = sum(ranks)
+            baseline_sd = _sample_sd(f1_by_arm["baseline"])
+            candidate_sd = _sample_sd(f1_by_arm["candidate"])
+            relative = (baseline_sd - candidate_sd) / baseline_sd if baseline_sd else None
+            p_value = float(wilcoxon(differences, alternative="greater", method="auto").pvalue) if nonzero else 1.0
+            result["confirmation_analysis"] = {
+                "paired_splits": len(split_keys), "shared_holdout": True, "recall_by_arm": recall,
+                "recall_differences": differences, "mean_recall_gain": _mean(differences),
+                "one_sided_wilcoxon_p": p_value, "rank_biserial": (2 * positive - total) / total if total else 0.0,
+                "baseline_minority_f1_sd": baseline_sd, "candidate_minority_f1_sd": candidate_sd,
+                "minority_f1_by_arm": f1_by_arm, "relative_minority_f1_sd_reduction": relative,
+                "meets_registered_thresholds": (p_value < confirmation["alpha"]
+                    and _mean(differences) >= confirmation["recall_min_gain"]
+                    and relative is not None and relative >= confirmation["f1_sd_relative_reduction"]),
+            }
         if len(pairs) > len(spec["seeds"]):
             result["condition_metrics"] = []
             for condition in sorted({item[0] for item in pairs}):

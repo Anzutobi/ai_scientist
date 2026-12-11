@@ -1163,6 +1163,17 @@ class ResearchPlanner:
         if kind == "CONFIRMATION" and previous is not None:
             payload = {**{key: value for key, value in previous.items() if key != "protocol_binding"},
                        **{key: payload.get(key) for key in ("seeds", "resource_budget")}}
+            confirmation = ((protocol_feedback or {}).get("human_review", {}).get("submission", {})
+                            .get("confirmation_plan"))
+            if confirmation:
+                payload["confirmation_plan"] = dict(confirmation)
+                payload["promotion_conditions"] = [
+                    f"在固定独立测试集上使用 {confirmation['paired_splits']} 组不同训练划分；两组每次配对。",
+                    f"少数类 Recall 平均提升至少 {confirmation['recall_min_gain']:.1%}，"
+                    f"少数类 F1 标准差相对降低至少 {confirmation['f1_sd_relative_reduction']:.1%}。",
+                    f"报告单侧配对 Wilcoxon（α={confirmation['alpha']:g}）。重复使用同一测试集，"
+                    "p 值仅作条件性参考；不满足门槛记为证据不足。",
+                ]
         if len(entries) == 1 and entries[0]["executor_id"] == GENERATED:
             entry = entries[0]
             fixed = ("executor_id", "dataset_ref", "split_ref", "baseline_ref", "evaluator_ref")
@@ -1360,9 +1371,11 @@ class ResearchPlanner:
                                   if type(seed) is int and 0 <= seed < 2**32))
         if kind == "CONFIRMATION" and previous:
             first = previous["seeds"][0]
-            defaults = [(first + offset) % (2**32) for offset in (1, 2, 3)]
+            plan = payload.get("confirmation_plan")
+            count = plan["paired_splits"] if plan else max(3, min(5, len(seeds)))
+            defaults = [(first + offset) % (2**32) for offset in range(1, count + 1)]
             unique = list(dict.fromkeys([first, *seeds, *defaults]))
-            payload["seeds"] = unique[:max(3, min(5, len(seeds)))]
+            payload["seeds"] = unique[:count]
         else:
             payload["seeds"] = seeds[:1] or [42]
         payload["controls"] = {**(payload.get("controls") or {}), "same_data_split": True, "paired_seed": True}
@@ -1383,6 +1396,8 @@ class ResearchPlanner:
         direct_spec_path = Path(run_dir) / "plan" / "user_experiment_spec.json" if run_dir else None
         direct_spec = read_json(direct_spec_path) if direct_spec_path and direct_spec_path.is_file() else None
         evidence = {key: verified_result[key] for key in ("run_id", "metrics", "evaluation_ids")}
+        if "confirmation_analysis" in verified_result:
+            evidence["confirmation_analysis"] = verified_result["confirmation_analysis"]
         evidence["cells"] = [
             {key: cell[key] for key in ("arm", "seed", "metrics", "evaluation_ids", "sample_counts") if key in cell}
             for cell in verified_result.get("cells", [])

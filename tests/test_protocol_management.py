@@ -444,6 +444,64 @@ class ProtocolTests(unittest.TestCase):
         with review_form_session(self.root):
             self.assertTrue((self.root / "research/tree.json").exists() or (self.root / "research").is_dir())
 
+    def test_optional_human_input_null_does_not_invalidate_review(self):
+        """模型返回空的可选人工输入时，保留原阻塞意见。"""
+        protocol = ProtocolManagement(self.root, self.state, self.task, lambda _: {
+            **APPROVE, "verdict": "NEEDS_REVISION", "issues": [
+                {"field": "controls", "reason": "检查配对", "action": "说明配对", "human_input": None},
+            ],
+        }, "review-fixture")
+        result = protocol._ask({"protocol_review_kind": "experiment", "draft": {"experiment_kind": "PILOT"},
+                                "context": {}, "evidence": []})
+        self.assertEqual(result["verdict"], "NEEDS_REVISION")
+        self.assertNotIn("human_input", result["issues"][0])
+
+    def test_human_answer_can_target_multiple_fields_after_format_retry(self):
+        """一个问题的人工答复可同时约束指标和实验步骤，重试保留程序绑定的原字段。"""
+        requests = []
+        def reviewer(messages):
+            body = json.loads(messages[-1]["content"])
+            if body.get("protocol_review_kind") == "charter":
+                return APPROVE
+            requests.append(body)
+            if len(requests) == 1:
+                return {"decisions_by_issue": {}}
+            return {"decisions_by_issue": {"comparison": [
+                {"target_field": "primary_metric", "instruction": "沿用少数类 Recall", "reason": "用户优先沿用"},
+                {"target_field": "experimental_procedure", "instruction": "使用同结构对照", "reason": "隔离加权效应"},
+            ]}}
+        protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
+        submission = {"candidate": {"questions": [{"issue_id": "comparison", "field": "controls"}]}, "answers": {}}
+        result = protocol.interpret_human_review(submission, self.plan["hypotheses"][0], {})
+        self.assertIn("comparison", requests[1]["validation_error"])
+        self.assertEqual([item["field"] for item in result["decisions"]], ["controls", "controls"])
+        self.assertEqual([item["target_field"] for item in result["decisions"]],
+                         ["primary_metric", "experimental_procedure"])
+
+    def test_failed_normalization_does_not_block_next_candidate(self):
+        """三次规范化失败仅关闭当前候选，仍解释和排序其余候选。"""
+        failures = []
+        def reviewer(messages):
+            body = json.loads(messages[1]["content"])
+            if body.get("protocol_review_kind") == "charter":
+                return APPROVE
+            if "candidates" in body:
+                return {"order": ["H2"], "reason": "H2 可继续"}
+            if body["hypothesis"]["hypothesis_id"] == "H1":
+                failures.append(body)
+                return {"decisions_by_issue": {}}
+            return {"decisions_by_issue": {"x": [{"instruction": "保持划分", "reason": "沿用原设置"}]}}
+        manager = self.manager(FakePlanner(), reviewer)
+        tree = manager._initialize(self.plan)
+        for h in tree["hypotheses"]:
+            h["protocol_review"] = {"human_submission": {"candidate": {
+                "questions": [{"issue_id": "x", "field": "controls"}]}, "answers": {}}}
+        manager._interpret_pending_human_reviews(tree)
+        self.assertEqual(len(failures), 3)
+        self.assertEqual(tree["hypotheses"][0]["status"], "FAILED_CONDITIONS")
+        self.assertIn("三次失败", tree["hypotheses"][0]["failure_reason"])
+        self.assertEqual(tree["events"][-1]["order"], ["H2"])
+
     def test_terminal_field_review_pause_resume_stop_and_interpret(self):
         """同批表单逐字段续填，终止的候选不进入解释、排序或实验。"""
         from contextlib import redirect_stdout

@@ -317,7 +317,16 @@ class ExperimentManager:
                 node = previous
             else:
                 kind = "CONFIRMATION" if hypothesis["status"] == "PROMISING" else "PILOT"
-                node = self._reserve(tree, hypothesis, kind, previous)
+                try:
+                    node = self._reserve(tree, hypothesis, kind, previous)
+                except (ContractError, PlannerError) as exc:
+                    if not (hypothesis.get("protocol_review") or {}).get("human_submission"):
+                        raise
+                    hypothesis.update(status="FAILED_CONDITIONS", failure_reason=f"人工修订后的候选协议失败 · {exc}")
+                    tree["current_hypothesis_id"] = None
+                    self._save(tree, "USER_PROTOCOL_REVIEW_FAILED", hypothesis["hypothesis_id"],
+                               details={"reason": str(exc)})
+                    continue
                 if node is None:
                     if tree["status"] in TERMINAL | PAUSED | {"WAITING_HUMAN"}:
                         break
@@ -333,16 +342,19 @@ class ExperimentManager:
             review = hypothesis.get("protocol_review") or {}
             submission = review.get("human_submission")
             if submission and not review.get("human_review"):
-                record = review_record(self.root, hypothesis)
-                if record.get("draft_sha256") != submission["candidate"].get("draft_sha256"):
-                    raise ContractError("人工意见绑定的草案已变化")
                 try:
+                    record = review_record(self.root, hypothesis)
+                    if record.get("draft_sha256") != submission["candidate"].get("draft_sha256"):
+                        raise ContractError("人工意见绑定的草案已变化")
                     review["human_review"] = self.protocol.interpret_human_review(
                         submission, _hypothesis_for_planner(hypothesis), record)
                 except (ContractError, CallRetryExhausted) as exc:
-                    tree.update(status="COMPONENT_PAUSED", termination_reason=str(exc))
-                    self._save(tree, "PAUSED_COMPONENT", hypothesis["hypothesis_id"])
-                    return
+                    hypothesis.update(status="FAILED_CONDITIONS", failure_reason=f"人工意见规范化失败 · {exc}")
+                    if tree.get("current_hypothesis_id") == hypothesis["hypothesis_id"]:
+                        tree["current_hypothesis_id"] = None
+                    self._save(tree, "USER_PROTOCOL_REVIEW_FAILED", hypothesis["hypothesis_id"],
+                               details={"reason": str(exc)})
+                    continue
                 self._save(tree, "USER_PROTOCOL_REVIEW_INTERPRETED", hypothesis["hypothesis_id"],
                            details={"human_review": review["human_review"]})
             if submission and not review.get("human_priority_recorded"):
@@ -356,9 +368,8 @@ class ExperimentManager:
                     for h in candidates
                 ], self.budget["max_experiment_cells"] - tree["budget"]["cells_used"])
             except (ContractError, CallRetryExhausted) as exc:
-                tree.update(status="COMPONENT_PAUSED", termination_reason=str(exc))
-                self._save(tree, "PAUSED_COMPONENT", tree["research_id"])
-                return
+                choice = {"order": [h["hypothesis_id"] for h in candidates],
+                          "reason": f"Reviewer 排序失败，保留已登记的候选顺序 · {exc}"}
             positions = {h: i for i, h in enumerate(choice["order"])}
             for h in candidates:
                 h["protocol_review"]["human_priority_recorded"] = True
@@ -569,8 +580,8 @@ class ExperimentManager:
         if (human and kind == "PILOT" and not review.get("human_evaluation_checked")
                 and not any(n.get("result_visibility") or n.get("assessment") for n in tree["nodes"]
                             if n.get("hypothesis_id") == hypothesis["hypothesis_id"])
-                and any(d["field"].removeprefix("draft.").split(".", 1)[0] in
-                        {"primary_metric", "primary_endpoint", "metrics", "metric_candidates", "generated_plan"}
+                and any(d.get("target_field", d["field"]).removeprefix("draft.").split(".", 1)[0] in
+                        {"primary_metric", "primary_endpoint", "secondary_metrics", "metrics", "metric_candidates", "generated_plan"}
                         for d in human["decisions"])):
             hypothesis.pop("evaluation_review", None)
             review["reopen_evaluation"] = True
@@ -680,12 +691,12 @@ class ExperimentManager:
             user_spec_path = self.root / "plan" / "user_experiment_spec.json"
             if user_spec_path.is_file():
                 options["user_experiment_spec"] = read_json(user_spec_path)
-            if self.protocol and (feedback or request):
+            if self.protocol and (feedback or request or human_review):
                 options["revision_responses"] = revision_responses
-                options["protocol_feedback"] = feedback or {
+                options["protocol_feedback"] = feedback or ({
                     "change_request": request,
                     **({"worker_request": request} if request["requested_by"] == "worker" else {}),
-                }
+                } if request else {})
                 if human_review:
                     options["protocol_feedback"] = {**options["protocol_feedback"], "human_review": human_review}
             try:
@@ -1212,8 +1223,19 @@ class ExperimentManager:
             raise PlannerError("主要指标和次要指标不能重复", "secondary_metrics")
         if len(set(seeds)) != len(seeds) or any(not 0 <= seed < 2**32 for seed in seeds):
             raise PlannerError("随机种子必须唯一且为无符号 32 位整数", "seeds")
-        if not (3 <= len(seeds) <= 5 if confirmation else len(seeds) == 1):
-            raise PlannerError("Pilot 需要一个种子，确认需要三至五个种子", "seeds")
+        confirmation_plan = spec.get("confirmation_plan")
+        if confirmation_plan:
+            review = (hypothesis.get("protocol_review") or {}).get("human_review") or {}
+            authorized = review.get("submission", {}).get("confirmation_plan")
+            definition = spec.get("generated_plan", {}).get("metrics", {}).get(spec["primary_metric"], {})
+            if (not confirmation or confirmation_plan != authorized or spec.get("task_type") != "classification"
+                    or definition.get("recipe") != "class_recall"
+                    or definition.get("positive_label") != confirmation_plan["positive_label"]
+                    or spec.get("generated_plan", {}).get("data_interventions")
+                    or len(seeds) != confirmation_plan["paired_splits"]):
+                raise PlannerError("确认计划须符合人工登记的配对次数、少数类编码与适用条件", "confirmation_plan")
+        elif not (3 <= len(seeds) <= 5 if confirmation else len(seeds) == 1):
+            raise PlannerError("Pilot 需要一个种子，默认确认需要三至五个种子", "seeds")
         if policy["max_evaluator_calls"] != len(metrics):
             raise PlannerError("评价器调用数必须等于指标数", "resource_budget.max_evaluator_calls")
         for key in ("same_data_split", "paired_seed"):
@@ -1226,6 +1248,8 @@ class ExperimentManager:
                           "promotion_conditions", "benchmark_context", "generated_plan", "pilot_sample_fraction",
                           "experimental_procedure", "pilot_feasibility", "control_ref")
             for field in comparable:
+                if confirmation_plan and field == "promotion_conditions":
+                    continue
                 if spec.get(field) != pilot.get(field):
                     raise PlannerError("确认实验必须沿用 Pilot 的方法、数据与指标", field)
             if seeds[0] != pilot["seeds"][0]:
@@ -1386,6 +1410,13 @@ class ExperimentManager:
                 or not {*assessment["supporting_evidence_ids"], *assessment["contradicting_evidence_ids"],
                         *assessment.get("pilot_evidence_ids", [])} <= set(result["evaluation_ids"])):
             raise ExecutionError("FAILED_POLICY", "科学评估与核验结果不一致")
+        confirmation_analysis = result.get("confirmation_analysis")
+        if confirmation_analysis and not confirmation_analysis["meets_registered_thresholds"]:
+            assessment.update(scientific_status="INCONCLUSIVE", recommended_action="TERMINATE_INCONCLUSIVE")
+            assessment.pop("protocol_change_request", None)
+            limitation = "预先登记的 Recall、F1 稳定性和单侧检验门槛未同时满足。"
+            if limitation not in assessment["limitations"]:
+                assessment["limitations"].append(limitation)
         if not assessment_path.is_file():
             write_json_atomic(assessment_path, assessment)
         node["assessment"] = assessment

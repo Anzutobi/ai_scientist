@@ -224,28 +224,65 @@ class ProtocolManagement:
         """由 Reviewer 将逐字段的人工原话整理成 Planner 可使用的约束，保持原字段身份。"""
         candidate = submission["candidate"]
         questions = {item["issue_id"]: item for item in candidate["questions"]}
-        response = self.chat([
+        messages = [
             {"role": "system", "content": "你是协议 Reviewer。理解研究者逐字段意见，将其规范化为可核验的实验设计要求。"
-             "只返回 JSON 对象 decisions，每项含 issue_id、field、instruction、reason。逐条保留原问题编号与字段位置。"
-             "instruction 写明确的值或操作要求，reason 说明怎样理解用户原话；如仍有歧义，写明待澄清内容，禁止替用户补写必填信息。"
+             "只返回 JSON 对象 decisions_by_issue，键为原问题编号，值为一条或多条要求的数组。"
+             "每条填写 target_field、instruction、reason。target_field 指明实际涉及的协议位置，可跨字段。"
+             "例如一个答复涉及指标和步骤，可分别写 primary_metric、secondary_metrics 和 experimental_procedure。"
+             "instruction 写明确的值或操作要求，reason 说明怎样理解用户原话；有歧义时保留待澄清内容，禁止替用户补写。"
              "不要声称已批准或改写冻结协议，后续独立复审负责科学与执行有效性。"},
             {"role": "user", "content": json.dumps({
                 "submission": submission, "hypothesis": hypothesis, "draft": record.get("draft"),
                 "context": record.get("context"), "charter": self.charter()["draft"],
             }, ensure_ascii=False)},
-        ])
-        decisions = response.get("decisions") if isinstance(response, dict) else None
-        if (not isinstance(decisions, list) or len(decisions) != len(questions)
-                or any(not isinstance(item, dict) or not isinstance(item.get("issue_id"), str)
-                       or item["issue_id"] not in questions
-                       or item.get("field") != questions[item["issue_id"]]["field"]
-                       or any(not isinstance(item.get(k), str) or not item[k].strip()
-                              for k in ("instruction", "reason")) for item in decisions)
-                or {item["issue_id"] for item in decisions} != set(questions)):
-            raise ContractError("Reviewer 未完整规范化逐字段人工意见，已保存原始输入")
-        return {"submission": submission, "decisions": [
-            {key: item[key] for key in ("issue_id", "field", "instruction", "reason")} for item in decisions
-        ]}
+        ]
+        errors = []
+        for _ in range(3):
+            response = self.chat(messages)
+            try:
+                decisions = self._normalize_human_decisions(response, questions)
+            except ContractError as exc:
+                errors.append(str(exc))
+                messages = [*messages[:2], {"role": "user", "content": json.dumps({
+                    "validation_error": errors[-1], "required_issue_ids": list(questions),
+                    "previous_response": response,
+                }, ensure_ascii=False)}]
+            else:
+                return {"submission": submission, "decisions": decisions, "format_errors": errors}
+        raise ContractError("Reviewer 规范化三次失败 · " + "；".join(errors))
+
+    @staticmethod
+    def _normalize_human_decisions(response: dict, questions: dict) -> list[dict]:
+        """代码绑定原问题和字段；每个问题可包含多个目标字段。"""
+        grouped = response.get("decisions_by_issue") if isinstance(response, dict) else None
+        if grouped is None and isinstance(response, dict) and isinstance(response.get("decisions"), list):
+            grouped = {}
+            for row in response["decisions"]:
+                if not isinstance(row, dict) or not isinstance(row.get("issue_id"), str):
+                    raise ContractError("decisions 含无有效问题编号的条目")
+                grouped.setdefault(row["issue_id"], []).append(row)
+        if not isinstance(grouped, dict):
+            raise ContractError("缺少 decisions_by_issue 对象")
+        if grouped.keys() != questions.keys():
+            raise ContractError(f"缺少问题 {sorted(questions.keys() - grouped.keys())}，未知问题 {sorted(grouped.keys() - questions.keys())}")
+        decisions = []
+        for identifier, question in questions.items():
+            rows = grouped[identifier]
+            if not isinstance(rows, list) or not rows:
+                raise ContractError(f"{identifier} 缺少非空的规范化要求数组")
+            for index, row in enumerate(rows, 1):
+                location = f"{identifier}[{index}]"
+                if not isinstance(row, dict):
+                    raise ContractError(f"{location} 必须为对象")
+                for key in ("instruction", "reason"):
+                    if not isinstance(row.get(key), str) or not row[key].strip():
+                        raise ContractError(f"{location} 缺少非空 {key}")
+                target = row.get("target_field", row.get("field", question["field"]))
+                if not isinstance(target, str) or not target.strip():
+                    raise ContractError(f"{location} 缺少有效目标字段")
+                decisions.append({"issue_id": identifier, "field": question["field"], "target_field": target.strip(),
+                                  "instruction": row["instruction"].strip(), "reason": row["reason"].strip()})
+        return decisions
 
     def prioritize_human_reviews(self, candidates: list[dict], remaining_cells: int) -> dict:
         """复核提交后按可行性、预期研究价值与剩余预算建议候选执行顺序。"""
@@ -564,6 +601,11 @@ class ProtocolManagement:
         guarded = {"primary_metric", "secondary_metrics", "metric_directions", "evaluator_ref", "dataset_ref", "control_ref",
                    "split_ref", "min_effect", "promotion_conditions", "stop_conditions", "generated_plan",
                    "experimental_procedure", "pilot_sample_fraction", "pilot_feasibility"}
+        plan = spec.get("confirmation_plan")
+        if (plan and spec.get("experiment_kind") == "CONFIRMATION" and human_review
+                and plan == human_review["submission"].get("confirmation_plan")
+                and not any(n["spec"]["experiment_kind"] == "CONFIRMATION" for n in observed)):
+            guarded.remove("promotion_conditions")
         if observed and any(last_observed.get(key) != spec.get(key) for key in guarded):
             problems = [*problems, issue("amendment", "结果可见后申请改变评价口径、数据或判定标准",
                                         "由人工审核变更并用新任务独立验证")]
@@ -602,6 +644,12 @@ class ProtocolManagement:
             context["planner_reply"] = planner_reply
         if human_review:
             context["human_review"] = human_review
+        if plan:
+            context["confirmation_analysis"] = (
+                "Supervisor 数据按唯一训练划分配对；测试集复用。分析报告用核验预测计算少数类 F1 标准差和"
+                "Recall 的单侧 Wilcoxon，p 值为条件性描述，不代表独立外部验证。此确认计划于 Pilot 可见后、"
+                "确认结果可见前由研究者明确登记，原 Pilot 协议保留。"
+            )
         if context["controller_data_interventions"]:
             context["controller_intervention_contract"] = {
                 "mode": spec["generated_plan"].get("data_intervention_mode", "sequence"),
@@ -1013,6 +1061,9 @@ class ProtocolManagement:
                 or not isinstance(refs, list) or not all(isinstance(ref, str) and ref in available for ref in refs)):
             raise ContractError("协议审稿回复缺少有效裁决、问题或可核验引用")
         query = response.get("search_query")
+        # 可选元数据为 null 时等价于省略；明确给出的对象仍接受完整校验。
+        issues = [{key: value for key, value in item.items()
+                   if key != "human_input" or value is not None} for item in issues]
         issues = [identify_issue(item) for item in issues]
         ambiguous = [item for item in issues if item["severity"] == "warning" and item["blocking_scope"]]
         if ambiguous:
