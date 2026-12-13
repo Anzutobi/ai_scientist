@@ -398,6 +398,11 @@ def _innovation_plan(ctx, plan_dir, brief, planner, protocol, supervisor_root, e
     if result["status"] == "BUDGET_PAUSED":
         return GateResult(checks=[Check("INNOVATION-BUDGET", False, detail=result["reason"])],
                           artifacts=[MODE_PATH, WORKFLOW_PATH], wait_for_human=True)
+    if result["status"] == "COMPONENT_PAUSED":
+        # 组件失败保留检查点：恢复时复用已完成的检索、审查和候选，不重跑实验前流程。
+        return GateResult(checks=[Check("INNOVATION-COMPONENT-PAUSED", False, detail=result["reason"])],
+                          artifacts=[MODE_PATH, WORKFLOW_PATH, "plan/hypothesis_pool.jsonl",
+                                     "plan/innovation_frame.json"], wait_for_human=True)
     if result["status"] == "NEEDS_HUMAN":
         return GateResult(
             checks=[Check("INNOVATION-NOVELTY-SEARCH", False, detail=result["reason"])],

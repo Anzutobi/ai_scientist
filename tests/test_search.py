@@ -104,6 +104,31 @@ class ParseTest(unittest.TestCase):
             with self.assertRaisesRegex(SearchError, "network error.*Remote end closed connection"):
                 search_openalex("few-shot medicine", 5)
 
+    def test_openalex_rate_limit_is_retried(self) -> None:
+        """OpenAlex 瞬时限流时重试同一查询，避免整组检索失去证据。"""
+        calls = []
+
+        def fake(url, timeout):
+            calls.append(url)
+            if len(calls) == 1:
+                raise SearchError("HTTP 429 for https://api.openalex.org/works: rate limit")
+            return OPENALEX_PAYLOAD
+
+        with patch("scientist_core.capabilities.search._get_json", side_effect=fake), \
+             patch("scientist_core.capabilities.search.time.sleep") as sleep:
+            papers = search_openalex("few-shot medicine", 5)
+        self.assertEqual(len(papers), 1)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(sleep.call_count, 1)
+
+    def test_openalex_rate_limit_reports_after_bounded_retries(self) -> None:
+        """连续限流后仍按原样报错，不无限重试。"""
+        with patch("scientist_core.capabilities.search._get_json",
+                   side_effect=SearchError("HTTP 429 for https://api.openalex.org/works")), \
+             patch("scientist_core.capabilities.search.time.sleep"):
+            with self.assertRaisesRegex(SearchError, "HTTP 429"):
+                search_openalex("few-shot medicine", 5)
+
     def test_parse_openalex(self) -> None:
         papers = parse_openalex(OPENALEX_PAYLOAD)
         self.assertEqual(len(papers), 1)

@@ -114,7 +114,15 @@ def search_openalex(query: str, limit: int, timeout: float = 30.0) -> List[Paper
     if mailto:
         params["mailto"] = mailto
     url = "https://api.openalex.org/works?" + urlencode(params)
-    return parse_openalex(_get_json(url, timeout))
+    # OpenAlex 搜索集群在负载高时会返回 429；瞬时限流不应让整组查询失去证据。
+    for attempt in range(3):
+        try:
+            return parse_openalex(_get_json(url, timeout))
+        except SearchError as exc:
+            if "HTTP 429" not in str(exc) or attempt == 2:
+                raise
+            time.sleep(min(2 ** (attempt + 1), 8))
+    raise SearchError(f"openalex search failed: {query}")
 
 
 def search_crossref(query: str, limit: int, timeout: float) -> List[Paper]:

@@ -290,6 +290,45 @@ class InnovationWorkflowTests(unittest.TestCase):
         self.assertEqual(result["hypotheses"][3]["candidate_experiment_id"], GENERATED)
         self.assertEqual(workflow.workflow["ideas"][1]["audit_failure"], "当前候选缺少有效标签")
 
+    def test_component_audit_failure_pauses_without_data_verdict(self):
+        """审核组件连续失败时保留检查点，不把组件故障写成数据不可用。"""
+        from scientist_core.analysis.service import DataAnalysisComponentError
+
+        workflow = self.workflow(ScriptedPlanner())
+        calls = []
+
+        def failing(idea):
+            calls.append(idea["hypothesis_id"])
+            raise DataAnalysisComponentError("Isolated analysis execution failed: PermissionError")
+
+        result = workflow.run([innovative_hypothesis(f"H{index}") for index in range(1, 4)],
+                              source_resolver(), failing)
+        self.assertEqual(result["status"], "COMPONENT_PAUSED")
+        self.assertEqual(calls, ["H2", "H2"], "同一候选只做有界重试")
+        saved = read_json(self.root / "plan/innovation_discovery.json")
+        self.assertEqual(saved["phase"], "COMPONENT_PAUSED")
+        self.assertIn("组件", saved["needs_human_reason"])
+        self.assertEqual(saved["component_audit_attempts"]["H2"], 2)
+        self.assertTrue(saved.get("selection"), "候选方向仍保留，不转知识综合")
+        self.assertTrue(all(idea["status"] != "DATA_BLOCKED" for idea in saved["ideas"]))
+        validate_artifact("innovation_discovery", saved)
+
+        audit = {"audit": {"status": "APPROVED", "scope": "research",
+                           "directory": "analysis/dataset_audit/dataset-audit-H2",
+                           "task_id": "dataset-audit-H2", "record_sha256": "a" * 64,
+                           "artifact_receipt_sha256": "b" * 64, "artifact_state": "APPROVED",
+                           "hypothesis_id": "H2",
+                           "feasibility": {"verdict": "SUITABLE", "reason": "Two classes and sufficient rows."}},
+                 "statistics": {"rows_checked": 40, "blockers": []},
+                 "resource": {"source": "https://huggingface.co/datasets/demo/data.csv"}}
+        resumed = self.workflow(ScriptedPlanner()).run(
+            [innovative_hypothesis(f"H{index}") for index in range(1, 4)],
+            lambda _: self.fail("已选方向不应重新探测来源"),
+            lambda idea: audit,
+        )
+        self.assertEqual(resumed["status"], "READY")
+        self.assertEqual(read_json(self.root / "plan/innovation_discovery.json")["phase"], "READY")
+
     def test_exhausted_revision_cap_keeps_unresolved_ideas_as_provisional(self):
         """修订上限不被当成科学拒绝，候选带着证据不足状态继续筛选。"""
         planner = ScriptedPlanner(revise_all=True)

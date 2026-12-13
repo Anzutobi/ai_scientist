@@ -56,6 +56,11 @@ class StudyIntakeTests(unittest.TestCase):
                 self.assertGreater(chat.call_count, calls_before)
                 self.assertEqual(list(destination.iterdir()), [run])
 
+    def test_protocol_answers_file_requires_resume(self):
+        """复核答复文件只用于恢复待复核研究，不能用在新建任务上。"""
+        with redirect_stdout(StringIO()), patch("builtins.input", side_effect=AssertionError("不应进入访谈")):
+            self.assertEqual(main(["study", "--protocol-answers", "answers.json"]), 2)
+
     def test_local_dataset_is_available_from_run_snapshot(self):
         """本地数据只需在建档时提供，实验读取带校验和的任务快照。"""
         with TemporaryDirectory() as temporary, redirect_stdout(StringIO()):

@@ -20,7 +20,8 @@ from .research.knowledge import MARKDOWN_PATH, REPORT_PATH, load_knowledge_repor
 from .research.layout import overview_path
 from .research.naming import study_title
 from .research.report import write_report
-from .research.human_review import load_review_form, review_form_session, save_review_form, submit_review_form
+from .research.human_review import (load_review_form, review_form_session, save_review_form,
+                                    submit_review_form, validate_review_answers)
 
 PROJECT = Path(__file__).resolve().parents[2]
 STAGES = {"LIT": "查找并阅读文献", "PLAN": "整理证据与研究意图",
@@ -41,7 +42,7 @@ OUTCOMES = {
 def start(existing: Path | None = None, *, data: Path | None = None,
           from_knowledge: Path | None = None, decision: str | None = None,
           additional_wall_minutes: float = 0, additional_cost_usd: float = 0,
-          additional_experiment_cells: int = 0) -> int:
+          additional_experiment_cells: int = 0, protocol_answers: Path | None = None) -> int:
     """新建任务，或使用同一入口恢复和查看已有研究。"""
     run_dir = None
     try:
@@ -57,6 +58,8 @@ def start(existing: Path | None = None, *, data: Path | None = None,
             raise ContractError("恢复研究时沿用输入快照。若需选择数据，请新建研究。")
         if decision and not existing:
             raise ContractError("--decision 只能与 --resume 一起使用")
+        if protocol_answers and not existing:
+            raise ContractError("--protocol-answers 只能用于恢复待人工复核的研究")
         if from_knowledge:
             from_knowledge = from_knowledge.expanduser().resolve()
         run_dir = existing.expanduser().resolve() if existing else _interview(data, from_knowledge=from_knowledge)
@@ -81,7 +84,9 @@ def start(existing: Path | None = None, *, data: Path | None = None,
                 raise ContractError("当前研究没有待复核的 Supervisor 阻断")
             elif tree_path.is_file() and read_json(tree_path).get("status") == "WAITING_HUMAN":
                 if read_json(tree_path).get("pending_protocol_review") and decision in (None, "protocol-reviewed"):
-                    if not _protocol_form_dialog(run_dir):
+                    if protocol_answers is not None:
+                        _apply_protocol_answers(run_dir, protocol_answers)
+                    elif not _protocol_form_dialog(run_dir):
                         return _summarize(run_dir, state)
                 elif decision is None:
                     pending = read_json(tree_path).get("pending_decision", {})
@@ -311,6 +316,25 @@ def _protocol_form_dialog(run_dir: Path) -> bool:
             submitted = _edit_protocol_form(run_dir)
             if submitted is not None:
                 return submitted
+
+
+def _apply_protocol_answers(run_dir: Path, path: Path) -> None:
+    """从文件提交逐字段复核答复，走与交互终端相同的校验和提交路径。
+
+    无交互终端（批处理、评测脚本）时用 `--protocol-answers` 指向一个与表单同构的
+    JSON，避免只能手工改 research/tree.json。
+    """
+    answers = read_json(path)
+    with review_form_session(run_dir):
+        tree, form = load_review_form(run_dir)
+        expected = {row["hypothesis_id"] for row in form["candidates"]}
+        if not isinstance(answers, dict) or set(answers) != expected:
+            raise ContractError("复核答复必须覆盖表单中的全部候选：" + "、".join(sorted(expected)))
+        form["answers"] = answers
+        validate_review_answers(form)
+        save_review_form(run_dir, tree)
+        submit_review_form(run_dir)
+    print(f"已提交人工复核答复  {path}")
 
 
 def _edit_protocol_form(run_dir: Path) -> bool | None:

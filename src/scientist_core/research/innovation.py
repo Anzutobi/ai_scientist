@@ -7,13 +7,14 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Callable, Iterable, Mapping
 
-from ..analysis.service import DataAnalysisError
+from ..analysis.service import DataAnalysisComponentError, DataAnalysisError
 from ..contracts.loader import read_json, read_yaml, validate_artifact, write_json_atomic, write_jsonl_atomic
 from .models import ResearchBrief
 from .planner import PlannerError, ResearchPlanner
 from .protocol_management import ProtocolManagement, digest
 
 MAX_IDEA_REVISIONS = 2
+MAX_DATASET_AUDIT_ATTEMPTS = 2
 WORKFLOW_PATH = "plan/innovation_discovery.json"
 
 
@@ -158,19 +159,37 @@ class InnovationDiscoveryWorkflow:
             return self._ready_plan(selected)
         self.workflow["phase"] = "DATA_AUDIT"
         self._save()
-        try:
-            audit = audit_dataset(selected["hypothesis"])["audit"]
-        except (DataAnalysisError, ValueError, OSError) as error:
-            if self.workflow.get("dataset_audit"):
-                raise
-            failure = str(error)
-        else:
-            self.workflow["dataset_audit"] = {
-                "status": "APPROVED", "directory": audit["directory"], "task_id": audit["task_id"],
-                "record_sha256": audit["record_sha256"], "receipt_sha256": audit["artifact_receipt_sha256"],
-                "feasibility": audit["feasibility"],
-            }
-            failure = audit["feasibility"]["reason"] if audit["feasibility"]["verdict"] != "SUITABLE" else ""
+        attempts = 0
+        while True:
+            try:
+                audit = audit_dataset(selected["hypothesis"])["audit"]
+            except DataAnalysisComponentError as error:
+                # 组件没有完成审核时不作数据结论：有限重试后保留检查点，等待修复后恢复。
+                attempts += 1
+                counter = self.workflow.setdefault("component_audit_attempts", {})
+                counter[selected["idea_id"]] = int(counter.get(selected["idea_id"], 0)) + 1
+                self._save()
+                if attempts < MAX_DATASET_AUDIT_ATTEMPTS:
+                    continue
+                self.workflow["phase"] = "COMPONENT_PAUSED"
+                self.workflow["needs_human_reason"] = (
+                    f"数据质量审核组件连续 {attempts} 次未完成 · {error} · "
+                    "该候选的数据适配尚未作出结论；修复组件后用同一命令恢复，已完成的检索、新颖性与可行性结果会保留。")
+                self._save()
+                return {"status": "COMPONENT_PAUSED", "reason": self.workflow["needs_human_reason"]}
+            except (DataAnalysisError, ValueError, OSError) as error:
+                if self.workflow.get("dataset_audit"):
+                    raise
+                failure = str(error)
+                break
+            else:
+                self.workflow["dataset_audit"] = {
+                    "status": "APPROVED", "directory": audit["directory"], "task_id": audit["task_id"],
+                    "record_sha256": audit["record_sha256"], "receipt_sha256": audit["artifact_receipt_sha256"],
+                    "feasibility": audit["feasibility"],
+                }
+                failure = audit["feasibility"]["reason"] if audit["feasibility"]["verdict"] != "SUITABLE" else ""
+                break
         if failure:
             selected.update(status="DATA_BLOCKED", audit_failure=failure)
             self.workflow.pop("dataset_audit", None)

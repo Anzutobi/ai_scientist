@@ -14,6 +14,12 @@ ASSIGNMENT = re.compile(
     r"(?P<path>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s+(?:to|=)\s*"
     r"(?P<quote>['\"])(?P<value>.*?)(?P=quote)", re.IGNORECASE,
 )
+ASSIGNABLE_ROOTS = {
+    "baseline_ref", "control_ref", "controls", "dataset_ref", "experimental_procedure",
+    "generated_plan", "metric_candidates", "method_ref", "min_effect", "primary_endpoint",
+    "primary_metric", "promotion_conditions", "resource_budget", "secondary_endpoints",
+    "secondary_metrics", "seeds", "split_ref", "statistical_plan", "stop_conditions",
+}
 
 
 def explicit_assignments(decisions: list[dict]) -> list[dict]:
@@ -22,6 +28,8 @@ def explicit_assignments(decisions: list[dict]) -> list[dict]:
     for decision in decisions:
         for match in ASSIGNMENT.finditer(decision.get("instruction", "")):
             path = match["path"]
+            if path.split(".", 1)[0] not in ASSIGNABLE_ROOTS:
+                continue
             expected = match["value"]
             assignments.append({"path": path, "expected_value": expected,
                                 "issue_id": decision.get("issue_id")})

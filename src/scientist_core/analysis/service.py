@@ -20,6 +20,14 @@ class DataAnalysisError(RuntimeError):
     """Raised when an analysis task cannot be prepared or gate-approved."""
 
 
+class DataAnalysisComponentError(DataAnalysisError):
+    """分析组件本身没有完成工作（执行器失败、调用异常或产物不可解析）。
+
+    与"分析成功但裁决数据不合格"区分：前者是可恢复的组件问题，调用方应保留
+    检查点后重试或暂停，不能把它写成数据质量结论。
+    """
+
+
 class SupervisorToolGatewayExecutor:
     """Translate da-worker actions into Supervisor-approved tool executions."""
 

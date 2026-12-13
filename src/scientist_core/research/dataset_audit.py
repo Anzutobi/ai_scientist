@@ -10,7 +10,7 @@ import time
 import da_worker
 
 from ..analysis.models import AnalysisTaskSpec
-from ..analysis.service import DataAnalysisError, DataAnalysisService
+from ..analysis.service import DataAnalysisComponentError, DataAnalysisError, DataAnalysisService
 from ..contracts.loader import read_json, sha256_file, write_json_atomic
 from ..research.budget import remaining_seconds
 from .resources import generated_contract_sha256, matches_audited_resources, prepare_resources, verify_resources
@@ -34,13 +34,16 @@ class DatasetAuditGenerator:
                                            {**self.arguments, "path": path})
         result = history[-1].get("result", {})
         if result.get("ok") is not True:
-            raise DataAnalysisError("DA Worker 数据质量统计未成功")
+            # 执行器没有给出统计结果属于组件失败，不能据此判定数据不可用。
+            raise DataAnalysisComponentError(
+                "DA Worker 数据质量统计未成功 · " + (str(result.get("stderr") or result.get("stdout") or "")[:300]
+                                                     or "执行器未返回可用输出"))
         try:
             stats = json.loads(result["stdout"])
         except (KeyError, TypeError, ValueError) as exc:
-            raise DataAnalysisError("DA Worker 数据质量报告不是有效 JSON") from exc
+            raise DataAnalysisComponentError("DA Worker 数据质量报告不是有效 JSON") from exc
         if not isinstance(stats, dict) or not {"rows_checked", "sample_truncated", "blockers"} <= stats.keys():
-            raise DataAnalysisError("DA Worker 数据质量报告缺少必需字段")
+            raise DataAnalysisComponentError("DA Worker 数据质量报告缺少必需字段")
         return da_worker.AnswerAction("提交数据质量统计供 Supervisor 审核",
                                       json.dumps(stats, ensure_ascii=False, sort_keys=True))
 

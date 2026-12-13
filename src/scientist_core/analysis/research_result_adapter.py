@@ -58,6 +58,7 @@ class AnalysisInput:
     source_sha256: str
     condition_indexes: tuple[int, ...] = ()
     statistical_plan: dict | None = None
+    condition_definitions: dict[int, tuple[dict, ...]] | None = None
 
     @property
     def sample_level_available(self) -> bool:
@@ -95,6 +96,9 @@ class ResearchResultAdapter:
         spec = snapshot_spec
         metric_names = (spec["primary_metric"], *spec.get("secondary_metrics", []))
         pairs = tuple((condition, seed) for condition, seed, _ in experiment_pairs(spec))
+        condition_definitions = {}
+        for condition, _, interventions in experiment_pairs(spec):
+            condition_definitions[condition] = tuple(dict(item) for item in interventions)
         expected_seeds = tuple(seed for _, seed in pairs)
         multiple_conditions = len(pairs) != len(spec["seeds"])
         cells = result.get("cells")
@@ -213,6 +217,7 @@ class ResearchResultAdapter:
             result_sha256=result_hash,
             source_sha256=source_hash,
             statistical_plan=(dict(spec["statistical_plan"]) if isinstance(spec.get("statistical_plan"), dict) else None),
+            condition_definitions=condition_definitions if multiple_conditions else None,
             condition_indexes=tuple(condition for condition, _ in pairs) if multiple_conditions else (),
         )
 

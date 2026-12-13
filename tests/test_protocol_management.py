@@ -480,6 +480,8 @@ class ProtocolTests(unittest.TestCase):
 
     def test_human_field_assignment_is_preserved_and_schema_checked(self):
         """Reviewer 的字段赋值保留确切值，拒绝不存在的终点构念枚举。"""
+        from scientist_core.research.human_constraints import explicit_assignments
+
         responses = iter([
             {"decisions_by_issue": {"endpoint": [{
                 "target_field": "primary_endpoint",
@@ -517,6 +519,7 @@ class ProtocolTests(unittest.TestCase):
         corrected = protocol.interpret_human_review(submission, self.plan["hypotheses"][0], {})
         self.assertEqual(corrected["field_constraints"][0]["expected_value"], "class_recall")
         self.assertIn("Schema", corrected["format_errors"][0])
+        self.assertEqual(explicit_assignments([{"instruction": "operation to 'split_audit' then compare audit_subset."}]), [])
 
     def test_human_field_value_resolves_only_matching_review_issues(self):
         """只有草案字段实际等于已校验人工值时才关闭对应阻断项。"""
@@ -567,6 +570,30 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(tree["hypotheses"][0]["status"], "FAILED_CONDITIONS")
         self.assertIn("三次失败", tree["hypotheses"][0]["failure_reason"])
         self.assertEqual(tree["events"][-1]["order"], ["H2"])
+
+    def test_human_submission_recovers_after_retryable_normalization_failure(self):
+        """已保存的人工输入在规范化瞬时失败后可重新提交 Reviewer。"""
+        def reviewer(messages):
+            request = json.loads(messages[-1]["content"])
+            if request.get("protocol_review_kind") == "charter":
+                return APPROVE
+            return {"decisions_by_issue": {"control": [{
+                "instruction": "保持配对比较", "reason": "保留已登记的对照要求",
+            }]}}
+
+        manager = self.manager(FakePlanner(), reviewer)
+        tree = manager._initialize(self.plan)
+        candidate = tree["hypotheses"][0]
+        candidate.update(status="FAILED_CONDITIONS", failure_reason="人工意见规范化失败 · transient parse error",
+                         protocol_review={"return_status": "QUEUED", "human_submission": {
+                             "candidate": {"kind": "experiment", "questions": [
+                                 {"issue_id": "control", "field": "controls"}]},
+                             "answers": {"control": {"value": "保持配对比较", "source": "user"}},
+                         }})
+        manager._interpret_pending_human_reviews(tree)
+        self.assertEqual(candidate["status"], "QUEUED")
+        self.assertNotIn("failure_reason", candidate)
+        self.assertIsNotNone(candidate["protocol_review"].get("human_review"))
 
     def test_terminal_field_review_pause_resume_stop_and_interpret(self):
         """同批表单逐字段续填，终止的候选不进入解释、排序或实验。"""
@@ -830,6 +857,56 @@ class ProtocolTests(unittest.TestCase):
         self.assertNotIn("unchanged_fields", manager._revision_feedback(tree, candidate, updated))
         manager._save(tree, "USER_PROTOCOL_REVIEW_RECORDED", tree["research_id"])
         self.assertNotIn("unchanged_fields", manager._revision_feedback(tree, candidate, updated))
+
+    def test_revision_claim_without_draft_change_is_repaired_then_escalated(self):
+        """声称已采纳但字段未变时先定向修复一次，再次不改动就交人工裁定。"""
+        manager = self.manager(FakePlanner(), lambda _: APPROVE)
+        tree = manager._initialize(self.plan)
+        candidate = tree["hypotheses"][0]
+        review = {"kind": "experiment",
+                  "draft": {"experiment_kind": "PILOT", "controls": {"same_mask": False},
+                            "experimental_procedure": {"baseline": {}, "candidate": {}}},
+                  "issues": [{"issue_id": "unshared-mask", "field": "controls",
+                              "reason": "两臂使用不同缺失掩码", "action": "复用同一份掩码"}]}
+        unchanged_spec = {**review["draft"], "experiment_id": "EXP999"}
+        replies = [{"issue_id": "unshared-mask", "decision": "adopt", "reason": "已增加共享掩码"}]
+        first = manager._revision_claim_dispute(tree, candidate, review, unchanged_spec, replies)
+        self.assertFalse(first["escalate"])
+        self.assertEqual(first["fields"], ["controls"])
+        self.assertEqual(tree["events"][-1]["event"], "PROTOCOL_CLAIM_UNVERIFIED")
+        second = manager._revision_claim_dispute(tree, candidate, review, unchanged_spec, replies)
+        self.assertTrue(second["escalate"])
+        self.assertIn("未变化", second["reason"])
+        changed_spec = {**unchanged_spec, "controls": {"same_mask": True}}
+        self.assertIsNone(manager._revision_claim_dispute(tree, candidate, review, changed_spec, replies))
+
+        refusal = [{"issue_id": "unshared-mask", "decision": "reject", "reason": "执行器只支持两组"}]
+        disputed = manager._revision_claim_dispute(tree, candidate, review, unchanged_spec, refusal)
+        self.assertTrue(disputed["escalate"])
+        self.assertIn("拒绝阻断性审稿意见", disputed["reason"])
+        self.assertEqual(tree["events"][-1]["event"], "PROTOCOL_CLAIM_DISPUTED")
+        # 拒绝但实际改动了相关字段时交给审稿判断，不触发人工升级。
+        self.assertIsNone(manager._revision_claim_dispute(tree, candidate, review, changed_spec, refusal))
+
+    def test_human_field_constraints_survive_later_revisions(self):
+        """研究者指定的字段值在后续草案中仍被落实，并留下可追溯事件。"""
+        manager = self.manager(FakePlanner(), lambda _: APPROVE)
+        tree = manager._initialize(self.plan)
+        candidate = tree["hypotheses"][0]
+        candidate["human_field_constraints"] = [{
+            "path": "statistical_plan.test", "expected_value": "wilcoxon_signed_rank", "issue_id": "stat"}]
+        spec = {"statistical_plan": {"test": "descriptive_only", "alpha": 0.05}}
+        patched = manager._apply_human_constraints(tree, candidate, spec)
+        self.assertEqual(patched["statistical_plan"]["test"], "wilcoxon_signed_rank")
+        self.assertEqual(tree["events"][-1]["event"], "HUMAN_CONSTRAINTS_APPLIED")
+        count = len(tree["events"])
+        again = manager._apply_human_constraints(tree, candidate, patched)
+        self.assertEqual(again["statistical_plan"]["test"], "wilcoxon_signed_rank")
+        self.assertEqual(len(tree["events"]), count, "已满足的约束不应重复记录")
+        candidate["human_field_constraints"] = [{
+            "path": "unknown_field", "expected_value": "x", "issue_id": "bad"}]
+        self.assertIsNone(manager._apply_human_constraints(tree, candidate, spec))
+        self.assertEqual(candidate["status"], "BLOCKED_PROTOCOL")
 
     def test_reviewer_rechecks_previous_issue_on_revised_draft(self):
         """新草案交由独立审稿复核，解决后的问题保留在审查履历中。"""

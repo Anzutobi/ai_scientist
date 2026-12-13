@@ -36,6 +36,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="恢复研究前追加模型费用预算")
     study.add_argument("--add-cells", type=int, default=0,
                        help="恢复研究前追加配对实验单元预算")
+    study.add_argument("--protocol-answers", type=Path,
+                       help="无交互终端时，用与复核表单同构的 JSON 文件提交人工复核答复")
     study.set_defaults(func=cmd_study)
 
     demo = sub.add_parser("demo", help="运行内置或模型生成的本地训练示例")
@@ -122,7 +124,7 @@ def cmd_study(args: argparse.Namespace) -> int:
 
     return start(args.resume, data=args.data, from_knowledge=args.from_knowledge, decision=args.decision,
                  additional_wall_minutes=args.add_minutes, additional_cost_usd=args.add_cost_usd,
-                 additional_experiment_cells=args.add_cells)
+                 additional_experiment_cells=args.add_cells, protocol_answers=args.protocol_answers)
 
 
 def cmd_demo(args: argparse.Namespace) -> int:
