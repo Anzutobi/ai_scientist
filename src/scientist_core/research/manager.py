@@ -39,6 +39,7 @@ from .protocol_management import (ProtocolChangeRequested, ProtocolManagement, d
 from .protocol_compiler import compile_protocol, default_statistical_plan, protocol_issues
 from .report import write_report
 from .resources import GENERATED, generated_entry
+from .structural_revision import escalation_reason, unsupported_operations
 
 TERMINAL = {"FEASIBILITY_COMPLETE", "CONDITIONS_LIMITED", "INCONCLUSIVE", "PROTOCOL_BLOCKED",
             "SUPERVISION_BLOCKED"}
@@ -853,6 +854,17 @@ class ExperimentManager:
                 request = {**request, "review_revisions": revisions + 1}
                 continue
             latest_review = feedback
+            structural = unsupported_operations(latest_review.get("draft") or {},
+                                                latest_review.get("issues") or [], hypothesis)
+            if structural:
+                # 修订通道无法表达的结构修改不再消耗审稿轮次，直接保留草案交人工裁定。
+                self._save(tree, "PROTOCOL_STRUCTURAL_ESCALATED", hypothesis["hypothesis_id"],
+                           details={"unsupported": structural})
+                self._mark_protocol_blocked(tree, hypothesis, {
+                    **latest_review, "verdict": "HUMAN_REVIEW_REQUIRED", "needs_manual_resolution": True,
+                    "reason": escalation_reason(structural),
+                })
+                return None
             if options.get("protocol_feedback", {}).get("simplification"):
                 self._mark_protocol_blocked(tree, hypothesis, {**feedback, "needs_manual_resolution": True})
                 return None
