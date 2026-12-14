@@ -1179,7 +1179,8 @@ class ExperimentManager:
         state[key] = 1
         self._save(tree, "PROTOCOL_CLAIM_UNVERIFIED", hypothesis["hypothesis_id"],
                    details={"stage": stage, "unchanged_fields": fields})
-        return {"escalate": False, "fields": fields}
+        return {"escalate": False, "fields": fields,
+                "reason": "Planner 声明已采纳但字段未变化 · " + "、".join(fields)}
 
     def _revision_feedback(self, tree: dict, hypothesis: dict, review: dict) -> dict | None:
         """仅为当前待修且有余额的问题扣减一次修订。"""
