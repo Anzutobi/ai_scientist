@@ -55,8 +55,15 @@ def model_response(messages, config):
     elif "WriterInputPackage" in system:
         refs = value["writer_input"]["experiment_dossiers"]
         claim_text = "The confirmation run did not support an improvement from StandardScaler on the registered Iris comparison."
+        limitations = (
+            claim_text + " This study covers one dataset and a narrow sample, so external validity outside "
+            "this scope is unknown. The design compares one method pair without an ablation. Statistical "
+            "uncertainty rests on the registered seeds and the confidence interval. Only the registered "
+            "metric measures the intended construct. Reproduction cost and wall-clock time are limited to "
+            "the recorded budget."
+        )
         body = "\n\n".join(
-            f"## {section}\n{claim_text} Within the current scope, the evidence covers only the registered dataset, comparison, protocol, and evaluated seeds."
+            f"## {section}\n{limitations if 'Limitations' in section else claim_text}"
             for section in ("Introduction", "Related Work", "Method", "Experimental Setup", "Results",
                             "Analysis", "Limitations", "Reproducibility", "Appendix")
         )

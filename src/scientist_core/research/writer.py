@@ -12,11 +12,12 @@ from typing import Any, Callable
 from ..contracts.loader import (ContractError, read_json, sha256_file, validate_artifact,
                                 write_json_atomic, write_jsonl_atomic)
 from ..supervisor.analysis_artifact_gate import read_approved_analysis
+from .claims import load_registry, registry_sha256
 from .intent import load_research_mode
 from .layout import experiment_directory
 
 WRITER_SYSTEM = """你是 AI Scientist 的证据约束研究写作者。只使用下方 WriterInputPackage 引用的输入。
-返回 JSON 对象，字段为 title、abstract、body、claims、checklist。
+返回 JSON 对象，字段为 title、abstract、body、claims。
 body 使用 Markdown，章节包含 Abstract、Introduction、Related Work、Method、Experimental Setup、
 Results、Analysis、Limitations、Reproducibility、Appendix。
 正文引用文献时使用 `[cite:REGISTERED_ID]` 形式。
@@ -24,14 +25,55 @@ claims 每项必须符合 writer_claim schema，每条主张至少绑定一个�
 正文中每段事实描述必须逐字包含至少一条 claims.jsonl claim，摘要中的结果主张也必须逐字复用对应 claim。
 实验数字只能来自 Supervisor 核验 Dossier/AnalysisReport；引用只能使用输入给出的文献 citation ID。
 明确报告负结果、失败分支、数据审核限制、协议偏离及其范围。补充探索发现标为 exploratory，不能作为确认性证据。
+Limitations 必须覆盖方法/设计、数据、统计与随机性、指标与测量构念、成本与可复现性，并写明范围与未知项。
+claim.supports 只能引用 Claim Registry 已登记的 hypothesis_id；被判定 CONTRADICTED 的假设不得写成 confirmatory。
 不臆造统计、引文、结果、因果或超出本研究边界的普遍结论。Checklist 必须列出并通过 WRITE-CLAIM-EVIDENCE、WRITE-NUMBER-TRACE、
 WRITE-CITATION、WRITE-NO-NEW-CLAIM、WRITE-LIMITATIONS、WRITE-UNCERTAINTY、WRITE-NEGATIVE、WRITE-EXPLORATORY、
-WRITE-REPRO、WRITE-CONSISTENCY 十项门禁。"""
+WRITE-REPRO、WRITE-CONSISTENCY、WRITE-CLAIM-REGISTRY 十一项门禁。"""
 _WRITER_SKILL_PATH = Path(__file__).resolve().parents[3] / "skills" / "paper-writing" / "SKILL.md"
 try:
     WRITER_SYSTEM += "\n\n项目写作 Skill：\n" + _WRITER_SKILL_PATH.read_text(encoding="utf-8")[:12000]
 except OSError:
     pass
+
+# Limitations 门禁按维度核对，避免只出现"仅限范围"就通过。
+LIMITATION_CATEGORIES = {
+    "method": ("method", "design", "ablation", "model family", "方法", "设计", "消融", "模型族"),
+    "data": ("dataset", "sample", "data", "数据", "样本", "数据集"),
+    "statistics": ("statistic", "random", "seed", "variance", "confidence", "统计", "随机",
+                   "种子", "方差", "置信"),
+    "measurement": ("metric", "measure", "construct", "指标", "测量", "构念"),
+    "reproducibility": ("cost", "reproduc", "budget", "wall-clock", "成本", "复现", "预算", "时长"),
+}
+_SCOPE_MARKERS = ("scope", "range", "extrapolat", "unknown", "范围", "仅限", "未知", "外推", "未量化")
+# 确定性报告使用的五类限制；顺序保证前四条即可覆盖方法、数据、统计与测量。
+DEFAULT_LIMITATIONS = [
+    "The conclusion is limited to one registered dataset and holdout split, so external validity "
+    "outside this scope is unknown.",
+    "The design compares a single method pair without an ablation of the preprocessing step.",
+    "Statistical uncertainty rests on the registered seeds and the reported confidence interval.",
+    "Only the registered metric is measured, so other measurement constructs remain unknown.",
+    "Reproduction cost and wall-clock time are bounded by the recorded budget.",
+]
+
+
+def _section_text(body: str, heading: str) -> str:
+    """取出指定二级标题下的正文，供门禁按章节核对。"""
+    match = re.search(
+        r"(?ms)^##\s+(?:[0-9]+(?:\.[0-9]+)*[.)]?\s*)?" + re.escape(heading) + r"\s*$(.*?)(?=^##\s|\Z)",
+        body,
+    )
+    return match.group(1) if match else ""
+
+
+def _limitations_cover(body: str) -> tuple[bool, str]:
+    """核验 Limitations 是否覆盖方法、数据、统计、测量与复现风险。"""
+    section = _section_text(body, "Limitations")
+    text = section.casefold()
+    covered = sorted(name for name, words in LIMITATION_CATEGORIES.items()
+                     if any(word in text for word in words))
+    has_scope = any(marker in text for marker in _SCOPE_MARKERS)
+    return len(covered) >= 4 and has_scope, f"categories={','.join(covered) or 'none'}"
 
 
 def build_writer_input(root: Path) -> dict:
@@ -168,6 +210,11 @@ def build_writer_input(root: Path) -> dict:
             decision_refs.append(_file_ref(root, source))
     recommendation_path = root / "plan" / "recommendation.json"
     recommendation = read_json(recommendation_path) if recommendation_path.is_file() else {}
+    registry = load_registry(root)
+    registry_ref = (_file_ref(root, root / "plan" / f"claims.v{int(registry['version'])}.json")
+                    if registry else None)
+    evidence_path = root / "research" / "claim_evidence.json"
+    evidence_ref = _file_ref(root, evidence_path) if evidence_path.is_file() else None
     confirmed = [item["hypothesis_id"] for item in tree["hypotheses"]
                  if item.get("status") == "CONFIRMED_WITHIN_SCOPE"]
     selected = confirmed[-1] if confirmed else tree.get("current_hypothesis_id") or recommendation.get(
@@ -183,6 +230,7 @@ def build_writer_input(root: Path) -> dict:
         "experiment_dossiers": dossier_refs, "research_tree": tree_ref,
         "protocol_refs": protocol_refs, "dataset_audit_refs": dataset_refs,
         "decision_history_refs": decision_refs,
+        "claim_registry": registry_ref, "claim_evidence": evidence_ref,
         "claim_scope": "结论仅适用于本次经核验数据、基线、切分、协议、seed 及实际覆盖范围。",
         "limitations": [tree.get("termination_reason", "")],
         "writing_rules": {"cite_only_registered_evidence": True,
@@ -252,12 +300,54 @@ def _canonical_json_sha256(value: Any) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _claim_registry_statuses(root: Path, writer_input: dict) -> dict[str, str]:
+    """核对冻结的 Claim Registry 与证据快照，返回假设级判定状态。"""
+    registry_ref = writer_input.get("claim_registry")
+    evidence_ref = writer_input.get("claim_evidence")
+    if not registry_ref or not evidence_ref:
+        return {}
+    registry_path = _source_path(root, Path(registry_ref["path"]))
+    evidence_path = _source_path(root, Path(evidence_ref["path"]))
+    if (not registry_path.is_file() or sha256_file(registry_path) != registry_ref["sha256"]
+            or not evidence_path.is_file() or sha256_file(evidence_path) != evidence_ref["sha256"]):
+        raise ContractError("Claim registry or evidence snapshot changed after the Writer input was frozen")
+    registry = read_json(registry_path)
+    evidence = read_json(evidence_path)
+    binding = evidence.get("registry") or {}
+    if (binding.get("version") != registry.get("version")
+            or binding.get("sha256") != registry_sha256(registry)):
+        raise ContractError("Claim evidence snapshot is not bound to the frozen registry")
+    return {row["hypothesis_id"]: row["status"] for row in evidence.get("hypotheses", [])}
+
+
+def _claim_registry_consistent(claims: list[dict], statuses: dict[str, str]) -> bool:
+    """写作主张必须引用已登记假设，且不能把被反驳的假设写成确认性结论。"""
+    if not statuses:
+        return True
+    for claim in claims:
+        supports = set(claim.get("supports") or [])
+        if supports - set(statuses):
+            return False
+        if claim.get("claim_type") == "confirmatory" and any(
+                statuses.get(hypothesis_id) == "CONTRADICTED" for hypothesis_id in supports):
+            return False
+    return True
+
+
+def report_markdown(report: dict) -> str:
+    """把 Writer JSON 报告排成冻结的 Markdown 文稿，供正文与确定性基线共用。"""
+    sections = str(report["body"]).strip().replace("## Abstract", "", 1).strip()
+    return (f"# {str(report['title']).strip()}\n\n## Abstract\n\n{str(report['abstract']).strip()}\n\n"
+            f"{sections}\n")
+
+
 def write_research_report(root: Path, chat: Callable[[list[dict]], dict]) -> dict:
     """基于只读 WriterInputPackage 生成论文草稿、claims 和门禁清单。"""
     prepared = build_writer_input(root)
     root = prepared["root"]
     writer_input = prepared["input"]
     source_payload = _load_sources(root, writer_input)
+    claim_statuses = _claim_registry_statuses(root, writer_input)
     citation_ids = prepared["citation_ids"]
     reportable_numbers = _reportable_result_numbers(source_payload, writer_input)
     verified_numbers = set(reportable_numbers)
@@ -265,6 +355,7 @@ def write_research_report(root: Path, chat: Callable[[list[dict]], dict]) -> dic
                             if abs(float(value)) <= 1)
     request = {"writer_input": writer_input, "verified_sources": source_payload,
                "writer_claim_schema": _claim_schema(),
+               "claim_registry_statuses": claim_statuses,
                "verified_experimental_numbers": sorted(reportable_numbers)}
     messages = [
         {"role": "system", "content": WRITER_SYSTEM},
@@ -340,6 +431,7 @@ def write_research_report(root: Path, chat: Callable[[list[dict]], dict]) -> dic
                        for item in tree.get("hypotheses", []))
     has_exploration = any((dossier.get("supplementary_analysis") or {}).get("status") == "APPROVED"
                           for dossier in dossiers)
+    limitations_ok, limitations_detail = _limitations_cover(body)
     checks = {
         "WRITE-CLAIM-EVIDENCE": bool(claim_ids) and all(claim["evidence"] for claim in claims),
         "WRITE-NUMBER-TRACE": (_numbers_in(_numeric_prose(uncited_body))
@@ -354,8 +446,7 @@ def write_research_report(root: Path, chat: Callable[[list[dict]], dict]) -> dic
             for paragraph in _factual_paragraphs(body + "\n\n" + abstract)
         ) and all(evidence["kind"] != "literature" or evidence["ref"] in citation_ids
                   for claim in claims for evidence in claim["evidence"]),
-        "WRITE-LIMITATIONS": bool(writer_input["limitations"])
-        and any(section in body for section in ("scope", "范围", "仅限")),
+        "WRITE-LIMITATIONS": bool(writer_input["limitations"]) and limitations_ok,
         "WRITE-UNCERTAINTY": all(claim["uncertainty"].strip() for claim in claims),
         "WRITE-NEGATIVE": not has_negative or any(claim["claim_type"] == "negative_result" for claim in claims),
         "WRITE-EXPLORATORY": not has_exploration or any(
@@ -365,12 +456,12 @@ def write_research_report(root: Path, chat: Callable[[list[dict]], dict]) -> dic
             dossier.get("verification", {}).get("status") == "VERIFIED" for dossier in dossiers
         ),
         "WRITE-CONSISTENCY": _numbers_in(_numeric_prose(abstract)) <= _numbers_in(_numeric_prose(body)),
+        "WRITE-CLAIM-REGISTRY": _claim_registry_consistent(claims, claim_statuses),
     }
     failed = [name for name, passed in checks.items() if not passed]
     if failed:
         raise ContractError("Writer deterministic evidence gates failed · " + ", ".join(failed))
-    sections = body.strip().replace("## Abstract", "", 1).strip()
-    markdown = f"# {title.strip()}\n\n## Abstract\n\n{abstract.strip()}\n\n{sections}\n"
+    markdown = report_markdown({"title": title, "abstract": abstract, "body": body})
     claims_path = root / "paper" / "claims.jsonl"
     from ..contracts.loader import write_jsonl_atomic
 
@@ -378,6 +469,7 @@ def write_research_report(root: Path, chat: Callable[[list[dict]], dict]) -> dic
     (root / "paper" / "paper.md").write_text(markdown, encoding="utf-8")
     checklist_lines = ["# 写作门禁", "", "| 检查 | 状态 |", "|---|---|"]
     checklist_lines.extend(f"| {name} | {'通过' if passed else '失败'} |" for name, passed in checks.items())
+    checklist_lines.extend(["", f"- Limitations 维度：{limitations_detail}"])
     (root / "paper" / "checklist.md").write_text("\n".join(checklist_lines) + "\n", encoding="utf-8")
     return {"paper": "paper/paper.md", "claims": claims_path.relative_to(root).as_posix(),
             "checklist": "paper/checklist.md", "claim_count": len(claims)}
@@ -558,9 +650,9 @@ def _verified_result_report(package: dict, sources: dict[str, Any]) -> dict:
 
         limitations = ((dossier.get("run_assessment") or {}).get("limitations")
                        or dossier.get("limitations") or [])
-        if not limitations:
-            limitations = ["The conclusion is limited to the registered dataset and holdout."]
-        for limitation in limitations[:4]:
+        # 确定性兜底必须自己满足 Limitations 门禁，不能只依赖 Dossier 的自由文本。
+        limitations = [*DEFAULT_LIMITATIONS, *limitations]
+        for limitation in limitations:
             if not isinstance(limitation, str) or len(limitation.strip()) < 8:
                 continue
             limitation = limitation.strip()

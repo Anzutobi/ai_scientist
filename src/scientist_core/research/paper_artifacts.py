@@ -4,16 +4,19 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
 from ..contracts.loader import ContractError, validate_artifact
-from .writer import load_verified_writer_sources
+from .writer import _verified_result_report, load_verified_writer_sources, report_markdown
 
 _CITATION_RE = re.compile(r"\[cite:([A-Za-z0-9_.:-]+)\]")
 _CHECKLIST_MARKER = "## LaTeX source artifacts"
+PAPER_TEMPLATE_ENV = "SCIENTIST_PAPER_TEMPLATE"
+PAPER_CLASSES = ("ctexart", "article")
 
 
 def write_academic_paper_artifacts(root: Path) -> dict:
@@ -30,6 +33,8 @@ def write_academic_paper_artifacts(root: Path) -> dict:
     claims = _load_claims(paper_dir / "claims.jsonl", package, sources)
     results = _verified_results(package, sources)
     markdown = (paper_dir / "paper.md").read_text(encoding="utf-8")
+    # 确定性基线始终由已核验来源重算，和 LLM 正文分开，便于审计与失败回退。
+    baseline_markdown = report_markdown(_verified_result_report(package, sources))
     metric_table = _write_table(
         tables_dir / "verified_metrics.tex",
         ["Run", "Phase", "Metric", "Baseline", "Candidate", "Delta", "Improvement"],
@@ -53,9 +58,12 @@ def write_academic_paper_artifacts(root: Path) -> dict:
     figure_names, figure_issue = _write_figures(figures_dir, results)
     citation_keys = _citation_keys(package)
     references = _write_bibliography(paper_dir / "refs.bib", package, sources, citation_keys)
-    tex = _render_tex(markdown, tables, figure_names, citation_keys)
+    document_class = _paper_document_class()
+    tex = _render_tex(markdown, tables, figure_names, citation_keys, document_class=document_class)
+    template_tex = _render_tex(baseline_markdown, tables, figure_names, citation_keys,
+                               document_class=document_class)
     (paper_dir / "paper.tex").write_text(tex, encoding="utf-8")
-    (paper_dir / "paper.template.tex").write_text(tex, encoding="utf-8")
+    (paper_dir / "paper.template.tex").write_text(template_tex, encoding="utf-8")
     (paper_dir / "README.md").write_text(
         _render_readme(package, tables, figure_names, figure_issue, len(references)), encoding="utf-8",
     )
@@ -76,6 +84,9 @@ def write_academic_paper_artifacts(root: Path) -> dict:
          "detail": f"{len(references)} registered literature record(s) available to BibTeX."},
         {"id": "PAPER-FIGURES", "ok": not figure_issue, "severity": "warn",
          "detail": figure_issue or f"Generated {len(figure_names)} paired seed-level figure file(s)."},
+        {"id": "PAPER-TEMPLATE", "ok": _has_valid_tex_structure(template_tex, tables, figure_names),
+         "severity": "fail",
+         "detail": f"paper.template.tex is the deterministic baseline ({document_class})."},
     ]
     _append_checklist(paper_dir / "checklist.md", checks)
     return {"artifacts": artifacts, "checks": checks, "table_count": len(tables),
@@ -360,10 +371,19 @@ def _write_bibliography(path: Path, package: dict, sources: dict[str, Any], keys
     return list(keys.values())
 
 
-def _render_tex(markdown: str, tables: list[str], figures: list[str], citation_keys: dict[str, str]) -> str:
-    """把受 claims 门禁约束的现有 Markdown 正文排为 ctex 论文与结果附录。"""
+def _paper_document_class() -> str:
+    """读取并校验 LaTeX 文档类；默认中文 ctexart，可切换 article。"""
+    value = (os.environ.get(PAPER_TEMPLATE_ENV) or "ctexart").strip().lower()
+    if value not in PAPER_CLASSES:
+        raise ContractError(f"{PAPER_TEMPLATE_ENV} 只支持 {', '.join(PAPER_CLASSES)}，收到 {value}")
+    return value
+
+
+def _render_tex(markdown: str, tables: list[str], figures: list[str], citation_keys: dict[str, str],
+                *, document_class: str = "ctexart") -> str:
+    """把受 claims 门禁约束的现有 Markdown 正文排为论文与结果附录。"""
     lines = [
-        r"\documentclass[UTF8,11pt]{ctexart}",
+        rf"\documentclass[UTF8,11pt]{{{document_class}}}",
         r"\usepackage[a4paper,margin=2.4cm]{geometry}",
         r"\usepackage{array,booktabs,longtable}", r"\usepackage{graphicx}", r"\usepackage{amsmath,amssymb}",
         r"\usepackage{hyperref}", r"\usepackage{float}",
@@ -373,6 +393,8 @@ def _render_tex(markdown: str, tables: list[str], figures: list[str], citation_k
         r"\title{" + _tex(_markdown_title(markdown)) + "}", r"\author{AI Scientist}", r"\date{}",
         r"\begin{document}", r"\maketitle", "",
     ]
+    if document_class == "article":
+        lines.insert(1, r"\usepackage[UTF8]{ctex}")
     lines.extend(_markdown_body_tex(markdown, citation_keys))
     captions = {
         "verified_metrics.tex": "Supervisor-verified Dossier metrics",

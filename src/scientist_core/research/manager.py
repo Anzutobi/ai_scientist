@@ -17,6 +17,8 @@ from ..contracts.loader import (ContractError, now_iso, read_json, sha256_file, 
 from ..supervisor.analysis_artifact_gate import read_approved_analysis
 from .budget import BudgetError, BudgetExhausted, CallRetryExhausted, remaining_seconds
 from .catalog import experiment_entry
+from .claim_evidence import evaluate_tree, write_snapshot
+from .claims import ensure_frozen_registry, registry_entry
 from .execution import ExecutionError, SupervisorAdapter
 from .experiment_procedure import experiment_arms, indicator_control_problem
 from .generated_worker import preflight_interventions
@@ -193,11 +195,13 @@ class ExperimentManager:
         self.path = self.root / "research" / "tree.json"
         self.budget = task["budget"]
         self.protocol_revision_state = {}
+        self.claim_registry: dict | None = None
 
     def run(self) -> dict:
         """恢复或初始化研究树，按预算推进，直到形成可行性结论。"""
         plan = read_json(self.root / "plan" / "research_plan.v1.json")
         validate_artifact("research_plan", plan)
+        self.claim_registry = ensure_frozen_registry(self.root, plan["research_id"], plan["hypotheses"])
         tree = read_json(self.path) if self.path.exists() else self._initialize(plan)
         self._load_protocol_revision_state(tree)
         validate_artifact("research_tree", tree)
@@ -242,6 +246,7 @@ class ExperimentManager:
             tree["status"] = "BUDGET_PAUSED"
             tree["termination_reason"] = f"资源预算耗尽，保留已完成结果与活动假设 · {error}"
             self._save(tree, "PAUSED_BUDGET", tree.get("current_hypothesis_id") or tree["research_id"])
+        self._write_claim_evidence(tree)
         self._write_report(tree)
         return tree
 
@@ -773,7 +778,10 @@ class ExperimentManager:
                 return None
             if not self.protocol:
                 cells = self._validate_spec(spec, hypothesis, previous)
-                compilation = compile_protocol(spec, hypothesis, spec.get("metric_directions", {}))
+                compilation = compile_protocol(
+                    spec, hypothesis, spec.get("metric_directions", {}),
+                    claim_entry=registry_entry(self.claim_registry, hypothesis["hypothesis_id"]),
+                )
                 structural_problems = [(item["field"], item["reason"])
                                        for item in protocol_issues(compilation)]
                 if structural_problems:
@@ -2155,6 +2163,17 @@ class ExperimentManager:
                 if result != node["result"]:
                     raise ExecutionError("FAILED_POLICY", "研究树中的结果与监督产物不一致")
         write_report(self.root, self.state, tree)
+
+    def _write_claim_evidence(self, tree: dict) -> None:
+        """写入 Claim 证据快照，供 Writer 与复盘核对主张状态；失败不阻断交付。"""
+        if self.claim_registry is None or not any(
+                node.get("status") == "VERIFIED" for node in tree["nodes"]):
+            return
+        try:
+            snapshot = evaluate_tree(self.root, self.state, tree, self.claim_registry)
+            write_snapshot(self.root, snapshot)
+        except (ContractError, OSError, KeyError, TypeError, ValueError):
+            return
 
 
 def _render_derived_hypothesis(hypothesis: dict, audit: dict) -> str:

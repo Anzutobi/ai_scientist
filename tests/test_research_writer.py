@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -9,7 +10,8 @@ from unittest.mock import patch
 
 import yaml
 
-from scientist_core.contracts.loader import now_iso, read_json, sha256_file, write_json_atomic, write_jsonl_atomic
+from scientist_core.contracts.loader import (ContractError, now_iso, read_json, sha256_file,
+                                             write_json_atomic, write_jsonl_atomic)
 from scientist_core.research.dossier import write_experiment_dossier
 from scientist_core.research.paper_artifacts import write_academic_paper_artifacts
 from scientist_core.research.writer import (
@@ -19,6 +21,27 @@ from scientist_core.research.writer import (
 )
 from scientist_core.stages.base import StageContext
 from scientist_core.stages.research_write import ResearchWriteStage
+
+LIMITATIONS_TEXT = (
+    "This study covers one dataset and a narrow sample, so external validity outside this scope is unknown. "
+    "The design compares one method pair without an ablation. "
+    "Statistical uncertainty rests on the registered seeds and the confidence interval. "
+    "Only the registered metric measures the intended construct. "
+    "Reproduction cost and wall-clock time are limited to the recorded budget."
+)
+DEFAULT_SECTIONS = ("1. Introduction", "2. Related Work", "3. Method", "4. Experimental Setup",
+                    "5. Results", "6. Analysis", "7. Limitations", "8. Reproducibility", "9. Appendix")
+
+
+def report_body(claim_text: str, sections=DEFAULT_SECTIONS, *, extra: dict | None = None) -> str:
+    """构造满足写作门禁的正文；Limitations 覆盖方法、数据、统计、测量与复现。"""
+    paragraphs = []
+    for section in sections:
+        text = claim_text + (" " + LIMITATIONS_TEXT if "Limitations" in section else "")
+        if extra and section in extra:
+            text += "\n\n" + extra[section]
+        paragraphs.append(f"## {section}\n{text}")
+    return "\n\n".join(paragraphs)
 
 
 class ResearchWriterTests(unittest.TestCase):
@@ -146,10 +169,7 @@ class ResearchWriterTests(unittest.TestCase):
             self.assertTrue(dossier["experiment_spec"]["path"].endswith("/experiment_spec.json"))
             valid_path = dossier["dossier_path"]
             claim_text = "The candidate score increased within the verified scope."
-            body = "\n\n".join(f"## {section}\n{claim_text}"
-                                for section in ("1. Introduction", "2. Related Work", "3. Method",
-                                                "4. Experimental Setup", "5. Results", "6. Analysis",
-                                                "7. Limitations", "8. Reproducibility", "9. Appendix"))
+            body = report_body(claim_text)
             valid_claim = {"claim_id": "claim-001", "text": claim_text,
                            "claim_type": "confirmatory", "supports": ["H1"],
                            "evidence": [{"kind": "dossier", "ref": valid_path}],
@@ -177,10 +197,7 @@ class ResearchWriterTests(unittest.TestCase):
             literature_text = "The literature source remains explicitly identified [cite:P1]."
             sections = ("Introduction", "Related Work", "Method", "Experimental Setup", "Results",
                         "Analysis", "Limitations", "Reproducibility", "Appendix")
-            body = "\n\n".join(
-                f"## {section}\n{claim_text}" + (f"\n\n{literature_text}" if section == "Related Work" else "")
-                for section in sections
-            )
+            body = report_body(claim_text, sections, extra={"Related Work": literature_text})
             claims = [
                 {"claim_id": "claim-001", "text": claim_text, "claim_type": "descriptive",
                  "supports": ["H1"], "evidence": [{"kind": "dossier", "ref": dossier["dossier_path"]}],
@@ -261,11 +278,9 @@ class ResearchWriterTests(unittest.TestCase):
             dossier = build_writer_input(root)["input"]["experiment_dossiers"][0]
             claim_text = "A registered comparison remains within the available verified evidence scope."
             evidence = [{"kind": "dossier", "ref": dossier["dossier_path"]}]
-            body = "\n\n".join(
-                f"## {section}\n{claim_text}"
-                for section in ("Introduction", "Related Work", "Method", "Experimental Setup", "Results",
-                                "Analysis", "Limitations", "Reproducibility", "Appendix")
-            )
+            body = report_body(claim_text, ("Introduction", "Related Work", "Method", "Experimental Setup",
+                                            "Results", "Analysis", "Limitations", "Reproducibility",
+                                            "Appendix"))
             response = {
                 "title": "A long-evidence formatting fixture",
                 "abstract": claim_text + " Results remain limited to the registered setting.",
@@ -296,11 +311,9 @@ class ResearchWriterTests(unittest.TestCase):
             dossier = package["experiment_dossiers"][0]
             self.assertEqual(set(dossier["analysis_approval"]), {"record", "receipt", "audit"})
             claim_text = "The verified comparison is restricted to the registered scope."
-            body = "\n\n".join(
-                f"## {section}\n{claim_text} This is limited to the registered scope."
-                for section in ("Introduction", "Related Work", "Method", "Experimental Setup", "Results",
-                                "Analysis", "Limitations", "Reproducibility", "Appendix")
-            )
+            body = report_body(claim_text, ("Introduction", "Related Work", "Method", "Experimental Setup",
+                                            "Results", "Analysis", "Limitations", "Reproducibility",
+                                            "Appendix"))
             response = {"title": "Approved diagnostics remain traceable",
                         "abstract": claim_text + " This is limited to the registered scope.", "body": body,
                         "claims": [{"claim_id": "claim-001", "text": claim_text,
@@ -349,11 +362,7 @@ class ResearchWriterTests(unittest.TestCase):
             package = build_writer_input(root)["input"]
             dossier = package["experiment_dossiers"][0]
             claim_text = "The candidate scored higher than the baseline in the verified comparison."
-            valid_body = "\n\n".join(
-                f"## {section}\n{claim_text} Within the current scope, the evidence covers only this registered dataset and split."
-                for section in ("1. Introduction", "2. Related Work", "3. Method", "4. Experimental Setup",
-                                "5. Results", "6. Analysis", "7. Limitations", "8. Reproducibility", "9. Appendix")
-            )
+            valid_body = report_body(claim_text)
             valid_claim = {"claim_id": "claim-001", "text": claim_text,
                            "claim_type": "confirmatory", "supports": ["H1"],
                            "evidence": [{"kind": "dossier", "ref": dossier["dossier_path"]}],
@@ -383,10 +392,7 @@ class ResearchWriterTests(unittest.TestCase):
             package = build_writer_input(root)["input"]
             dossier = package["experiment_dossiers"][0]
             claim_text = "The candidate score improved within the registered comparison."
-            body = "\n\n".join(f"## {section}\n{claim_text}"
-                                for section in ("1. Introduction", "2. Related Work", "3. Method",
-                                                "4. Experimental Setup", "5. Results", "6. Analysis",
-                                                "7. Limitations", "8. Reproducibility", "9. Appendix"))
+            body = report_body(claim_text)
             invalid = {
                 "title": "A verified scoped comparison", "abstract": claim_text + " The improvement was 95.0%.",
                 "body": body, "claims": [{"claim_id": "claim-001", "text": claim_text,
@@ -444,10 +450,7 @@ class ResearchWriterTests(unittest.TestCase):
             package = build_writer_input(root)["input"]
             dossier = package["experiment_dossiers"][0]
             claim_text = "The selected candidate has a bounded verified comparison."
-            body = "\n\n".join(f"## {section}\n{claim_text}"
-                                for section in ("1. Introduction", "2. Related Work", "3. Method",
-                                                "4. Experimental Setup", "5. Results", "6. Analysis",
-                                                "7. Limitations", "8. Reproducibility", "9. Appendix"))
+            body = report_body(claim_text)
             invalid = {
                 "title": "A verified scoped comparison", "abstract": claim_text + " The improvement was 95.0%.",
                 "body": body, "claims": [{"claim_id": "claim-001", "text": claim_text,
@@ -470,6 +473,81 @@ class ResearchWriterTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "remain under"):
                 from scientist_core.research.writer import _load_sources
                 _load_sources(root, package)
+
+    def test_writer_input_records_claim_registry_binding(self):
+        """WriterInputPackage 绑定冻结的 Claim Registry 与证据快照。"""
+        from scientist_core.research import claims as claim_lib
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root, _ = self._research(Path(temporary))
+            self.assertIsNone(build_writer_input(root)["input"]["claim_registry"])
+            registry = claim_lib.build_registry("research-writer-001", [{"hypothesis_id": "H1", "status": "ACTIVE"}])
+            claim_lib.freeze_registry(root, registry)
+            write_json_atomic(root / "research/claim_evidence.json", {
+                "schema_version": 1, "research_id": "research-writer-001", "generated_at": now_iso(),
+                "registry": {"version": 1, "sha256": claim_lib.registry_sha256(registry)},
+                "claims": [], "hypotheses": [{"hypothesis_id": "H1", "status": "LEGACY_UNSTRUCTURED",
+                                              "claim_statuses": {}}],
+            })
+            package = build_writer_input(root)["input"]
+            self.assertEqual(package["claim_registry"]["path"], "plan/claims.v1.json")
+            self.assertEqual(package["claim_evidence"]["path"], "research/claim_evidence.json")
+
+    def test_academic_adapter_keeps_deterministic_template_baseline(self):
+        """模板文件保留确定性基线，最终稿才使用模型生成的标题与正文。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root, _ = self._research(Path(temporary))
+            dossier = build_writer_input(root)["input"]["experiment_dossiers"][0]
+            claim_text = "The registered comparison remains within the verified scope."
+            response = {
+                "title": "A model-authored verified report", "abstract": claim_text,
+                "body": report_body(claim_text),
+                "claims": [{"claim_id": "claim-001", "text": claim_text, "claim_type": "descriptive",
+                            "supports": ["H1"], "evidence": [{"kind": "dossier", "ref": dossier["dossier_path"]}],
+                            "uncertainty": "One registered dataset and split limit generalization.",
+                            "section": "Results"}],
+            }
+            write_research_report(root, lambda _: response)
+            write_academic_paper_artifacts(root)
+            final = (root / "paper/paper.tex").read_text(encoding="utf-8")
+            baseline = (root / "paper/paper.template.tex").read_text(encoding="utf-8")
+            self.assertIn("A model-authored verified report", final)
+            self.assertIn("Verified evidence for the registered research hypothesis", baseline)
+            self.assertNotEqual(final, baseline)
+
+    def test_academic_adapter_switches_document_class_and_rejects_unknown(self):
+        """模板切换只替换文档类；未知值在排版前拒绝。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root, _ = self._research(Path(temporary))
+            dossier = build_writer_input(root)["input"]["experiment_dossiers"][0]
+            claim_text = "The registered comparison remains within the verified scope."
+            response = {
+                "title": "A verified scoped report", "abstract": claim_text, "body": report_body(claim_text),
+                "claims": [{"claim_id": "claim-001", "text": claim_text, "claim_type": "descriptive",
+                            "supports": ["H1"], "evidence": [{"kind": "dossier", "ref": dossier["dossier_path"]}],
+                            "uncertainty": "One registered dataset and split limit generalization.",
+                            "section": "Results"}],
+            }
+            write_research_report(root, lambda _: response)
+            with patch.dict(os.environ, {"SCIENTIST_PAPER_TEMPLATE": "article"}):
+                write_academic_paper_artifacts(root)
+            tex = (root / "paper/paper.tex").read_text(encoding="utf-8")
+            self.assertIn(r"\documentclass[UTF8,11pt]{article}", tex)
+            self.assertIn(r"\usepackage[UTF8]{ctex}", tex)
+            with patch.dict(os.environ, {"SCIENTIST_PAPER_TEMPLATE": "neurips"}):
+                with self.assertRaisesRegex(ContractError, "SCIENTIST_PAPER_TEMPLATE"):
+                    write_academic_paper_artifacts(root)
+
+    def test_writer_claim_registry_gate_rejects_confirmatory_contradiction(self):
+        """被 Claim 证据快照反驳的假设不能被写成确认性结论。"""
+        from scientist_core.research.writer import _claim_registry_consistent
+
+        claim = {"claim_type": "confirmatory", "supports": ["H1"]}
+        self.assertFalse(_claim_registry_consistent([claim], {"H1": "CONTRADICTED"}))
+        self.assertTrue(_claim_registry_consistent(
+            [{**claim, "claim_type": "negative_result"}], {"H1": "CONTRADICTED"}))
+        self.assertTrue(_claim_registry_consistent([claim], {"H1": "SUPPORTED"}))
+        self.assertFalse(_claim_registry_consistent([{**claim, "supports": ["H9"]}], {"H1": "SUPPORTED"}))
 
 
 if __name__ == "__main__":

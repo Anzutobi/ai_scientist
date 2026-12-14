@@ -21,6 +21,8 @@
     "protocol_refs": {"type": "array", "items": {"$ref": "#/definitions/file_ref"}},
     "dataset_audit_refs": {"type": "array", "items": {"$ref": "#/definitions/file_ref"}},
     "decision_history_refs": {"type": "array", "items": {"$ref": "#/definitions/file_ref"}},
+    "claim_registry": {"oneOf": [{"$ref": "#/definitions/file_ref"}, {"type": "null"}]},
+    "claim_evidence": {"oneOf": [{"$ref": "#/definitions/file_ref"}, {"type": "null"}]},
     "claim_scope": {"type": "string", "minLength": 8},
     "limitations": {"type": "array", "items": {"type": "string"}},
     "writing_rules": {

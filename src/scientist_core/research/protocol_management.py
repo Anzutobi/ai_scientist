@@ -15,6 +15,7 @@ from ..capabilities.skills import load_skill
 from ..contracts.loader import (ContractError, load_schema, load_task, now_iso, read_json, sha256_file,
                                 validate_artifact, write_json_atomic)
 from .budget import remaining_seconds
+from .claims import load_registry, registry_entry
 from .data_intervention import experiment_pairs
 from .experiment_procedure import experiment_arms
 from .generated_evaluator import DIRECTIONS, metric_fixtures, validate_metrics
@@ -579,7 +580,11 @@ class ProtocolManagement:
             if spec_digest != expected_digest or user_spec.get("research_question") != self.task.get("question"):
                 raise ContractError("用户直接实验规格已更改或哈希不匹配")
             self._validate_user_experiment_config(spec, user_spec, problems)
-        compilation = compile_protocol(spec, hypothesis, spec.get("metric_directions", {}))
+        registry = load_registry(self.root)
+        compilation = compile_protocol(
+            spec, hypothesis, spec.get("metric_directions", {}),
+            claim_entry=registry_entry(registry, hypothesis["hypothesis_id"]),
+        )
         problems = [*problems, *(issue(item["field"], item["reason"], "按编译诊断修订设计")
                                   for item in protocol_issues(compilation))]
         old = previous["spec"] if previous else {}

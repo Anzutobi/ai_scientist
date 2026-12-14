@@ -220,6 +220,16 @@ def load_registry(root: Path) -> dict | None:
     return registry
 
 
+def ensure_frozen_registry(root: Path, research_id: str, hypotheses: Iterable[Mapping]) -> dict:
+    """读取已冻结注册表；缺失时按规划草案构建并冻结第一版，供协议编译复用。"""
+    registry = load_registry(root)
+    if registry is not None:
+        return registry
+    registry = build_registry(research_id, hypotheses)
+    freeze_registry(root, registry)
+    return registry
+
+
 def registry_entry(registry: Mapping | None, hypothesis_id: str) -> dict | None:
     """按假设取注册条目，供协议编译与证据判定复用。"""
     for entry in (registry or {}).get("hypotheses", []):

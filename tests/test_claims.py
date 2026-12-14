@@ -144,6 +144,16 @@ class ClaimRegistryTests(unittest.TestCase):
         self.assertEqual(derived["provenance"], "LEGACY_DERIVED")
         self.assertEqual(derived["measurement_plans"][0]["decision_rule"]["type"], "descriptive")
 
+    def test_ensure_frozen_registry_freezes_once_and_reuses_the_version(self):
+        """Manager 启动时只冻结一次；恢复运行读取同一份注册表。"""
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            items = [hypothesis([claim("C1", [plan("balanced_accuracy")])])]
+            first = claim_lib.ensure_frozen_registry(root, "research-001", items)
+            second = claim_lib.ensure_frozen_registry(root, "research-001", items)
+            self.assertEqual(first, second)
+            self.assertTrue((root / "plan" / "claims.v1.json").is_file())
+
     def test_duplicate_claim_ids_are_rejected(self):
         """claim_id 在全计划唯一，避免写作与证据引用歧义。"""
         with self.assertRaisesRegex(ContractError, "唯一"):
