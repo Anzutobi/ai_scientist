@@ -86,7 +86,7 @@
                    "input_source", "input_producer", "aggregation", "decision_rule"],
       "properties": {
         "metric": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,48}$"},
-        "role": {"enum": ["primary", "secondary", "mechanistic_secondary"]},
+        "role": {"enum": ["primary", "secondary", "mechanistic_secondary", "guardrail"]},
         "required_for_claim": {"type": "boolean"},
         "required_stage": {"enum": ["PILOT", "CONFIRMATION"]},
         "analysis_unit": {"enum": ["sample", "fold", "seed", "seed_fold", "dataset", "paired_seed"]},

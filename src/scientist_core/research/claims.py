@@ -122,6 +122,43 @@ def normalize_legacy(hypothesis: Mapping, historical_status: str | None = None) 
     }]
 
 
+def compile_scientific_claims(hypothesis: Mapping) -> list[dict]:
+    """把 Planner 声明的结构化科学主张编译成 Registry Claim；未声明时返回空列表。"""
+    claims = []
+    for draft in hypothesis.get("scientific_claims") or []:
+        stage = str(draft["required_stage"])
+        tier = (draft.get("evidence_tier")
+                or ("CONFIRMATORY" if stage == "CONFIRMATION" else "PILOT"))
+        scope = (draft.get("decision_scope")
+                 or ("REGISTERED_SCIENTIFIC_CLAIM" if stage == "CONFIRMATION" else "FEASIBILITY_ONLY"))
+        rule = {"metric": draft["metric"], "direction": draft["direction"]}
+        if draft.get("statistical_requirement"):
+            rule.update(type="significance",
+                        statistical_requirement=draft["statistical_requirement"],
+                        statistical_plan_ref="statistical_plan")
+        elif "minimum_value" in draft:
+            rule.update(type="feasibility_threshold", minimum_value=draft["minimum_value"])
+        elif "minimum_effect" in draft:
+            rule.update(type="confirmation_threshold", minimum_effect=draft["minimum_effect"])
+        else:
+            rule.update(type="descriptive")
+        claims.append({
+            "claim_id": draft["claim_id"], "hypothesis_id": hypothesis["hypothesis_id"],
+            "statement": draft["statement"], "kind": "metric", "evidence_kind": "metric",
+            "evidence_tier": tier, "decision_scope": scope,
+            "provenance": "PLANNER", "evidence_eligibility": "NEW_CONTRACT",
+            "measurement_plans": [{
+                "metric": draft["metric"], "role": draft.get("role", "primary"),
+                "required_for_claim": True, "required_stage": stage, "analysis_unit": "paired_seed",
+                "input_source": "metric_value",
+                "input_producer": {"operation": "metric_only", "scope": "feature_matrix_only"},
+                "aggregation": "paired_improvement", "decision_rule": rule,
+            }],
+            "aggregation_rule": {"type": "all_required_evidence", "required_plan_indexes": [0]},
+        })
+    return claims
+
+
 def validate_registry(registry: Any, source: str = "claim_plan") -> None:
     """校验注册表结构与跨字段一致性（全局唯一、引用完整、索引在范围内）。"""
     validate_artifact("claim_plan", registry, source=source)
@@ -165,6 +202,8 @@ def build_registry(research_id: str, hypotheses: Iterable[Mapping], *, version: 
     for hypothesis in hypotheses:
         claims = list(hypothesis.get("claims") or [])
         if not claims:
+            claims = compile_scientific_claims(hypothesis)
+        if not claims:
             claims = normalize_legacy(hypothesis)
             derived = True
         aggregation = (hypothesis.get("claim_aggregation")
@@ -191,6 +230,16 @@ def build_registry(research_id: str, hypotheses: Iterable[Mapping], *, version: 
 def registry_sha256(registry: Mapping) -> str:
     """注册表身份；版本号与内容哈希一起写进证据回执。"""
     return digest(registry)
+
+
+def registry_coverage(registry: Mapping) -> dict:
+    """统计冻结注册表中结构化主张与 LEGACY 主张的覆盖比例。"""
+    claims = [claim for entry in registry.get("hypotheses", []) for claim in entry.get("claims", [])]
+    legacy = sum(1 for claim in claims if claim.get("legacy_unstructured"))
+    total = len(claims)
+    return {"version": int(registry.get("version", 1)), "source": registry.get("source"),
+            "claims": total, "structured_claims": total - legacy, "legacy_claims": legacy,
+            "legacy_ratio": round(legacy / total, 4) if total else 0.0}
 
 
 def freeze_registry(root: Path, registry: Mapping) -> tuple[str, str]:
@@ -223,10 +272,10 @@ def load_registry(root: Path) -> dict | None:
 def ensure_frozen_registry(root: Path, research_id: str, hypotheses: Iterable[Mapping]) -> dict:
     """读取已冻结注册表；缺失时按规划草案构建并冻结第一版，供协议编译复用。"""
     registry = load_registry(root)
-    if registry is not None:
-        return registry
-    registry = build_registry(research_id, hypotheses)
-    freeze_registry(root, registry)
+    if registry is None:
+        registry = build_registry(research_id, hypotheses)
+        freeze_registry(root, registry)
+    write_json_atomic(Path(root) / REGISTRY_DIR / "claim_registry_summary.json", registry_coverage(registry))
     return registry
 
 

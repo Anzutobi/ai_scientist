@@ -52,6 +52,11 @@ def hypothesis(claims: list[dict] | None) -> dict:
     return payload
 
 
+def scientific_hypothesis(claims: list[dict], *, status: str = "ACTIVE") -> dict:
+    """构造只声明结构化科学主张、由代码编译注册表的假设。"""
+    return {"hypothesis_id": "H1", "status": status, "scientific_claims": claims}
+
+
 def spec() -> dict:
     return {
         "experiment_kind": "CONFIRMATION", "primary_metric": "balanced_accuracy",
@@ -153,6 +158,32 @@ class ClaimRegistryTests(unittest.TestCase):
             second = claim_lib.ensure_frozen_registry(root, "research-001", items)
             self.assertEqual(first, second)
             self.assertTrue((root / "plan" / "claims.v1.json").is_file())
+
+    def test_scientific_claims_compile_and_report_coverage(self):
+        """Planner 声明的主张编译为注册表；覆盖统计区分结构化与 LEGACY 主张。"""
+        registry = claim_lib.build_registry("research-001", [scientific_hypothesis([
+            {"claim_id": "C1", "statement": "The candidate improves balanced accuracy.",
+             "metric": "balanced_accuracy", "direction": "maximize",
+             "required_stage": "CONFIRMATION", "minimum_effect": 0.02},
+            {"claim_id": "C2", "statement": "Stability degradation stays within tolerance.",
+             "metric": "selection_stability_jaccard", "direction": "maximize",
+             "required_stage": "CONFIRMATION", "minimum_effect": -0.05, "role": "guardrail"},
+        ])])
+        self.assertEqual(registry["source"], "PLANNER")
+        coverage = claim_lib.registry_coverage(registry)
+        self.assertEqual(coverage["structured_claims"], 2)
+        self.assertEqual(coverage["legacy_claims"], 0)
+        guardrail = registry["hypotheses"][0]["claims"][1]["measurement_plans"][0]
+        self.assertEqual(guardrail["decision_rule"]["minimum_effect"], -0.05)
+
+    def test_ensure_frozen_registry_reports_legacy_coverage(self):
+        """旧假设冻结时，覆盖统计把派生主张标为 LEGACY。"""
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            claim_lib.ensure_frozen_registry(root, "research-001", [hypothesis(None)])
+            summary = read_json(root / "plan" / "claim_registry_summary.json")
+            self.assertEqual(summary["source"], "LEGACY_DERIVED")
+            self.assertEqual(summary["legacy_ratio"], 1.0)
 
     def test_duplicate_claim_ids_are_rejected(self):
         """claim_id 在全计划唯一，避免写作与证据引用歧义。"""
@@ -270,6 +301,69 @@ class EvidenceTests(unittest.TestCase):
                                        registry, claim_lib.registry_sha256(registry))
         self.assertEqual(evidence["claims"][0]["plans"][0]["status"], "PENDING_STAGE")
         self.assertEqual(evidence["claims"][0]["status"], "PENDING_CONFIRMATION")
+
+    def test_guardrail_claim_prevents_supported_hypothesis(self):
+        """主指标提升但守护指标超出容忍范围时，整体判定为被反驳。"""
+        docs = [
+            {"claim_id": "C1", "statement": "The candidate improves balanced accuracy.",
+             "metric": "balanced_accuracy", "direction": "maximize",
+             "required_stage": "CONFIRMATION", "minimum_effect": 0.02},
+            {"claim_id": "C2", "statement": "Stability degradation stays within tolerance.",
+             "metric": "selection_stability_jaccard", "direction": "maximize",
+             "required_stage": "CONFIRMATION", "minimum_effect": -0.05, "role": "guardrail"},
+        ]
+        registry = claim_lib.build_registry("research-001", [scientific_hypothesis(docs)])
+        run_directory(self.root, "EXP002-H1")
+        tree = {"research_id": "research-001", "hypotheses": [scientific_hypothesis(docs)],
+                "nodes": [node("CONFIRMATION", confirmation_metrics(0.07, selection_sets=0.30))]}
+        evidence = evaluate_tree(self.root, self.state, tree, registry)
+        statuses = {item["claim_id"]: item["status"] for item in evidence["claims"]}
+        self.assertEqual(statuses["C1"], "SUPPORTED")
+        self.assertEqual(statuses["C2"], "CONTRADICTED")
+        self.assertEqual(evidence["hypotheses"][0]["status"], "CONTRADICTED")
+
+    def test_pilot_support_does_not_override_confirmation_contradiction(self):
+        """Pilot 支持而 Confirmation 反驳时，最终状态必须跟随 Confirmation。"""
+        docs = [{"claim_id": "C1", "statement": "The candidate improves balanced accuracy.",
+                 "metric": "balanced_accuracy", "direction": "maximize",
+                 "required_stage": "CONFIRMATION", "minimum_effect": 0.02}]
+        registry = claim_lib.build_registry("research-001", [scientific_hypothesis(docs)])
+        run_directory(self.root, "EXP001-H1")
+        run_directory(self.root, "EXP002-H1")
+        tree = {"research_id": "research-001", "hypotheses": [scientific_hypothesis(docs)],
+                "nodes": [node("PILOT", confirmation_metrics(0.09)),
+                          node("CONFIRMATION", confirmation_metrics(-0.03))]}
+        evidence = evaluate_tree(self.root, self.state, tree, registry)
+        self.assertEqual(evidence["claims"][0]["status"], "CONTRADICTED")
+        self.assertEqual(evidence["hypotheses"][0]["status"], "CONTRADICTED")
+
+    def test_terminal_hypothesis_without_measurement_is_untested(self):
+        """未产生确认测量就终止的假设只能标未检验，不能写成负结果。"""
+        docs = [{"claim_id": "C1", "statement": "The candidate improves balanced accuracy.",
+                 "metric": "balanced_accuracy", "direction": "maximize",
+                 "required_stage": "CONFIRMATION", "minimum_effect": 0.02}]
+        registry = claim_lib.build_registry("research-001", [scientific_hypothesis(docs, status="INCONCLUSIVE")])
+        tree = {"research_id": "research-001",
+                "hypotheses": [scientific_hypothesis(docs, status="INCONCLUSIVE")], "nodes": []}
+        evidence = evaluate_tree(self.root, self.state, tree, registry)
+        self.assertEqual(evidence["claims"][0]["plans"][0]["status"], "NOT_EXECUTED")
+        self.assertEqual(evidence["claims"][0]["status"], "UNTESTED")
+        self.assertEqual(evidence["hypotheses"][0]["status"], "INCONCLUSIVE")
+
+    def test_significance_claim_without_statistical_report_is_untested(self):
+        """显著性规则缺少确认性统计分析时标为测量无效，不能当作支持或反驳。"""
+        docs = [{"claim_id": "C1", "statement": "The candidate improves balanced accuracy.",
+                 "metric": "balanced_accuracy", "direction": "maximize",
+                 "required_stage": "CONFIRMATION",
+                 "statistical_requirement": {"test": "wilcoxon_signed_rank",
+                                             "alternative": "greater", "alpha": 0.05}}]
+        registry = claim_lib.build_registry("research-001", [scientific_hypothesis(docs)])
+        run_directory(self.root, "EXP002-H1")
+        tree = {"research_id": "research-001", "hypotheses": [scientific_hypothesis(docs)],
+                "nodes": [node("CONFIRMATION", confirmation_metrics(0.05))]}
+        evidence = evaluate_tree(self.root, self.state, tree, registry)
+        self.assertEqual(evidence["claims"][0]["plans"][0]["status"], "MEASUREMENT_INVALID")
+        self.assertEqual(evidence["claims"][0]["status"], "UNTESTED")
 
     def test_confirmation_without_stability_metric_is_not_contradicted(self):
         """确认实验没有稳定性指标时，只能标未检验，不能当作反驳。"""

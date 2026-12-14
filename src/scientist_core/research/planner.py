@@ -13,6 +13,7 @@ from ..capabilities import llm
 from ..capabilities.skills import load_skill
 from ..contracts.loader import ContractError, load_schema, read_json, validate_artifact
 from .budget import BudgetError
+from .claims import compile_scientific_claims, validate_claim
 from .data_intervention import normalize_interventions, task_interventions
 from .experiment_procedure import bind_imputation_inputs
 from .generated_evaluator import DIRECTIONS, supported_recipes, validate_metrics
@@ -310,6 +311,12 @@ class ResearchPlanner:
                                for row in evidence_rows if row.get("paper_id") and row.get("fields", {}).get("metrics")][:8],
             "generated_plan_schema": load_schema("generated_plan"),
             "candidate_schema": load_schema("hypothesis"),
+            "scientific_claim_requirements": {
+                "claim_ids": "C1, C2, ...",
+                "required_stage": ["PILOT", "CONFIRMATION"],
+                "roles": ["primary", "secondary", "guardrail"],
+                "decision_rule": "minimum_effect 或 statistical_requirement 二选一",
+            },
             "task_dataset_input": ({"source": "input:dataset", "format": brief.dataset_format}
                                    if brief.dataset_format else None),
             "research_question": brief.research_question,
@@ -373,6 +380,13 @@ class ResearchPlanner:
                     "MAR 的 driver_column 必须保持可见，不得同时出现在 columns。"
                     "若任务要求比较简单填补、带缺失指示变量和最终候选，baseline_candidates 的前两项必须分别登记简单填补、简单填补加缺失指示变量，分类器控制一致。"
                 )
+            system_prompt += (
+                "\n每个候选还必须提供 scientific_claims：2–3 条可被实验判定的科学主张。"
+                "claim_id 用 C1、C2…；每条写 statement、metric、direction、required_stage、role，"
+                "并给出 minimum_effect 或 statistical_requirement 之一。主指标一条 role=primary；"
+                "关键护栏指标一条 role=guardrail，minimum_effect 可写成负的容忍下限。"
+                "所有主张指标必须出现在 metric_candidates，主指标必须与 primary_endpoint 一致。"
+            )
             if self.validation_feedback:
                 system_prompt += (
                     "\n上一轮 PLAN 阶段因确定性校验未通过。请先检查输入中的 "
@@ -737,6 +751,19 @@ class ResearchPlanner:
             transductive_requested = True
         if uses_evaluation_samples and not transductive_requested:
             raise PlannerError("自训练/伪标签候选把 held-out 测试样本纳入训练，存在数据泄漏", "method_candidates")
+        if hypothesis.get("scientific_claims"):
+            claim_ids = set()
+            for claim in compile_scientific_claims(hypothesis):
+                validate_claim(claim, source="Planner scientific claim")
+                if claim["claim_id"] in claim_ids:
+                    raise PlannerError("科学主张 ID 必须唯一", "scientific_claims")
+                claim_ids.add(claim["claim_id"])
+                for plan in claim["measurement_plans"]:
+                    if plan["metric"] not in hypothesis.get("metric_candidates", []):
+                        raise PlannerError(
+                            f"科学主张 {claim['claim_id']} 的指标 {plan['metric']} 不在指标候选中",
+                            "scientific_claims",
+                        )
         return hypothesis
 
     def review_innovation_novelty(
