@@ -61,10 +61,19 @@ Writer 不启动，只保留执行条件/治理记录。
 
 ### 3.1 Claim Registry 联动
 
+- Planner 用 `scientific_claims` 预登记科学主张（`C1`、`C2`…）：写明 `statement`、`metric`、
+  `direction`、`required_stage`、`role` 与判定规则。`role=guardrail` 表示主结论成立
+  还必须满足的护栏条件（例如精度下降不超过容忍值），其 `minimum_effect` 可以是负值。
+- `compile_scientific_claims` 把这些声明编译为 Registry Claim 与 Measurement Plan；
+  没有声明时仍按 `LEGACY_UNSTRUCTURED` 派生，`plan/claim_registry_summary.json`
+  记录结构化/LEGACY 主张数量与比例。
 - PLAN/EXP 启动时 `ensure_frozen_registry` 冻结第一版注册表；恢复运行读取同一版本。
 - 协议编译通过 `registry_entry` 使用冻结主张，而不是假设草案里的自由文本。
 - 每次研究结束（终态或暂停）在存在 VERIFIED 结果时写入 `research/claim_evidence.json`
   并追加历史快照，记录每个 Measurement Plan 与 Claim 的确定性状态。
+- `paper/result_claims.jsonl` 由 `result_claims.py` 从冻结判定与已批准 AnalysisReport
+  生成：数值、区间、p 值与 `SUPPORTED`/`CONTRADICTED` 全部来自程序，是论文定量事实的
+  唯一来源；LEGACY 记录不生成结果 Claim。
 - Writer 拿到 `claim_registry` 与 `claim_evidence` 后：
   - claim 的 `supports` 只能引用注册表中的 `hypothesis_id`；
   - 被判定 `CONTRADICTED` 的假设不能写成 `confirmatory`；
@@ -80,6 +89,7 @@ paper/
 ├── writer_input.json   哈希绑定的只读来源索引
 ├── paper.md            有界研究报告草稿
 ├── claims.jsonl        每条结论一行，绑定证据
+├── result_claims.jsonl 程序生成的确定性结果 Claim（定量事实唯一来源）
 ├── checklist.md        证据、数字、负结果、复现和排版门禁
 ├── paper.tex           由正式 Markdown 生成的编译入口（最终稿）
 ├── paper.template.tex  由已核验来源确定性生成的审计基线
@@ -125,8 +135,9 @@ Tectonic 首次使用时会下载文档所需的宏包和字体。
 
 **5.1 claim 先行**
 
-先写 `claims.jsonl`，再写正文。正文里的每个结论句都必须能映射到某条 claim；
-不能映射的句子要么删，要么补证据。
+定量结果 Claim 先由程序从冻结判定生成，LLM 只补充解释性 Claim；最终 `claims.jsonl`
+是两者合并后的结果。正文里的每个结论句都必须能映射到某条 claim；不能映射的句子
+要么删，要么补证据。
 
 **5.2 数字对账**
 
@@ -188,6 +199,7 @@ Tectonic 首次使用时会下载文档所需的宏包和字体。
 | `WRITE-REPRO` | 有可执行的最短复现步骤 | fail |
 | `WRITE-CONSISTENCY` | 摘要数字出现在正文中 | fail |
 | `WRITE-CLAIM-REGISTRY` | 写作主张只引用已登记假设，且不与被反驳的假设冲突 | fail |
+| `WRITE-RESULT-CLAIM-COVERAGE` | 每条程序结果 Claim 的原文都出现在正文或摘要中 | fail |
 | `PAPER-LATEX-SOURCE` | `paper.tex` 有完整 document 环境并包含全部生成输入 | fail |
 | `PAPER-RESULT-TABLES` | `paper/tables/` 至少包含核验指标与逐 seed 表 | fail |
 | `PAPER-CITATIONS` | 引用键都能在 `refs.bib` 解析 | fail |
@@ -209,6 +221,7 @@ Tectonic 首次使用时会下载文档所需的宏包和字体。
 | 把探索性写成确认性 | HARKing | `claim_type` + 门禁 |
 | 把 proposed 反馈写成已实施 | 夸大改动 | 只引用已确认因子 |
 | 把被反驳的假设写成确认结论 | 与证据矛盾 | `WRITE-CLAIM-REGISTRY` |
+| LLM 重新定义定量结论 | 与程序结果冲突 | 程序结果 Claim 为唯一来源，含实验数字的 LLM Claim 被丢弃 |
 
 ---
 

@@ -66,6 +66,7 @@ description: >-
 ```text
 paper/paper.md          Markdown 报告（默认交付）
 paper/claims.jsonl      每行一条 claim（字段见下）
+paper/result_claims.jsonl 程序按预登记判定生成的结果 Claim（定量事实唯一来源）
 paper/checklist.md      门禁自检表
 ```
 
@@ -116,6 +117,8 @@ paper/build.ps1         Windows 构建脚本
 
 - `claim_id` 形如 `claim-001`；`claim_type` ∈ confirmatory / exploratory / descriptive /
   literature / negative_result。
+- 当输入包含 `deterministic_result_claims` 时，它们是定量事实的唯一来源：正文必须逐字
+  包含每条 `text`，不得改写其中的数字；含实验数字的 LLM Claim 会被丢弃。
 - `evidence.kind` ∈ analysis / dossier / literature / tree / protocol / dataset_audit；
   `literature` 用 citation ID，其余用 manifest 内的相对路径（可带 JSON pointer）。
 - `uncertainty` 必填，写清样本、seed、数据集数量与外推范围。
@@ -188,6 +191,7 @@ paper/build.ps1         Windows 构建脚本
 | `WRITE-REPRO` | 有可执行的最短复现步骤 |
 | `WRITE-CONSISTENCY` | 摘要数字出现在正文中 |
 | `WRITE-CLAIM-REGISTRY` | 写作主张只引用已登记假设，且不与被反驳的假设冲突 |
+| `WRITE-RESULT-CLAIM-COVERAGE` | 每条程序结果 Claim 的原文都出现在正文或摘要中 |
 
 LaTeX 产物另有 `PAPER-LATEX-SOURCE`、`PAPER-RESULT-TABLES`、`PAPER-CITATIONS`、
 `PAPER-FIGURES`、`PAPER-TEMPLATE` 门禁。
