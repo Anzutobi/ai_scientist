@@ -15,6 +15,7 @@ from ..supervisor.analysis_artifact_gate import read_approved_analysis
 from .claims import load_registry, registry_sha256
 from .intent import load_research_mode
 from .layout import experiment_directory
+from .result_claims import build_result_claims, write_result_claims
 
 WRITER_SYSTEM = """你是 AI Scientist 的证据约束研究写作者。只使用下方 WriterInputPackage 引用的输入。
 返回 JSON 对象，字段为 title、abstract、body、claims。
@@ -334,6 +335,21 @@ def _claim_registry_consistent(claims: list[dict], statuses: dict[str, str]) -> 
     return True
 
 
+def _merge_result_claims(result_claims: list[dict], llm_claims: list[dict],
+                         verified_numbers: set[str]) -> list[dict]:
+    """程序结果 Claim 是定量事实的唯一来源；含实验数字的 LLM Claim 被丢弃。"""
+    chosen = [dict(claim) for claim in result_claims]
+    for claim in llm_claims:
+        if not isinstance(claim, dict):
+            continue
+        if set(_numbers_in(str(claim.get("text", "")))) & verified_numbers:
+            continue
+        chosen.append(dict(claim))
+    for index, claim in enumerate(chosen, 1):
+        claim["claim_id"] = f"claim-{index:03d}"
+    return chosen
+
+
 def report_markdown(report: dict) -> str:
     """把 Writer JSON 报告排成冻结的 Markdown 文稿，供正文与确定性基线共用。"""
     sections = str(report["body"]).strip().replace("## Abstract", "", 1).strip()
@@ -348,6 +364,7 @@ def write_research_report(root: Path, chat: Callable[[list[dict]], dict]) -> dic
     writer_input = prepared["input"]
     source_payload = _load_sources(root, writer_input)
     claim_statuses = _claim_registry_statuses(root, writer_input)
+    result_claims = build_result_claims(root, writer_input, source_payload)
     citation_ids = prepared["citation_ids"]
     reportable_numbers = _reportable_result_numbers(source_payload, writer_input)
     verified_numbers = set(reportable_numbers)
@@ -356,9 +373,17 @@ def write_research_report(root: Path, chat: Callable[[list[dict]], dict]) -> dic
     request = {"writer_input": writer_input, "verified_sources": source_payload,
                "writer_claim_schema": _claim_schema(),
                "claim_registry_statuses": claim_statuses,
+               "deterministic_result_claims": result_claims,
                "verified_experimental_numbers": sorted(reportable_numbers)}
+    system_prompt = WRITER_SYSTEM
+    if result_claims:
+        system_prompt += (
+            "\n\ndeterministic_result_claims 是程序按预登记规则生成的定量结论，是实验事实的唯一来源。"
+            "body 的 Results 段落必须逐字包含其中每条 claim 的 text，不得改写数字或重新下结论；"
+            "你可以解释机制、联系文献和讨论局限，但不能再生成包含实验数字的 Claim。"
+        )
     messages = [
-        {"role": "system", "content": WRITER_SYSTEM},
+        {"role": "system", "content": system_prompt},
         {"role": "user", "content": json.dumps(
             request, ensure_ascii=False, separators=(",", ":"), allow_nan=False,
         )},
@@ -385,7 +410,7 @@ def write_research_report(root: Path, chat: Callable[[list[dict]], dict]) -> dic
                                              response["body"], response["claims"])
             break
         messages = [
-            {"role": "system", "content": WRITER_SYSTEM + "\n数值门禁会逐个比对所有数字 token。修复当前文稿时，只能把 verified_experimental_numbers 中列出的数值原样写入。"
+            {"role": "system", "content": system_prompt + "\n数值门禁会逐个比对所有数字 token。修复当前文稿时，只能把 verified_experimental_numbers 中列出的数值原样写入。"
              "禁止将小数换算成百分比，禁止推导差值、区间、显著性、样本数、数据集规格、年份或种子。"
              "删除所有其他数值主张。文献数值只能放在明确引用文献的综述段，且不能写成当前实验结果。"},
             {"role": "user", "content": json.dumps(
@@ -394,6 +419,14 @@ def write_research_report(root: Path, chat: Callable[[list[dict]], dict]) -> dic
                  "invalid_draft": response}, ensure_ascii=False, separators=(",", ":"), allow_nan=False,
             )},
         ]
+    if result_claims:
+        unsupported_results = set().union(
+            *(_numbers_in(_numeric_prose(claim["text"])) for claim in result_claims)
+        ) - verified_numbers
+        if unsupported_results:
+            raise ContractError("Deterministic result claims contain numbers outside verified results: "
+                                + ", ".join(sorted(unsupported_results)))
+        claims = _merge_result_claims(result_claims, claims, verified_numbers)
     allowed_source_paths = {item["path"] for item in _all_source_refs(writer_input)}
     claim_ids = set()
     for claim in claims:
@@ -457,6 +490,9 @@ def write_research_report(root: Path, chat: Callable[[list[dict]], dict]) -> dic
         ),
         "WRITE-CONSISTENCY": _numbers_in(_numeric_prose(abstract)) <= _numbers_in(_numeric_prose(body)),
         "WRITE-CLAIM-REGISTRY": _claim_registry_consistent(claims, claim_statuses),
+        "WRITE-RESULT-CLAIM-COVERAGE": all(
+            claim["text"] in body + "\n" + abstract for claim in result_claims
+        ),
     }
     failed = [name for name, passed in checks.items() if not passed]
     if failed:
@@ -466,6 +502,8 @@ def write_research_report(root: Path, chat: Callable[[list[dict]], dict]) -> dic
     from ..contracts.loader import write_jsonl_atomic
 
     write_jsonl_atomic(claims_path, claims)
+    if result_claims:
+        write_result_claims(root, result_claims)
     (root / "paper" / "paper.md").write_text(markdown, encoding="utf-8")
     checklist_lines = ["# 写作门禁", "", "| 检查 | 状态 |", "|---|---|"]
     checklist_lines.extend(f"| {name} | {'通过' if passed else '失败'} |" for name, passed in checks.items())

@@ -50,6 +50,8 @@ class ResearchWriteStage:
             return GateResult(checks=[Check("RESEARCH-WRITER", False, detail=str(error))],
                               artifacts=["paper/writer_input.json"], wait_for_human=True)
         artifacts = ["paper/writer_input.json", result["paper"], result["claims"], result["checklist"]]
+        if (ctx.run_dir / "paper" / "result_claims.jsonl").is_file():
+            artifacts.append("paper/result_claims.jsonl")
         writer_check = Check("RESEARCH-WRITER", True, detail=f"claims={result['claim_count']}")
         configured = bool((ctx.task.get("writing") or {}).get("generate_academic_paper", False))
         override = os.environ.get("SCIENTIST_GENERATE_ACADEMIC_PAPER", "").strip().casefold()

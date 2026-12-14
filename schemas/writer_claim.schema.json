@@ -16,6 +16,11 @@
         "ref": {"type": "string", "minLength": 1}}
     }},
     "uncertainty": {"type": "string", "minLength": 8},
-    "section": {"type": "string", "minLength": 1}
+    "section": {"type": "string", "minLength": 1},
+    "scientific_claim_id": {"type": "string", "pattern": "^C[1-9][0-9]*$"},
+    "evidence_status": {"enum": ["PENDING", "PENDING_CONFIRMATION", "UNTESTED", "INCONCLUSIVE",
+                                 "PRELIMINARY_SUPPORT", "PRELIMINARY_CONTRADICTION", "SUPPORTED",
+                                 "CONTRADICTED", "LEGACY_UNSTRUCTURED"]},
+    "required_stage": {"enum": ["PILOT", "CONFIRMATION"]}
   }
 }

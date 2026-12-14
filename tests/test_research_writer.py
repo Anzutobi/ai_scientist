@@ -574,6 +574,45 @@ class ResearchWriterTests(unittest.TestCase):
         self.assertTrue(_claim_registry_consistent([claim], {"H1": "SUPPORTED"}))
         self.assertFalse(_claim_registry_consistent([{**claim, "supports": ["H9"]}], {"H1": "SUPPORTED"}))
 
+    def test_writer_uses_deterministic_result_claim_as_single_quantitative_source(self):
+        """程序结果 Claim 是定量事实唯一来源，重复数字的 LLM Claim 被丢弃。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root, _ = self._research(Path(temporary))
+            dossier = build_writer_input(root)["input"]["experiment_dossiers"][0]
+            result_text = ("In the preregistered CONFIRMATION comparison, the candidate `accuracy` was "
+                           "0.8000 versus 0.7000 for the baseline, the paired improvement was 0.1000.")
+            qualitative = "The pattern is consistent with a stable preprocessing effect."
+            response = {
+                "title": "A verified deterministic result", "abstract": result_text,
+                "body": report_body(result_text),
+                "claims": [
+                    {"claim_id": "claim-001",
+                     "text": "The candidate accuracy improved by 0.1000 over the baseline.",
+                     "claim_type": "confirmatory", "supports": ["H1"],
+                     "evidence": [{"kind": "dossier", "ref": dossier["dossier_path"]}],
+                     "uncertainty": "One registered dataset and split limit generalization.",
+                     "section": "Results"},
+                    {"claim_id": "claim-002", "text": qualitative, "claim_type": "descriptive",
+                     "supports": ["H1"], "evidence": [{"kind": "dossier", "ref": dossier["dossier_path"]}],
+                     "uncertainty": "The interpretation is not a causal estimate.", "section": "Analysis"},
+                ],
+            }
+            deterministic = [{
+                "claim_id": "claim-001", "text": result_text, "claim_type": "confirmatory",
+                "supports": ["H1"], "evidence": [{"kind": "dossier", "ref": dossier["dossier_path"]}],
+                "uncertainty": "One registered dataset and split limit generalization.",
+                "section": "Results", "scientific_claim_id": "C1",
+                "evidence_status": "SUPPORTED", "required_stage": "CONFIRMATION",
+            }]
+            with patch("scientist_core.research.writer.build_result_claims", return_value=deterministic):
+                result = write_research_report(root, lambda _: response)
+            claims = [json.loads(line) for line in (root / result["claims"]).read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(claims), 2)
+            self.assertEqual(claims[0]["scientific_claim_id"], "C1")
+            self.assertEqual(claims[1]["text"], qualitative)
+            self.assertEqual(claims[1]["claim_id"], "claim-002")
+            self.assertTrue((root / "paper/result_claims.jsonl").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
