@@ -15,7 +15,7 @@ from ..contracts.loader import ContractError, load_schema, read_json, validate_a
 from .budget import BudgetError
 from .data_intervention import normalize_interventions, task_interventions
 from .experiment_procedure import bind_imputation_inputs
-from .generated_evaluator import DIRECTIONS, validate_metrics
+from .generated_evaluator import DIRECTIONS, supported_recipes, validate_metrics
 from .metric_registry import METRIC_CONSTRUCTS, endpoint_problem, expand_registered_metrics, registered_metrics
 from .human_constraints import (apply_explicit_assignments, explicit_assignments,
                                 validate_assignment_contracts)
@@ -699,10 +699,22 @@ class ResearchPlanner:
             }))
             _include_reporting_metrics(config, brief.research_question)
             hypothesis["generated_plan"] = config
-            config["packages"] = _normalize_import_packages(config.get("packages", []))
+            packages = config.get("packages", [])
+            if not isinstance(packages, list) or any(
+                    not isinstance(item, str) or not item.strip() for item in packages):
+                raise PlannerError("generated_plan.packages 须为 Python 包名的字符串数组",
+                                   "generated_plan.packages")
+            config["packages"] = _normalize_import_packages(packages)
             validate_artifact("generated_plan", config, source="Planner resources")
             validate_dataset_source(config["dataset"], brief.dataset_format, pending=True)
             validate_local_sources(config, brief.background)
+            allowed = supported_recipes(config["task_type"], has_targets="target" in config["dataset"])
+            for name, definition in config["metrics"].items():
+                if definition["recipe"] not in allowed:
+                    raise PlannerError(
+                        f"指标 {name} 与任务类型或标签不兼容，可用配方为 {', '.join(sorted(allowed))}",
+                        f"generated_plan.metrics.{name}.recipe",
+                    )
             entry = generated_entry(hypothesis)
             if endpoint := hypothesis.get("primary_endpoint"):
                 hypothesis.update(_normalize_endpoints(hypothesis, entry["metrics"], endpoint["metric"]))

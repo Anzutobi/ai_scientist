@@ -162,16 +162,21 @@ def score(recipe, targets, predictions, formula=None, *, positive_label=None, fe
     return fmean(2 * matches[label] / (actual[label] + predicted[label]) for label in actual.keys() | predicted.keys())
 
 
-def validate_metrics(definitions, task_type, *, has_targets=True, distance="euclidean"):
-    """核对指标与数据契约及冻结的预期样例，返回运行时合法分数范围。"""
-    compatible = {
+def supported_recipes(task_type, *, has_targets=True):
+    """返回当前任务类型与标签条件允许的指标配方，供 Planner 与评价器共用。"""
+    return {
         "classification": {"accuracy", "exact_match", "macro_f1", "balanced_accuracy", "class_precision",
                            "class_recall", "mean_formula", "confusion_formula",
                            "selection_stability_jaccard"} | PROBABILITY_METRICS | AUDIT_METRICS,
         "regression": {"mae", "rmse", "mean_formula", "exact_match"},
         "structured": {"exact_match"},
         "clustering": CLUSTER_RECIPES if has_targets else {"silhouette"},
-    }
+    }[task_type]
+
+
+def validate_metrics(definitions, task_type, *, has_targets=True, distance="euclidean"):
+    """核对指标与数据契约及冻结的预期样例，返回运行时合法分数范围。"""
+    compatible = supported_recipes(task_type, has_targets=has_targets)
     ranges = {}
     for name, definition in definitions.items():
         recipe = definition["recipe"]
@@ -179,7 +184,7 @@ def validate_metrics(definitions, task_type, *, has_targets=True, distance="eucl
         if canonical in DIRECTIONS and canonical != recipe:
             raise ValueError(f"已知指标 {name} 必须使用同名计算配方")
         built_in = DIRECTIONS.get(recipe)
-        if recipe not in compatible[task_type]:
+        if recipe not in compatible:
             raise ValueError(f"指标 {name} 与实验类型或方向不匹配")
         if built_in and definition["direction"] != built_in:
             raise ValueError(f"指标 {name} 与实验类型或方向不匹配")

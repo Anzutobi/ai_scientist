@@ -102,6 +102,39 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(_normalize_import_packages(["beautifulsoup4", "PyYAML"]), ["bs4", "yaml"])
         self.assertEqual(_normalize_import_packages(["sklearn.experimental", "sklearn.impute"]), ["sklearn"])
 
+    def test_supported_recipes_follow_task_type_and_label_availability(self):
+        """Planner 与评价器共用同一份配方白名单，避免把不兼容指标带进计划。"""
+        from scientist_core.research.generated_evaluator import supported_recipes
+
+        self.assertIn("accuracy", supported_recipes("classification"))
+        self.assertNotIn("accuracy", supported_recipes("regression"))
+        self.assertIn("mae", supported_recipes("regression"))
+        self.assertIn("silhouette", supported_recipes("clustering", has_targets=False))
+        self.assertNotIn("ari", supported_recipes("clustering", has_targets=False))
+        self.assertIn("ari", supported_recipes("clustering", has_targets=True))
+
+    def test_planner_rejects_metric_recipe_incompatible_with_task_type(self):
+        """回归任务声明 accuracy 时在 PLAN 阶段快速失败，而不是拖到协议评审。"""
+        idea = forecasting_hypothesis("H1")
+        idea["generated_plan"]["metrics"] = {"accuracy": {"recipe": "accuracy", "direction": "maximize"}}
+        idea["metric_candidates"] = ["accuracy"]
+        with self.assertRaisesRegex(PlannerError, "不兼容"):
+            ResearchPlanner._validate_hypothesis(idea, {"EV_001", "EV_002"}, self.brief())
+
+    def test_planner_rejects_string_packages_before_normalization(self):
+        """字符串形式的 packages 必须在归一化前拒绝，不能逐字符变成模块名。"""
+        idea = forecasting_hypothesis("H1")
+        idea["generated_plan"]["packages"] = "numpy"
+        with self.assertRaisesRegex(PlannerError, "packages"):
+            ResearchPlanner._validate_hypothesis(idea, {"EV_001", "EV_002"}, self.brief())
+
+    def test_planner_rejects_non_string_package_entries(self):
+        """packages 数组中的非字符串元素同样在 PLAN 阶段拒绝。"""
+        idea = forecasting_hypothesis("H1")
+        idea["generated_plan"]["packages"] = ["numpy", 123]
+        with self.assertRaisesRegex(PlannerError, "packages"):
+            ResearchPlanner._validate_hypothesis(idea, {"EV_001", "EV_002"}, self.brief())
+
     def test_idea_revision_preserves_controller_owned_hypothesis_id(self):
         """修订稿即使重写了对象 ID，Planner 仍保留编排器分配的稳定身份。"""
         original = {"hypothesis_id": "H2", "related_evidence_ids": ["EV_001"]}
