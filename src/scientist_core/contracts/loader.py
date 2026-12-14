@@ -54,6 +54,8 @@ SCHEMA_FILES = {
     "research_decision": "research_decision.schema.json",
     "writer_input": "writer_input.schema.json",
     "writer_claim": "writer_claim.schema.json",
+    "claim_plan": "claim_plan.schema.json",
+    "claim_evidence": "claim_evidence.schema.json",
     "budget_amendment": "budget_amendment.schema.json",
 }
 

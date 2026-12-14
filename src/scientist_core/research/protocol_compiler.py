@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from .claims import coverage_issues
 from .experiment_procedure import procedure_problems
 from .metric_registry import endpoint_problem
 
@@ -27,9 +28,15 @@ def validate_statistical_plan(plan: Any) -> list[tuple[str, str]]:
             for error in errors]
 
 
-def compile_protocol(spec: dict, hypothesis: dict, metric_directions: dict) -> dict:
+def compile_protocol(spec: dict, hypothesis: dict, metric_directions: dict,
+                     claim_entry: dict | None = None) -> dict:
     """把假设、配对设计、数据依赖、方法步骤及统计计划编译成版本审核记录。"""
     endpoint = endpoint_problem(hypothesis, metric_directions)
+    entry = claim_entry
+    if entry is None and hypothesis.get("claims"):
+        entry = {"hypothesis_id": hypothesis["hypothesis_id"],
+                 "claim_aggregation": hypothesis.get("claim_aggregation") or {},
+                 "claims": hypothesis["claims"]}
     design = []
     if "executor_id" in spec and "controls" in spec:
         for key in ("paired_seed", "same_data_split"):
@@ -81,6 +88,7 @@ def compile_protocol(spec: dict, hypothesis: dict, metric_directions: dict) -> d
     record("paired_design", design, spec.get("controls"))
     record("data_lineage", procedure_problems(procedure, registered_inputs=registered_inputs), steps)
     record("mechanism", mechanism, steps and plan)
+    record("claim_coverage", coverage_issues(hypothesis, spec, entry) if entry else [], bool(entry))
     record("statistical_plan", statistics, plan)
     return {"schema_version": 1, "status": "FAILED" if any(c["issues"] for c in checks) else "PASSED",
             "checks": checks, "step_outputs": outputs, "declared_diagnostics": diagnostics,

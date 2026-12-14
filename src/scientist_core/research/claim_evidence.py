@@ -1,0 +1,284 @@
+"""Claim Evidence Evaluator：用已核验结果确定性地判定测量与主张状态。
+
+只消费冻结的 Claim Registry、ExperimentSpec、Supervisor 核验结果与统计摘要，
+不调用模型、不重算统计。Measurement Plan 状态与 Claim 状态分开存储：
+前者回答"有没有完成合格测量"，后者回答"这些测量对主张说明了什么"。
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Mapping
+
+from ..contracts.loader import (now_iso, read_json, sha256_file, validate_artifact,
+                                write_json_atomic)
+from .claims import LEGACY_HISTORICAL, build_registry, digest, registry_entry
+from .layout import experiment_directory
+
+TERMINAL_HYPOTHESIS = {"CONTRADICTED", "INCONCLUSIVE", "FAILED_CONDITIONS", "UNVIABLE",
+                       "INFEASIBLE_RESOURCE", "USER_TERMINATED", "DATA_BLOCKED", "PROTOCOL_BLOCKED"}
+HEX64 = "0123456789abcdef"
+
+
+def _is_hash(value: Any) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(char in HEX64 for char in value)
+
+
+def _verified_nodes(tree: Mapping, hypothesis_id: str, stage: str | None = None) -> list[dict]:
+    """只使用 Supervisor 已核验且带冻结 spec/result 的节点。"""
+    nodes = []
+    for node in tree.get("nodes", []):
+        if (node.get("hypothesis_id") != hypothesis_id or node.get("status") != "VERIFIED"
+                or not isinstance(node.get("spec"), Mapping)
+                or not isinstance(node.get("result"), Mapping)):
+            continue
+        if stage and node["spec"].get("experiment_kind") != stage:
+            continue
+        nodes.append(node)
+    return nodes
+
+
+def _receipt(root: Path, state: Mapping, claim: Mapping, plan: Mapping, index: int, node: Mapping,
+             registry_version: int, registry_sha: str) -> tuple[dict | None, str]:
+    """构造可追溯到 Claim/协议/指标/产物/监督回执的测量回执。"""
+    spec, result = node["spec"], node["result"]
+    metric = str(plan["metric"])
+    binding = spec.get("protocol_binding") or {}
+    if binding.get("status") != "ACTIVE" or not isinstance(binding.get("version"), int):
+        return None, "实验协议未绑定生效版本"
+    if not _is_hash(binding.get("record_sha256")):
+        return None, "协议记录缺少稳定哈希"
+    if not result.get("evaluation_ids"):
+        return None, "缺少 Supervisor 评价记录"
+    directory = experiment_directory(root, state, node)
+    manifest_path = directory / "manifest.json"
+    registration_path = directory / "evaluator_registration.json"
+    if not manifest_path.is_file() or not registration_path.is_file():
+        return None, "缺少监督回执或评价器登记"
+    manifest = read_json(manifest_path)
+    registration = read_json(registration_path)
+    if manifest.get("run_id") != node.get("run_id"):
+        return None, "监督回执与运行编号不一致"
+    code_hash = registration.get("implementation_sha256")
+    if not _is_hash(code_hash):
+        return None, "评价器缺少实现哈希"
+    statistical = result.get("confirmation_analysis")
+    artifacts = [sha256_file(manifest_path)]
+    resources = directory / "resources" / "manifest.json"
+    if resources.is_file():
+        artifacts.append(sha256_file(resources))
+    metrics = result.get("metrics") or {}
+    rule = plan["decision_rule"]
+    threshold = rule.get("minimum_effect", rule.get("minimum_value"))
+    return {
+        "claim_id": str(claim["claim_id"]),
+        "claim_registry_version": registry_version,
+        "claim_registry_sha256": registry_sha,
+        "measurement_plan_index": index,
+        "metric_id": metric,
+        "metric_version": registration.get("evaluator_ref"),
+        "metric_code_hash": code_hash,
+        "run_id": str(node["run_id"]),
+        "evaluation_ids": [str(item) for item in result["evaluation_ids"]],
+        "protocol_version": int(binding["version"]),
+        "protocol_sha256": str(binding["record_sha256"]),
+        "supervisor_receipt_id": str(manifest.get("run_id") or node["run_id"]),
+        "supervisor_receipt_sha256": storage_hash(manifest_path),
+        "statistical_report_id": f"{node['run_id']}-confirmation" if statistical else None,
+        "statistical_report_sha256": digest(statistical) if statistical else None,
+        "input_artifact_hashes": artifacts,
+        "evidence_tier": str(claim["evidence_tier"]),
+        "result_visibility_at_analysis": str(node.get("result_visibility") or "UNKNOWN"),
+        "metric_value": float(metrics.get(f"candidate_{metric}", metrics.get(metric, 0.0)) or 0.0),
+        "baseline_value": _optional_float(metrics.get(f"baseline_{metric}")),
+        "candidate_value": _optional_float(metrics.get(f"candidate_{metric}")),
+        "improvement": _optional_float(metrics.get(f"improvement_{metric}")),
+        "threshold": _optional_float(threshold),
+        "decided_at": now_iso(),
+    }, ""
+
+
+def storage_hash(path: Path) -> str:
+    """文件内容哈希；单独命名避免与注册表摘要混淆。"""
+    return sha256_file(path)
+
+
+def _optional_float(value: Any) -> float | None:
+    return float(value) if isinstance(value, (int, float)) else None
+
+
+def _outcome(rule: Mapping, metrics: Mapping, result: Mapping) -> tuple[str, str]:
+    """按预登记规则给出支持/反驳/不确定；不重算统计量。"""
+    kind = rule["type"]
+    metric = str(rule["metric"])
+    if kind == "descriptive":
+        return "INCONCLUSIVE", "描述性规则不产生支持或反驳"
+    if kind == "feasibility_threshold":
+        value = metrics.get(f"candidate_{metric}", metrics.get(metric))
+        threshold = rule.get("minimum_value")
+        if not isinstance(value, (int, float)) or not isinstance(threshold, (int, float)):
+            return "INVALID", "可行性指标或阈值缺失"
+        if str(rule["direction"]) == "minimize":
+            return ("SUPPORT", "") if value <= threshold else ("CONTRADICTION", "未达到可行性上限")
+        return ("SUPPORT", "") if value >= threshold else ("CONTRADICTION", "未达到可行性下限")
+    improvement = metrics.get(f"improvement_{metric}")
+    if not isinstance(improvement, (int, float)):
+        return "INVALID", "缺少按方向换算的改善量"
+    if kind in {"confirmation_threshold", "min_effect"}:
+        threshold = rule.get("minimum_effect")
+        if not isinstance(threshold, (int, float)):
+            return "INVALID", "阈值规则缺少最小效应量"
+        if improvement >= threshold:
+            return "SUPPORT", ""
+        if improvement <= 0:
+            return "CONTRADICTION", "改善量不高于基线"
+        return "INCONCLUSIVE", "改善量为正但未达到预登记阈值"
+    if kind == "significance":
+        analysis = result.get("confirmation_analysis")
+        if not isinstance(analysis, Mapping):
+            return "INVALID", "缺少确认性统计分析"
+        if analysis.get("meets_registered_thresholds"):
+            return "SUPPORT", ""
+        if improvement <= 0:
+            return "CONTRADICTION", "方向与预登记假设相反"
+        return "INCONCLUSIVE", "未同时满足统计显著性与效应量门槛"
+    return "INVALID", f"不支持的决策规则 {kind}"
+
+
+def _plan_evidence(root: Path, state: Mapping, tree: Mapping, hypothesis: Mapping, claim: Mapping,
+                   plan: Mapping, index: int, registry_version: int, registry_sha: str) -> dict:
+    """判定单个测量计划的状态并生成回执。"""
+    stage = plan["required_stage"]
+    record = {"plan_index": index, "metric": plan["metric"], "required_stage": stage,
+              "evidence_tier": claim["evidence_tier"], "decision_scope": claim["decision_scope"],
+              "status": "PLANNED", "status_reason": "", "outcome": "NONE", "receipt": None}
+    stage_nodes = _verified_nodes(tree, hypothesis["hypothesis_id"], stage)
+    if not stage_nodes:
+        if stage == "CONFIRMATION" and _verified_nodes(tree, hypothesis["hypothesis_id"], "PILOT"):
+            record.update(status="PENDING_STAGE", status_reason="已有预实验证据，等待确认实验")
+        elif hypothesis.get("status") in TERMINAL_HYPOTHESIS:
+            record.update(status="NOT_EXECUTED", status_reason="相关阶段结束时仍未执行该测量")
+        else:
+            record.update(status="PLANNED", status_reason="尚未进入该测量阶段")
+        return record
+    node = stage_nodes[-1]
+    metrics = node["result"].get("metrics") or {}
+    metric = plan["metric"]
+    if metric not in metrics and f"candidate_{metric}" not in metrics:
+        record.update(status="MEASUREMENT_INVALID", status_reason="核验结果缺少该指标")
+        return record
+    receipt, reason = _receipt(root, state, claim, plan, index, node, registry_version, registry_sha)
+    if receipt is None:
+        record.update(status="MEASUREMENT_INVALID", status_reason=reason)
+        return record
+    outcome, detail = _outcome(plan["decision_rule"], metrics, node["result"])
+    if outcome == "INVALID":
+        record.update(status="MEASUREMENT_INVALID", status_reason=detail)
+        return record
+    record.update(status="MEASURED", outcome=outcome, receipt=receipt,
+                  status_reason=detail or f"测量完成 · 规则判定 {outcome}")
+    return record
+
+
+def _claim_status(claim: Mapping, plans: list[dict]) -> tuple[str, str]:
+    """按 Claim 级聚合规则汇总测量结果。"""
+    if claim.get("legacy_unstructured"):
+        return LEGACY_HISTORICAL, "旧运行派生主张，仅作历史展示，不参与新契约判定"
+    required = [plans[index] for index in claim["aggregation_rule"]["required_plan_indexes"]]
+    statuses = [item["status"] for item in required]
+    outcomes = [item["outcome"] for item in required]
+    preliminary = (claim["decision_scope"] == "FEASIBILITY_ONLY"
+                   or claim["evidence_tier"] == "PILOT")
+    if preliminary:
+        if any(status != "MEASURED" for status in statuses):
+            terminal = any(status == "NOT_EXECUTED" for status in statuses)
+            return ("UNTESTED", "要求的测量未全部完成") if terminal else ("PENDING", "等待 Pilot 测量")
+        if any(outcome == "CONTRADICTION" for outcome in outcomes):
+            return "PRELIMINARY_CONTRADICTION", "Pilot 证据与可行性主张相反"
+        if all(outcome == "SUPPORT" for outcome in outcomes):
+            return "PRELIMINARY_SUPPORT", "Pilot 证据支持可行性主张"
+        return "INCONCLUSIVE", "Pilot 证据不足以判断"
+    if any(status == "PENDING_STAGE" for status in statuses):
+        return "PENDING_CONFIRMATION", "已有较低层级测量，等待确认性证据"
+    if any(status == "PLANNED" for status in statuses):
+        return "PENDING", "尚未进入要求的测量阶段"
+    if any(status in {"NOT_EXECUTED", "MEASUREMENT_INVALID"} for status in statuses):
+        return "UNTESTED", "要求的测量未执行或回执无效"
+    if any(outcome == "CONTRADICTION" for outcome in outcomes):
+        return "CONTRADICTED", "确认性测量按预登记规则反驳主张"
+    if all(outcome == "SUPPORT" for outcome in outcomes):
+        return "SUPPORTED", "确认性测量按预登记规则支持主张"
+    return "INCONCLUSIVE", "确认性测量未给出明确支持或反驳"
+
+
+def _hypothesis_status(entry: Mapping, statuses: Mapping[str, str]) -> tuple[str, str]:
+    """假设级汇总：必要主张未检验时，整体为证据不完整，不压成支持/否定。"""
+    required = list(entry["claim_aggregation"]["required_claim_ids"])
+    values = [statuses.get(claim_id, "PENDING") for claim_id in required]
+    if all(value == LEGACY_HISTORICAL for value in values):
+        return LEGACY_HISTORICAL, "旧运行派生主张，仅作历史展示"
+    if any(value in {"UNTESTED", "PENDING", "PENDING_CONFIRMATION"} for value in values):
+        return "INCONCLUSIVE", "必要主张仍有未完成的测量，证据不完整"
+    if any(value == "CONTRADICTED" for value in values):
+        return "CONTRADICTED", "至少一条必要主张被确认性证据反驳"
+    if any(value == "PRELIMINARY_CONTRADICTION" for value in values):
+        return "PRELIMINARY_CONTRADICTION", "至少一条必要主张被初步证据反对"
+    if all(value == "SUPPORTED" for value in values):
+        return "SUPPORTED", "全部必要主张获得确认性支持"
+    if all(value in {"SUPPORTED", "PRELIMINARY_SUPPORT"} for value in values):
+        return "PRELIMINARY_SUPPORT", "必要主张获得初步支持"
+    return "INCONCLUSIVE", "现有证据不足以支持或反驳"
+
+
+def evaluate_hypothesis(root: Path, state: Mapping, tree: Mapping, hypothesis: Mapping,
+                        registry: Mapping, registry_sha: str) -> dict:
+    """评估一个假设的 Claim 与 Measurement Plan 状态。"""
+    entry = registry_entry(registry, hypothesis["hypothesis_id"])
+    if entry is None:
+        raise ValueError(f"Claim Registry 缺少假设 {hypothesis['hypothesis_id']}")
+    version = int(registry.get("version", 1))
+    claim_records, statuses = [], {}
+    for claim in entry["claims"]:
+        plans = [_plan_evidence(root, state, tree, hypothesis, claim, plan, index, version, registry_sha)
+                 for index, plan in enumerate(claim["measurement_plans"])]
+        status, reason = _claim_status(claim, plans)
+        statuses[str(claim["claim_id"])] = status
+        claim_records.append({
+            "claim_id": str(claim["claim_id"]), "hypothesis_id": hypothesis["hypothesis_id"],
+            "status": status, "status_reason": reason,
+            **({"legacy": True} if claim.get("legacy_unstructured") else {}),
+            "plans": plans,
+        })
+    overall, overall_reason = _hypothesis_status(entry, statuses)
+    return {"claims": claim_records,
+            "hypothesis": {"hypothesis_id": hypothesis["hypothesis_id"], "status": overall,
+                           "claim_statuses": statuses, "aggregation_reason": overall_reason}}
+
+
+def evaluate_tree(root: Path, state: Mapping, tree: Mapping, registry: Mapping | None) -> dict:
+    """生成全树快照；没有冻结注册表时按 legacy 规则派生并明确标注。"""
+    if registry is None:
+        registry = build_registry(tree["research_id"], tree["hypotheses"], source="LEGACY_DERIVED")
+        registry_sha = digest(registry)
+    else:
+        registry_sha = digest(registry)
+    snapshot = {"schema_version": 1, "research_id": tree["research_id"], "generated_at": now_iso(),
+                "registry": {"version": int(registry.get("version", 1)), "sha256": registry_sha},
+                "claims": [], "hypotheses": []}
+    for hypothesis in tree["hypotheses"]:
+        result = evaluate_hypothesis(root, state, tree, hypothesis, registry, registry_sha)
+        snapshot["claims"].extend(result["claims"])
+        snapshot["hypotheses"].append(result["hypothesis"])
+    validate_artifact("claim_evidence", snapshot)
+    return snapshot
+
+
+def write_snapshot(root: Path, snapshot: Mapping) -> Path:
+    """写入当前快照并追加不可覆盖的历史记录，避免新分析覆盖旧证据。"""
+    validate_artifact("claim_evidence", snapshot)
+    path = Path(root) / "research" / "claim_evidence.json"
+    write_json_atomic(path, dict(snapshot))
+    history = Path(root) / "research" / "claim_evidence_history.jsonl"
+    with open(history, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(snapshot, ensure_ascii=False, sort_keys=True) + "\n")
+    return path
