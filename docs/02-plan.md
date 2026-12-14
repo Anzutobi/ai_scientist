@@ -39,6 +39,8 @@ plan/
 ├── hypothesis_pool.jsonl        初始/修订后的假设与候选池
 ├── innovation_discovery.json    Idea 新颖性、可行性、来源选择和恢复状态
 ├── dataset_sources.json         已探测候选来源与稳定 source_id
+├── claims.v1.json               Planner 预登记的科学主张注册表（Claim Registry）
+├── claim_registry_summary.json  结构化/LEGACY 主张覆盖率
 ├── recommendation.json         Planner 冻结的正式研究方向
 └── research_plan.v1.json        交给 ExperimentManager 的假设快照
 
@@ -177,7 +179,29 @@ experimental_design / useful_methods / limitations`，写入
 - 预先指定停止规则（节省预算，同时避免「跑得久就显著」）；
 - 探索性分析必须单独标注，不得混入确认性结论。
 
-**4.5.5 预注册**
+**4.5.5 结构化科学主张（scientific_claims）**
+
+Planner 不能只写"新方法优于基线"，还要把研究要验证什么写成可编译的科学主张：
+
+| 字段 | 含义 |
+|---|---|
+| `claim_id` | `C1`、`C2`…，在同一假设内唯一 |
+| `statement` | 待验证的科学陈述 |
+| `metric` / `direction` | 判定该主张的指标与改善方向 |
+| `required_stage` | `PILOT` 或 `CONFIRMATION`，确认性主张只能用确认实验判定 |
+| `role` | `primary` / `secondary` / `guardrail`；护栏主张必须与主主张同时成立 |
+| `minimum_effect` 或 `statistical_requirement` | 预登记判定规则；护栏可写负的容忍下限 |
+
+`claims.compile_scientific_claims` 把声明编译为 Registry Claim 与 Measurement Plan
+（输入来源、配对聚合、决策规则），Manager 在 EXP 启动时用 `ensure_frozen_registry`
+冻结 `plan/claims.v1.json`；协议编译只读取冻结版本。没有声明时仍按
+`LEGACY_UNSTRUCTURED` 派生，并由 `plan/claim_registry_summary.json` 记录覆盖率。
+
+护栏示例：主主张 `C1` 要求 balanced accuracy 提升 ≥ 0.02；`C2` 要求
+selection stability 的退化不超过 0.05（`minimum_effect=-0.05`）。若 `C1` 支持而
+`C2` 反驳，假设整体是 `CONTRADICTED`，不能只报主指标。
+
+**4.5.6 预注册**
 
 `protocol.json` 写入后计算 sha1，写入 `plan.sha1` 与 `gates/PLAN.json` 的 `frozen` 字段。
 执行阶段的任何偏离都要在 `experiment/deviations.md` 记录原因与影响。
