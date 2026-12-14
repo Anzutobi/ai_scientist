@@ -85,7 +85,7 @@ paper/
 ├── paper.template.tex  由已核验来源确定性生成的审计基线
 ├── refs.bib            WriterInputPackage 登记的书目信息
 ├── tables/             Dossier 指标、逐 seed 核验值、批准的诊断与 claim 索引
-├── figures/            Supervisor 核验的逐 seed 配对图（PDF 和 PNG）
+├── figures/            Supervisor 核验的逐 seed 配对图与已批准效应量 95% CI 图（PDF 和 PNG）
 ├── README.md
 ├── Makefile
 └── build.ps1
@@ -98,6 +98,10 @@ Experimental Setup / Results / Analysis / Limitations / Reproducibility / Append
 **确定性基线**：`paper.template.tex` 始终由 `_verified_result_report` 从已核验来源重算，
 不经模型改写；`paper.tex` 使用通过门禁的 `paper.md`。两者共用同一组表格与图。
 模型写作失败或数值退修耗尽时，确定性报告会作为兜底文稿。
+
+**效应量图**：`figures/*_effect_ci.*` 只绘制已批准 AnalysisReport 中登记的
+`paired_delta/paired_improvement.mean` 与 95% CI；排版层不重新计算统计量，
+缺少区间时跳过该图。
 
 **模板切换**：`SCIENTIST_PAPER_TEMPLATE=ctexart|article`（默认 `ctexart`）。
 切换模板只替换 preamble/documentclass，保留正文与 `tables/`、`figures/`。

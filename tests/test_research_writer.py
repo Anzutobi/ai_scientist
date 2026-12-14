@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import importlib.util
 import os
 from pathlib import Path
 import tempfile
@@ -537,6 +538,30 @@ class ResearchWriterTests(unittest.TestCase):
             with patch.dict(os.environ, {"SCIENTIST_PAPER_TEMPLATE": "neurips"}):
                 with self.assertRaisesRegex(ContractError, "SCIENTIST_PAPER_TEMPLATE"):
                     write_academic_paper_artifacts(root)
+
+    @unittest.skipUnless(importlib.util.find_spec("matplotlib"), "matplotlib not installed")
+    def test_academic_adapter_draws_effect_ci_from_approved_analysis(self):
+        """效应量图只读取已批准 AnalysisReport 的区间，不在排版层重算统计量。"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root, _ = self._research(Path(temporary), with_approved_analysis=True)
+            dossier = build_writer_input(root)["input"]["experiment_dossiers"][0]
+            claim_text = "The approved diagnostic bounds the registered comparison."
+            response = {
+                "title": "An approved diagnostic figure", "abstract": claim_text,
+                "body": report_body(claim_text),
+                "claims": [{"claim_id": "claim-001", "text": claim_text, "claim_type": "descriptive",
+                            "supports": ["H1"], "evidence": [{"kind": "dossier", "ref": dossier["dossier_path"]}],
+                            "uncertainty": "One registered dataset and split limit generalization.",
+                            "section": "Results"}],
+            }
+            write_research_report(root, lambda _: response)
+            write_academic_paper_artifacts(root)
+            figures = {path.name for path in (root / "paper/figures").iterdir()}
+            self.assertIn("accuracy_effect_ci.pdf", figures)
+            self.assertIn("accuracy_effect_ci.png", figures)
+            tex = (root / "paper/paper.tex").read_text(encoding="utf-8")
+            self.assertIn("figures/accuracy_effect_ci.pdf", tex)
+            self.assertIn("95% confidence interval", tex)
 
     def test_writer_claim_registry_gate_rejects_confirmatory_contradiction(self):
         """被 Claim 证据快照反驳的假设不能被写成确认性结论。"""

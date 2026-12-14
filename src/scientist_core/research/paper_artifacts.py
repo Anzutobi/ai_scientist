@@ -56,6 +56,9 @@ def write_academic_paper_artifacts(root: Path) -> dict:
     tables = [metric_table, seed_table, claims_table, *analysis_tables]
 
     figure_names, figure_issue = _write_figures(figures_dir, results)
+    effect_figures, effect_issue = _write_effect_figures(figures_dir, results)
+    figure_names = [*figure_names, *effect_figures]
+    figure_issue = figure_issue or effect_issue
     citation_keys = _citation_keys(package)
     references = _write_bibliography(paper_dir / "refs.bib", package, sources, citation_keys)
     document_class = _paper_document_class()
@@ -83,7 +86,8 @@ def write_academic_paper_artifacts(root: Path) -> dict:
         {"id": "PAPER-CITATIONS", "ok": _citations_resolve(tex, citation_keys, references), "severity": "fail",
          "detail": f"{len(references)} registered literature record(s) available to BibTeX."},
         {"id": "PAPER-FIGURES", "ok": not figure_issue, "severity": "warn",
-         "detail": figure_issue or f"Generated {len(figure_names)} paired seed-level figure file(s)."},
+         "detail": figure_issue or (f"Generated {len(figure_names)} figure file(s), including approved "
+                                    "effect-size intervals when AnalysisReport provides them.")},
         {"id": "PAPER-TEMPLATE", "ok": _has_valid_tex_structure(template_tex, tables, figure_names),
          "severity": "fail",
          "detail": f"paper.template.tex is the deterministic baseline ({document_class})."},
@@ -333,6 +337,66 @@ def _write_figures(directory: Path, results: list[dict]) -> tuple[list[str], str
     return outputs, ""
 
 
+def _write_effect_figures(directory: Path, results: list[dict]) -> tuple[list[str], str]:
+    """绘制已批准 AnalysisReport 的效应量与 95% CI，不重新计算统计量。"""
+    effects = {}
+    for item in results:
+        analysis = item["analysis"]
+        if not analysis:
+            continue
+        for metric, values in analysis.get("metric_diagnostics", {}).get("metrics", {}).items():
+            delta = values.get("paired_improvement", values.get("paired_delta", {}))
+            test = values.get("test", {})
+            interval = test.get("confidence_interval", test.get("ci95"))
+            mean = delta.get("mean") if isinstance(delta, dict) else None
+            if (type(mean) not in (int, float) or not math.isfinite(float(mean))
+                    or not isinstance(interval, list) or len(interval) != 2
+                    or any(type(value) not in (int, float) or not math.isfinite(float(value))
+                           for value in interval)):
+                continue
+            low, high = float(interval[0]), float(interval[1])
+            effects.setdefault(metric, []).append(
+                (item["dossier_ref"]["run_id"], float(mean), low, high),
+            )
+    if not effects:
+        return [], ""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except Exception as error:
+        return [], f"matplotlib unavailable ({error})."
+    outputs = []
+    try:
+        with TemporaryDirectory(dir=directory) as temporary:
+            staging = Path(temporary)
+            for metric, rows in sorted(effects.items()):
+                figure, axis = plt.subplots(figsize=(max(6.0, min(len(rows) * 1.1, 14)), 4.2))
+                try:
+                    labels = []
+                    for index, (run_id, mean, low, high) in enumerate(rows):
+                        axis.errorbar(index, mean, yerr=[[max(0.0, mean - low)], [max(0.0, high - mean)]],
+                                      fmt="o", color="#2563eb", ecolor="#6b7280", capsize=4)
+                        labels.append(run_id)
+                    axis.axhline(0.0, color="#9ca3af", linewidth=1, linestyle="--")
+                    axis.set_xticks(range(len(labels)), labels, rotation=40, ha="right", fontsize=7)
+                    axis.set_ylabel(f"{metric} paired improvement")
+                    axis.set_title(f"Approved effect size and 95% CI: {metric}")
+                    axis.grid(axis="y", alpha=0.2)
+                    figure.tight_layout()
+                    for suffix in ("pdf", "png"):
+                        name = f"{_safe_slug(metric)}_effect_ci.{suffix}"
+                        figure.savefig(staging / name, dpi=180, bbox_inches="tight")
+                        outputs.append(name)
+                finally:
+                    plt.close(figure)
+            for name in outputs:
+                (staging / name).replace(directory / name)
+    except (ImportError, RuntimeError, OSError) as error:
+        return [], f"Figure generation unavailable ({error})."
+    return outputs, ""
+
+
 def _citation_keys(package: dict) -> dict[str, str]:
     """为冻结证据 ID 建立无碰撞且可重复的 BibTeX 键。"""
     identifiers = sorted({identifier for source in package["literature_sources"]
@@ -408,12 +472,17 @@ def _render_tex(markdown: str, tables: list[str], figures: list[str], citation_k
         lines.extend([rf"\subsection{{{captions[table]}}}",
                       rf"{{\footnotesize\setlength{{\tabcolsep}}{{3pt}}\input{{tables/{table}}}}}"])
     for figure in figures:
-        if figure.endswith(".pdf"):
-            metric = figure.removesuffix("_by_seed.pdf")
-            lines.extend([r"\begin{figure}[H]\centering",
-                          rf"\includegraphics[width=.9\linewidth]{{figures/{figure}}}",
-                          rf"\caption{{Supervisor-verified per-seed paired values for {_tex(metric)}.}}",
-                          r"\end{figure}"])
+        if figure.endswith("_by_seed.pdf"):
+            caption = f"Supervisor-verified per-seed paired values for {_tex(figure.removesuffix('_by_seed.pdf'))}."
+        elif figure.endswith("_effect_ci.pdf"):
+            caption = ("Approved effect size and 95% confidence interval for "
+                       f"{_tex(figure.removesuffix('_effect_ci.pdf'))}.")
+        else:
+            continue
+        lines.extend([r"\begin{figure}[H]\centering",
+                      rf"\includegraphics[width=.9\linewidth]{{figures/{figure}}}",
+                      rf"\caption{{{caption}}}",
+                      r"\end{figure}"])
     if _CITATION_RE.search(markdown):
         lines.extend([r"\clearpage", r"\bibliographystyle{plain}", r"\bibliography{refs}"])
     else:

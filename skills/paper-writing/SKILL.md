@@ -77,7 +77,7 @@ paper/paper.tex         LaTeX 最终稿（默认 ctexart，xelatex 编译）
 paper/paper.template.tex 由已核验来源确定性生成的审计基线，不经模型改写
 paper/refs.bib          BibTeX 导出（可选）
 paper/tables/           booktabs 表格（核验指标、逐 seed、分析、claims）
-paper/figures/          matplotlib 生成的 PDF/PNG（逐 seed 配对）
+paper/figures/          matplotlib 生成的 PDF/PNG（逐 seed 配对、已批准效应量与 95% CI）
 paper/README.md         编译与模板切换说明
 paper/Makefile          构建入口
 paper/build.ps1         Windows 构建脚本
