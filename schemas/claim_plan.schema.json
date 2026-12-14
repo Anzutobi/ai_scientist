@@ -22,7 +22,7 @@
       "additionalProperties": false,
       "required": ["hypothesis_id", "claim_aggregation", "claims"],
       "properties": {
-        "hypothesis_id": {"type": "string", "pattern": "^H[1-9][0-9]*$"},
+        "hypothesis_id": {"type": "string", "pattern": "^H[1-9][0-9]*(?:-R[1-9][0-9]*)*$"},
         "claim_aggregation": {"$ref": "#/definitions/claim_aggregation"},
         "claims": {"type": "array", "minItems": 1, "items": {"$ref": "#/definitions/claim"}}
       }
@@ -44,8 +44,8 @@
       "required": ["claim_id", "hypothesis_id", "statement", "kind", "evidence_kind", "evidence_tier",
                    "decision_scope", "measurement_plans", "aggregation_rule", "provenance", "evidence_eligibility"],
       "properties": {
-        "claim_id": {"type": "string", "pattern": "^(?:C[1-9][0-9]*|H[1-9][0-9]*(?:-R[1-9][0-9]*)?-C[1-9][0-9]*|LEGACY_[A-Z0-9_]+)$"},
-        "hypothesis_id": {"type": "string", "pattern": "^H[1-9][0-9]*$"},
+        "claim_id": {"type": "string", "pattern": "^(?:H[1-9][0-9]*(?:-R[1-9][0-9]*)*-C[1-9][0-9]*|LEGACY_[A-Z0-9_]+)$"},
+        "hypothesis_id": {"type": "string", "pattern": "^H[1-9][0-9]*(?:-R[1-9][0-9]*)*$"},
         "statement": {"type": "string", "minLength": 12},
         "kind": {"enum": ["metric", "mechanistic", "qualitative"]},
         "evidence_kind": {"enum": ["metric", "ablation", "control", "human_review"]},

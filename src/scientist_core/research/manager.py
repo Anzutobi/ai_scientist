@@ -201,7 +201,14 @@ class ExperimentManager:
         """恢复或初始化研究树，按预算推进，直到形成可行性结论。"""
         plan = read_json(self.root / "plan" / "research_plan.v1.json")
         validate_artifact("research_plan", plan)
-        self.claim_registry = ensure_frozen_registry(self.root, plan["research_id"], plan["hypotheses"])
+        contract = plan.get("claim_contract")
+        if contract == "NOT_APPLICABLE":
+            self.claim_registry = None
+        else:
+            # 没有契约标记的旧计划按 LEGACY 恢复；新计划必须显式标记 REQUIRED。
+            self.claim_registry = ensure_frozen_registry(
+                self.root, plan["research_id"], plan["hypotheses"],
+                allow_legacy=(contract != "REQUIRED"), mode=(contract or "LEGACY"))
         tree = read_json(self.path) if self.path.exists() else self._initialize(plan)
         self._load_protocol_revision_state(tree)
         validate_artifact("research_tree", tree)

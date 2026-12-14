@@ -27,8 +27,8 @@
       "additionalProperties": false,
       "required": ["claim_id", "hypothesis_id", "status", "status_reason", "plans"],
       "properties": {
-        "claim_id": {"type": "string", "minLength": 2},
-        "hypothesis_id": {"type": "string", "pattern": "^H[1-9][0-9]*$"},
+        "claim_id": {"type": "string", "pattern": "^(?:H[1-9][0-9]*(?:-R[1-9][0-9]*)*-C[1-9][0-9]*|LEGACY_[A-Z0-9_]+)$"},
+        "hypothesis_id": {"type": "string", "pattern": "^H[1-9][0-9]*(?:-R[1-9][0-9]*)*$"},
         "status": {"enum": ["PENDING", "PENDING_CONFIRMATION", "UNTESTED", "INCONCLUSIVE",
                             "PRELIMINARY_SUPPORT", "PRELIMINARY_CONTRADICTION",
                             "SUPPORTED", "CONTRADICTED", "LEGACY_UNSTRUCTURED"]},
@@ -64,7 +64,7 @@
                    "evidence_tier", "result_visibility_at_analysis", "metric_value", "improvement",
                    "threshold", "decided_at"],
       "properties": {
-        "claim_id": {"type": "string", "minLength": 2},
+        "claim_id": {"type": "string", "pattern": "^(?:H[1-9][0-9]*(?:-R[1-9][0-9]*)*-C[1-9][0-9]*|LEGACY_[A-Z0-9_]+)$"},
         "claim_registry_version": {"type": "integer", "minimum": 1},
         "claim_registry_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
         "measurement_plan_index": {"type": "integer", "minimum": 0},
@@ -95,7 +95,7 @@
       "additionalProperties": false,
       "required": ["hypothesis_id", "status", "claim_statuses"],
       "properties": {
-        "hypothesis_id": {"type": "string", "pattern": "^H[1-9][0-9]*$"},
+        "hypothesis_id": {"type": "string", "pattern": "^H[1-9][0-9]*(?:-R[1-9][0-9]*)*$"},
         "status": {"enum": ["SUPPORTED", "CONTRADICTED", "PRELIMINARY_SUPPORT",
                             "PRELIMINARY_CONTRADICTION", "INCONCLUSIVE", "UNTESTED",
                             "PENDING_CONFIRMATION", "LEGACY_UNSTRUCTURED"]},

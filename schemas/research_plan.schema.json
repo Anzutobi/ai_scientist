@@ -9,6 +9,7 @@
     "schema_version": {"const": 1},
     "research_id": {"type": "string", "minLength": 8},
     "research_question": {"type": "string", "minLength": 8},
+    "claim_contract": {"enum": ["REQUIRED", "NOT_APPLICABLE", "LEGACY"]},
     "literature_synthesis": {
       "type": "object",
       "additionalProperties": false,

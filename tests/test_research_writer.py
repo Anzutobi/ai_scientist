@@ -482,7 +482,8 @@ class ResearchWriterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root, _ = self._research(Path(temporary))
             self.assertIsNone(build_writer_input(root)["input"]["claim_registry"])
-            registry = claim_lib.build_registry("research-writer-001", [{"hypothesis_id": "H1", "status": "ACTIVE"}])
+            registry = claim_lib.build_registry(
+                "research-writer-001", [{"hypothesis_id": "H1", "status": "ACTIVE"}], allow_legacy=True)
             claim_lib.freeze_registry(root, registry)
             write_json_atomic(root / "research/claim_evidence.json", {
                 "schema_version": 1, "research_id": "research-writer-001", "generated_at": now_iso(),

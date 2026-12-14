@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -18,6 +19,7 @@ from .layout import experiment_directory
 TERMINAL_HYPOTHESIS = {"CONTRADICTED", "INCONCLUSIVE", "FAILED_CONDITIONS", "UNVIABLE",
                        "INFEASIBLE_RESOURCE", "USER_TERMINATED", "DATA_BLOCKED", "PROTOCOL_BLOCKED"}
 HEX64 = "0123456789abcdef"
+UNEXECUTED_NODE_STATUSES = {"PLANNED", "DRAFT_SUPERSEDED", "RUNNING"}
 
 
 def _is_hash(value: Any) -> bool:
@@ -36,6 +38,19 @@ def _verified_nodes(tree: Mapping, hypothesis_id: str, stage: str | None = None)
             continue
         nodes.append(node)
     return nodes
+
+
+def _stage_nodes(tree: Mapping, hypothesis_id: str, stage: str) -> list[dict]:
+    """返回该阶段所有带冻结 spec 的节点，用于区分未启动、执行失败与已核验。"""
+    return [node for node in tree.get("nodes", [])
+            if node.get("hypothesis_id") == hypothesis_id
+            and isinstance(node.get("spec"), Mapping)
+            and node["spec"].get("experiment_kind") == stage]
+
+
+def _finite_number(value: Any) -> bool:
+    """只接受有限数值；bool 不是测量值，NaN/Inf 也不能进入回执。"""
+    return type(value) in (int, float) and math.isfinite(value)
 
 
 def _receipt(root: Path, state: Mapping, claim: Mapping, plan: Mapping, index: int, node: Mapping,
@@ -70,6 +85,11 @@ def _receipt(root: Path, state: Mapping, claim: Mapping, plan: Mapping, index: i
     metrics = result.get("metrics") or {}
     rule = plan["decision_rule"]
     threshold = rule.get("minimum_effect", rule.get("minimum_value"))
+    value = metrics.get(f"candidate_{metric}")
+    if value is None:
+        value = metrics.get(metric)
+    if not _finite_number(value):
+        return None, "核验结果缺少有效的指标值（不能用 0 代替缺失）"
     return {
         "claim_id": str(claim["claim_id"]),
         "claim_registry_version": registry_version,
@@ -89,7 +109,7 @@ def _receipt(root: Path, state: Mapping, claim: Mapping, plan: Mapping, index: i
         "input_artifact_hashes": artifacts,
         "evidence_tier": str(claim["evidence_tier"]),
         "result_visibility_at_analysis": str(node.get("result_visibility") or "UNKNOWN"),
-        "metric_value": float(metrics.get(f"candidate_{metric}", metrics.get(metric, 0.0)) or 0.0),
+        "metric_value": float(value),
         "baseline_value": _optional_float(metrics.get(f"baseline_{metric}")),
         "candidate_value": _optional_float(metrics.get(f"candidate_{metric}")),
         "improvement": _optional_float(metrics.get(f"improvement_{metric}")),
@@ -104,7 +124,7 @@ def storage_hash(path: Path) -> str:
 
 
 def _optional_float(value: Any) -> float | None:
-    return float(value) if isinstance(value, (int, float)) else None
+    return float(value) if _finite_number(value) else None
 
 
 def _outcome(rule: Mapping, metrics: Mapping, result: Mapping) -> tuple[str, str]:
@@ -116,17 +136,17 @@ def _outcome(rule: Mapping, metrics: Mapping, result: Mapping) -> tuple[str, str
     if kind == "feasibility_threshold":
         value = metrics.get(f"candidate_{metric}", metrics.get(metric))
         threshold = rule.get("minimum_value")
-        if not isinstance(value, (int, float)) or not isinstance(threshold, (int, float)):
+        if not _finite_number(value) or not _finite_number(threshold):
             return "INVALID", "可行性指标或阈值缺失"
         if str(rule["direction"]) == "minimize":
             return ("SUPPORT", "") if value <= threshold else ("CONTRADICTION", "未达到可行性上限")
         return ("SUPPORT", "") if value >= threshold else ("CONTRADICTION", "未达到可行性下限")
     improvement = metrics.get(f"improvement_{metric}")
-    if not isinstance(improvement, (int, float)):
+    if not _finite_number(improvement):
         return "INVALID", "缺少按方向换算的改善量"
     if kind in {"confirmation_threshold", "min_effect"}:
         threshold = rule.get("minimum_effect")
-        if not isinstance(threshold, (int, float)):
+        if not _finite_number(threshold):
             return "INVALID", "阈值规则缺少最小效应量"
         if improvement >= threshold:
             return "SUPPORT", ""
@@ -152,16 +172,25 @@ def _plan_evidence(root: Path, state: Mapping, tree: Mapping, hypothesis: Mappin
     record = {"plan_index": index, "metric": plan["metric"], "required_stage": stage,
               "evidence_tier": claim["evidence_tier"], "decision_scope": claim["decision_scope"],
               "status": "PLANNED", "status_reason": "", "outcome": "NONE", "receipt": None}
-    stage_nodes = _verified_nodes(tree, hypothesis["hypothesis_id"], stage)
-    if not stage_nodes:
-        if stage == "CONFIRMATION" and _verified_nodes(tree, hypothesis["hypothesis_id"], "PILOT"):
+    verified = [node for node in _stage_nodes(tree, hypothesis["hypothesis_id"], stage)
+                if node.get("status") == "VERIFIED" and isinstance(node.get("result"), Mapping)]
+    if not verified:
+        # 确认阶段已经尝试但失败时，不能因为 Pilot 已核验就继续声称"等待确认"。
+        attempts = [node for node in _stage_nodes(tree, hypothesis["hypothesis_id"], stage)
+                    if node.get("status") not in UNEXECUTED_NODE_STATUSES]
+        if attempts:
+            status, reason = _failed_measurement(attempts[-1])
+            record.update(status=status, status_reason=reason)
+            return record
+        if (stage == "CONFIRMATION" and _verified_nodes(tree, hypothesis["hypothesis_id"], "PILOT")
+                and hypothesis.get("status") not in TERMINAL_HYPOTHESIS):
             record.update(status="PENDING_STAGE", status_reason="已有预实验证据，等待确认实验")
         elif hypothesis.get("status") in TERMINAL_HYPOTHESIS:
             record.update(status="NOT_EXECUTED", status_reason="相关阶段结束时仍未执行该测量")
         else:
             record.update(status="PLANNED", status_reason="尚未进入该测量阶段")
         return record
-    node = stage_nodes[-1]
+    node = verified[-1]
     metrics = node["result"].get("metrics") or {}
     metric = plan["metric"]
     if metric not in metrics and f"candidate_{metric}" not in metrics:
@@ -178,6 +207,19 @@ def _plan_evidence(root: Path, state: Mapping, tree: Mapping, hypothesis: Mappin
     record.update(status="MEASURED", outcome=outcome, receipt=receipt,
                   status_reason=detail or f"测量完成 · 规则判定 {outcome}")
     return record
+
+
+def _failed_measurement(node: Mapping) -> tuple[str, str]:
+    """按失败类别区分"输入不合规"与"实验没有完成"。"""
+    status = str(node.get("status"))
+    failure = node.get("failure") if isinstance(node.get("failure"), Mapping) else {}
+    reason = str(node.get("error") or node.get("status_reason") or "")
+    invalid = (status in {"FAILED_POLICY", "QUARANTINED"}
+               or failure.get("category") == "POLICY_BLOCKED"
+               or any(marker in reason for marker in ("缺少", "缺失", "不一致", "不能复算", "无法复算")))
+    if invalid:
+        return "MEASUREMENT_INVALID", f"实验执行未通过输入或产物核验 · {reason or status}"
+    return "NOT_EXECUTED", f"实验执行失败，未产生有效测量 · {reason or status}"
 
 
 def _claim_status(claim: Mapping, plans: list[dict]) -> tuple[str, str]:
@@ -258,7 +300,8 @@ def evaluate_hypothesis(root: Path, state: Mapping, tree: Mapping, hypothesis: M
 def evaluate_tree(root: Path, state: Mapping, tree: Mapping, registry: Mapping | None) -> dict:
     """生成全树快照；没有冻结注册表时按 legacy 规则派生并明确标注。"""
     if registry is None:
-        registry = build_registry(tree["research_id"], tree["hypotheses"], source="LEGACY_DERIVED")
+        registry = build_registry(tree["research_id"], tree["hypotheses"], source="LEGACY_DERIVED",
+                                  allow_legacy=True)
         registry_sha = digest(registry)
     else:
         registry_sha = digest(registry)

@@ -33,6 +33,9 @@ CLAIM_STATUSES = ("PENDING", "PENDING_CONFIRMATION", "UNTESTED", "INCONCLUSIVE",
                   "CONTRADICTED", LEGACY_HISTORICAL)
 EVIDENCE_TIERS = ("PILOT", "CONFIRMATORY", "EXPLORATORY")
 DECISION_SCOPES = ("FEASIBILITY_ONLY", "REGISTERED_SCIENTIFIC_CLAIM", "EXPLORATORY_ONLY")
+CLAIM_MODE_REQUIRED = "REQUIRED"
+CLAIM_MODE_NOT_APPLICABLE = "NOT_APPLICABLE"
+CLAIM_MODE_LEGACY = "LEGACY"
 
 # 输入来源 -> 生成器契约。名称匹配不够，还要核对作用域、重采样次数、输出与来源。
 PRODUCER_CONTRACTS: dict[str, dict[str, Any]] = {
@@ -182,6 +185,11 @@ def validate_registry(registry: Any, source: str = "claim_plan") -> None:
             required = set(claim["aggregation_rule"]["required_plan_indexes"])
             if required and max(required) >= len(claim["measurement_plans"]):
                 raise ContractError(f"{source}: {claim_id} 的 required_plan_indexes 越界")
+            flagged = {index for index, plan in enumerate(claim["measurement_plans"])
+                       if plan.get("required_for_claim")}
+            if flagged != required:
+                raise ContractError(
+                    f"{source}: {claim_id} 的 required_for_claim 与 required_plan_indexes 不一致")
         aggregation = entry["claim_aggregation"]
         required_claims = set(aggregation["required_claim_ids"])
         optional_claims = set(aggregation.get("optional_claim_ids", []))
@@ -196,8 +204,12 @@ def validate_registry(registry: Any, source: str = "claim_plan") -> None:
 def build_registry(research_id: str, hypotheses: Iterable[Mapping], *, version: int = 1,
                    source: str = "PLANNER", parent_sha256: str | None = None,
                    change_reason: str | None = None, results_visible_at_change: bool = False,
-                   frozen_at: str | None = None) -> dict:
-    """把规划草案装配成可冻结的注册表；缺 claims 的旧假设派生 legacy 条目。"""
+                   frozen_at: str | None = None, allow_legacy: bool = False) -> dict:
+    """把规划草案装配成可冻结的注册表。
+
+    新研究默认拒绝自动降级：缺少结构化主张时直接报错，只有显式允许的旧运行
+    恢复路径才派生 LEGACY 条目。
+    """
     entries = []
     derived = False
     for hypothesis in hypotheses:
@@ -205,6 +217,10 @@ def build_registry(research_id: str, hypotheses: Iterable[Mapping], *, version: 
         if not claims:
             claims = compile_scientific_claims(hypothesis)
         if not claims:
+            if not allow_legacy:
+                raise ContractError(
+                    f"新研究必须为 {hypothesis['hypothesis_id']} 登记结构化科学主张；"
+                    "缺少 claims 时不能自动降级为 LEGACY")
             claims = normalize_legacy(hypothesis)
             derived = True
         aggregation = (hypothesis.get("claim_aggregation")
@@ -270,13 +286,18 @@ def load_registry(root: Path) -> dict | None:
     return registry
 
 
-def ensure_frozen_registry(root: Path, research_id: str, hypotheses: Iterable[Mapping]) -> dict:
+def ensure_frozen_registry(root: Path, research_id: str, hypotheses: Iterable[Mapping], *,
+                           allow_legacy: bool = False,
+                           mode: str = CLAIM_MODE_REQUIRED) -> dict | None:
     """读取已冻结注册表；缺失时按规划草案构建并冻结第一版，供协议编译复用。"""
+    if mode == CLAIM_MODE_NOT_APPLICABLE:
+        return None
     registry = load_registry(root)
     if registry is None:
-        registry = build_registry(research_id, hypotheses)
+        registry = build_registry(research_id, hypotheses, allow_legacy=allow_legacy)
         freeze_registry(root, registry)
-    write_json_atomic(Path(root) / REGISTRY_DIR / "claim_registry_summary.json", registry_coverage(registry))
+    write_json_atomic(Path(root) / REGISTRY_DIR / "claim_registry_summary.json",
+                      {**registry_coverage(registry), "mode": mode})
     return registry
 
 
@@ -288,8 +309,8 @@ def registry_entry(registry: Mapping | None, hypothesis_id: str) -> dict | None:
     return None
 
 
-def _producer_issues(claim_id: str, index: int, plan: Mapping, procedure: Mapping) -> list[dict]:
-    """核对测量输入是否由草案流程按合法作用域产生，而不只看名字。"""
+def _producer_capability_issues(claim_id: str, index: int, plan: Mapping) -> list[dict]:
+    """静态检查：输入来源是否被系统支持，契约字段是否齐全；不检查当前流程。"""
     source = str(plan["input_source"])
     contract = PRODUCER_CONTRACTS[source]
     producer = plan["input_producer"]
@@ -310,8 +331,18 @@ def _producer_issues(claim_id: str, index: int, plan: Mapping, procedure: Mappin
     missing_provenance = contract["provenance"] - provenance
     if missing_provenance:
         issues.append({"field": path, "reason": f"缺少来源凭据 {sorted(missing_provenance)}"})
+    return issues
+
+
+def _producer_execution_issues(claim_id: str, index: int, plan: Mapping,
+                               procedure: Mapping) -> list[dict]:
+    """当前阶段执行检查：草案流程是否按合法作用域产生该输入。"""
+    source = str(plan["input_source"])
     if source == "metric_value":
-        return issues
+        return []
+    producer = plan["input_producer"]
+    outputs = set(producer.get("required_outputs") or [])
+    path = f"claims.{claim_id}.measurement_plans.{index}.input_producer"
     steps = [step for body in procedure.values() if isinstance(body, Mapping)
              for step in body.get("steps", []) if isinstance(step, Mapping)]
     matched = None
@@ -322,8 +353,8 @@ def _producer_issues(claim_id: str, index: int, plan: Mapping, procedure: Mappin
         if producer["operation"] in blob or (outputs and any(name in blob for name in outputs)):
             matched = step
     if matched is None:
-        issues.append({"field": path, "reason": f"草案流程没有产生 {source} 的步骤"})
-        return issues
+        return [{"field": path, "reason": f"草案流程没有产生 {source} 的步骤"}]
+    issues = []
     inputs = set(matched.get("input") or [])
     if inputs & {"evaluation_fold", "reference_labels", "evaluation_labels"}:
         issues.append({"field": path, "reason": f"{source} 的生成步骤使用了评价折或参考标签"})
@@ -333,12 +364,19 @@ def _producer_issues(claim_id: str, index: int, plan: Mapping, procedure: Mappin
 
 
 def coverage_issues(hypothesis: Mapping, spec: Mapping, entry: Mapping) -> list[dict]:
-    """协议编译期检查：每条 claim 都有可执行、阶段合法、规则可判定的测量方案。"""
+    """协议编译期检查：静态能力始终检查，执行契约只对当前阶段生效。
+
+    Confirmation 专用的测量方案不会要求 Pilot 流程产生 selection_sets；反过来，
+    Pilot 阶段也不能用未声明的指标或缺失的步骤通过编译。
+    """
     issues: list[dict] = []
+    stage = spec.get("experiment_kind")
     declared = {spec.get("primary_metric"), *(spec.get("secondary_metrics") or [])}
     directions = spec.get("metric_directions") or {}
     procedure = spec.get("experimental_procedure") or {}
     frozen_statistics = spec.get("statistical_plan") or {}
+    configured = (hypothesis.get("generated_plan") or {}).get("metrics") or {}
+    universe = (set(hypothesis.get("metric_candidates") or []) | set(configured) | declared)
     for claim in entry.get("claims", []):
         claim_id = str(claim.get("claim_id"))
         if claim.get("legacy_unstructured"):
@@ -371,37 +409,44 @@ def coverage_issues(hypothesis: Mapping, spec: Mapping, entry: Mapping) -> list[
             path = f"claims.{claim_id}.measurement_plans.{index}"
             metric = plan["metric"]
             rule = plan["decision_rule"]
-            if metric not in declared:
-                issues.append({"field": path, "reason": f"指标 {metric} 不在本实验指标集合中"})
+            # 第一层：静态能力与契约完整性。
+            if metric not in universe:
+                issues.append({"field": path, "reason": f"指标 {metric} 未在假设的指标候选中登记"})
             if rule["metric"] != metric:
                 issues.append({"field": f"{path}.decision_rule.metric",
                                "reason": "判定规则的指标与测量指标不一致"})
-            expected = directions.get(metric)
-            if expected and rule["direction"] != expected:
+            expected_direction = directions.get(metric) or configured.get(metric, {}).get("direction")
+            if expected_direction and rule["direction"] != expected_direction:
                 issues.append({"field": f"{path}.decision_rule.direction",
-                               "reason": f"指标方向应为 {expected}"})
+                               "reason": f"指标方向应为 {expected_direction}"})
             if rule["type"] in {"confirmation_threshold", "min_effect"} and "minimum_effect" not in rule:
                 issues.append({"field": f"{path}.decision_rule.minimum_effect",
                                "reason": "阈值规则必须登记最小效应量"})
             if rule["type"] == "feasibility_threshold" and "minimum_value" not in rule:
                 issues.append({"field": f"{path}.decision_rule.minimum_value",
                                "reason": "可行性阈值规则必须登记最低值"})
-            if rule["type"] == "significance":
-                requirement = rule.get("statistical_requirement")
-                if not requirement:
-                    issues.append({"field": f"{path}.decision_rule.statistical_requirement",
-                                   "reason": "显著性规则必须引用冻结统计计划"})
-                else:
-                    mismatch = (frozen_statistics.get("test") != requirement["test"]
-                                or frozen_statistics.get("alternative") != requirement["alternative"]
-                                or abs(float(frozen_statistics.get("alpha", 0)) - float(requirement["alpha"])) > 1e-9)
-                    if mismatch:
-                        issues.append({"field": f"{path}.decision_rule.statistical_requirement",
-                                       "reason": "显著性规则与冻结的 statistical_plan 不一致"})
+            if rule["type"] == "significance" and not rule.get("statistical_requirement"):
+                issues.append({"field": f"{path}.decision_rule.statistical_requirement",
+                               "reason": "显著性规则必须引用冻结统计计划"})
             if rule["type"] == "descriptive" and claim["decision_scope"] != "EXPLORATORY_ONLY":
                 issues.append({"field": f"{path}.decision_rule.type",
                                "reason": "描述性规则不能判定科学主张，只能用于探索性登记"})
-            issues.extend(_producer_issues(claim_id, index, plan, procedure))
+            issues.extend(_producer_capability_issues(claim_id, index, plan))
+            # 第二层：只有当前实验阶段才检查指标声明、统计计划和流程执行。
+            if plan["required_stage"] != stage:
+                continue
+            if metric not in declared:
+                issues.append({"field": path,
+                               "reason": f"当前阶段 {stage} 的实验没有声明指标 {metric}"})
+            if rule["type"] == "significance":
+                requirement = rule["statistical_requirement"]
+                mismatch = (frozen_statistics.get("test") != requirement["test"]
+                            or frozen_statistics.get("alternative") != requirement["alternative"]
+                            or abs(float(frozen_statistics.get("alpha", 0)) - float(requirement["alpha"])) > 1e-9)
+                if mismatch:
+                    issues.append({"field": f"{path}.decision_rule.statistical_requirement",
+                                   "reason": "显著性规则与冻结的 statistical_plan 不一致"})
+            issues.extend(_producer_execution_issues(claim_id, index, plan, procedure))
         aggregation = claim["aggregation_rule"]
         if aggregation["type"] == "any_supporting_evidence" and not aggregation.get("preregistration_reason"):
             issues.append({"field": f"claims.{claim_id}.aggregation_rule",

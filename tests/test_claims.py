@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -31,9 +32,10 @@ def plan(metric: str, *, stage: str = "CONFIRMATION", scope: str = "REGISTERED_S
 
 def claim(identifier: str, plans: list[dict], *, scope: str = "REGISTERED_SCIENTIFIC_CLAIM",
           tier: str = "CONFIRMATORY", kind: str = "metric", aggregation: dict | None = None) -> dict:
-    """构造一条主张。"""
+    """构造一条主张；冻结 Registry 的 claim_id 使用 Hypothesis 命名空间。"""
+    namespaced = identifier if re.match(r"^(?:H[1-9]|LEGACY_)", identifier) else f"H1-{identifier}"
     return {
-        "claim_id": identifier, "hypothesis_id": "H1",
+        "claim_id": namespaced, "hypothesis_id": "H1",
         "statement": f"{identifier} 对应的科学主张需要独立证据判定。",
         "kind": kind, "evidence_kind": "metric", "evidence_tier": tier, "decision_scope": scope,
         "provenance": "PLANNER", "evidence_eligibility": "NEW_CONTRACT",
@@ -46,7 +48,9 @@ def claim(identifier: str, plans: list[dict], *, scope: str = "REGISTERED_SCIENT
 def hypothesis(claims: list[dict] | None) -> dict:
     payload = {"hypothesis_id": "H1", "status": "ACTIVE",
                "claim_aggregation": {"type": "all_required_claims",
-                                     "required_claim_ids": [item["claim_id"] for item in claims or []]}}
+                                     "required_claim_ids": [item["claim_id"] for item in claims or []]},
+               "metric_candidates": sorted({plan["metric"] for item in claims or []
+                                            for plan in item["measurement_plans"]})}
     if claims is not None:
         payload["claims"] = claims
     return payload
@@ -75,6 +79,17 @@ def spec() -> dict:
                             "training_fold_sha256", "selection_method_hash"],
         }]}},
     }
+
+
+def pilot_spec() -> dict:
+    """Pilot 只做性能可行性检查，不要求 Confirmation 专用的稳定性输入。"""
+    value = spec()
+    value.update(experiment_kind="PILOT", secondary_metrics=[],
+                 metric_directions={"balanced_accuracy": "maximize"})
+    value.pop("statistical_plan", None)
+    value["experimental_procedure"] = {"candidate": {"steps": [{
+        "operation": "fit_estimator", "input": ["training_fold"], "output": "model"}]}}
+    return value
 
 
 def run_directory(root: Path, run_id: str = "EXP001-H1") -> Path:
@@ -141,7 +156,7 @@ class ClaimRegistryTests(unittest.TestCase):
     def test_legacy_hypothesis_derives_historical_only_claim(self):
         """旧假设派生 LEGACY 主张，不能据此给出正式支持或反驳。"""
         legacy = hypothesis(None)
-        registry = claim_lib.build_registry("research-001", [legacy])
+        registry = claim_lib.build_registry("research-001", [legacy], allow_legacy=True)
         entry = registry["hypotheses"][0]
         derived = entry["claims"][0]
         self.assertTrue(derived["legacy_unstructured"])
@@ -180,17 +195,43 @@ class ClaimRegistryTests(unittest.TestCase):
         """旧假设冻结时，覆盖统计把派生主张标为 LEGACY。"""
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
-            claim_lib.ensure_frozen_registry(root, "research-001", [hypothesis(None)])
+            claim_lib.ensure_frozen_registry(root, "research-001", [hypothesis(None)], allow_legacy=True)
             summary = read_json(root / "plan" / "claim_registry_summary.json")
             self.assertEqual(summary["source"], "LEGACY_DERIVED")
             self.assertEqual(summary["legacy_ratio"], 1.0)
 
     def test_duplicate_claim_ids_are_rejected(self):
         """claim_id 在全计划唯一，避免写作与证据引用歧义。"""
+        item = hypothesis([claim("C1", [plan("balanced_accuracy")])])
+        duplicate = json.loads(json.dumps(item["claims"][0]))
+        item["claims"] = [item["claims"][0], duplicate]
         with self.assertRaisesRegex(ContractError, "唯一"):
-            claim_lib.build_registry("research-001", [hypothesis([claim("C1", [plan("balanced_accuracy")])]),
-                                                      {**hypothesis([claim("C1", [plan("balanced_accuracy")])]),
-                                                       "hypothesis_id": "H2"}])
+            claim_lib.build_registry("research-001", [item])
+
+    def test_new_research_without_claims_cannot_fall_back_to_legacy(self):
+        """新研究缺结构化主张时直接失败，只有显式允许的旧运行才派生 LEGACY。"""
+        with self.assertRaisesRegex(ContractError, "不能自动降级"):
+            claim_lib.build_registry("research-001", [hypothesis(None)])
+        registry = claim_lib.build_registry("research-001", [hypothesis(None)], allow_legacy=True)
+        self.assertEqual(registry["source"], "LEGACY_DERIVED")
+
+    def test_required_for_claim_must_match_required_indexes(self):
+        """required_for_claim 与 required_plan_indexes 只能有一种事实来源。"""
+        item = claim("C1", [plan("balanced_accuracy"), plan("macro_f1")],
+                     aggregation={"type": "all_required_evidence", "required_plan_indexes": [0]})
+        with self.assertRaisesRegex(ContractError, "required_for_claim"):
+            claim_lib.build_registry("research-001", [hypothesis([item])])
+
+    def test_failure_derived_hypothesis_claim_ids_are_supported(self):
+        """衍生假设使用 H1-R1 命名空间，Claim 与实验 Schema 必须接受。"""
+        item = claim("H1-R1-C1", [plan("balanced_accuracy")])
+        item["hypothesis_id"] = "H1-R1"
+        entry = hypothesis([item])
+        entry["hypothesis_id"] = "H1-R1"
+        entry["claim_aggregation"] = {"type": "all_required_claims", "required_claim_ids": ["H1-R1-C1"]}
+        claim_lib.validate_claim(item)
+        registry = claim_lib.build_registry("research-001", [entry])
+        self.assertEqual(registry["hypotheses"][0]["hypothesis_id"], "H1-R1")
 
 
 class CoverageTests(unittest.TestCase):
@@ -262,7 +303,32 @@ class CoverageTests(unittest.TestCase):
         check = next(row for row in compilation["checks"] if row["check"] == "claim_coverage")
         self.assertEqual(check["status"], "FAIL")
         self.assertNotEqual(check["issues"][0]["field"], "field")
-        self.assertIn("claims.C1", check["issues"][0]["field"])
+        self.assertIn("claims.H1-C1", check["issues"][0]["field"])
+
+    def test_confirmation_measurement_does_not_block_pilot(self):
+        """Confirmation 专用的 selection_sets 不要求 Pilot 流程产生。"""
+        item = claim("C1", [plan("selection_stability_jaccard", input_source="selection_sets", producer={
+            "operation": "repeated_subsampling", "scope": "training_fold_only", "minimum_resamples": 10,
+            "required_outputs": ["selection_sets", "resample_ids", "source_fold_id"],
+            "required_provenance": ["training_fold_sha256", "selection_method_hash"]})])
+        problems = claim_lib.coverage_issues(hypothesis([item]), pilot_spec(),
+                                             {"claims": [item], "claim_aggregation": {}})
+        self.assertEqual(problems, [])
+
+    def test_pilot_stage_still_requires_declared_metric_and_producer(self):
+        """Pilot 阶段自己的测量仍要指标声明和合法流程。"""
+        item = claim("C1", [plan(
+            "balanced_accuracy", stage="PILOT", scope="FEASIBILITY_ONLY", tier="PILOT",
+            input_source="predictions",
+            producer={"operation": "metric_only", "scope": "feature_matrix_only",
+                      "required_outputs": ["predictions"]},
+            rule={"type": "feasibility_threshold", "metric": "balanced_accuracy",
+                  "direction": "maximize", "minimum_value": 0.8})])
+        bare = pilot_spec()
+        bare["experimental_procedure"] = {"candidate": {"steps": []}}
+        problems = claim_lib.coverage_issues(hypothesis([item]), bare,
+                                             {"claims": [item], "claim_aggregation": {}})
+        self.assertTrue(any("没有产生 predictions" in entry["reason"] for entry in problems))
 
 
 class EvidenceTests(unittest.TestCase):
@@ -288,8 +354,8 @@ class EvidenceTests(unittest.TestCase):
         evidence = evaluate_hypothesis(self.root, self.state, tree, tree["hypotheses"][0],
                                        registry, claim_lib.registry_sha256(registry))
         statuses = {item["claim_id"]: item["status"] for item in evidence["claims"]}
-        self.assertEqual(statuses["C1"], "CONTRADICTED")
-        self.assertEqual(statuses["C2"], "UNTESTED")
+        self.assertEqual(statuses["H1-C1"], "CONTRADICTED")
+        self.assertEqual(statuses["H1-C2"], "UNTESTED")
         self.assertEqual(evidence["hypothesis"]["status"], "INCONCLUSIVE")
 
     def test_pilot_only_evidence_waits_for_confirmation(self):
@@ -378,11 +444,45 @@ class EvidenceTests(unittest.TestCase):
         evidence = evaluate_hypothesis(self.root, self.state, tree, tree["hypotheses"][0],
                                        registry, claim_lib.registry_sha256(registry))
         statuses = {item["claim_id"]: item["status"] for item in evidence["claims"]}
-        self.assertEqual(statuses["C1"], "SUPPORTED")
-        self.assertEqual(statuses["C2"], "UNTESTED")
-        stability_plan = next(item for item in evidence["claims"] if item["claim_id"] == "C2")["plans"][0]
+        self.assertEqual(statuses["H1-C1"], "SUPPORTED")
+        self.assertEqual(statuses["H1-C2"], "UNTESTED")
+        stability_plan = next(item for item in evidence["claims"] if item["claim_id"] == "H1-C2")["plans"][0]
         self.assertNotEqual(stability_plan["status"], "MEASURED")
         self.assertEqual(evidence["hypothesis"]["status"], "INCONCLUSIVE")
+
+    def test_failed_confirmation_after_successful_pilot_is_not_pending(self):
+        """Pilot 成功但 Confirmation 失败时，稳定性测量不能再显示为等待确认。"""
+        c2 = claim("C2", [plan("selection_stability_jaccard")])
+        registry = self.registry([c2])
+        run_directory(self.root, "EXP001-H1")
+        failed = node("CONFIRMATION", confirmation_metrics(0.02))
+        failed.update(status="FAILED_POLICY", error="监督评分与概率或伪标签审计输入不一致")
+        tree = {"research_id": "research-001",
+                "hypotheses": [{**hypothesis([c2]), "status": "INCONCLUSIVE"}],
+                "nodes": [node("PILOT", confirmation_metrics(0.02)), failed]}
+        evidence = evaluate_hypothesis(self.root, self.state, tree, tree["hypotheses"][0],
+                                       registry, claim_lib.registry_sha256(registry))
+        plan_record = evidence["claims"][0]["plans"][0]
+        self.assertEqual(plan_record["status"], "MEASUREMENT_INVALID")
+        self.assertEqual(evidence["claims"][0]["status"], "UNTESTED")
+
+    def test_missing_or_non_finite_metric_value_is_invalid(self):
+        """缺失、NaN 或布尔值不能当作 0 分测量。"""
+        for metrics in ({"baseline_balanced_accuracy": 0.9},
+                        {"candidate_balanced_accuracy": float("nan"),
+                         "improvement_balanced_accuracy": 0.05},
+                        {"candidate_balanced_accuracy": True,
+                         "improvement_balanced_accuracy": 0.05}):
+            with self.subTest(metrics=metrics):
+                c1 = claim("C1", [plan("balanced_accuracy")])
+                registry = self.registry([c1])
+                run_directory(self.root, "EXP002-H1")
+                tree = {"research_id": "research-001", "hypotheses": [hypothesis([c1])],
+                        "nodes": [node("CONFIRMATION", metrics)]}
+                evidence = evaluate_hypothesis(self.root, self.state, tree, tree["hypotheses"][0],
+                                               registry, claim_lib.registry_sha256(registry))
+                self.assertEqual(evidence["claims"][0]["plans"][0]["status"], "MEASUREMENT_INVALID")
+                self.assertIsNone(evidence["claims"][0]["plans"][0]["receipt"])
 
     def test_receipt_binds_registry_protocol_and_metric_hashes(self):
         """回执记录 Claim Registry、协议版本、指标实现与监督回执。"""

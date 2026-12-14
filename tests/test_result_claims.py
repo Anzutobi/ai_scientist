@@ -108,7 +108,8 @@ class ResultClaimTests(unittest.TestCase):
         """LEGACY 证据不能生成确定性定量结论。"""
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
-            registry = claim_lib.build_registry("research-001", [{"hypothesis_id": "H1", "status": "ACTIVE"}])
+            registry = claim_lib.build_registry(
+                "research-001", [{"hypothesis_id": "H1", "status": "ACTIVE"}], allow_legacy=True)
             claim_lib.freeze_registry(root, registry)
             write_json_atomic(root / "research" / "claim_evidence.json", {
                 "schema_version": 1, "research_id": "research-001", "generated_at": now_iso(),
