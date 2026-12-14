@@ -206,6 +206,12 @@ class ResearchCliTests(unittest.TestCase):
             tree = read_json(run / "research/tree.json")
             self.assertEqual(tree["status"], "INCONCLUSIVE", tree)
             self.assertEqual({item["hypothesis_id"] for item in tree["hypotheses"]}, {"H1"})
+            registry = read_json(run / "plan/claims.v1.json")
+            self.assertEqual(registry["version"], 1)
+            self.assertEqual([item["hypothesis_id"] for item in registry["hypotheses"]], ["H1"])
+            claim_evidence = read_json(run / "research/claim_evidence.json")
+            self.assertEqual(claim_evidence["registry"]["version"], 1)
+            self.assertEqual([item["hypothesis_id"] for item in claim_evidence["hypotheses"]], ["H1"])
             nodes = [node for node in tree["nodes"] if node["node_type"] == "EXPERIMENT"]
             first_hypothesis = [node for node in nodes if node["hypothesis_id"] == "H1"]
             self.assertEqual([node["spec"]["experiment_kind"] for node in first_hypothesis],
