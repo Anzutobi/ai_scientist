@@ -23,6 +23,7 @@
     "trigger_failure": {"type": "object"},
     "derived_hypothesis": {"type": "object"},
     "derivation_review": {"type": "object"},
+    "exploration": {"type": "object"},
     "user_choice": {"enum": ["APPROVE_SWITCH", "APPROVE_DERIVED_HYPOTHESIS", "STOP_RESEARCH"]},
     "applied_at": {"type": "string", "format": "date-time"}
   }

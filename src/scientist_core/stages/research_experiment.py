@@ -32,7 +32,10 @@ class ResearchExperimentStage:
         try:
             chat = ResearchChat(ctx.run_dir)
             protocol = ProtocolManagement(ctx.run_dir, dict(ctx.state), task, chat, chat.config.model)
-            planner = ResearchPlanner(chat)
+            planner = ResearchPlanner(
+                chat,
+                exploration_enabled=bool(constraints.get("exploration_enabled", False)),
+            )
             mode = load_research_mode(ctx.run_dir)
             manager = ExperimentManager(
                 ctx.run_dir, dict(ctx.state), task,

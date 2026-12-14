@@ -26,6 +26,7 @@ from .claims import (CLAIM_MODE_LEGACY, CLAIM_MODE_NOT_APPLICABLE, CLAIM_MODE_RE
                      validate_hypothesis_claim_contract)
 from .execution import ExecutionError, SupervisorAdapter
 from .experiment_procedure import experiment_arms
+from .exploration import build_outcome, recent_actions, validate_plan
 from .generated_worker import preflight_interventions
 from .human_review import review_form_session, review_record
 from .human_constraints import matches_update
@@ -240,6 +241,9 @@ class ExperimentManager:
             except ContractError:
                 # 留给 run() 报告明确的计划契约错误；任何预留/证据边界仍按未解析模式阻断。
                 self.claim_contract = None
+        constraints = task.get("constraints") or {}
+        self.exploration_enabled = bool(constraints.get("exploration_enabled", False))
+        self.exploration_config = dict(constraints.get("exploration") or {})
 
     def run(self) -> dict:
         """恢复或初始化研究树，按预算推进，直到形成可行性结论。"""
@@ -926,6 +930,10 @@ class ExperimentManager:
                     and (node.get("result_visibility") or node.get("assessment"))]
         raw_request = (previous and (previous.get("amendment_request")
                                      or (previous.get("assessment") or {}).get("protocol_change_request")))
+        exploration_plan = (previous or {}).get("research_decision", {}).get("exploration") \
+            if previous else None
+        if isinstance(exploration_plan, dict) and not raw_request:
+            raw_request = (exploration_plan.get("action") or {}).get("protocol_change_request")
         request = None
         if self.protocol and raw_request and revised_draft is None:
             try:
@@ -1254,6 +1262,8 @@ class ExperimentManager:
             "hypothesis_id": hypothesis["hypothesis_id"], "status": "PLANNED",
             "run_id": f"{tree['research_id']}-{experiment_id}-R01", "spec": spec,
         }
+        if exploration_plan:
+            node["exploration_plan"] = exploration_plan
         if kind == "CONFIRMATION":
             node["pilot_run_id"] = previous.get("pilot_run_id", previous["run_id"])
         if metric_revision:
@@ -1869,6 +1879,9 @@ class ExperimentManager:
             tree["current_hypothesis_id"] = None
             self._save(tree, node["status"], node["run_id"])
             return
+        if node.get("exploration_plan"):
+            directory.mkdir(parents=True, exist_ok=True)
+            write_json_atomic(directory / "exploration_plan.json", node["exploration_plan"])
         if result.get("verification_status") != "VERIFIED":
             raise ExecutionError("FAILED_POLICY", "Supervisor 尚未核验实验结果")
         if node["status"] != "VERIFIED":
@@ -1932,6 +1945,13 @@ class ExperimentManager:
         if not assessment_path.is_file():
             write_json_atomic(assessment_path, assessment)
         node["assessment"] = assessment
+        plan = node.get("exploration_plan")
+        if plan and result.get("verification_status") == "VERIFIED":
+            outcome = build_outcome(
+                plan, run_id=node["run_id"], result=result, assessment=assessment,
+            )
+            node["exploration_outcome"] = outcome
+            write_json_atomic(directory / "exploration_outcome.json", outcome)
         completed_additional = sum(
             item.get("hypothesis_id") == hypothesis["hypothesis_id"]
             and item.get("spec", {}).get("experiment_kind") == "PILOT"
@@ -1965,6 +1985,13 @@ class ExperimentManager:
                      "source_hypothesis": _hypothesis_for_planner(hypothesis),
                      "allowed_derived_ids": allowed_derived_ids,
                      "analysis_report": (diagnostics or {}).get("analysis_report") if diagnostics else None,
+                     "experiment_spec": spec,
+                     "exploration_history": recent_actions(tree["nodes"]),
+                     "parameter_values": self.exploration_config.get("parameter_values") or {},
+                     "replacement": self.exploration_config.get("replacement"),
+                     "replacement_target": self.exploration_config.get("replacement_target"),
+                     "rollback": self.exploration_config.get("rollback"),
+                     "exploration_targets": self.exploration_config.get("targets") or [],
                      "dossier_outcome": "VERIFIED_RESULT"},
                     [_hypothesis_for_planner(item, status="QUEUED") for item in tree["hypotheses"]
                      if item["status"] in {"QUEUED", "PROMISING"}],
@@ -2247,6 +2274,54 @@ class ExperimentManager:
                 decision["status"] = "DEFERRED"
                 decision["rejection_reason"] = "Additional evidence exceeds remaining cell budget"
                 return "Additional evidence is deferred because the remaining experiment budget is insufficient"
+        if action == "REVISE_EXPERIMENT" and self.exploration_enabled:
+            reason = self._validate_exploration_plan(tree, hypothesis, spec, decision)
+            if reason:
+                return reason
+        return None
+
+    def _validate_exploration_plan(self, tree: dict, hypothesis: dict, spec: dict,
+                                   decision: dict) -> str | None:
+        """Manager 独立校验细粒度探索计划，避免 LLM 直接决定任意代码修改。"""
+        plan = decision.get("exploration")
+        errors = validate_plan(plan)
+        if errors:
+            return "ExplorationPlan is invalid: " + "; ".join(errors[:4])
+        if plan.get("parent_run_id") != decision.get("trigger_run_id"):
+            return "ExplorationPlan parent_run_id does not match the trigger run"
+        if plan.get("created_from_decision_id") != decision.get("decision_id"):
+            return "ExplorationPlan decision binding is invalid"
+        if plan.get("baseline_artifact_id") not in {
+            spec.get("baseline_ref"), hypothesis.get("baseline_ref"),
+        }:
+            return "ExplorationPlan baseline does not match the current experiment"
+        remaining_cells = self.budget.get("max_experiment_cells", 24) - tree["budget"]["cells_used"]
+        budget = plan.get("budget") or {}
+        if int(budget.get("max_experiments", 0)) > remaining_cells:
+            return "ExplorationPlan exceeds the remaining experiment cell budget"
+        history = recent_actions(tree["nodes"])
+        action_type = plan["action"]["action_type"]
+        target = plan["action"]["target"]
+        if any(item.get("action_type") == action_type and item.get("target") == target
+               for item in history) and not plan["action"].get("new_reason"):
+            return "ExplorationPlan repeats an executed action without a new reason"
+        change = plan["action"].get("protocol_change_request")
+        if change is None:
+            if plan["action"].get("executable"):
+                return "ExplorationPlan claims executability without a protocol change"
+            return "ExplorationPlan has no executable protocol change"
+        editable = {"dataset_ref", "split_ref", "baseline_ref", "method_ref", "evaluator_ref",
+                    "primary_metric", "secondary_metrics", "metric_directions", "seeds", "resource_budget",
+                    "controls", "min_effect", "promotion_conditions", "stop_conditions", "benchmark_context",
+                    "generated_plan", "experimental_procedure", "statistical_plan"}
+        if change.get("field_path", "").split(".", 1)[0] not in editable:
+            return "ExplorationPlan targets an immutable protocol field"
+        try:
+            current = field_value(spec, change["field_path"])
+        except (KeyError, TypeError, ValueError):
+            return "ExplorationPlan field path cannot be resolved"
+        if current == change.get("proposed_value"):
+            return "ExplorationPlan does not change the target field"
         return None
 
     def _request_next_branch_decision(self, tree: dict, node: dict, hypothesis: dict,

@@ -60,6 +60,7 @@ SCHEMA_FILES = {
     "experiment_dossier": "experiment_dossier.schema.json",
     "failure_record": "failure_record.schema.json",
     "research_decision": "research_decision.schema.json",
+    "exploration_plan": "exploration_plan.schema.json",
     "writer_input": "writer_input.schema.json",
     "writer_claim": "writer_claim.schema.json",
     "claim_plan": "claim_plan.schema.json",

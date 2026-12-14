@@ -20,6 +20,7 @@ from .claims import compile_scientific_claims, validate_claim, validate_hypothes
 from .data_intervention import normalize_interventions, task_interventions
 from .dataset_catalog import dataset_catalog
 from .experiment_procedure import bind_imputation_inputs
+from .exploration import build_candidates, build_diagnosis, build_plan, select_action
 from .generated_evaluator import DIRECTIONS, supported_recipes, validate_metrics
 from .intent import EXPERIMENTAL, INNOVATION, REPRODUCTION, SOLUTION_OPTIMIZATION
 from .metric_definition import validate_metric_discovery
@@ -364,12 +365,14 @@ def _normalize_builtin_metric_recipes(hypothesis: dict) -> None:
 class ResearchPlanner:
     """按不同模式执行科学推理；每个模式共享 llm.py 的 endpoint、model 和 API key。"""
 
-    def __init__(self, chat_json: Optional[ChatJson] = None) -> None:
+    def __init__(self, chat_json: Optional[ChatJson] = None, *,
+                 exploration_enabled: bool = False) -> None:
         """创建 Planner；测试可注入确定性 JSON 生成器。"""
         self._chat_json = chat_json or (lambda messages: llm.chat_json(messages, enable_thinking=False))
         self.calls = 0
         self.scientific_review = None
         self.validation_feedback: str | None = None
+        self.exploration_enabled = exploration_enabled
 
     def classify_intent(self, brief: ResearchBrief) -> dict:
         """根据用户期望的交付物选择研究模式。"""
@@ -2414,6 +2417,44 @@ class ResearchPlanner:
         if action in {"RETRY_SAME_PROTOCOL", "REVISE_EXPERIMENT", "RUN_ADDITIONAL_EVIDENCE"}:
             if assessment.get("verification_status") != "VERIFIED":
                 raise PlannerError("未核验结果不能建议在原协议下追加实验")
+        exploration = None
+        if action == "REVISE_EXPERIMENT" and self.exploration_enabled:
+            spec = dossier_context.get("experiment_spec") or {}
+            diagnosis = build_diagnosis(
+                assessment,
+                dossier_context.get("analysis_report"),
+                {
+                    "evidence_ids": sorted(allowed_refs),
+                    "candidate_targets": dossier_context.get("exploration_targets") or [],
+                    "regression": dossier_context.get("regression") or False,
+                },
+            )
+            context = {
+                "spec": spec,
+                "parent_run_id": assessment.get("run_id"),
+                "decision_id": f"DEC-{assessment.get('run_id')}",
+                "baseline_artifact_id": spec.get("baseline_ref"),
+                "evaluation_protocol_id": (spec.get("protocol_binding") or {}).get("version")
+                or spec.get("evaluator_ref"),
+                "primary_metric": spec.get("primary_metric"),
+                "direction": (spec.get("metric_directions") or {}).get(
+                    spec.get("primary_metric"), "maximize"),
+                "min_effect": spec.get("min_effect"),
+                "stop_conditions": spec.get("stop_conditions"),
+                "history": dossier_context.get("exploration_history") or [],
+                "parameter_values": dossier_context.get("parameter_values") or {},
+                "replacement": dossier_context.get("replacement"),
+                "replacement_target": dossier_context.get("replacement_target"),
+                "rollback": dossier_context.get("rollback"),
+                "budget": remaining_budget,
+            }
+            candidates = build_candidates(diagnosis, context)
+            selected = select_action(candidates, history=context["history"], budget=remaining_budget)
+            if selected is not None:
+                exploration = build_plan(
+                    selected, diagnosis=diagnosis, context=context, candidates=candidates,
+                )
+                result["exploration"] = exploration
         decision = {
             "schema_version": 1, "decision_id": f"DEC-{assessment['run_id']}",
             "trigger_run_id": assessment["run_id"],
@@ -2424,6 +2465,8 @@ class ResearchPlanner:
         }
         if derived is not None:
             decision["derived_hypothesis"] = derived
+        if exploration is not None:
+            decision["exploration"] = exploration
         validate_artifact("research_decision", decision)
         return decision
 

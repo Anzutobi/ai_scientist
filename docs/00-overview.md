@@ -1,8 +1,8 @@
 # 00 · 总体架构
 
-本文定义系统的分层、数据流、状态机、门禁与预算。各模块细节见 `01`–`10`，结构化产物契约见 `schemas/`。
+本文定义系统的分层、数据流、状态机、门禁与预算。各模块细节见 `01`–`11`，结构化产物契约见 `schemas/`。
 
-**当前 Research 闭环状态**：知识综合、创新选题筛查、可恢复的单活跃假设 Research Tree、Supervisor 结果核验、确定性 ErrorAnalysis、按需 DA Worker 探索、Manager Dossier/Report 和实验型证据约束 Writer 均有代码路径。跨候选切换与衍生假设先停在 `WAITING_HUMAN`，预算与组件暂停保存研究树检查点。
+**当前 Research 闭环状态**：知识综合、创新选题筛查、可恢复的单活跃假设 Research Tree、Supervisor 结果核验、确定性 ErrorAnalysis、按需 DA Worker 探索、Manager Dossier/Report 和实验型证据约束 Writer 均有代码路径。跨候选切换与衍生假设先停在 `WAITING_HUMAN`，预算与组件暂停保存研究树检查点。`REVISE_EXPERIMENT` 之上增加了实验级探索层（`ExplorationPlan`），详见 `11-exploration-decision-space.md`。
 
 ---
 
