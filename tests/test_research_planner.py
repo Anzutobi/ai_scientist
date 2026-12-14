@@ -135,6 +135,17 @@ class PlannerTests(unittest.TestCase):
         with self.assertRaisesRegex(PlannerError, "packages"):
             ResearchPlanner._validate_hypothesis(idea, {"EV_001", "EV_002"}, self.brief())
 
+    def test_scientific_claim_metric_must_be_measured_by_experiment(self):
+        """主张引用的指标必须出现在实验指标定义中，否则在 PLAN 阶段拒绝。"""
+        idea = forecasting_hypothesis("H1")
+        idea["scientific_claims"] = [{
+            "claim_id": "C1", "statement": "Seed-level recall variability improves.",
+            "metric": "seed_recall_std", "direction": "minimize",
+            "required_stage": "PILOT", "minimum_effect": 0.01,
+        }]
+        with self.assertRaisesRegex(PlannerError, "未被实验指标定义覆盖"):
+            ResearchPlanner._validate_hypothesis(idea, {"EV_001", "EV_002"}, self.brief())
+
     def test_idea_revision_preserves_controller_owned_hypothesis_id(self):
         """修订稿即使重写了对象 ID，Planner 仍保留编排器分配的稳定身份。"""
         original = {"hypothesis_id": "H2", "related_evidence_ids": ["EV_001"]}

@@ -266,10 +266,12 @@ class ResearchPlanner:
             "再从提供的文献证据中归纳有出处的候选 Gap。区分已报告事实与未解决问题。"
             "不能因为材料中没有提到某项方法就断言它未被研究。每个 candidate_gap 必须绑定输入证据，"
             "证据不足的内容放入 unknowns。只返回 research_question、target_setting、target_phenomenon、"
-            "candidate_gaps（每项含 gap/evidence_refs）、unknowns、evidence_refs。",
+            "candidate_gaps（每项含 gap/evidence_refs）、unknowns、evidence_refs。"
+            "严格遵循 innovation_frame_schema，不得添加 type 或其他未声明字段。",
             {"user_research_question": brief.research_question, "background": brief.background,
              "domain": brief.domain, "literature_synthesis": dict(synthesis),
              "literature_evidence": _compact(rows[:30], 950),
+             "innovation_frame_schema": load_schema("innovation_frame"),
              "valid_evidence_ids": sorted(valid_ids)},
         )
         result.update(schema_version=1)
@@ -385,7 +387,9 @@ class ResearchPlanner:
                 "claim_id 用 C1、C2…；每条写 statement、metric、direction、required_stage、role，"
                 "并给出 minimum_effect 或 statistical_requirement 之一。主指标一条 role=primary；"
                 "关键护栏指标一条 role=guardrail，minimum_effect 可写成负的容忍下限。"
-                "所有主张指标必须出现在 metric_candidates，主指标必须与 primary_endpoint 一致。"
+                "所有主张指标必须出现在 metric_candidates 且被 generated_plan.metrics 实际测量；"
+                "主指标必须与 primary_endpoint 一致。需要形成最终科学结论的主主张与护栏主张使用 "
+                "required_stage=CONFIRMATION；PILOT 只用于明确标注的可行性预实验主张。"
             )
             if self.validation_feedback:
                 system_prompt += (
@@ -729,6 +733,20 @@ class ResearchPlanner:
                         f"指标 {name} 与任务类型或标签不兼容，可用配方为 {', '.join(sorted(allowed))}",
                         f"generated_plan.metrics.{name}.recipe",
                     )
+            if hypothesis.get("scientific_claims"):
+                claim_ids = set()
+                measured = set(hypothesis.get("metric_candidates", [])) | set(config["metrics"])
+                for claim in compile_scientific_claims(hypothesis):
+                    validate_claim(claim, source="Planner scientific claim")
+                    if claim["claim_id"] in claim_ids:
+                        raise PlannerError("科学主张 ID 必须唯一", "scientific_claims")
+                    claim_ids.add(claim["claim_id"])
+                    for plan in claim["measurement_plans"]:
+                        if plan["metric"] not in measured:
+                            raise PlannerError(
+                                f"科学主张 {claim['claim_id']} 的指标 {plan['metric']} 未被实验指标定义覆盖",
+                                "scientific_claims",
+                            )
             entry = generated_entry(hypothesis)
             if endpoint := hypothesis.get("primary_endpoint"):
                 hypothesis.update(_normalize_endpoints(hypothesis, entry["metrics"], endpoint["metric"]))
@@ -751,19 +769,6 @@ class ResearchPlanner:
             transductive_requested = True
         if uses_evaluation_samples and not transductive_requested:
             raise PlannerError("自训练/伪标签候选把 held-out 测试样本纳入训练，存在数据泄漏", "method_candidates")
-        if hypothesis.get("scientific_claims"):
-            claim_ids = set()
-            for claim in compile_scientific_claims(hypothesis):
-                validate_claim(claim, source="Planner scientific claim")
-                if claim["claim_id"] in claim_ids:
-                    raise PlannerError("科学主张 ID 必须唯一", "scientific_claims")
-                claim_ids.add(claim["claim_id"])
-                for plan in claim["measurement_plans"]:
-                    if plan["metric"] not in hypothesis.get("metric_candidates", []):
-                        raise PlannerError(
-                            f"科学主张 {claim['claim_id']} 的指标 {plan['metric']} 不在指标候选中",
-                            "scientific_claims",
-                        )
         return hypothesis
 
     def review_innovation_novelty(

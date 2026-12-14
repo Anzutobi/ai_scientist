@@ -143,7 +143,8 @@ def compile_scientific_claims(hypothesis: Mapping) -> list[dict]:
         else:
             rule.update(type="descriptive")
         claims.append({
-            "claim_id": draft["claim_id"], "hypothesis_id": hypothesis["hypothesis_id"],
+            "claim_id": f"{hypothesis['hypothesis_id']}-{draft['claim_id']}",
+            "hypothesis_id": hypothesis["hypothesis_id"],
             "statement": draft["statement"], "kind": "metric", "evidence_kind": "metric",
             "evidence_tier": tier, "decision_scope": scope,
             "provenance": "PLANNER", "evidence_eligibility": "NEW_CONTRACT",

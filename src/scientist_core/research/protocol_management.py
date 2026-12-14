@@ -34,7 +34,8 @@ charter 核对任务边界和硬约束。evaluation 核对指标定义、标签�
 尤其是对照、变量、划分、重复、评价、统计单位和晋升条件。检查变更是否由已经可见的结果驱动，推断有疑问时保留局限。
 指标是否已有可信计算实现属于执行能力检查，不代表假设真假。自定义公式的 Planner 自报样例不能单独证明计算器正确，需审查 expected 值能否独立推导或核对；无法确认时要求人工介入。常规可修问题返回 NEEDS_REVISION。
 如果需要独立查证，可要求查找论文。只返回 JSON 对象，verdict 选 APPROVED、NEEDS_REVISION、NEEDS_EVIDENCE 或 HUMAN_REVIEW_REQUIRED。
-同时返回 reason、issues（含 issue_id、category、field、reason、action 的对象数组）、evidence_refs（只可引用输入 ID）。
+同时返回 reason、issues（含 issue_id、category、field、reason、action 的对象数组）、evidence_refs
+（只可引用输入文献的 paper_id，或草案中的 dataset_ref、hypothesis_id、split_ref）。
 每条需退修的意见还要提供 revision_example 字符串：结合 charter 中用户原问题、背景、预算、已冻结字段和当前阶段，
 举出一段可直接理解的修改后字段值、步骤或公式。例如训练折有未用于拟合的校准子集时，可示例校准步骤输入和输出。
 说明示例适用的前提，不能捏造引文、数据或运行结果；若关键事实缺失，给出条件式示例。
@@ -51,7 +52,11 @@ issue_id 使用稳定的小写英文标识。同一字段上的不同根因必�
 只有 NEEDS_EVIDENCE 时提供 search_query，使用公共学术关键词或论文题名，不含私有背景或本地信息。
 每个问题还须有 severity（blocking 或 warning）和 blocking_scope（PILOT、CONFIRMATION 或两者组成的数组）。
 warning 是非阻断建议，使用空数组；只影响确认实验的必要修改使用 blocking 和 ["CONFIRMATION"]。
-通过时可返回非阻断建议；退修或人工时至少指出一条问题和下一步。审稿只提出建议，不能自己改写或生效协议。"""
+通过时可返回非阻断建议；退修或人工时至少指出一条问题和下一步。审稿只提出建议，不能自己改写或生效协议。
+返回对象必须严格形如 {"verdict":"APPROVED|NEEDS_REVISION|NEEDS_EVIDENCE|HUMAN_REVIEW_REQUIRED","reason":"非空",
+"issues":[{"issue_id":"小写英文","category":"非空","field":"草案字段","reason":"非空","action":"非空",
+"severity":"blocking|warning","blocking_scope":["PILOT"|"CONFIRMATION"]}],"evidence_refs":["仅输入中出现的 ID"]}。
+APPROVED 时 issues 可为空；其他裁决至少一条 issue。不要输出 schema 之外的顶层字段。"""
 
 
 def digest(value: dict) -> str:
@@ -71,6 +76,41 @@ def identify_issue(item: dict) -> dict:
     fingerprint = digest({"field": field, "reason": " ".join(item["reason"].split())})
     return {"issue_id": f"legacy-{fingerprint[:24]}", "category": "protocol",
             "severity": "blocking", "blocking_scope": list(EXPERIMENT_STAGES), **item}
+
+
+def review_response_problem(response: object, available: set[str]) -> str:
+    """返回审稿回复不符合契约的具体原因；空字符串表示通过。"""
+    if not isinstance(response, dict):
+        return "没有返回 JSON 对象"
+    verdict = response.get("verdict")
+    if verdict not in ("APPROVED", "NEEDS_REVISION", "NEEDS_EVIDENCE", "HUMAN_REVIEW_REQUIRED"):
+        return f"verdict 非法：{verdict!r}"
+    reason = response.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        return "reason 为空"
+    issues = response.get("issues", [])
+    if not isinstance(issues, list):
+        return "issues 不是数组"
+    for index, item in enumerate(issues):
+        if not isinstance(item, dict):
+            return f"issues[{index}] 不是对象"
+        for key in ("field", "reason", "action"):
+            if not isinstance(item.get(key), str) or not item[key].strip():
+                return f"issues[{index}].{key} 缺失或为空"
+        if "issue_id" in item and (not isinstance(item["issue_id"], str)
+                                   or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,79}", item["issue_id"])):
+            return f"issues[{index}].issue_id 非法"
+        if "category" in item and (not isinstance(item["category"], str) or not item["category"].strip()):
+            return f"issues[{index}].category 为空"
+    refs = response.get("evidence_refs", [])
+    if not isinstance(refs, list):
+        return "evidence_refs 不是数组"
+    unknown = [ref for ref in refs if not isinstance(ref, str) or ref not in available]
+    if unknown:
+        return "引用了输入之外的证据 ID：" + ", ".join(map(str, unknown[:5]))
+    if verdict in ("NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED") and not issues:
+        return "该裁决必须至少包含一条 issue"
+    return ""
 
 
 def _contradicts_minority_audit(item: dict, fields: dict) -> bool:
@@ -1115,23 +1155,22 @@ class ProtocolManagement:
         """约束审稿输出以及证据引用，证据不足时返回可跟进的决定。"""
         response = self.chat([{"role": "system", "content": system_prompt},
                               {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}])
-        if not isinstance(response, dict):
-            raise ContractError("协议审稿人没有返回对象")
+        available = {row["paper_id"] for row in payload["evidence"]}
+        draft = payload.get("draft") or {}
+        for key in ("dataset_ref", "hypothesis_id", "split_ref"):
+            value = draft.get(key)
+            if isinstance(value, str) and value:
+                available.add(value)
+        problem = review_response_problem(response, available)
+        if problem:
+            try:
+                write_json_atomic(self.root / "research" / "protocol_review_invalid.json",
+                                  {"reason": problem, "response": response, "at": now_iso()})
+            except OSError:
+                pass
+            raise ContractError(f"协议审稿回复无效：{problem}")
         verdict, reason = response.get("verdict"), response.get("reason")
         issues, refs = response.get("issues", []), response.get("evidence_refs", [])
-        available = {row["paper_id"] for row in payload["evidence"]}
-        if (verdict not in ("APPROVED", "NEEDS_REVISION", "NEEDS_EVIDENCE", "HUMAN_REVIEW_REQUIRED")
-                or not isinstance(reason, str) or not reason.strip() or not isinstance(issues, list)
-                or any(not isinstance(item, dict) or any(
-                    not isinstance(item.get(key), str) or not item[key].strip() for key in ("field", "reason", "action")
-                ) for item in issues)
-                or any("issue_id" in item and (not isinstance(item["issue_id"], str)
-                           or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,79}", item["issue_id"]))
-                       or "category" in item and (not isinstance(item["category"], str) or not item["category"].strip())
-                       for item in issues)
-                or (verdict in ("NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED") and not issues)
-                or not isinstance(refs, list) or not all(isinstance(ref, str) and ref in available for ref in refs)):
-            raise ContractError("协议审稿回复缺少有效裁决、问题或可核验引用")
         query = response.get("search_query")
         # 可选元数据为 null 时等价于省略；明确给出的对象仍接受完整校验。
         issues = [{key: value for key, value in item.items()

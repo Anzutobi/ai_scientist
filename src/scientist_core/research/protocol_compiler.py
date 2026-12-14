@@ -82,8 +82,9 @@ def compile_protocol(spec: dict, hypothesis: dict, metric_directions: dict,
     checks = []
     def record(name, problems, applicable):
         """区分程序核验、失败和草案未提供该结构三种状态。"""
-        checks.append({"check": name, "status": "FAIL" if problems else "PASS" if applicable else "NOT_APPLICABLE",
-                       "issues": [{"field": field, "reason": detail} for field, detail in problems]})
+        pairs = [(item["field"], item["reason"]) if isinstance(item, dict) else item for item in problems]
+        checks.append({"check": name, "status": "FAIL" if pairs else "PASS" if applicable else "NOT_APPLICABLE",
+                       "issues": [{"field": field, "reason": detail} for field, detail in pairs]})
     record("primary_endpoint", [("primary_endpoint", endpoint)] if endpoint else [], hypothesis.get("primary_endpoint"))
     record("paired_design", design, spec.get("controls"))
     record("data_lineage", procedure_problems(procedure, registered_inputs=registered_inputs), steps)

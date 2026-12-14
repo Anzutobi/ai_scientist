@@ -261,6 +261,8 @@ class CoverageTests(unittest.TestCase):
                                        claim_entry={"claims": [item], "claim_aggregation": {}})
         check = next(row for row in compilation["checks"] if row["check"] == "claim_coverage")
         self.assertEqual(check["status"], "FAIL")
+        self.assertNotEqual(check["issues"][0]["field"], "field")
+        self.assertIn("claims.C1", check["issues"][0]["field"])
 
 
 class EvidenceTests(unittest.TestCase):
@@ -318,8 +320,8 @@ class EvidenceTests(unittest.TestCase):
                 "nodes": [node("CONFIRMATION", confirmation_metrics(0.07, selection_sets=0.30))]}
         evidence = evaluate_tree(self.root, self.state, tree, registry)
         statuses = {item["claim_id"]: item["status"] for item in evidence["claims"]}
-        self.assertEqual(statuses["C1"], "SUPPORTED")
-        self.assertEqual(statuses["C2"], "CONTRADICTED")
+        self.assertEqual(statuses["H1-C1"], "SUPPORTED")
+        self.assertEqual(statuses["H1-C2"], "CONTRADICTED")
         self.assertEqual(evidence["hypotheses"][0]["status"], "CONTRADICTED")
 
     def test_pilot_support_does_not_override_confirmation_contradiction(self):

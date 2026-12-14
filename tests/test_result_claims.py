@@ -28,7 +28,7 @@ def evidence_snapshot(registry: dict, *, status: str = "SUPPORTED") -> dict:
         "schema_version": 1, "research_id": "research-001", "generated_at": now_iso(),
         "registry": {"version": 1, "sha256": claim_lib.registry_sha256(registry)},
         "claims": [{
-            "claim_id": "C1", "hypothesis_id": "H1", "status": status,
+            "claim_id": "H1-C1", "hypothesis_id": "H1", "status": status,
             "status_reason": "按预登记规则判定", "plans": [{
                 "plan_index": 0, "metric": "balanced_accuracy", "required_stage": "CONFIRMATION",
                 "evidence_tier": "CONFIRMATORY", "decision_scope": "REGISTERED_SCIENTIFIC_CLAIM",
@@ -37,7 +37,7 @@ def evidence_snapshot(registry: dict, *, status: str = "SUPPORTED") -> dict:
                             "improvement": 0.07},
             }],
         }],
-        "hypotheses": [{"hypothesis_id": "H1", "status": status, "claim_statuses": {"C1": status}}],
+        "hypotheses": [{"hypothesis_id": "H1", "status": status, "claim_statuses": {"H1-C1": status}}],
     }
 
 
@@ -74,14 +74,14 @@ class ResultClaimTests(unittest.TestCase):
             self.assertEqual(len(claims), 1)
             claim = claims[0]
             self.assertEqual(claim["claim_id"], "claim-001")
-            self.assertEqual(claim["scientific_claim_id"], "C1")
+            self.assertEqual(claim["scientific_claim_id"], "H1-C1")
             self.assertEqual(claim["evidence_status"], "SUPPORTED")
             self.assertEqual(claim["claim_type"], "confirmatory")
             self.assertIn("0.9700", claim["text"])
             self.assertIn("0.9000", claim["text"])
             self.assertIn("[0.0200, 0.1200]", claim["text"])
             self.assertIn("0.0180", claim["text"])
-            self.assertIn("C1 was SUPPORTED", claim["text"])
+            self.assertIn("H1-C1 was SUPPORTED", claim["text"])
             self.assertEqual(claim["supports"], ["H1"])
 
     def test_contradiction_becomes_negative_result_claim(self):

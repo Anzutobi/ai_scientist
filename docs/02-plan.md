@@ -185,7 +185,7 @@ Planner 不能只写"新方法优于基线"，还要把研究要验证什么写�
 
 | 字段 | 含义 |
 |---|---|
-| `claim_id` | `C1`、`C2`…，在同一假设内唯一 |
+| `claim_id` | `C1`、`C2`…；编译为注册表时加假设前缀（如 `H1-C1`），保证全局唯一 |
 | `statement` | 待验证的科学陈述 |
 | `metric` / `direction` | 判定该主张的指标与改善方向 |
 | `required_stage` | `PILOT` 或 `CONFIRMATION`，确认性主张只能用确认实验判定 |

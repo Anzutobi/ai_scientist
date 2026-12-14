@@ -601,14 +601,14 @@ class ResearchWriterTests(unittest.TestCase):
                 "claim_id": "claim-001", "text": result_text, "claim_type": "confirmatory",
                 "supports": ["H1"], "evidence": [{"kind": "dossier", "ref": dossier["dossier_path"]}],
                 "uncertainty": "One registered dataset and split limit generalization.",
-                "section": "Results", "scientific_claim_id": "C1",
+                "section": "Results", "scientific_claim_id": "H1-C1",
                 "evidence_status": "SUPPORTED", "required_stage": "CONFIRMATION",
             }]
             with patch("scientist_core.research.writer.build_result_claims", return_value=deterministic):
                 result = write_research_report(root, lambda _: response)
             claims = [json.loads(line) for line in (root / result["claims"]).read_text(encoding="utf-8").splitlines()]
             self.assertEqual(len(claims), 2)
-            self.assertEqual(claims[0]["scientific_claim_id"], "C1")
+            self.assertEqual(claims[0]["scientific_claim_id"], "H1-C1")
             self.assertEqual(claims[1]["text"], qualitative)
             self.assertEqual(claims[1]["claim_id"], "claim-002")
             self.assertTrue((root / "paper/result_claims.jsonl").is_file())
