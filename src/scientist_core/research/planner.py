@@ -155,9 +155,10 @@ RUN 必须选择输入中的 question_id。SKIP 的 question_id 为 null。
 """
 
 
-def _pilot_guidance(brief: object = None) -> str:
-    """按任务动态加载实验设计与预实验 Skill，用于设计、评估和续跑决策。"""
-    return skill_context_for("EXP", brief, purpose="experiment_design")
+def _pilot_guidance(brief: object = None, *, experiment_kind: str | None = None) -> str:
+    """按实验阶段加载通用/领域 Skill；pilot-experiment 只用于 Pilot 设计。"""
+    purpose = "pilot_design" if experiment_kind == "PILOT" else "experiment_design"
+    return skill_context_for("EXP", brief, purpose=purpose)
 
 
 class PlannerError(RuntimeError):
@@ -1208,7 +1209,7 @@ class ResearchPlanner:
     ) -> Dict[str, Any]:
         """为活跃假设设计 Pilot，并将结果校验为 ExperimentSpec。"""
         entries = list(catalog)
-        guidance = _pilot_guidance(brief)
+        guidance = _pilot_guidance(brief, experiment_kind=kind)
         pilot_sample_fraction = previous.get("pilot_sample_fraction") if previous else PILOT_SAMPLE_FRACTION
         context = {
             "experiment_schema": load_schema("experiment"),
@@ -1531,7 +1532,10 @@ class ResearchPlanner:
         ]
         if verified_result.get("condition_metrics"):
             evidence["condition_metrics"] = verified_result["condition_metrics"]
-        prompt = ASSESSMENT_SYSTEM + (_pilot_guidance() if experiment["experiment_kind"] == "PILOT" else "")
+        domain = research_context.get("domain")
+        brief = {"domain": domain} if isinstance(domain, str) and domain.strip() else None
+        purpose = "pilot_assessment" if experiment["experiment_kind"] == "PILOT" else "experiment_assessment"
+        prompt = ASSESSMENT_SYSTEM + skill_context_for("EXP", brief, purpose=purpose)
         if experiment["experiment_kind"] == "PILOT" and experiment.get("pilot_feasibility"):
             prompt += (
                 "\npilot_feasibility 要求配对训练和评分经过核验。promotion_conditions 只用于确认实验，"
@@ -1607,6 +1611,9 @@ class ResearchPlanner:
         finding_ids = {item.get("finding_id") for item in findings if isinstance(item, Mapping)}
         allowed_refs = allowed_evidence | {f"analysis:{item}" for item in finding_ids if item}
         available_targets = {item.get("hypothesis_id") for item in hypotheses}
+        domain = dossier_context.get("domain")
+        skill_brief = {"domain": domain} if isinstance(domain, str) and domain.strip() else None
+        skill_purpose = "pilot_assessment" if pilot else "experiment_assessment"
         result = self._ask(
             "根据已核验的单次 RunAssessment、ExperimentDossier 摘要、研究历史和剩余预算提出下一步 ResearchDecision。"
             "当前决策不代表已执行。统计事实以输入为准，引用必须绑定已核验 EvaluationRecord 或 analysis finding。"
@@ -1617,7 +1624,7 @@ class ResearchPlanner:
             "RUN_CONFIRMATION 延续当前方案，只在已复核可行性且预算允许时使用，引用本次 Pilot 的核验记录。"
             "SPAWN_HYPOTHESIS 还必须附带完整 derived_hypothesis，包含非空 scientific_claims、"
             "可测量的指标、Confirmation 阶段的判定规则与可执行实验定义；不得通过删除 Claim 或 LEGACY 绕过。"
-            + (_pilot_guidance() if pilot else ""),
+            + skill_context_for("EXP", skill_brief, purpose=skill_purpose),
             {"run_assessment": dict(assessment), "dossier_context": dict(dossier_context),
              "remaining_hypotheses": hypotheses,
              "research_history": history,

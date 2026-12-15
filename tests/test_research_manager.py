@@ -686,6 +686,44 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(manager.claim_registry["version"], 2)
         self.assertIn("H1-R1", [item["hypothesis_id"] for item in manager.claim_registry["hypotheses"]])
 
+    def test_manager_passes_research_domain_to_analysis_and_decision_contexts(self):
+        """结果分析与 ResearchDecision 的上下文必须携带任务 domain 供 Skill 匹配。"""
+        class DomainPlanner(FakePlanner):
+            def __init__(self):
+                super().__init__()
+                self.analysis_context = None
+                self.decision_context = None
+
+            def analyze_experiment(self, spec, result, context):
+                self.analysis_context = dict(context)
+                assessment = super().analyze_experiment(spec, result, context)
+                if spec["hypothesis_id"] == "H1":
+                    assessment.update(recommended_action="SWITCH_HYPOTHESIS",
+                                      scientific_status="INCONCLUSIVE",
+                                      supporting_evidence_ids=[])
+                return assessment
+
+            def propose_research_decision(self, assessment, context, candidates, history, budget):
+                self.decision_context = dict(context)
+                return {
+                    "schema_version": 1, "decision_id": f"DEC-{assessment['run_id']}",
+                    "trigger_run_id": assessment["run_id"], "source_hypothesis_id": "H1",
+                    "proposed_action": "SWITCH_HYPOTHESIS", "target_hypothesis_id": "H2",
+                    "reason": "H2 remains a useful independent candidate after H1 ended.",
+                    "evidence_refs": assessment["supporting_evidence_ids"],
+                    "required_checks": ["BUDGET", "PROTOCOL"],
+                    "user_approval_required": True, "status": "PENDING_VALIDATION",
+                }
+
+        planner = DomainPlanner()
+        task = {"question": self.plan["research_question"], "domain": "machine-learning",
+                "budget": self.task["budget"], "constraints": {}}
+        manager = ExperimentManager(self.root, read_json(self.root / "state.json"), task,
+                                    planner, FakeSupervisor())
+        manager.run()
+        self.assertEqual(planner.analysis_context["domain"], "machine-learning")
+        self.assertEqual(planner.decision_context["domain"], "machine-learning")
+
 
 def manager_state() -> dict:
     """提供预算开始时间。"""

@@ -4,7 +4,8 @@ description: >-
   跨领域通用科研实验设计方法：从科学主张反推可证伪实验，选择基线与对照，识别混杂因素，
   明确可执行操作和测量，设计统计与预算，并区分 Pilot 与 Confirmation 的职责。
 stages: [PLAN, EXP]
-purposes: [hypothesis, experiment_design, protocol_review]
+purposes: [hypothesis, experiment_design, protocol_review, pilot_design, pilot_review,
+           experiment_assessment, pilot_assessment]
 triggers:
   - experiment
   - hypothesis

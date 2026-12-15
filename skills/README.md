@@ -67,6 +67,10 @@ Deep Read 属于论文方法与设计抽取，注入 `paper-method-extraction`�
 `experiment-design`。Skill 中推荐的方法只有在当前 Worker、Evaluator、数据格式和环境
 支持时才可执行；添加新领域 Skill 只扩展知识层面，不代表执行端已具备该领域能力。
 
+阶段边界：`pilot-experiment` 只用于 Pilot 设计、Pilot 审稿和 Pilot 结果分析/续跑决策；
+Confirmation 的设计、审稿与普通评估只加载通用实验设计与匹配的领域 Skill。
+结果分析和 ResearchDecision 从现有上下文的 `domain` 获取领域；无法确定领域时仅加载通用指导。
+
 ## 命令
 
 ```bash

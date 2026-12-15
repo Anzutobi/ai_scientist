@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Callable
+from typing import Callable, Mapping
 
 from ..capabilities.deep_read import deep_read
 from ..capabilities.paper_enrichment import build_paper_evidence
@@ -63,6 +63,38 @@ def digest(value: dict) -> str:
     """计算 JSON 规范化摘要，使协议校验不受字段顺序影响。"""
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
                                      separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+
+
+def _spec_metric_names(spec: Mapping) -> set[str]:
+    """当前 ExperimentSpec 实际涉及的指标名，用于按需提供测量契约说明。"""
+    names = set()
+    primary = spec.get("primary_metric")
+    if isinstance(primary, str) and primary:
+        names.add(primary)
+    for item in spec.get("secondary_metrics") or []:
+        if isinstance(item, str) and item:
+            names.add(item)
+    generated = spec.get("generated_plan")
+    metrics = generated.get("metrics") if isinstance(generated, Mapping) else None
+    if isinstance(metrics, Mapping):
+        names.update(str(name) for name in metrics)
+    directions = spec.get("metric_directions")
+    if isinstance(directions, Mapping):
+        names.update(str(name) for name in directions)
+    return names
+
+
+def _measurement_context_notes(spec: Mapping) -> dict:
+    """仅对当前 Spec 实际使用的指标提供评价器输入输出说明。"""
+    notes = {}
+    if "selection_stability_jaccard" in _spec_metric_names(spec):
+        notes["selection_stability_jaccard"] = {
+            "raw_inputs": "训练折内重复子采样产生的多个特征集合（selection_sets）",
+            "result": "评分器计算的特征集合两两 Jaccard 均值",
+            "note": "评分器已实现该计算；审查两臂如何产生合法的 selection_sets，"
+                    "不要要求 Worker 重写评分公式。",
+        }
+    return notes
 
 
 def issue(field: str, reason: str, action: str) -> dict:
@@ -719,6 +751,9 @@ class ProtocolManagement:
                 spec.get("generated_plan", {}).get("metrics", {}).items()
             },
         }
+        measurement_contracts = _measurement_context_notes(spec)
+        if measurement_contracts:
+            context["active_measurement_contracts"] = measurement_contracts
         if planner_reply:
             context["planner_reply"] = planner_reply
         if human_review:
@@ -1051,12 +1086,16 @@ class ProtocolManagement:
                 "verified_preflight 存在时，包含对冻结数据真实试算所得的各条件掩码统计。"
                 "只要求重复其已有实现或诊断的意见使用 category=controller_intervention_proof。"
                 "少数类编码以 observed_data 的实际计数为准；不得凭类别名称或常见二分类惯例否定其编码。"
-                "selection_stability_jaccard 由评分器对训练子采样特征集合计算两两 Jaccard 的均值，"
-                "审查两臂如何产生集合，无需 Worker 重写评分公式。"
                 "resource_budget.max_evaluator_calls 是每个训练单元的评分调用上限。"
                 "controller_evaluator_budget 给出整个实验核算出的单元数和评分次数。"
                 "仅因混淆单元上限和总次数而要求改写前者时，使用 category=per_cell_evaluator_budget。"
                 "使用 category=statistical_power 标记只关乎最终推断的样本量、种子或显著性建议。"
+            )
+        if kind == "experiment" and context.get("active_measurement_contracts"):
+            reviewer += (
+                "\n当前实验实际使用的指标输入输出契约见 context.active_measurement_contracts。"
+                "其中已列出的评价器输入与计算方式由程序核验；审查两臂如何产生这些合法输入，"
+                "不要要求 Worker 重写已验证的评分公式。"
             )
         if kind == "experiment" and draft.get("experiment_kind") == "PILOT":
             reviewer += (
@@ -1103,7 +1142,8 @@ class ProtocolManagement:
             brief = {"domain": self.task.get("domain"),
                      "research_question": self.task.get("question"),
                      "background": self.task.get("background")}
-            reviewer += skill_context_for("EXP", brief, purpose="protocol_review")
+            purpose = "pilot_review" if draft.get("experiment_kind") == "PILOT" else "protocol_review"
+            reviewer += skill_context_for("EXP", brief, purpose=purpose)
         review = self._ask(payload, system_prompt=reviewer)
         if review["verdict"] == "NEEDS_EVIDENCE":
             record["search"], found = self._search(review.get("search_query", ""))

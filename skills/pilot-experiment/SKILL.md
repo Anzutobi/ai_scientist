@@ -2,7 +2,7 @@
 name: pilot-experiment
 description: 设计小规模预实验，并用已核验结果判断是否值得进入确认实验
 stages: [EXP]
-purposes: [pilot_design, experiment_design, protocol_review]
+purposes: [pilot_design, pilot_review, pilot_assessment]
 triggers: [pilot, 预实验]
 ---
 

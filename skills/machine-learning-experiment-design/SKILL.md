@@ -4,7 +4,7 @@ description: >-
   通用实验设计在机器学习研究中的领域补充：数据隔离与泄漏、基线公平性、
   指标与统计单位的适用条件，以及机器学习方法主张的机制归因。
 stages: [PLAN, EXP]
-domains: [machine-learning, machine learning, ml, 机器学习, computer-science]
+domains: [machine-learning, machine learning, ml, 机器学习]
 triggers:
   - classification
   - regression
@@ -19,7 +19,8 @@ triggers:
   - 聚类
   - 半监督
   - 特征选择
-purposes: [hypothesis, experiment_design, protocol_review]
+purposes: [hypothesis, experiment_design, protocol_review, pilot_design, pilot_review,
+           experiment_assessment, pilot_assessment]
 ---
 
 # Machine Learning Experiment Design（机器学习实验设计）

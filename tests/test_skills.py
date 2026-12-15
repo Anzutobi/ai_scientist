@@ -26,7 +26,10 @@ from scientist_core.capabilities.skills import (  # noqa: E402
 from scientist_core.contracts.loader import ContractError  # noqa: E402
 from scientist_core.research.models import ResearchBrief  # noqa: E402
 from scientist_core.research.planner import ResearchPlanner  # noqa: E402
-from scientist_core.research.protocol_management import ProtocolManagement  # noqa: E402
+from scientist_core.research.protocol_management import (  # noqa: E402
+    ProtocolManagement,
+    _measurement_context_notes,
+)
 from tempfile import TemporaryDirectory  # noqa: E402
 from unittest.mock import patch  # noqa: E402
 
@@ -142,6 +145,22 @@ class SkillLoaderTest(unittest.TestCase):
         self.assertIn("experiment-design", names)
         self.assertNotIn("machine-learning-experiment-design", names)
 
+    def test_ml_aliases_load_ml_skill_and_parent_domain_does_not(self) -> None:
+        """ml 别名正确映射；computer-science 父领域不会自动加载机器学习 Skill。"""
+        for domain in ("machine-learning", "ml", "Machine Learning", "机器学习"):
+            with self.subTest(domain=domain):
+                brief = ResearchBrief("How to improve imbalanced classification?", domain,
+                                      {"max_wall_minutes": 10, "max_cost_usd": 1}, {})
+                names = {skill.name for skill in resolve_skills("PLAN", brief, purpose="hypothesis")}
+                self.assertIn("machine-learning-experiment-design", names)
+        for domain in ("computer-science", "computer science", "bioinformatics", "astronomy"):
+            with self.subTest(parent=domain):
+                brief = ResearchBrief("How to improve imbalanced classification?", domain,
+                                      {"max_wall_minutes": 10, "max_cost_usd": 1}, {})
+                names = {skill.name for skill in resolve_skills("PLAN", brief, purpose="hypothesis")}
+                self.assertIn("experiment-design", names)
+                self.assertNotIn("machine-learning-experiment-design", names)
+
     def test_old_frontmatter_still_works(self) -> None:
         """没有新元数据的旧 Skill 仍按阶段映射兼容加载。"""
         self.assertEqual(skill_for_stage("LIT").name, "literature-review")
@@ -200,6 +219,28 @@ class SkillLoaderTest(unittest.TestCase):
         self.assertIn("Loaded skill: machine-learning-experiment-design", captured["system"])
         self.assertIn("Loaded skill: pilot-experiment", captured["system"])
 
+    def test_confirmation_design_does_not_load_pilot_skill(self) -> None:
+        """Confirmation 设计保留通用与领域 Skill，但不加载仅针对 Pilot 的指导。"""
+        captured = {}
+
+        def fake_ask(system_prompt, payload):
+            captured["system"] = system_prompt
+            raise _StopPrompt()
+
+        brief = ResearchBrief("How to improve imbalanced tabular classification?",
+                              "machine-learning", {"max_wall_minutes": 10, "max_cost_usd": 1}, {})
+        planner = ResearchPlanner(chat_json=lambda messages: {})
+        hypothesis = {"hypothesis_id": "H1", "claim": "A candidate improves accuracy.",
+                      "metric_candidates": ["accuracy"], "baseline_candidates": ["lr"],
+                      "method_candidates": ["candidate"], "dataset_candidates": ["sklearn.iris"]}
+        with patch.object(planner, "_ask", side_effect=fake_ask):
+            with self.assertRaises(_StopPrompt):
+                planner.design_pilot(
+                    brief, hypothesis, "research-001", [], "EXP002-H1", "CONFIRMATION")
+        self.assertIn("Loaded skill: experiment-design", captured["system"])
+        self.assertIn("Loaded skill: machine-learning-experiment-design", captured["system"])
+        self.assertNotIn("Loaded skill: pilot-experiment", captured["system"])
+
     def test_protocol_review_receives_dynamic_skills(self) -> None:
         """独立实验审稿加载同样的通用与领域知识。"""
         captured = {}
@@ -219,6 +260,115 @@ class SkillLoaderTest(unittest.TestCase):
         self.assertIn("Loaded skill: experiment-design", captured["system"])
         self.assertIn("Loaded skill: machine-learning-experiment-design", captured["system"])
         self.assertIn("Loaded skill: pilot-experiment", captured["system"])
+
+    def test_confirmation_review_does_not_load_pilot_skill(self) -> None:
+        """Confirmation 审稿不加载只针对 Pilot 的 Skill。"""
+        captured = {}
+        with TemporaryDirectory() as temporary:
+            task = {"question": "How to improve imbalanced tabular classification?",
+                    "domain": "machine-learning", "background": "", "constraints": [],
+                    "budget": {"max_wall_minutes": 10, "max_cost_usd": 1}}
+            protocol = ProtocolManagement(Path(temporary), {}, task, lambda messages: {}, "fixture")
+
+            def fake_ask(payload, system_prompt=""):
+                captured["system"] = system_prompt
+                raise _StopPrompt()
+
+            with patch.object(protocol, "_ask", side_effect=fake_ask):
+                with self.assertRaises(_StopPrompt):
+                    protocol._review("experiment", {"experiment_kind": "CONFIRMATION"}, {}, [], [], {})
+        self.assertIn("Loaded skill: experiment-design", captured["system"])
+        self.assertIn("Loaded skill: machine-learning-experiment-design", captured["system"])
+        self.assertNotIn("Loaded skill: pilot-experiment", captured["system"])
+
+    def test_analysis_receives_domain_skill_and_confirmation_omits_pilot_skill(self) -> None:
+        """结果分析从 research_context.domain 获取领域 Skill；Confirmation 不加载 Pilot 指导。"""
+        captured = {}
+
+        def fake_ask(system_prompt, payload):
+            captured["system"] = system_prompt
+            raise _StopPrompt()
+
+        planner = ResearchPlanner(chat_json=lambda messages: {})
+        verified = {"run_id": "run-1", "verification_status": "VERIFIED",
+                    "evaluation_ids": ["e1"], "metrics": {}}
+        with patch.object(planner, "_ask", side_effect=fake_ask):
+            with self.assertRaises(_StopPrompt):
+                planner.analyze_experiment(
+                    {"experiment_kind": "CONFIRMATION"}, verified,
+                    {"domain": "machine-learning", "background": ""},
+                )
+        self.assertIn("Loaded skill: experiment-design", captured["system"])
+        self.assertIn("Loaded skill: machine-learning-experiment-design", captured["system"])
+        self.assertNotIn("Loaded skill: pilot-experiment", captured["system"])
+
+    def test_reasoning_without_domain_uses_only_generic_skill(self) -> None:
+        """领域缺失时只加载通用指导，不猜测研究领域。"""
+        captured = {}
+
+        def fake_ask(system_prompt, payload):
+            captured["system"] = system_prompt
+            raise _StopPrompt()
+
+        planner = ResearchPlanner(chat_json=lambda messages: {})
+        verified = {"run_id": "run-1", "verification_status": "VERIFIED",
+                    "evaluation_ids": ["e1"], "metrics": {}}
+        with patch.object(planner, "_ask", side_effect=fake_ask):
+            with self.assertRaises(_StopPrompt):
+                planner.analyze_experiment(
+                    {"experiment_kind": "PILOT"}, verified, {"background": "unknown domain"})
+        self.assertIn("Loaded skill: experiment-design", captured["system"])
+        self.assertIn("Loaded skill: pilot-experiment", captured["system"])
+        self.assertNotIn("Loaded skill: machine-learning-experiment-design", captured["system"])
+
+    def test_research_decision_receives_domain_and_pilot_skills(self) -> None:
+        """续跑决策从 dossier_context.domain 获取领域 Skill，Pilot 决策额外加载预实验指导。"""
+        captured = {}
+
+        def fake_ask(system_prompt, payload):
+            captured["system"] = system_prompt
+            raise _StopPrompt()
+
+        planner = ResearchPlanner(chat_json=lambda messages: {})
+        with patch.object(planner, "_ask", side_effect=fake_ask):
+            with self.assertRaises(_StopPrompt):
+                planner.propose_research_decision(
+                    {"run_id": "run-1", "verification_status": "VERIFIED",
+                     "supporting_evidence_ids": [], "contradicting_evidence_ids": [],
+                     "pilot_evidence_ids": []},
+                    {"hypothesis_id": "H1", "experiment_kind": "PILOT",
+                     "domain": "machine-learning"},
+                    [], [], {},
+                )
+        self.assertIn("Loaded skill: experiment-design", captured["system"])
+        self.assertIn("Loaded skill: machine-learning-experiment-design", captured["system"])
+        self.assertIn("Loaded skill: pilot-experiment", captured["system"])
+
+    def test_review_prompt_only_gets_jaccard_contract_when_spec_uses_it(self) -> None:
+        """Jaccard 的评分器说明只进入使用该指标的实验上下文，不是通用审稿背景。"""
+        self.assertEqual(_measurement_context_notes(
+            {"primary_metric": "accuracy", "secondary_metrics": [],
+             "generated_plan": {"metrics": {"accuracy": {"recipe": "accuracy"}}}}), {})
+        notes = _measurement_context_notes(
+            {"primary_metric": "accuracy", "secondary_metrics": ["selection_stability_jaccard"]})
+        self.assertIn("selection_stability_jaccard", notes)
+
+        captured = {}
+        with TemporaryDirectory() as temporary:
+            task = {"question": "Does the candidate improve accuracy?", "domain": "machine-learning",
+                    "background": "", "constraints": [], "budget": {"max_wall_minutes": 10}}
+            protocol = ProtocolManagement(Path(temporary), {}, task, lambda messages: {}, "fixture")
+
+            def fake_ask(payload, system_prompt=""):
+                captured["system"] = system_prompt
+                raise _StopPrompt()
+
+            with patch.object(protocol, "_ask", side_effect=fake_ask):
+                with self.assertRaises(_StopPrompt):
+                    protocol._review("experiment",
+                                     {"experiment_kind": "CONFIRMATION", "primary_metric": "accuracy"},
+                                     {}, [], [], {})
+        self.assertNotIn("selection_stability_jaccard", captured["system"])
 
 
 if __name__ == "__main__":

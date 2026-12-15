@@ -1565,6 +1565,7 @@ class ExperimentManager:
                 diagnostics, exploration = self._analyze_verified_run(tree, directory, node)
                 assessment = self.planner.analyze_experiment(spec, result, {
                     "run_dir": str(self.root),
+                    "domain": self.brief.domain,
                     "hypothesis": _hypothesis_for_planner(hypothesis), "background": self.brief.background,
                     "benchmark_evidence": self._benchmark_evidence(hypothesis),
                     "remaining_wall_seconds": int(remaining_seconds(self.state, self.task)),
@@ -1631,6 +1632,7 @@ class ExperimentManager:
                     assessment,
                     {"hypothesis_id": hypothesis["hypothesis_id"], "experiment_id": spec["experiment_id"],
                      "experiment_kind": spec["experiment_kind"],
+                     "domain": self.brief.domain,
                      "source_hypothesis": _hypothesis_for_planner(hypothesis),
                      "allowed_derived_ids": allowed_derived_ids,
                      "analysis_report": (diagnostics or {}).get("analysis_report") if diagnostics else None,
