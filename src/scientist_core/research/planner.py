@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
 from ..capabilities import llm
-from ..capabilities.skills import load_skill
+from ..capabilities.skills import skill_context_for
 from ..contracts.loader import ContractError, load_schema, read_json, validate_artifact
 from .budget import BudgetError
 from .claims import compile_scientific_claims, validate_claim
@@ -155,10 +155,9 @@ RUN 必须选择输入中的 question_id。SKIP 的 question_id 为 null。
 """
 
 
-def _pilot_guidance() -> str:
-    """在设计、结果评估和续跑决策时加载同一份预实验方法说明。"""
-    skill = load_skill("pilot-experiment")
-    return "\n\n" + skill.digest(3500) if skill else ""
+def _pilot_guidance(brief: object = None) -> str:
+    """按任务动态加载实验设计与预实验 Skill，用于设计、评估和续跑决策。"""
+    return skill_context_for("EXP", brief, purpose="experiment_design")
 
 
 class PlannerError(RuntimeError):
@@ -336,6 +335,7 @@ class ResearchPlanner:
         if self.validation_feedback:
             context["previous_plan_validation_feedback"] = self.validation_feedback[:2000]
         validation_history = []
+        skill_text = skill_context_for("PLAN", brief, purpose="hypothesis")
         for attempt in range(HYPOTHESIS_VALIDATION_REPAIRS + 1):
             system_prompt = HYPOTHESIS_SYSTEM
             if direct_experiment:
@@ -402,6 +402,7 @@ class ResearchPlanner:
                     "上一轮候选未通过校验。严格按输入 format_feedback 修正，并参考 invalid_hypotheses 中的原始候选，"
                     "保留 hypothesis_id 及有效的研究内容后返回完整 JSON。不得通过删除预测、伪造指标或改变用户研究边界来绕过校验。"
                 )
+            system_prompt += skill_text
             payload = self._ask(system_prompt, context)
             try:
                 hypotheses = self._validate_hypotheses(
@@ -1195,6 +1196,7 @@ class ResearchPlanner:
     ) -> Dict[str, Any]:
         """为活跃假设设计 Pilot，并将结果校验为 ExperimentSpec。"""
         entries = list(catalog)
+        guidance = _pilot_guidance(brief)
         pilot_sample_fraction = previous.get("pilot_sample_fraction") if previous else PILOT_SAMPLE_FRACTION
         context = {
             "experiment_schema": load_schema("experiment"),
@@ -1237,7 +1239,7 @@ class ResearchPlanner:
                 if all(scoped):
                     editable_arms = sorted(set().union(*scoped))
             context["editable_procedure_arms"] = editable_arms
-            response = self._ask(PILOT_SYSTEM + retry_instruction + (
+            response = self._ask(PILOT_SYSTEM + retry_instruction + guidance + (
                 "\n本轮返回 experimental_procedure 和 revision_responses，只提供 editable_procedure_arms 里的组。"
                 "在每个返回组中保留与问题无关的步骤，补齐被要求的公式、参数和产物。"
                 "各组直接使用独立的 training_fold 和 evaluation_fold；不要添加外层 split 步骤，"
@@ -1252,7 +1254,7 @@ class ResearchPlanner:
                 **existing, **{arm: patch[arm] for arm in editable_arms},
             }}
         else:
-            payload = self._ask(PILOT_SYSTEM + retry_instruction + _pilot_guidance(), context)
+            payload = self._ask(PILOT_SYSTEM + retry_instruction + guidance, context)
             responses = _revision_responses(payload, protocol_feedback or {})
         if revision_responses is not None:
             revision_responses.extend(responses)

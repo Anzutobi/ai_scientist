@@ -11,7 +11,7 @@ from typing import Callable
 from ..capabilities.deep_read import deep_read
 from ..capabilities.paper_enrichment import build_paper_evidence
 from ..capabilities.search import Paper, SearchError, search_all, search_crossref
-from ..capabilities.skills import load_skill
+from ..capabilities.skills import skill_context_for
 from ..contracts.loader import (ContractError, load_schema, load_task, now_iso, read_json, sha256_file,
                                 validate_artifact, write_json_atomic)
 from .budget import remaining_seconds
@@ -1084,10 +1084,11 @@ class ProtocolManagement:
                 "Supervisor ArtifactGate 和 Planner 的验证链。不要要求没有定义的指标或重复运行人工计算。"
                 "字段级风险按 Charter 明确要求核查；CSV 表头在 Skill 执行时才读取，不要求协议提前硬编码未声明字段。"
             )
-        if kind == "experiment" and draft.get("experiment_kind") == "PILOT":
-            skill = load_skill("pilot-experiment")
-            if skill:
-                reviewer += "\n\n" + skill.digest(3500)
+        if kind == "experiment":
+            brief = {"domain": self.task.get("domain"),
+                     "research_question": self.task.get("question"),
+                     "background": self.task.get("background")}
+            reviewer += skill_context_for("EXP", brief, purpose="protocol_review")
         review = self._ask(payload, system_prompt=reviewer)
         if review["verdict"] == "NEEDS_EVIDENCE":
             record["search"], found = self._search(review.get("search_query", ""))

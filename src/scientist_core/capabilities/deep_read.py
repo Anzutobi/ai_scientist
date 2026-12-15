@@ -18,7 +18,7 @@ from urllib.request import Request, urlopen
 
 from . import llm
 from .search import Paper
-from .skills import skill_context
+from .skills import skill_context_for
 
 USER_AGENT = "scientist_core/0.1 (research orchestration skeleton)"
 ARXIV_RE = re.compile(r"arxiv\.org/(?:abs|pdf)/([^?#]+?)(?:\.pdf)?$", re.I)
@@ -183,7 +183,8 @@ def deep_read(
         use_llm = llm.is_configured()
     if use_llm:
         if skill_context_text is None:
-            skill_context_text = skill_context("PLAN", 2500)
+            # 深读是论文方法抽取任务，不应按 PLAN 阶段注入实验设计 Skill。
+            skill_context_text = skill_context_for("LIT", purpose="method_extraction", max_chars=3000)
         try:
             chat_fn = chat or (lambda messages: llm.chat_json(messages, enable_thinking=False))
             payload = chat_fn(_messages(paper, excerpt, skill_context_text))
