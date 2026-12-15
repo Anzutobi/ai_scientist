@@ -24,7 +24,9 @@ from .generated_evaluator import DIRECTIONS, metric_fixtures, validate_metrics
 from .layout import hypothesis_directory
 from .metric_definition import (METRIC_DEFINITION_REVIEW, METRIC_IMPLEMENTATION_REVIEW, definition_snapshot,
                                 validate_metric_discovery, verified_definition_sources)
-from .metric_registry import endpoint_problem, is_registered, publish_metric_definition, verified_metric_source
+from .metric_implementation import assert_validation_approval, verify_implementation
+from .metric_registry import (endpoint_problem, get_metric_definition, is_registered, publish_metric_definition,
+                              verified_metric_source)
 from .protocol_compiler import compile_protocol, protocol_issues
 from .human_constraints import explicit_assignments, validate_assignment_contracts
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
@@ -441,6 +443,21 @@ class ProtocolManagement:
         if record["verdict"] == "APPROVED":
             publish_metric_definition(record)
         return record
+
+    def review_metric_implementation(self, hypothesis_id: str, definition: dict, implementation: dict,
+                                     adapter: dict, manifest: dict, validation: dict) -> dict:
+        """仅在独立 Validator 批准后，审查绑定、实现和可登记性。"""
+        approved = get_metric_definition(definition["metric_id"], definition["version"])
+        if approved is None or approved["snapshot"] != definition:
+            raise ContractError("指标实现须绑定 Registry 中已审核的 Definition")
+        verify_implementation(definition, implementation)
+        assert_validation_approval(validation, definition, implementation, adapter, manifest)
+        draft = {"hypothesis_id": hypothesis_id, "definition": definition, "implementation": implementation,
+                 "adapter": adapter, "manifest": manifest, "validation": validation,
+                 "definition_review_sha256": approved["definition_review_sha256"]}
+        kind = f"{METRIC_IMPLEMENTATION_REVIEW.lower()}-{definition['metric_id']}"
+        return self._versioned(kind, hypothesis_id, draft, [], [], {"scope": "IMPLEMENTATION_REGISTRATION"},
+                               review_kind=METRIC_IMPLEMENTATION_REVIEW)
 
     def _historical_formula(self, hypothesis_id: str, name: str, config: dict) -> bool:
         """识别已获批准且完整冻结的历史评价方案，支持原流程恢复。"""
@@ -1248,6 +1265,13 @@ class ProtocolManagement:
                 "实际支持定义、与 Claim 构念的一致性、任务前提、原始输入及采集可行性，以及聚合、方向、范围、单位和边界。"
                 "定义通过只代表允许冻结科学定义和数据采集要求。证据不足用 NEEDS_EVIDENCE，"
                 "根本不适用且无法修订时用 REJECTED 并给出阻断理由。"
+            )
+        if kind == METRIC_IMPLEMENTATION_REVIEW:
+            reviewer += (
+                "\nMETRIC_IMPLEMENTATION_REVIEW 是实现登记审批。科学定义已有独立的 Definition Review。"
+                "检查版本和摘要、独立 Validator 是否覆盖必要项目及其理由、代码或适配器遗漏、"
+                "产物来源、安全执行和登记完整性。LLM_REVIEWED 是代码审查等级。"
+                "仅在完整可登记时批准，无法修订时返回 REJECTED 并列出阻断理由。"
             )
         review = self._ask(payload, system_prompt=reviewer)
         if review["verdict"] == "NEEDS_EVIDENCE":
