@@ -4,6 +4,9 @@ description: >-
   给定研究问题，完成结构化检索、证据抽取与 gap 分析，产出可回溯的
   evidence.jsonl、synthesis.md 与 gap.md。当任务进入 LIT 阶段，或用户要求
   查文献、做综述、找基线、确认某个方向是否已有人做过时使用。
+stages: [LIT]
+purposes: [search, claim_extraction]
+triggers: [literature, review, search, 文献, 综述]
 ---
 
 # Literature Review（文献检索）

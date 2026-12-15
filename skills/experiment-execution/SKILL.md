@@ -4,6 +4,9 @@ description: >-
   严格按已冻结的实验协议执行矩阵，锁定环境与数据校验，逐 run 记录原始输出、
   统一失败分类与 manifest，供误差分析复核。当任务进入 EXP 阶段，或用户要求
   跑实验、批量执行配置、复现某组结果时使用。
+stages: [EXP]
+purposes: [execution]
+triggers: [execute, run, worker, 执行, 运行]
 ---
 
 # Experiment Execution（实验执行）
