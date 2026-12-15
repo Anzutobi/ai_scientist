@@ -1,19 +1,22 @@
 """比较 Skill 开关下 Planner 与 Protocol Reviewer 的真实输出。
 
 用法（仓库根目录）：
-    python evals/skill-quality/evaluate.py --ids E1,E6,E7 --conditions skill,no-skill \
+    python evals/skill-quality/evaluate.py --ids E1,E6,E7 --repeats 3 \
         --output runs/skill-quality-eval
 
-脚本调用真实 Planner.generate_hypotheses 与 ProtocolManagement._review，并分别
-在加载 Skill / 清空 Skill 上下文两种条件下运行，保存原始输出用于比较。
-不做不稳定的自动质量打分；使用 tasks.yaml 中的 rubric 人工核对。
+Planner 任务会依次调用真实 ``generate_hypotheses()`` 与 ``design_pilot()``，保存完整
+ExperimentSpec；Reviewer 任务使用 Schema 合法的 ExperimentSpec 并通过真实
+``ProtocolManagement.experiment()`` 审核。默认每个任务重复 3 次，并按随机顺序运行
+Skill / No-Skill 条件。模型原始输出、加载的 Skill、模型参数、用量、耗时、任务与
+rubric 都保存在 run 子目录；不自动生成质量分数，rubric 仍由人工核对。
 """
 from __future__ import annotations
 
 import argparse
 import json
-import os
+import random
 import sys
+import time
 from pathlib import Path
 
 import yaml
@@ -23,20 +26,42 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from scientist_core.capabilities import llm  # noqa: E402
 from scientist_core.capabilities.skills import resolve_skills  # noqa: E402
-from scientist_core.contracts.loader import now_iso  # noqa: E402
+from scientist_core.contracts.loader import now_iso, write_json_atomic  # noqa: E402
 from scientist_core.research import planner as planner_module  # noqa: E402
 from scientist_core.research import protocol_management as protocol_module  # noqa: E402
+from scientist_core.research.catalog import CATALOG, experiment_entry  # noqa: E402
 from scientist_core.research.models import ResearchBrief  # noqa: E402
 from scientist_core.research.planner import ResearchPlanner  # noqa: E402
-from scientist_core.research.protocol_management import ProtocolManagement  # noqa: E402
+from scientist_core.research.protocol_management import (  # noqa: E402
+    REVIEW_PROMPT_VERSION,
+    ProtocolManagement,
+    digest,
+)
+from scientist_core.research.resources import GENERATED, generated_entry  # noqa: E402
 
 _ORIGINAL_PLANNER_CONTEXT = planner_module.skill_context_for
 _ORIGINAL_PROTOCOL_CONTEXT = protocol_module.skill_context_for
+_USAGE: list[dict] = []
+
+BUDGET = {"max_wall_minutes": 30, "max_cost_usd": 1.0, "max_experiment_cells": 12}
+EVIDENCE = [
+    {"evidence_id": "EV_001", "paper_id": "PAPER_A",
+     "claim": "类别不平衡会损害少数类识别，重采样与代价敏感方法各有适用条件。"},
+    {"evidence_id": "EV_002", "paper_id": "PAPER_B",
+     "claim": "训练与评价数据隔离是可靠性能估计的前提。"},
+]
+SYNTHESIS = {
+    "summary": "现有研究提示需要受控比较、明确数据边界和与主张对应的测量。",
+    "research_gaps": ["针对当前问题的机制性证据有限，需要可证伪实验。"],
+    "unknowns": [], "evidence_refs": ["EV_001", "EV_002"],
+}
 
 
 def chat(messages):
-    """调用项目配置的模型；保持与正式流程相同的 JSON 接口。"""
-    return llm.chat_json(messages, enable_thinking=False)
+    """调用项目配置的模型，并记录服务返回的 token 用量。"""
+    result, usage = llm.chat_json_with_usage(messages, enable_thinking=False)
+    _USAGE.append(usage)
+    return result
 
 
 def set_skill_condition(enabled: bool) -> None:
@@ -49,58 +74,225 @@ def set_skill_condition(enabled: bool) -> None:
         protocol_module.skill_context_for = lambda *args, **kwargs: ""
 
 
-def loaded_skill_names(stage: str, brief: ResearchBrief, purpose: str) -> list[str]:
+def loaded_skill_names(stage: str, brief, purpose: str) -> list[str]:
     return [skill.name for skill in resolve_skills(stage, brief, purpose)]
 
 
-def run_planner(task: dict, condition: str) -> dict:
-    """在指定条件下运行真实的假设生成调用。"""
-    question = str(task["question"])
-    domain = str(task.get("domain") or "machine-learning")
-    budget = {"max_wall_minutes": 30, "max_cost_usd": 1.0, "max_experiment_cells": 12}
-    brief = ResearchBrief(question, domain, budget, {"no_paid_apis": False})
-    synthesis = {
-        "summary": "现有研究提示需要受控比较、明确数据边界和与主张对应的测量。",
-        "research_gaps": ["针对当前问题的机制性证据有限，需要可证伪实验。"],
-        "unknowns": [], "evidence_refs": ["EV_001", "EV_002"],
+def _usage_summary() -> dict:
+    return {
+        "calls": len(_USAGE),
+        "prompt_tokens": sum(int(item.get("prompt_tokens", 0)) for item in _USAGE),
+        "completion_tokens": sum(int(item.get("completion_tokens", 0)) for item in _USAGE),
     }
-    evidence = [
-        {"evidence_id": "EV_001", "paper_id": "PAPER_A", "claim": "类别不平衡会损害少数类识别，重采样与代价敏感方法各有适用条件。"},
-        {"evidence_id": "EV_002", "paper_id": "PAPER_B", "claim": "训练与评价数据隔离是可靠性能估计的前提。"},
-    ]
-    planner = ResearchPlanner(chat_json=chat)
+
+
+def _model_metadata() -> dict:
+    config = llm.config_from_env()
+    return {
+        "model": config.model,
+        "base_url": config.base_url,
+        "temperature": config.temperature,
+        "max_tokens": config.max_tokens,
+        "timeout_seconds": config.timeout,
+    }
+
+
+def _brief(task: dict) -> ResearchBrief:
+    return ResearchBrief(
+        str(task["question"]), str(task.get("domain") or "machine-learning"),
+        dict(BUDGET), {"no_paid_apis": False},
+    )
+
+
+def _select_hypothesis(hypotheses: list[dict], catalog: list[dict]) -> tuple[dict, str]:
+    """用确定性规则选一个可设计假设，避免额外的模型选择引入对比噪声。"""
+    catalog_ids = {entry.get("executor_id") for entry in catalog}
+    compatible = [item for item in hypotheses
+                  if item.get("candidate_experiment_id") in catalog_ids
+                  or (item.get("candidate_experiment_id") == GENERATED
+                      and isinstance(item.get("generated_plan"), dict))]
+    pool = compatible or hypotheses
+
+    def score(item: dict) -> tuple:
+        feasibility = (item.get("feasibility") or {}).get("score", 0)
+        discovery = (item.get("discovery_value") or {}).get("score", 0)
+        performance = (item.get("performance_value") or {}).get("score", 0)
+        cost = (item.get("expected_cost") or {}).get("wall_minutes", float("inf"))
+        return (feasibility, discovery, performance, -float(cost))
+
+    selected = max(pool, key=score)
+    if any(item is selected for item in compatible):
+        reason = "在可执行假设中按 feasibility、discovery、performance 与成本选择"
+    else:
+        reason = "假设使用当前未提供目录条目的执行器；作为能力边界候选保留"
+    return selected, reason
+
+
+def _design_entry(hypothesis: dict) -> dict:
+    """按假设的执行器选择真实 Planner.design_pilot 所需目录条目。"""
+    candidate = str(hypothesis.get("candidate_experiment_id") or "")
+    if candidate == GENERATED:
+        if not isinstance(hypothesis.get("generated_plan"), dict):
+            raise ValueError("假设声明 python.generated.v1 但缺少 generated_plan")
+        return generated_entry(hypothesis)
+    entry = experiment_entry(candidate)
+    if entry is None:
+        entry = next((item for item in CATALOG if item.get("executor_id") == candidate), None)
+    if entry is None:
+        raise ValueError(f"假设执行器 {candidate} 不在当前实验目录，无法调用真实 design_pilot")
+    return entry
+
+
+def run_planner(task: dict, condition: str, repeat: int) -> dict:
+    """运行真实的假设生成与 ExperimentSpec 设计入口。"""
+    _USAGE.clear()
+    started = time.time()
     set_skill_condition(condition == "skill")
+    brief = _brief(task)
+    planner = ResearchPlanner(chat_json=chat)
+    result = {
+        "task_id": task["id"], "kind": "planner", "condition": condition, "repeat": repeat,
+        "loaded_skills": {
+            "hypothesis": loaded_skill_names("PLAN", brief, "hypothesis") if condition == "skill" else [],
+            "design": [],
+        },
+        "hypotheses": None, "selected_hypothesis_id": None, "selection_rule": None,
+        "design": None, "errors": [],
+        "usage": None, "started_at": now_iso(), "duration_seconds": None,
+    }
     try:
-        hypotheses = planner.generate_hypotheses(brief, synthesis, evidence, [])
-        return {"loaded_skills": loaded_skill_names("PLAN", brief, "hypothesis") if condition == "skill" else [],
-                "hypotheses": hypotheses}
+        hypotheses = planner.generate_hypotheses(brief, SYNTHESIS, EVIDENCE, CATALOG)
+        result["hypotheses"] = hypotheses
+        selected, reason = _select_hypothesis(hypotheses, list(CATALOG))
+        result["selected_hypothesis_id"] = selected.get("hypothesis_id")
+        result["selection_rule"] = reason
+        kind = str(task.get("design_kind") or "PILOT").upper()
+        purpose = "pilot_design" if kind == "PILOT" else "experiment_design"
+        result["loaded_skills"]["design"] = (
+            loaded_skill_names("EXP", brief, purpose) if condition == "skill" else [])
+        try:
+            entry = _design_entry(selected)
+        except ValueError as error:
+            result["design"] = {"experiment_spec": None, "capability_boundary": str(error)}
+            result["errors"].append(f"capability_boundary: {error}")
+        else:
+            experiment_id = f"EVAL-{task['id']}-R{repeat}-{condition.upper()}-{kind}"
+            try:
+                spec = planner.design_pilot(
+                    brief, selected, f"eval-{task['id'].lower()}-r{repeat}",
+                    [entry], experiment_id, kind, None,
+                )
+                result["design"] = {"experiment_spec": spec}
+            except Exception as error:  # noqa: BLE001
+                result["design"] = {"experiment_spec": None, "error": f"{type(error).__name__}: {error}"}
+                result["errors"].append(f"design: {type(error).__name__}: {error}")
     except Exception as error:  # noqa: BLE001
-        return {"loaded_skills": loaded_skill_names("PLAN", brief, "hypothesis") if condition == "skill" else [],
-                "error": f"{type(error).__name__}: {error}"}
+        result["errors"].append(f"hypotheses: {type(error).__name__}: {error}")
+    result["usage"] = _usage_summary()
+    result["duration_seconds"] = round(time.time() - started, 3)
+    result["finished_at"] = now_iso()
+    return result
 
 
-def run_review(task: dict, condition: str, output: Path) -> dict:
-    """在指定条件下运行真实的独立协议审稿调用。"""
-    question = str(task["question"])
+def _charter_payload(task: dict) -> dict:
+    payload = {
+        "question": str(task["question"]), "domain": str(task.get("domain") or "machine-learning"),
+        "background": str(task.get("background") or ""), "constraints": {},
+        "budget": dict(BUDGET),
+    }
+    payload["integrity"] = ["保留失败记录", "隔离参考标签与训练输入", "独立计算评价指标"]
+    return payload
+
+
+def _write_approved_charter(root: Path, task: dict) -> None:
+    """为评审工作区写入已批准 Charter，避免额外消耗一次 Charter 审核调用。"""
+    charter = {key: value for key, value in _charter_payload(task).items()}
+    record = {
+        "kind": "charter", "version": 1, "draft": charter, "draft_sha256": digest(charter),
+        "verdict": "APPROVED", "reason": "Skill 质量评估使用固定任务边界", "issues": [],
+        "evidence_refs": [], "prompt_version": REVIEW_PROMPT_VERSION, "reviewer_model": "skill-quality-eval",
+        "ruleset": "fixture", "created_at": now_iso(), "path": "research/protocols/charter-v001.json",
+    }
+    write_json_atomic(root / "research" / "protocols" / "charter-v001.json", record)
+
+
+def _review_hypothesis(task: dict, draft: dict) -> dict:
+    return task.get("hypothesis") or {
+        "hypothesis_id": draft.get("hypothesis_id", "H1"),
+        "claim": str(task["question"]),
+        "predictions": [str(task["question"])],
+        "falsification_criteria": ["实验未满足预登记判定规则。"],
+        "metric_candidates": [draft.get("primary_metric"), *(draft.get("secondary_metrics") or [])],
+        "candidate_experiment_id": draft.get("executor_id"),
+    }
+
+
+def _evaluation_fixture(hypothesis: dict, draft: dict) -> dict:
+    """为 Reviewer 评估提供真实形状的已批准评价器上下文。"""
+    metrics = [draft["primary_metric"], *(draft.get("secondary_metrics") or [])]
+    definitions = (draft.get("generated_plan") or {}).get("metrics") or {
+        name: {"recipe": name, "direction": (draft.get("metric_directions") or {}).get(name, "maximize")}
+        for name in metrics
+    }
+    evaluator = {
+        "ref": draft["evaluator_ref"], "status": "APPROVED", "supported_metrics": metrics,
+        "metric_definitions": definitions,
+        "input_contract": ("generated_prediction_v1"
+                           if draft.get("executor_id") == GENERATED
+                           else f"{draft.get('task_type', 'classification')}_input_v1"),
+        "implementation_sha256": "a" * 64,
+        "validation": "recipe_and_examples_validated",
+    }
+    context = {"runtime_evaluator" if draft.get("executor_id") == GENERATED
+               else "registered_evaluator": evaluator}
+    return {
+        "kind": "evaluation", "version": 1,
+        "draft": {
+            "primary_claim": hypothesis.get("claim"),
+            "predictions": hypothesis.get("predictions", []),
+            "falsification_criteria": hypothesis.get("falsification_criteria", []),
+            "metrics": definitions,
+            "split_contract": "同一 seed 的 baseline、candidate 共享训练折与评估折，分类分层。",
+        },
+        "context": context, "verdict": "APPROVED", "evidence_refs": [],
+    }
+
+
+def run_review(task: dict, condition: str, repeat: int, output: Path) -> dict:
+    """使用真实 ExperimentSpec 与 ProtocolManagement.experiment 运行独立审稿。"""
+    _USAGE.clear()
+    started = time.time()
+    result = {
+        "task_id": task["id"], "kind": "review", "condition": condition, "repeat": repeat,
+        "loaded_skills": [], "review": None, "errors": [],
+        "usage": None, "started_at": now_iso(), "duration_seconds": None,
+    }
     domain = str(task.get("domain") or "machine-learning")
-    draft = task.get("draft") or {}
-    charter = {"question": question, "domain": domain, "background": "",
-               "constraints": {}, "budget": {"max_wall_minutes": 30, "max_cost_usd": 1.0}}
-    root = output / "_review_root"
+    draft = dict(task.get("draft") or {})
+    root = output / "workspaces" / f"{task['id']}-{condition}-r{repeat}"
     root.mkdir(parents=True, exist_ok=True)
-    task_payload = {"question": question, "domain": domain, "background": "",
-                    "constraints": {}, "budget": {"max_wall_minutes": 30, "max_cost_usd": 1.0}}
+    task_payload = {"question": str(task["question"]), "domain": domain,
+                    "background": str(task.get("background") or ""), "constraints": {},
+                    "budget": dict(BUDGET)}
+    _write_approved_charter(root, task)
+    purpose = "pilot_review" if draft.get("experiment_kind") == "PILOT" else "protocol_review"
+    brief = {"domain": domain, "research_question": task["question"], "background": ""}
+    result["loaded_skills"] = (
+        loaded_skill_names("EXP", brief, purpose) if condition == "skill" else [])
+    set_skill_condition(condition == "skill")
     protocol = ProtocolManagement(root, {"output_layout": "by_hypothesis"},
                                   task_payload, chat, "skill-quality-eval")
-    set_skill_condition(condition == "skill")
-    brief = {"domain": domain, "research_question": question, "background": ""}
     try:
-        review = protocol._review("experiment", draft, charter, [], [], {})
-        return {"loaded_skills": loaded_skill_names("EXP", brief, "protocol_review") if condition == "skill" else [],
-                "review": review}
+        hypothesis = _review_hypothesis(task, draft)
+        review = protocol.experiment(
+            draft, hypothesis, _evaluation_fixture(hypothesis, draft), [], [], None, [])
+        result["review"] = review
     except Exception as error:  # noqa: BLE001
-        return {"loaded_skills": loaded_skill_names("EXP", brief, "protocol_review") if condition == "skill" else [],
-                "error": f"{type(error).__name__}: {error}"}
+        result["errors"].append(f"review: {type(error).__name__}: {error}")
+    result["usage"] = _usage_summary()
+    result["duration_seconds"] = round(time.time() - started, 3)
+    result["finished_at"] = now_iso()
+    return result
 
 
 def main() -> int:
@@ -108,6 +300,8 @@ def main() -> int:
     parser.add_argument("--tasks", type=Path, default=Path(__file__).with_name("tasks.yaml"))
     parser.add_argument("--ids", default="")
     parser.add_argument("--conditions", default="skill,no-skill")
+    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--output", type=Path, default=ROOT / "runs" / "skill-quality-eval")
     args = parser.parse_args()
     tasks = yaml.safe_load(args.tasks.read_text(encoding="utf-8"))["tasks"]
@@ -115,25 +309,41 @@ def main() -> int:
     if wanted:
         tasks = [task for task in tasks if task["id"] in wanted]
     conditions = [item.strip() for item in args.conditions.split(",") if item.strip()]
-    output = args.output.resolve()
-    output.mkdir(parents=True, exist_ok=True)
-    summary = {"started_at": now_iso(), "tasks": []}
+    base_output = args.output.resolve()
+    base_output.mkdir(parents=True, exist_ok=True)
+    run_id = time.strftime("%Y%m%d-%H%M%S")
+    run_dir = base_output / f"run-{run_id}"
+    if run_dir.exists():
+        run_dir = base_output / f"run-{run_id}-{int(time.time())}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    rng = random.Random(args.seed)
+    summary = {
+        "run_id": run_dir.name, "started_at": now_iso(), "tasks": [],
+        "repeats": args.repeats, "seed": args.seed, "model": _model_metadata(),
+        "notes": "Skill / No-Skill 条件顺序随机化；以人工 rubric 评价，不自动生成质量分数。",
+    }
     for task in tasks:
-        for condition in conditions:
-            print(f"[{task['id']}][{condition}] 运行中…", flush=True)
-            result = (run_review(task, condition, output) if task["kind"] == "review"
-                      else run_planner(task, condition))
-            result.update(task_id=task["id"], kind=task["kind"], condition=condition,
-                          focus=task.get("focus", ""), rubric=task.get("rubric", []),
-                          at=now_iso())
-            path = output / f"{task['id']}-{condition}.json"
-            path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-            summary["tasks"].append({"task_id": task["id"], "condition": condition,
-                                     "loaded_skills": result.get("loaded_skills", []),
-                                     "error": result.get("error"), "path": str(path)})
-            print(f"  -> {path} ({'ERROR' if result.get('error') else 'ok'})", flush=True)
+        for repeat in range(1, max(1, args.repeats) + 1):
+            order = list(conditions)
+            rng.shuffle(order)
+            for condition in order:
+                print(f"[{task['id']}][r{repeat}][{condition}] 运行中…", flush=True)
+                result = (run_review(task, condition, repeat, run_dir)
+                          if task["kind"] == "review" else run_planner(task, condition, repeat))
+                result.update(focus=task.get("focus", ""), rubric=task.get("rubric", []),
+                              design_kind=task.get("design_kind"),
+                              condition_order=order, task=task)
+                path = run_dir / f"{task['id']}-{condition}-r{repeat}.json"
+                path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+                summary["tasks"].append({
+                    "task_id": task["id"], "condition": condition, "repeat": repeat,
+                    "loaded_skills": result.get("loaded_skills", []),
+                    "errors": result.get("errors", []), "usage": result.get("usage"),
+                    "path": str(path),
+                })
+                print(f"  -> {path} ({'ERROR' if result.get('errors') else 'ok'})", flush=True)
     summary["finished_at"] = now_iso()
-    (output / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2),
+    (run_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2),
                                          encoding="utf-8")
     # 恢复原上下文，避免交互使用残留（进程结束也会失效）。
     set_skill_condition(True)

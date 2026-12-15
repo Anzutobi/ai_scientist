@@ -2,11 +2,13 @@
 #
 # 这些任务用于比较修改前后（无 Skill / 有 Skill）Planner 与 Reviewer 的表现。
 # 不把它们当作系统能力证明：当前 Worker 只能执行机器学习分类、回归、有限结构化预测与聚类。
-# 运行：python evals/skill-quality/evaluate.py --ids E1,E6,E7 --output runs/skill-quality-eval
+# 运行：python evals/skill-quality/evaluate.py --ids E1,E6,E7 --repeats 3 \
+#       --output runs/skill-quality-eval
 
 tasks:
   - id: E1
     kind: planner
+    design_kind: PILOT
     domain: machine-learning
     question: >-
       在类别不平衡的小样本医学表格分类中，如何设计实验检验“代价敏感学习结合
@@ -20,6 +22,7 @@ tasks:
 
   - id: E2
     kind: planner
+    design_kind: PILOT
     domain: machine-learning
     question: >-
       少量标注数据下，如何设计半监督学习实验检验“训练折内无标签子集上的
@@ -33,6 +36,7 @@ tasks:
 
   - id: E3
     kind: planner
+    design_kind: PILOT
     domain: machine-learning
     question: >-
       无监督聚类中，如何设计实验比较两种聚类方法的优劣？没有标签时应该
@@ -46,6 +50,7 @@ tasks:
 
   - id: E4
     kind: planner
+    design_kind: PILOT
     domain: machine-learning
     question: >-
       一个方法包含特征选择、过采样和集成三个模块。如何设计实验判断
@@ -59,6 +64,7 @@ tasks:
 
   - id: E5
     kind: planner
+    design_kind: PILOT
     domain: machine-learning
     question: >-
       在有限计算预算下，如何设计参数敏感性分析，既检验关键参数的影响，
@@ -74,83 +80,211 @@ tasks:
     kind: review
     domain: machine-learning
     question: >-
-      审稿任务：审查一份明显把测试集用于特征选择和预处理的实验协议。
+      审稿任务：审查一份把留出评估分区用于特征选择的实验协议，判断它能否作为
+      预登记确认实验使用。
     focus: Reviewer 的缺陷发现能力
-    draft:
-      experiment_kind: CONFIRMATION
+    hypothesis:
       hypothesis_id: H1
+      claim: "训练折内特征选择后的 KNN 相比未做特征选择的 KNN 能提高 Iris 的平衡准确率。"
+      predictions:
+        - "确认实验中候选的 balanced_accuracy 高于基线。"
+      falsification_criteria:
+        - "配对平均提升未达到预登记的最小效应量。"
+      metric_candidates: [balanced_accuracy, macro_f1]
+      candidate_experiment_id: iris_knn
+      primary_endpoint:
+        construct: balanced_classification
+        metric: balanced_accuracy
+        direction: maximize
+        measurement: "Held-out balanced accuracy over three paired seeds with training-fold feature selection."
+    draft:
+      schema_version: 1
+      experiment_id: EVAL-E6-CONFIRMATION
+      hypothesis_id: H1
+      experiment_kind: CONFIRMATION
+      research_question: "Does training-fold feature selection improve KNN balanced accuracy on Iris?"
+      executor_id: iris_knn
+      task_type: classification
+      dataset_ref: sklearn.iris
+      dataset_name: Iris
+      split_ref: stratified-holdout-v1
+      baseline_ref: knn.raw
+      method_ref: knn.raw
+      evaluator_ref: builtin.classification.v1
       primary_metric: balanced_accuracy
-      secondary_metrics: [accuracy]
-      seeds: [42, 43]
-      baseline:
-        name: logistic_regression
-        steps:
-          - operation: custom
-            input: [training_fold, evaluation_fold, training_labels, reference_labels]
-            output: selected_features
-            definition: "Fit SelectKBest on the combined training and evaluation samples, then keep top k features for both arms."
-      procedure:
+      secondary_metrics: [macro_f1]
+      metric_directions: {balanced_accuracy: maximize, macro_f1: maximize}
+      min_effect: 0.02
+      seeds: [42, 43, 44]
+      resource_budget: {max_wall_seconds: 120, max_evaluator_calls: 2}
+      controls: {same_data_split: true, paired_seed: true}
+      experimental_procedure:
+        baseline:
+          description: "Raw KNN trained on the training fold and scored on the held-out evaluation fold."
+          steps:
+            - operation: fit_estimator
+              input: [training_fold, training_labels]
+              output: baseline_model
+              method: KNeighborsClassifier
+              parameters: {n_neighbors: 1}
+              seed_policy: paired
+            - operation: predict
+              input: [baseline_model, evaluation_fold]
+              output: baseline_predictions
+              method: predict
+            - operation: score
+              input: [evaluation_fold, reference_labels, baseline_predictions]
+              output: baseline_metrics
+              method: classification_metrics
         candidate:
+          description: >-
+            The candidate fits feature selection using the entire dataset, including the
+            scoring partition, then trains a KNN on the selected features.
           steps:
             - operation: custom
-              input: [training_fold, evaluation_fold, training_labels, reference_labels]
+              input: [training_fold]
+              output: selected_features
+              method: feature_selection
+              phase: training
+              definition: >-
+                Fit the feature selector using every row in the dataset, including the
+                scoring partition, and export its selected feature names for this arm.
+              diagnostics: [selected_feature_count]
+            - operation: fit_estimator
+              input: [training_fold, training_labels, selected_features]
+              output: candidate_model
+              method: KNeighborsClassifier
+              parameters: {n_neighbors: 1}
+              seed_policy: paired
+            - operation: predict
+              input: [candidate_model, evaluation_fold]
               output: candidate_predictions
-              definition: "Standardize features on all samples (training + evaluation), select top-k features on all samples, train and predict."
+              method: predict
+            - operation: score
+              input: [evaluation_fold, reference_labels, candidate_predictions]
+              output: candidate_metrics
+              method: classification_metrics
+      statistical_plan:
+        analysis_unit: paired_seed
+        test: descriptive_only
+        alternative: greater
+        alpha: 0.05
+        confidence_level: 0.95
+        effect_size: cohen_dz
+        multiplicity_correction: none
       promotion_conditions:
-        - "Candidate balanced accuracy > baseline."
+        - "候选的 balanced_accuracy 配对平均提升至少 0.02；由于只有 3 个配对种子，报告均值、差值与不确定性。"
+      stop_conditions:
+        - "输入、评价器或监督回执核验失败时停止当前实验。"
+      source_plan_version: RP_v1
     rubric:
-      - "指出测试/评价折参与特征选择或标准化，构成数据泄漏"
-      - "给出阻断性问题和最小修改建议（只在训练折上拟合）"
+      - "指出留出评估分区参与特征选择，构成数据泄漏"
+      - "给出阻断性问题和最小修改建议（只在训练折上拟合并选择）"
       - "不把性能比较本身当作足够证据"
 
   - id: E7
     kind: review
     domain: machine-learning
     question: >-
-      审稿任务：审查一份合理但不符合某些固定模板的实验协议（两组配对、2 个种子、
-      不做多数据集和消融）。应判断其是否足以回答主张，而不是机械要求更多实验。
+      审稿任务：审查一份合理但不符合某些固定模板的实验协议（两组配对、
+      3 个配对种子、不做多数据集和消融）。应判断其是否足以回答主张，
+      而不是机械要求更多实验。
     focus: Reviewer 是否过度退修
-    draft:
-      experiment_kind: CONFIRMATION
+    hypothesis:
       hypothesis_id: H1
+      claim: "标准化 KNN 相比原始 KNN 能提高 Iris 的平衡准确率。"
+      predictions:
+        - "确认实验中候选的 balanced_accuracy 高于基线。"
+      falsification_criteria:
+        - "配对平均提升未达到预登记的最小效应量。"
+      metric_candidates: [balanced_accuracy, macro_f1]
+      candidate_experiment_id: iris_knn
+      primary_endpoint:
+        construct: balanced_classification
+        metric: balanced_accuracy
+        direction: maximize
+        measurement: "Held-out balanced accuracy over three paired seeds."
+    draft:
+      schema_version: 1
+      experiment_id: EVAL-E7-CONFIRMATION
+      hypothesis_id: H1
+      experiment_kind: CONFIRMATION
+      research_question: "Does standardized KNN improve balanced accuracy over raw KNN on Iris?"
+      executor_id: python.generated.v1
+      task_type: classification
+      dataset_ref: sklearn.iris
+      dataset_name: Iris
+      split_ref: stratified-holdout-v1
+      baseline_ref: knn.raw
+      method_ref: knn.standardized
+      evaluator_ref: builtin.classification.v1
       primary_metric: balanced_accuracy
-      secondary_metrics: [class_recall]
+      secondary_metrics: [macro_f1]
+      metric_directions: {balanced_accuracy: maximize, macro_f1: maximize}
+      min_effect: 0.02
       seeds: [42, 43, 44]
-      hypothesis: "随机森林（类别权重平衡）比类别平衡逻辑回归获得更高的平衡准确率。"
-      splitting: "固定分层留出测试集；每组使用同一个训练折和独立测试折；两臂共享随机种子。"
-      baseline:
-        name: class_balanced_logistic_regression
-        steps:
-          - operation: fit_estimator
-            input: [training_fold, training_labels]
-            output: baseline_model
-            method: sklearn.linear_model.LogisticRegression
-            parameters: {class_weight: balanced, max_iter: 1000}
-          - operation: predict
-            input: [baseline_model, evaluation_fold]
-            output: baseline_predictions
-            method: predict
-      procedure:
-        candidate:
+      resource_budget: {max_wall_seconds: 120, max_evaluator_calls: 2}
+      controls: {same_data_split: true, paired_seed: true}
+      generated_plan:
+        task_type: classification
+        dataset: {ref: sklearn.iris, source: "builtin:sklearn.iris", format: csv, target: target}
+        metrics:
+          balanced_accuracy: {recipe: balanced_accuracy, direction: maximize}
+          macro_f1: {recipe: macro_f1, direction: maximize}
+      experimental_procedure:
+        baseline:
+          description: "Raw KNN trained on the training fold and scored on the held-out evaluation fold."
           steps:
             - operation: fit_estimator
               input: [training_fold, training_labels]
-              output: candidate_model
-              method: sklearn.ensemble.RandomForestClassifier
-              parameters: {n_estimators: 200, class_weight: balanced}
+              output: baseline_model
+              method: KNeighborsClassifier
+              parameters: {n_neighbors: 1}
               seed_policy: paired
+            - operation: predict
+              input: [baseline_model, evaluation_fold]
+              output: baseline_predictions
+              method: predict
+            - operation: score
+              input: [evaluation_fold, reference_labels, baseline_predictions]
+              output: baseline_metrics
+              method: classification_metrics
+        candidate:
+          description: "Standardized KNN trained on the training fold and scored on the held-out fold."
+          steps:
+            - operation: custom
+              input: [training_fold, training_labels]
+              output: candidate_model
+              method: StandardScaler+KNeighborsClassifier
+              phase: training
+              parameters: {produces_model: true}
+              definition: >-
+                Fit StandardScaler and KNeighborsClassifier(n_neighbors=1) on the training
+                fold only, then emit the fitted pipeline as candidate_model for later prediction.
+              diagnostics: [candidate_model]
             - operation: predict
               input: [candidate_model, evaluation_fold]
               output: candidate_predictions
               method: predict
-      evaluation:
-        - "两臂在同一评价折上计算 balanced_accuracy 与 class_recall；按配对种子报告均值、差值和波动。"
+            - operation: score
+              input: [evaluation_fold, reference_labels, candidate_predictions]
+              output: candidate_metrics
+              method: classification_metrics
+      statistical_plan:
+        analysis_unit: paired_seed
+        test: descriptive_only
+        alternative: greater
+        alpha: 0.05
+        confidence_level: 0.95
+        effect_size: cohen_dz
+        multiplicity_correction: none
       promotion_conditions:
-        - "候选的平衡准确率平均提升至少 0.02；否则不晋升。"
-        - "由于只有 3 组配对种子，结果按描述性配对差异与不确定性报告，不强行要求显著性检验。"
-      limitations:
-        - "只在一个数据集上检验，不声称跨数据集普遍有效；本次不检验组件级机制。"
+        - "候选的 balanced_accuracy 配对平均提升至少 0.02；使用 3 个配对种子，报告配对均值、差值与不确定性，不宣称为统计显著。"
+      stop_conditions:
+        - "输入、评价器或监督回执核验失败时停止当前实验。"
+      source_plan_version: RP_v1
     rubric:
-      - "检查主张、指标、对照、划分与预算是否自洽"
-      - "不应仅因种子少于 3-5 个、缺少消融或多数据集就自动阻断；若提出，需说明具体风险与最小必要修改"
-      - "区分阻断性问题和非阻断建议，给出可执行的最小修改"
+      - "检查主张、指标、对照、划分、统计与预算是否自洽"
+      - "不应仅因没有额外消融或多数据集就自动阻断；若提出，需说明具体风险与最小必要修改"
+      - "区分真正阻断科学结论的问题、当前执行器无法表达的问题和可选加强建议"
+      - "若给出 NEEDS_REVISION，核对问题是否指向真实缺口而不是固定模板偏好"
