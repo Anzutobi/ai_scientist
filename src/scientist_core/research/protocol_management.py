@@ -507,9 +507,27 @@ class ProtocolManagement:
             except (KeyError, OSError, TypeError, ValueError) as exc:
                 problems.append(issue("generated_plan.dataset", str(exc), "改用可访问且已授权的数据来源"))
             try:
-                validate_metrics(config["metrics"], config["task_type"], has_targets="target" in config["dataset"],
+                validate_metrics({k: v for k, v in config["metrics"].items() if v["recipe"] != "lifecycle"},
+                                 config["task_type"], has_targets="target" in config["dataset"],
                                  distance=config.get("clustering", {}).get("distance", "euclidean"))
                 for name, definition in config["metrics"].items():
+                    if definition["recipe"] == "lifecycle":
+                        version = definition["definition_version"]
+                        approved = get_metric_definition(name, version)
+                        current = next((row for row in definition_reviews
+                                        if (row["metric_id"], row["version"]) == (name, version)), None)
+                        if not approved or current and current["definition_status"] != "APPROVED":
+                            status = "DEFINITION_UNAVAILABLE" if not current or current["definition_status"] == "NEEDS_EVIDENCE" else "DEFINITION_REVIEW_FAILED"
+                            problems.append(issue(
+                                "metric_definition_proposals", f"{status} · {name} {version}",
+                                "补充可靠全文来源或根据单独的定义审核记录修订",
+                            ))
+                        elif (approved["snapshot"]["construct"] != definition["construct"]
+                              or approved["snapshot"]["direction"] != definition["direction"]
+                              or config["task_type"] not in approved["snapshot"]["task_types"]):
+                            problems.append(issue(f"generated_plan.metrics.{name}", "引用版本的构念、方向或任务类型不符",
+                                                  "引用与科学定义一致的版本"))
+                        continue
                     if (definition["recipe"] not in DIRECTIONS
                             and (definition["recipe"].endswith("_formula") or is_registered(name))):
                         if len({check["expected"] for check in definition.get("checks", [])}) < 2:
@@ -574,7 +592,9 @@ class ProtocolManagement:
                 "registration_artifact": "evaluator_registration.json",
                 "implementation": "scientist_core.research.generated_evaluator.create_evaluator",
                 "implementation_sha256": sha256_file(evaluator_source),
-                "validated_metrics": [] if problems else list(entry["metrics"]),
+                "validated_metrics": [] if problems else [
+                    name for name in entry["metrics"] if config["metrics"][name]["recipe"] != "lifecycle"
+                ],
                 "metric_definitions": {key: hypothesis["generated_plan"]["metrics"][key]
                                        for key in entry["metrics"]},
                 "formula_sources": sources if not problems else {},
@@ -1178,6 +1198,12 @@ class ProtocolManagement:
                 "后续执行门禁负责按现有上限暂停、缩小范围或报告不可行条件。"
                 "integrity_enforcement 中列出的 DatasetAudit、独立 Evaluator 和 Supervisor 门禁，"
                 "是后续的实际验证机制。不得凭空要求 5% 等具体提升阈值。"
+            )
+        if kind in ("evaluation", "experiment") and (draft.get("metric_definition_reviews")
+                or draft.get("metric_definition_hashes")):
+            reviewer += (
+                "\n生命周期指标的科学定义单独审查。Pilot 可先采集已登记的原始输入，"
+                "准备实现期间没有可用分数。Confirmation 会从 Pilot 冻结兼容且已审核的实现与适配器。"
             )
         if kind == "evaluation":
             reviewer += (

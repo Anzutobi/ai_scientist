@@ -25,7 +25,8 @@ class ToolGateway:
                  *, evaluator_factory: Callable[[Path], MetricEvaluator] | None = None, agent_id: str = "worker_001",
                  experiment_id: str = "unspecified", task_id: str = "unspecified", evaluator_code_path: Path | None = None,
                  experiment_config_path: Path | None = None, task_spec_path: Path | None = None,
-                 scenario_set_path: Path | None = None, evaluator_registration: dict | None = None):
+                 scenario_set_path: Path | None = None, evaluator_registration: dict | None = None,
+                 evaluator_decorator: Callable[[MetricEvaluator], MetricEvaluator] | None = None):
         """创建一次完整 Worker 工作单元的控制器运行时。
 
         参数：run_dir 是新 run 目录；protocol_path、evaluator_input_path、task_input_path
@@ -63,7 +64,10 @@ class ToolGateway:
             if plugin_digest != expected_digest:
                 raise ValueError("Evaluator implementation hash does not match registry.")
             evaluator_factory = load_evaluator_factory(plugin_snapshot, registration["factory"], plugin_digest)
-        self.tool = RecordedEvaluationTool(evaluator_snapshot, evaluator_factory(evaluator_snapshot),
+        loaded_evaluator = evaluator_factory(evaluator_snapshot)
+        if evaluator_decorator is not None:
+            loaded_evaluator = evaluator_decorator(loaded_evaluator)
+        self.tool = RecordedEvaluationTool(evaluator_snapshot, loaded_evaluator,
                                            code_path=plugin_snapshot, code_digest=plugin_digest)
         declared_metrics = set(registration.get("supported_metrics", self.tool.supported_metrics))
         if declared_metrics - set(self.tool.supported_metrics):

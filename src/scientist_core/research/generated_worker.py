@@ -20,6 +20,7 @@ from .backends import ExecutionBackend
 from .data_intervention import apply_interventions, experiment_pairs
 from .experiment_procedure import experiment_arms
 from .generated_evaluator import AUDIT_METRICS, MAX_SILHOUETTE_ROWS, PROBABILITY_METRICS
+from .metric_workflow import required_observations
 from .worker_container import WorkerContainer
 from .protocol_management import ProtocolChangeRequested, digest
 from .resources import load_rows, scale_experiment_split, split_rows
@@ -253,13 +254,15 @@ def prepare_cells(directory: Path, spec: dict, manifest: dict) -> tuple[dict, di
     kind = config["task_type"]
     clustering = kind == "clustering"
     settings = config.get("clustering", {})
-    needs_features = clustering and any(config["metrics"][key]["recipe"] == "silhouette"
-                                        for key in (spec["primary_metric"], *spec["secondary_metrics"]))
+    observations = required_observations(spec)
+    needs_features = ("evaluation_features" in observations or clustering and any(
+        config["metrics"][key]["recipe"] == "silhouette" for key in (spec["primary_metric"], *spec["secondary_metrics"])
+    ))
     recipes = {config["metrics"][name]["recipe"] for name in (spec["primary_metric"], *spec["secondary_metrics"])}
     output_fields = []
-    if recipes & PROBABILITY_METRICS:
+    if recipes & PROBABILITY_METRICS or "predicted_probabilities" in observations:
         output_fields.append("probabilities")
-    if "selection_stability_jaccard" in recipes:
+    if "selection_stability_jaccard" in recipes or "training_feature_selection_sets" in observations:
         output_fields.append("selection_sets")
     if "audit_labeled_fraction" in config:
         output_fields.append("pseudo_labels")
@@ -326,6 +329,8 @@ def prepare_cells(directory: Path, spec: dict, manifest: dict) -> tuple[dict, di
                "class_ids": [] if clustering else list(labels.values()), "dataset_rows": len(features), "assets": list(assets)}
     if output_fields:
         profile["output_fields"] = output_fields
+    if observations:
+        profile["metric_acquisition_requirements"] = sorted(observations)
     if config.get("data_interventions"):
         profile["applied_data_interventions"] = config["data_interventions"]
     if "audit_labeled_fraction" in config:

@@ -14,6 +14,7 @@ from ..supervisor.protocol import Protocol
 from ..supervisor.registry import registry_paths
 from ..supervisor.tool_interface import dispatch_function_call
 from .metric_artifacts import MANIFEST_NAME, read_metric_artifact_manifest
+from .metric_workflow import RUNTIME_FILE, lifecycle_metrics, score_lifecycle_metric
 from .layout import filesystem_path
 from .protocol_management import verify_binding
 from .resources import GENERATED
@@ -39,7 +40,8 @@ def check_protocol(directory: Path) -> None:
         raise ValueError("TaskSpec 与 Supervisor 协议快照不一致")
 
 
-def verify_cell(cell: Path, external_root: Path, research_id: str, experiment_id: str, run_id: str) -> None:
+def verify_cell(cell: Path, external_root: Path, research_id: str, experiment_id: str, run_id: str, *,
+                metric_deadline: float | None = None) -> None:
     """为单个候选冻结协议，核验评价和提交并保存交接记录。"""
     cell = filesystem_path(cell)
     check_protocol(cell.parent)
@@ -67,11 +69,26 @@ def verify_cell(cell: Path, external_root: Path, research_id: str, experiment_id
         metric_manifest, _ = read_metric_artifact_manifest(metric_manifest_path)
         if metric_manifest["provenance"]["experiment_id"] != experiment_id:
             raise ValueError("指标原始产物与实验身份不匹配")
+    dynamic = lifecycle_metrics(spec)
+    decorate = None
+    if dynamic:
+        if metric_deadline is None:
+            raise ValueError("动态指标须在冻结的运行时限内核验")
+        # 在创建 Gateway 前完成隔离计算。失败可从同一份原始产物恢复。
+        dynamic_scores = {name: score_lifecycle_metric(cell, name, metric_deadline) for name in dynamic}
+
+        def decorate(evaluator):
+            """在冻结插件上挂接 Supervisor 自己计算的动态分数。"""
+            original = evaluator.score
+            evaluator.score = lambda metric: dynamic_scores[metric] if metric in dynamic_scores else original(metric)
+            return evaluator
+
     run_dir = cell / "supervisor" / run_id
     gateway = ToolGateway(
         run_dir, *paths, experiment_id=experiment_id, task_id=research_id,
         evaluator_code_path=plugin, task_spec_path=cell.parent / "task_spec.json",
         evaluator_registration={**entry, "registry_sha256": sha256_file(registry_path)},
+        evaluator_decorator=decorate,
     )
     gateway.manifest.update(worker_type="generated_python" if generated else "registered_experiment", training_runs=1,
                             research_id=research_id, parent_run_id=cell.parent.name)
@@ -120,6 +137,8 @@ def verify_cell(cell: Path, external_root: Path, research_id: str, experiment_id
             input_paths.append(training_data)
         if metric_manifest_path.is_file():
             input_paths.append(metric_manifest_path)
+        if dynamic:
+            input_paths.append(cell / RUNTIME_FILE)
         counts = read_json(cell / "split.json").get("sample_counts")
         write_json_atomic(cell / "verified.json", {
             **({"sample_counts": counts} if counts else {}),

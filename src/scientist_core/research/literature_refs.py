@@ -5,7 +5,8 @@ from pathlib import Path
 from ..capabilities.search import normalize_doi
 
 
-def benchmark_rows(fulltext: Path, abstracts: Path, references: list[str]) -> list[dict]:
+def benchmark_rows(fulltext: Path, abstracts: Path, references: list[str], *,
+                   metric_refs: set[str] | None = None) -> list[dict]:
     """把摘要证据 ID 关联到 DOI 或论文 URL，并返回少量基准原文。"""
     ids = set(references)
     urls = set()
@@ -21,12 +22,16 @@ def benchmark_rows(fulltext: Path, abstracts: Path, references: list[str]) -> li
                     ids.add("doi:" + doi)
                 if source.get("url"):
                     urls.add(source["url"])
-    selected = []
+    selected, metric_rows = [], []
+    metric_refs = metric_refs or set()
     for line in fulltext.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         row = json.loads(line)
-        if row["paper_id"] not in ids and row["source_url"] not in urls:
+        if row["paper_id"] in metric_refs:
+            metric_rows.append(row)
+            continue
+        if len(selected) >= 4 or row["paper_id"] not in ids and row["source_url"] not in urls:
             continue
         fields = row.get("fields", {})
         selected.append({
@@ -35,6 +40,4 @@ def benchmark_rows(fulltext: Path, abstracts: Path, references: list[str]) -> li
                 "baselines", "datasets", "metrics", "experimental_design", "reported_results",
             )},
         })
-        if len(selected) == 4:
-            break
-    return selected
+    return [*selected, *metric_rows]

@@ -11,6 +11,8 @@
     "promotion_conditions", "stop_conditions", "source_plan_version"
   ],
   "properties": {
+    "metric_definition_hashes": {"type": "object", "additionalProperties": {"type": "string", "pattern": "^[a-f0-9]{64}$"}},
+    "metric_bindings": {"type": "object", "additionalProperties": {"type": "array", "minItems": 1, "items": {"type": "object"}}},
     "protocol_binding": {
       "type": "object",
       "additionalProperties": false,

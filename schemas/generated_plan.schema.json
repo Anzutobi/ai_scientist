@@ -70,8 +70,10 @@
    "additionalProperties": {
     "type": "object", "additionalProperties": false, "required": ["recipe", "direction"],
     "properties": {
-     "recipe": {"enum": ["accuracy", "macro_f1", "balanced_accuracy", "class_precision", "class_recall", "probability_formula", "audit_formula", "brier_score", "ece", "pseudo_label_accuracy", "pseudo_label_coverage", "selection_stability_jaccard", "mae", "rmse", "exact_match", "mean_formula", "confusion_formula", "ari", "nmi", "silhouette"]},
+     "recipe": {"enum": ["accuracy", "macro_f1", "balanced_accuracy", "class_precision", "class_recall", "probability_formula", "audit_formula", "brier_score", "ece", "pseudo_label_accuracy", "pseudo_label_coverage", "selection_stability_jaccard", "mae", "rmse", "exact_match", "mean_formula", "confusion_formula", "lifecycle", "ari", "nmi", "silhouette"]},
      "direction": {"enum": ["maximize", "minimize"]},
+     "definition_version": {"type": "string", "pattern": "^[0-9]{1,5}\\.[0-9]{1,5}(\\.[0-9]{1,5})?$"},
+     "construct": {"type": "string", "minLength": 1, "maxLength": 120},
      "description": {"type": "string", "minLength": 1, "maxLength": 500},
      "paper_id": {"type": "string", "minLength": 1, "maxLength": 300},
      "source_quote": {"type": "string", "minLength": 12, "maxLength": 1500},
@@ -95,6 +97,9 @@
      }}
     },
     "allOf": [
+     {"if": {"properties": {"recipe": {"const": "lifecycle"}}},
+      "then": {"required": ["definition_version", "construct"], "maxProperties": 4},
+      "else": {"not": {"anyOf": [{"required": ["definition_version"]}, {"required": ["construct"]}]}}},
      {"if": {"properties": {"recipe": {"const": "confusion_formula"}}}, "then": {"required": ["paper_id", "source_quote", "formula", "checks", "positive_label"]}},
      {"if": {"properties": {"recipe": {"enum": ["probability_formula", "audit_formula"]}}}, "then": {"required": ["paper_id", "source_quote", "formula", "checks"]}},
      {"if": {"properties": {"recipe": {"const": "mean_formula"}}}, "then": {"required": ["formula", "checks"]}},

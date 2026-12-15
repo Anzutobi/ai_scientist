@@ -72,6 +72,8 @@ HYPOTHESIS_SYSTEM = """你是 Research Planner 的假设生成模式。提出 3�
 逐条检查 scientific_claims 要测的构念、观测量和可采集性。结合现有指标的科学定义判断是否适用，不得用名称相近的指标替代。
 若现有指标不合适，用 metric_needs 登记构念、所需观测和采集要求，关联已有 Claim，保留 metric_gaps 中仍然存在的缺口。
 如果有原文支持，用 metric_definition_proposals 提出独立的科学定义。标明边界情况和采集来源，不写计算代码或模型自报的校验数值。
+将采用的新指标写入 generated_plan.metrics，字段为 recipe=lifecycle、definition_version、construct、direction，
+并用同一 metric_id 关联 scientific_claims。可复用 approved_metric_definitions 中匹配构念的准确版本。
 文献只提到指标名称时，记录指标定义缺口，保留继续查证的线索。
 伪标签/自训练类假设只能使用训练折内部明确划出的无标签子集。不得把 held-out、test 或 evaluation 样本并入训练；若提出 transductive setting，必须是用户明确要求并在设计与报告中明示。
 每项必须含 hypothesis_id (H1 等)、claim、mechanism、novelty_gap、related_evidence_ids、predictions、
@@ -737,7 +739,7 @@ class ResearchPlanner:
                              require_claims: bool = False) -> dict:
         """核验单个创意或其修订版仍符合数据、实验与引文契约。"""
         validate_artifact("hypothesis", hypothesis, source="Planner hypothesis")
-        validate_metric_discovery(hypothesis)
+        needs = validate_metric_discovery(hypothesis)
         executor = hypothesis["candidate_experiment_id"]
         if executor == GENERATED:
             if _requires_missing_indicator_control(brief.research_question):
@@ -760,6 +762,21 @@ class ResearchPlanner:
             validate_local_sources(config, brief.background)
             allowed = supported_recipes(config["task_type"], has_targets="target" in config["dataset"])
             for name, definition in config["metrics"].items():
+                if definition["recipe"] == "lifecycle":
+                    version = definition["definition_version"]
+                    from .metric_registry import get_metric_definition
+
+                    registered_definition = get_metric_definition(name, version)
+                    proposal = next((item for item in hypothesis.get("metric_definition_proposals", [])
+                                     if (item["metric_id"], item["version"]) == (name, version)), None)
+                    scientific = proposal or (registered_definition or {}).get("snapshot")
+                    if (not scientific or scientific["direction"] != definition["direction"]
+                            or scientific["construct"] != definition["construct"]
+                            or config["task_type"] not in scientific["task_types"]
+                            or proposal and not set(needs[proposal["related_metric_need_id"]]["related_claim_ids"])
+                            & {row["claim_id"] for row in hypothesis.get("scientific_claims", []) if row["metric"] == name}):
+                        raise PlannerError("新指标须绑定适用的科学定义和对应 Claim", f"generated_plan.metrics.{name}")
+                    continue
                 if definition["recipe"] not in allowed:
                     raise PlannerError(
                         f"指标 {name} 与任务类型或标签不兼容，可用配方为 {', '.join(sorted(allowed))}",
@@ -1122,7 +1139,8 @@ class ResearchPlanner:
         try:
             config = idea["generated_plan"]
             validate_artifact("generated_plan", config, source="score fallback Idea")
-            validate_metrics(config["metrics"], config["task_type"],
+            validate_metrics({key: value for key, value in config["metrics"].items()
+                              if value["recipe"] != "lifecycle"}, config["task_type"],
                              has_targets="target" in config["dataset"],
                              distance=config.get("clustering", {}).get("distance", "euclidean"))
             entry = generated_entry(idea)

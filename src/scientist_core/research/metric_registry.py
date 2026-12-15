@@ -60,6 +60,9 @@ def measurement_contract(metric_name: str, definition: dict | None = None) -> di
     recipe = _metric_recipe(metric_name, definition)
     if recipe is None:
         return None
+    if recipe == "lifecycle":
+        return _contract("metric_artifact", operation="metric_only", scope="feature_matrix_only",
+                         outputs=["metric_artifact"], raw_inputs=[], provenance="execution_bound")
     if recipe in PROBABILITY_METRICS:
         return _contract(
             "probabilities", operation="probability_predictions", scope="feature_matrix_only",
@@ -129,8 +132,8 @@ def endpoint_problem(hypothesis: dict, directions: dict) -> str | None:
     config = hypothesis.get("generated_plan", {})
     definition = config.get("metrics", {}).get(metric, {})
     recipe = definition.get("recipe", metric)
-    known = METRIC_CONSTRUCTS.get(recipe, ())
-    if construct not in known and not (construct == "research_specific" and recipe not in DIRECTIONS):
+    known = ((definition.get("construct"),) if recipe == "lifecycle" else METRIC_CONSTRUCTS.get(recipe, ()))
+    if construct not in known and not (construct == "research_specific" and recipe not in DIRECTIONS and recipe != "lifecycle"):
         return f"指标 {metric} 的配方 {recipe} 不能测量所选构念 {construct}"
     secondary = hypothesis.get("secondary_endpoints", [])
     if metric in secondary or set(secondary) - (set(directions) & set(hypothesis["metric_candidates"])):
@@ -302,6 +305,8 @@ def publish_metric_definition(review: dict) -> dict:
             or _digest(draft) != review.get("draft_sha256") or _digest(definition) != draft.get("definition_sha256")):
         raise ValueError("只接受可追溯的 APPROVED 指标定义审核")
     metric_id, version = definition["metric_id"], definition["version"]
+    if metric_id in DIRECTIONS:
+        raise ValueError(f"指标 {metric_id} 已绑定平台内置定义")
     parent = definition.get("parent_version")
     if parent and (parent == version or get_metric_definition(metric_id, parent) is None):
         raise ValueError(f"指标定义 {metric_id} 的父版本不存在")

@@ -37,6 +37,8 @@ from .intent import INNOVATION, load_research_mode
 from .layout import experiment_directory, hypothesis_directory
 from .literature_refs import benchmark_rows
 from .metric_registry import endpoint_problem
+from .metric_workflow import (MetricUnavailable, approved_definitions, lifecycle_metrics,
+                              require_confirmation_metrics, required_observations)
 from .models import ResearchBrief
 from .policy import DecisionPolicy, PlannerRecommendationPolicy, TransitionError
 from .planner import PlannerError, ResearchPlanner
@@ -221,6 +223,8 @@ class ExperimentManager:
         self.decision_policy = decision_policy or PlannerRecommendationPolicy()
         self.on_event = on_event
         self.protocol = protocol
+        if isinstance(supervisor, SupervisorAdapter):
+            supervisor.metric_protocol = protocol
         self.error_analysis = error_analysis or ErrorAnalysisService()
         self.path = self.root / "research" / "tree.json"
         self.budget = task["budget"]
@@ -359,7 +363,7 @@ class ExperimentManager:
             nodes = [n for n in tree["nodes"] if n.get("hypothesis_id") == hypothesis["hypothesis_id"]]
             previous = nodes[-1] if nodes else None
             pending_research_decision = previous and previous.get("decision_state") == "PENDING"
-            if (previous and previous["status"] in {"PLANNED", "RUNNING", "VERIFIED"}
+            if (previous and previous["status"] in {"PLANNED", "RUNNING", "VERIFIED", "METRIC_PREPARATION_PENDING"}
                     and (not previous.get("assessment") or pending_research_decision)):
                 node = previous
             else:
@@ -846,6 +850,21 @@ class ExperimentManager:
             spec = self._apply_human_constraints(tree, hypothesis, spec)
             if spec is None:
                 return None
+            if lifecycle_metrics(spec):
+                try:
+                    required_observations(spec)
+                    spec["metric_definition_hashes"] = {
+                        name: digest(row) for name, row in approved_definitions(spec).items()
+                    }
+                    if kind == "CONFIRMATION":
+                        pilot_bindings = (previous or {}).get("result", {}).get("metric_bindings", {})
+                        spec["metric_bindings"] = pilot_bindings
+                        require_confirmation_metrics(spec, pilot_bindings)
+                except (ContractError, OSError, ValueError) as exc:
+                    self._mark_protocol_blocked(tree, hypothesis, {
+                        "verdict": "NEEDS_REVISION", "reason": str(exc), "needs_manual_resolution": True,
+                    })
+                    return None
             if not self.protocol:
                 cells = self._validate_spec(spec, hypothesis, previous)
                 compilation = compile_protocol(
@@ -1372,8 +1391,10 @@ class ExperimentManager:
         path = self.root / "literature" / "paper_evidence.jsonl"
         if not path.is_file():
             return []
+        refs = {source["paper_id"] for proposal in hypothesis.get("metric_definition_proposals", [])
+                for source in proposal["source_evidence"]}
         return benchmark_rows(path, self.root / "literature" / "evidence.jsonl",
-                              hypothesis["related_evidence_ids"])
+                              hypothesis["related_evidence_ids"], metric_refs=refs)
 
     def _validate_spec(self, spec: dict, hypothesis: dict, previous: dict | None) -> int:
         """核对本次假设冻结的数据、方法、划分和评价口径。"""
@@ -1493,8 +1514,17 @@ class ExperimentManager:
                     )
                 else:
                     result = self.supervisor.execute(tree["research_id"], spec, directory)
+            elif node["status"] == "METRIC_PREPARATION_PENDING" or (
+                node["status"] == "RUNNING" and lifecycle_metrics(spec) and (directory / "metric_preparation.json").is_file()
+            ):
+                result = self.supervisor.resume_metric_preparation(tree["research_id"], spec, directory)
             else:
                 result = self.supervisor.collect(directory, spec)
+        except MetricUnavailable as error:
+            node.update(status="METRIC_PREPARATION_PENDING", error=str(error))
+            tree.update(status="COMPONENT_PAUSED", termination_reason=str(error))
+            self._save(tree, "METRIC_PREPARATION_PAUSED", node["run_id"])
+            return
         except ProtocolChangeRequested as error:
             raw_request = {**error.request, "base_version": spec["protocol_binding"]["version"],
                            "run_id": node["run_id"]}
@@ -1570,6 +1600,8 @@ class ExperimentManager:
         if result.get("verification_status") != "VERIFIED":
             raise ExecutionError("FAILED_POLICY", "Supervisor 尚未核验实验结果")
         if node["status"] != "VERIFIED":
+            if node.get("status") == "METRIC_PREPARATION_PENDING":
+                node.pop("error", None)
             node.update(status="VERIFIED", result=result)
             self._save(tree, "RUN_VERIFIED", node["run_id"])
         elif node["result"] != result:

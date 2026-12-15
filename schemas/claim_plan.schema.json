@@ -93,7 +93,7 @@
         "required_stage": {"enum": ["PILOT", "CONFIRMATION"]},
         "analysis_unit": {"enum": ["sample", "fold", "seed", "seed_fold", "dataset", "paired_seed"]},
         "input_source": {"enum": ["metric_value", "predictions", "probabilities", "features",
-                                  "selection_sets", "pseudo_label_audit"]},
+                                  "selection_sets", "pseudo_label_audit", "metric_artifact"]},
         "input_producer": {"$ref": "#/definitions/input_producer"},
         "aggregation": {"enum": ["mean_pairwise_jaccard", "paired_improvement", "mean_value",
                                  "proportion", "descriptive"]},

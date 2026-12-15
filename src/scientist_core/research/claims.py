@@ -46,6 +46,8 @@ CLAIM_NOT_APPLICABLE_MODES = {"KNOWLEDGE_SYNTHESIS", "DATA_EXPLORATION", "EXPLOR
 
 # 输入来源 -> 生成器契约。名称匹配不够，还要核对作用域、重采样次数、输出与来源。
 PRODUCER_CONTRACTS: dict[str, dict[str, Any]] = {
+    "metric_artifact": {"operations": {"metric_only"}, "scopes": None,
+                        "outputs": {"metric_artifact"}, "provenance": set()},
     "metric_value": {"operations": {"metric_only"}, "scopes": None,
                      "outputs": set(), "provenance": set()},
     "predictions": {"operations": {"metric_only"},
@@ -694,7 +696,7 @@ def _producer_execution_issues(claim_id: str, index: int, plan: Mapping,
                                procedure: Mapping) -> list[dict]:
     """当前阶段执行检查：草案流程是否按合法作用域产生该输入。"""
     source = str(plan["input_source"])
-    if source in {"metric_value", "predictions", "probabilities", "features"}:
+    if source in {"metric_value", "predictions", "probabilities", "features", "metric_artifact"}:
         return []
     producer = plan["input_producer"]
     outputs = set(producer.get("required_outputs") or [])

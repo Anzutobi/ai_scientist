@@ -29,7 +29,9 @@ from .data_intervention import experiment_pairs
 from .experiment_procedure import experiment_arms
 from .generated_worker import (DEFAULT_WORKER_REPAIRS, GeneratedWorkerError, WorkerRepairExhausted,
                                audit_evaluator_inputs, prepare_cells, train)
-from .metric_artifacts import write_cell_metric_manifest
+from .metric_artifacts import MANIFEST_NAME, write_cell_metric_manifest
+from .metric_workflow import (PILOT_BINDINGS_FILE, RUNTIME_FILE, MetricUnavailable, approved_definitions,
+                              lifecycle_metrics, prepare_metric_run, require_confirmation_metrics, required_observations)
 from .layout import filesystem_path
 from .planner import PlannerError
 from .protocol_management import verify_binding
@@ -218,6 +220,13 @@ class SupervisorAdapter:
                 or spec.get("control_ref") and not isinstance(control_steps, dict)):
             raise ExecutionError("FAILED_POLICY", "额外对照须绑定不同的方法及训练步骤")
         definitions = {key: config["metrics"][key] for key in metrics}
+        dynamic = approved_definitions(spec)
+        if dynamic:
+            required_observations(spec)
+        if dynamic and set(spec.get("metric_definition_hashes", {})) != set(dynamic):
+            raise MetricUnavailable("DEFINITION_REVIEW_FAILED", "实验协议未冻结科学定义摘要")
+        if dynamic and spec["experiment_kind"] == "CONFIRMATION" and pilot is None:
+            raise MetricUnavailable("IMPLEMENTATION_PENDING", "正式实验需要经过核验的 Pilot 绑定")
         deadline = time.monotonic() + spec["resource_budget"]["max_wall_seconds"]
         if pilot:
             pilot_spec = read_json(pilot / "experiment_spec.json")
@@ -227,12 +236,16 @@ class SupervisorAdapter:
                     or spec.get("control_ref") != pilot_spec.get("control_ref")
                     or spec.get("experimental_procedure") != pilot_spec.get("experimental_procedure")):
                 raise ExecutionError("FAILED_POLICY", "确认实验更改了预实验的资源或方法")
-            self.collect(pilot, pilot_spec)
+            pilot_result = self.collect(pilot, pilot_spec)
+            if dynamic:
+                require_confirmation_metrics(spec, pilot_result.get("metric_bindings", {}))
         try:
-            ranges = validate_metrics(definitions, spec["task_type"], has_targets="target" in config["dataset"],
+            ranges = validate_metrics({key: value for key, value in definitions.items() if key not in dynamic},
+                                      spec["task_type"], has_targets="target" in config["dataset"],
                                       distance=config.get("clustering", {}).get("distance", "euclidean"))
         except (ArithmeticError, SyntaxError, TypeError, ValueError) as exc:
             raise ExecutionError("FAILED_POLICY", f"评价定义自检失败 · {exc}") from exc
+        ranges.update({name: [row["range"]["min"], row["range"]["max"]] for name, row in dynamic.items()})
         directory.mkdir(parents=True, exist_ok=False)
         self._compile(spec, directory, ranges=ranges)
         if pilot and sha256_file(pilot / "code/generated_evaluator.py") != sha256_file(directory / "code/generated_evaluator.py"):
@@ -340,7 +353,29 @@ class SupervisorAdapter:
 
     def _verify_run(self, research_id: str, spec: dict, directory: Path, deadline: float) -> dict:
         """用同一 Supervisor 核验训练组并汇总回执。"""
-        for cell in sorted(directory.glob("cell-*")):
+        cells = sorted(directory.glob("cell-*"))
+        dynamic = lifecycle_metrics(spec)
+        if dynamic:
+            if not cells:
+                raise MetricUnavailable("DATA_UNAVAILABLE", "未保存实验单元")
+            for cell in cells:
+                if not (cell / "verified.json").is_file():
+                    self._prepare_evaluator_input(cell)
+            write_json_atomic(directory / "metric_preparation.json", {"status": "ARTIFACTS_SAVED"})
+            try:
+                bindings = prepare_metric_run(spec, cells, getattr(self, "metric_protocol", None),
+                                              self.generated_chat, deadline)
+            except MetricUnavailable as exc:
+                write_json_atomic(directory / "metric_preparation.json", {"status": exc.status, "reason": str(exc)})
+                raise
+            write_json_atomic(directory / PILOT_BINDINGS_FILE, bindings)
+            from .supervisor_bridge import verify_cell
+        for cell in cells:
+            if dynamic:
+                if not (cell / "verified.json").is_file():
+                    run_id = f"{directory.name}-{cell.name}"
+                    verify_cell(cell, self.root, research_id, spec["experiment_id"], run_id, metric_deadline=deadline)
+                continue
             self._prepare_evaluator_input(cell)
             run_id = f"{directory.name}-{cell.name}"
             self._invoke(
@@ -358,12 +393,23 @@ class SupervisorAdapter:
             **({"protocol_binding": spec["protocol_binding"]} if "protocol_binding" in spec else {}),
             "worker_implementation_sha256": sha256_file(directory / "worker_implementation.json"),
             "evaluation_ids": result["evaluation_ids"],
+            **({"metric_bindings": result["metric_bindings"], "metric_receipts": result["metric_receipts"]}
+               if dynamic else {}),
             "supervisor_run_ids": [cell["run_id"] for cell in result["cells"]],
             **({"resources_sha256": sha256_file(resource_manifest_path),
                 "dataset_audit": resources.get("dataset_audit")}
                if resources else {}),
         })
+        if dynamic:
+            write_json_atomic(directory / "metric_preparation.json", {"status": "READY"})
         return result
+
+    def resume_metric_preparation(self, research_id: str, spec: dict, directory: Path) -> dict:
+        """只从已冻结的训练产物恢复指标准备和评分。"""
+        if read_json(directory / "experiment_spec.json") != spec:
+            raise ExecutionError("FAILED_POLICY", "指标准备检查点的实验协议发生变化")
+        deadline = time.monotonic() + spec["resource_budget"]["max_wall_seconds"]
+        return self._verify_run(research_id, spec, directory, deadline)
 
     def _validate_evaluator(self, evaluator: dict) -> Path:
         """校验选定 Evaluator 的注册批准状态、路径和源码哈希。"""
@@ -547,6 +593,13 @@ class SupervisorAdapter:
         if generated:
             registration = directory / "evaluator_registration.json"
         cells = []
+        dynamic = lifecycle_metrics(spec)
+        metric_bindings = read_json(directory / PILOT_BINDINGS_FILE) if dynamic else {}
+        if dynamic and (set(metric_bindings) != set(dynamic) or spec["experiment_kind"] == "CONFIRMATION"
+                        and any(binding not in spec.get("metric_bindings", {}).get(name, [])
+                                for name, rows in metric_bindings.items() for binding in rows)):
+            raise ExecutionError("FAILED_POLICY", "动态指标绑定与实验协议不一致")
+        metric_receipts = {metric: [] for metric in dynamic}
         reference = None
         pairs = list(experiment_pairs(spec))
         confirmation = spec.get("confirmation_plan")
@@ -610,6 +663,32 @@ class SupervisorAdapter:
                             or record["input_hash"] != report["input_hash"]
                             or record["evaluation_id"] != report["evaluation_ids"][metric]):
                         raise ExecutionError("FAILED_POLICY", "指标与可信评价记录不一致")
+                if dynamic:
+                    from .metric_artifacts import read_metric_artifact_manifest
+                    from .metric_registry import load_executable_metric
+
+                    if not {RUNTIME_FILE, MANIFEST_NAME} <= bindings.keys():
+                        raise ExecutionError("FAILED_POLICY", "动态指标缺少 Supervisor 封存的运行和产物绑定")
+                    runtime = read_json(cell / RUNTIME_FILE)
+                    metric_artifact, _ = read_metric_artifact_manifest(cell / MANIFEST_NAME)
+                    if (runtime["manifest_sha256"] != bindings[MANIFEST_NAME]
+                            or metric_artifact["provenance"]["dataset_split"] != spec["experiment_kind"]
+                            or set(runtime["bindings"]) != set(dynamic)
+                            or metric_artifact["provenance"]["arm"] != arm
+                            or metric_artifact["provenance"]["seed"] != seed):
+                        raise ExecutionError("FAILED_POLICY", "动态指标产物、来源或协议不符")
+                    for name, metric_binding in runtime["bindings"].items():
+                        if (metric_binding not in metric_bindings[name]
+                                or metric_binding["artifact_schema_id"] != metric_artifact["artifact_schema_id"]
+                                or metric_binding["definition"]["sha256"] != spec["metric_definition_hashes"][name]):
+                            raise ExecutionError("FAILED_POLICY", "动态指标实际使用的绑定与冻结协议不符")
+                        load_executable_metric(metric_binding)
+                        metric_receipts[name].append({
+                            "binding": metric_binding, "artifact_id": metric_artifact["artifact_id"],
+                            "artifact_sha256": metric_artifact["sha256"], "manifest_sha256": bindings[MANIFEST_NAME],
+                            "calculation_status": "SUCCESS", "value": report["metrics"][name],
+                            "evaluation_id": f"{run_id}/{report['evaluation_ids'][name]}",
+                        })
                 result["evaluation_ids"] = [f"{run_id}/{ref}" for ref in report["evaluation_ids"].values()]
                 training = read_json(cell / "worker" / "training.json")
                 prediction_path, split_path, reference_path = (
@@ -652,6 +731,12 @@ class SupervisorAdapter:
                     raise ExecutionError("FAILED_POLICY", "训练、预测和 EvaluationRecord 绑定不一致")
                 if generated and spec["task_type"] == "classification":
                     required = {spec["generated_plan"]["metrics"][m]["recipe"] for m in report["metrics"]}
+                    if dynamic:
+                        observations = required_observations(spec)
+                        if "predicted_probabilities" in observations:
+                            required.add("ece")
+                        if "training_feature_selection_sets" in observations:
+                            required.add("selection_stability_jaccard")
                     audit_pool = "audit_labeled_fraction" in spec["generated_plan"]
                     if audit_pool or required & (PROBABILITY_METRICS | AUDIT_METRICS | {"selection_stability_jaccard"}):
                         if prediction is None or split is None or evaluator_reference is None:
@@ -724,6 +809,8 @@ class SupervisorAdapter:
             "evaluation_ids": [item for cell in cells for item in cell["evaluation_ids"]],
             "cells": cells,
         }
+        if dynamic:
+            result.update(metric_bindings=metric_bindings, metric_receipts=metric_receipts)
         if confirmation:
             from ..analysis.error_analysis.statistics import signed_rank_test
 

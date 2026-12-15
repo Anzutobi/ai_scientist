@@ -141,6 +141,17 @@ def _receipt(root: Path, state: Mapping, claim: Mapping, plan: Mapping, index: i
     resources = directory / "resources" / "manifest.json"
     if resources.is_file():
         artifacts.append(sha256_file(resources))
+    observations = []
+    if (spec.get("generated_plan", {}).get("metrics", {}).get(metric, {}).get("recipe") == "lifecycle"):
+        observations = result.get("metric_receipts", {}).get(metric) or []
+        if (not observations or observations != manifest.get("metric_receipts", {}).get(metric)
+                or len(observations) != len(result.get("cells", []))
+                or any(row.get("calculation_status") != "SUCCESS" or not _finite_number(row.get("value"))
+                       or row.get("evaluation_id") not in result["evaluation_ids"]
+                       or row.get("binding", {}).get("validation_level") != "LLM_REVIEWED"
+                       or row.get("binding", {}).get("definition", {}).get("sha256")
+                       != spec.get("metric_definition_hashes", {}).get(metric) for row in observations)):
+            return None, "指标缺少通过监督核验的完整生命周期回执"
     metrics = result.get("metrics") or {}
     rule = plan["decision_rule"]
     threshold = rule.get("minimum_effect", rule.get("minimum_value"))
@@ -158,6 +169,7 @@ def _receipt(root: Path, state: Mapping, claim: Mapping, plan: Mapping, index: i
         "metric_id": metric,
         "metric_version": registration.get("evaluator_ref"),
         "metric_code_hash": code_hash,
+        **({"metric_observations": observations} if observations else {}),
         "run_id": str(node["run_id"]),
         "evaluation_ids": [str(item) for item in result["evaluation_ids"]],
         "protocol_version": int(binding["version"]),
@@ -264,6 +276,9 @@ def _plan_evidence(root: Path, state: Mapping, tree: Mapping, hypothesis: Mappin
         # 确认阶段已经尝试但失败时，不能因为 Pilot 已核验就继续声称"等待确认"。
         attempts = [node for node in _stage_nodes(tree, hypothesis["hypothesis_id"], stage)
                     if node.get("status") not in UNEXECUTED_NODE_STATUSES]
+        if attempts and attempts[-1].get("status") == "METRIC_PREPARATION_PENDING":
+            record.update(status="PENDING_STAGE", status_reason=str(attempts[-1].get("error") or "等待指标准备"))
+            return record
         if attempts:
             status, reason = _failed_measurement(attempts[-1])
             record.update(status=status, status_reason=reason)
