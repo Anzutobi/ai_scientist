@@ -2825,6 +2825,67 @@ Deep Read 属于论文阅读与方法抽取任务，注入论文方法抽取 Ski
 
 ---
 
+# 25. Claim Contract 强制与动态 Hypothesis 的 Registry 生命周期
+
+## 25.1 三种契约模式
+
+ResearchPlan 的 `claim_contract` 显式区分以下模式，并以当前实现为准：
+
+| 模式 | 适用场景 | Manager 行为 |
+|---|---|---|
+| `REQUIRED` | 新建的普通实验、创新发现、直接实验及实验验证研究 | 必须为每个进入研究的 Hypothesis 冻结结构化科学主张，缺少时阻断实验 |
+| `NOT_APPLICABLE` | 明确不开展实验假设验证的业务路径（如知识综合、数据探索） | 不创建 Claim Registry，不执行 Claim Evidence 判定 |
+| `LEGACY` | 已存在的历史 ResearchPlan 恢复 | 按历史兼容规则派生 LEGACY 证据；不会自动升级为 REQUIRED |
+
+新建实验型 ResearchPlan 的生成路径（普通规划、创新规划和直接实验）显式写入 `claim_contract=REQUIRED`。只有已存在且缺少该字段的历史 `research_plan.v1.json` 才按 LEGACY 恢复；恢复不覆盖原计划文件。`NOT_APPLICABLE` 由明确研究模式/业务规则决定，不能作为绕过 Claim 校验的普通开关。
+
+## 25.2 确定性 Claim 校验
+
+`validate_hypothesis_claim_contract()` 对 REQUIRED 假设检查：`scientific_claims` 非空；可编译为 Claim；每条主张具备合法 `claim_id/statement/metric/direction/required_stage`；指标出现在指标候选或真实实验指标定义中；阶段、证据层级与决策范围一致；Confirmation 主张具备最小效应量或统计要求；至少一条 Confirmation 主张且 primary 主张覆盖 `primary_endpoint`；primary/secondary/guardrail 角色与指标设计一致。
+
+检查点覆盖：
+
+- Planner 的假设生成与创新修订（所有执行器，不只 `python.generated.v1`），失败时使用既有验证反馈和有限修订；
+- ResearchPlan 保存前对假设池再次校验；
+- Manager 读取 REQUIRED Registry 时拒绝缺少结构化主张的 Hypothesis；
+- 失败诊断衍生假设的 `_prepare_derived_hypothesis()` 与用户批准写入 Research Tree 之前的校验；
+- Manager `_reserve()` 在协议编译前再次确认 REQUIRED 假设存在 Registry 条目。
+
+## 25.3 动态衍生假设的 Registry 版本扩展
+
+Registry 更新发生在“用户批准并写入 Research Tree”之后、该假设进入 QUEUED/ACTIVE 或生成 ExperimentSpec 之前：
+
+1. `apply_user_research_decision()` 在追加 H1-R1 前校验其结构化 Claim，追加并保存 Research Tree；
+2. 调用 `extend_registry()` 冻结 `plan/claims.v2.json`；
+3. Manager 每次启动时执行 Research Tree 与最新 Registry 的一致性同步；若上次在 Tree 保存后、Registry 冻结前崩溃，恢复时自动补齐 v2；
+4. `extend_registry()` 重复调用是幂等的：已有条目内容一致则返回当前版本，不再生成新版本；同 ID 不同 Claim 内容或缺少结构化 Claim 时明确报错；
+5. v2 保留 v1 全部条目，`parent_sha256` 指向上一版本摘要，`change_reason` 记录动态扩展原因，`results_visible_at_change=true`，新 Claim ID 按 `H1-R1-C1` 命名空间化，新假设默认 `all_required_claims` 聚合。
+
+## 25.4 历史预注册与 Receipt 的版本真实性
+
+每个 Hypothesis 条目记录首次注册的 `registered_version` 与契约内容哈希 `registered_sha256`。Receipt 使用该 Hypothesis 的首次注册版本/Registry 摘要，而不是最新 Registry 的全局版本：
+
+```text
+H1 在 v1 注册并完成实验  → H1 的 Receipt 绑定 v1
+批准 H1-R1 生成 v2        → H1 条目保留 v1 契约与注册版本
+                          → H1-R1 的 Receipt 绑定 v2
+```
+
+`hypothesis_registration()` 通过已冻结的历史版本文件核验首次注册绑定；历史 v1 缺少逐条目字段时从最早冻结版本中按契约哈希查找。已经存在的旧快照和 Receipt 不被重写，`claim_evidence_history.jsonl` 保留历史记录。协议 `bind()` 在 `protocol_binding` 中记录首次 Claim 注册版本、Registry 摘要和契约哈希，并兼容旧协议缺少这些字段时的重新核验。实验结果的 Receipt 同时记录 `claim_contract_sha256`，用于追溯到具体 Hypothesis 的主张定义。
+
+## 25.5 失败与诊断
+
+REQUIRED 研究中 Registry 不一致、缺少假设条目或证据计算失败时，Manager 明确抛出错误，不静默返回；LEGACY 运行保留历史兼容执行能力，但把失败原因写入 Research Tree 事件。`evaluate_tree()` 对缺失 Registry 条目明确报错，不静默生成不完整快照。Writer 读取最新 Registry 与对应证据快照，使用逐 Claim 语义和原 Hypothesis ID，不重新判断预注册阈值。
+
+## 25.6 当前限制
+
+- 动态新增假设必须提供结构化科学主张，不能继承 LEGACY；历史 LEGACY 条目不会被自动升级。
+- 现有历史 Registry v1 若没有逐假设注册字段，只能按最早冻结版本中的契约内容做保守核验，不能证明旧实验在注册前已预注册。
+- 未提供任意 Claim 修改的通用迁移流程；人工迁移仍需经过完整版本冻结与历史证据保留。
+- 本机制只解决当前真实支持的 Claim/测量路径，不等同于覆盖所有领域的通用方法注册中心。
+
+---
+
 # 附录 A：主要现有目录与目标模块映射
 
 以下映射依据用户提供的项目说明，不代表已经完成迁移。
