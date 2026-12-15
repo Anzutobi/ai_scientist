@@ -138,6 +138,18 @@ python -m scientist_core demo diabetes
 
 这些演示使用固定假设和已登记评价器，适合检查本机 Worker、Supervisor 和审计链路，不等同于 Planner 发现新研究结论。
 
+### 指标生命周期
+
+Planner 先对照已登记指标的构念、适用条件和数据要求。需要新指标时，提交 MetricNeed 及带有全文原句的 MetricDefinitionProposal。Definition Reviewer 单独批准科学定义和数据采集要求。此时共享 Registry 显示该定义已批准，尚无可运行的绑定。
+
+Pilot 按已冻结的数据要求运行。执行器对齐 Worker 预测与独立参考值，并在每个实验单元保存指标产物清单。Adapter 按字段语义和格式生成标准化输入，Evaluator 对每个种子和实验臂返回一个有限数值。随后按原方案比较配对种子的结果。
+
+系统优先复用相同版本的实现。需要新增时，Builder 生成计算代码，Validator 对照科学定义、真实产物清单和 Adapter 独立审查。Implementation Reviewer 再审核登记内容。通过实际输入的隔离运行后，Registry 发布 READY 绑定，记录独立版本、摘要和审核引用。`LLM_REVIEWED` 表示定义和代码一致性审查。独立差分和性质测试可在此链路上扩展。
+
+指标准备失败时，运行停在 `METRIC_PREPARATION_PENDING`，保留训练产物与具体原因。恢复时复用产物。缺少数值的测量保持待完成。Confirmation 冻结 Pilot 已核验的定义、计算实现和适配器，启动时再次核验。Supervisor 回执按实验单元保存实际分数、原始产物、Manifest 摘要、版本和验证等级。
+
+动态 Python 指标使用已有 Docker 执行器和 `SCIENTIST_WORKER_IMAGE`。内置指标和历史公式支持本机执行。当前可按契约采集样本 ID、预测、参考值、概率、留出特征、选择集合和训练池审计。选择集合可用于 Pilot，需补齐独立重采样来源才能用于确认性结论。
+
 ## 5. 结果在哪里
 
 默认根目录为项目内 `runs/`。每个 `study` 有一个独立目录，名称包含日期、序号和任务短标题：

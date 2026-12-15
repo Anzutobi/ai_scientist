@@ -281,11 +281,13 @@ def get_metric_definition(metric_id: str, version: str) -> dict | None:
     snapshot = record["snapshot"]
     review = record["definition_review"]
     if (snapshot.get("metric_id") != metric_id or snapshot.get("version") != version
+            or record.get("definition_status") != "APPROVED"
             or _digest(snapshot) != record.get("definition_sha256")
             or _digest(review) != record.get("definition_review_sha256")
             or review.get("kind") != METRIC_DEFINITION_REVIEW or review.get("verdict") != "APPROVED"
             or review.get("agent_reviewed") is not True
-            or review.get("draft", {}).get("definition") != snapshot):
+            or review.get("draft", {}).get("definition") != snapshot
+            or review.get("record_sha256") != _digest({k: v for k, v in review.items() if k != "record_sha256"})):
         raise ValueError(f"指标定义 {metric_id} {version} 与定义审核记录不一致")
     return record
 
@@ -302,6 +304,7 @@ def publish_metric_definition(review: dict) -> dict:
     definition = draft.get("definition")
     if (review.get("kind") != METRIC_DEFINITION_REVIEW or review.get("verdict") != "APPROVED"
             or review.get("agent_reviewed") is not True or not definition or not definition.get("sources")
+            or review.get("record_sha256") != _digest({k: v for k, v in review.items() if k != "record_sha256"})
             or _digest(draft) != review.get("draft_sha256") or _digest(definition) != draft.get("definition_sha256")):
         raise ValueError("只接受可追溯的 APPROVED 指标定义审核")
     metric_id, version = definition["metric_id"], definition["version"]

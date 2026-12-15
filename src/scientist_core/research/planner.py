@@ -1423,12 +1423,14 @@ class ResearchPlanner:
 
     def revise_evaluation(self, hypothesis: dict, feedback: dict, brief: ResearchBrief) -> dict:
         """在保持假设内容不变的前提下，根据审核意见修订分支评价候选。"""
-        fields = {"metrics", "generated_plan", "dataset_candidates", "metric_candidates", "review_reply"}
+        fields = {"metrics", "generated_plan", "dataset_candidates", "metric_candidates", "review_reply",
+                  "metric_definition_proposals"}
         if feedback.get("allow_primary_endpoint_revision") and feedback.get("human_review"):
             fields.add("primary_endpoint")
         revised = self._ask(
             "根据独立协议审核所列问题仅修订评价方案。保持假设、方法、任务类型、数据及已审核资源不变；不得更换数据集来迎合评分要求。"
-            "沿用已有登记引用；未登记指标按论文定义编写公式与测试，引用原文。只选实际输入能复算的指标。不能修正时返回空 JSON 对象。"
+            "沿用已有登记引用。新指标只修订 metric_definition_proposals，不在 Planner 生成实现或测试。"
+            "按科学定义审核意见采用可核对原文，不能用代理指标修正主张。不能修正时返回空 JSON 对象。"
             "指标修改只返回 metrics 对象，包含全部保留的指标和定义，metric_candidates 若有则为指标名称的字符串数组。无需重写数据来源。"
             "也可用 review_reply 回应审查理由，解释哪些要求由后续实验协议落实，或为何当前设计符合题目，由审稿人重新裁决。"
             "若有 human_review，遵照其中人工原话及规范化决定，明确回应不能实现的部分。"
@@ -1436,6 +1438,7 @@ class ResearchPlanner:
             {"hypothesis": hypothesis, "review": feedback, "research_question": brief.research_question,
              "background": brief.background, "limits": dict(brief.hard_constraints),
              "allowed_revision_fields": sorted(fields),
+             "metric_definition_proposal_schema": load_schema("metric_definition_proposal"),
              "generated_plan_schema": load_schema("generated_plan"),
              "registered_metrics": registered_metrics(), "capability": GENERATED_CAPABILITY},
         )
@@ -1461,6 +1464,7 @@ class ResearchPlanner:
                                                             "metric_candidates", "generated_plan")
                             if key in candidate})
         validate_artifact("hypothesis", candidate, source="评价修订")
+        validate_metric_discovery(candidate)
         config = expand_registered_metrics(candidate["generated_plan"])
         _include_reporting_metrics(config, brief.research_question)
         original_config = hypothesis["generated_plan"]

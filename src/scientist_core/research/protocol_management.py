@@ -414,6 +414,28 @@ class ProtocolManagement:
             "budget_policy": "预算是用户授权的上限；后续门禁按此约束暂停或缩小执行范围，不自行提高预算。",
         }
 
+    def _metric_source_candidates(self, hypothesis_id: str, proposal: dict) -> list[dict]:
+        """缺少定义原文时，复用检索和深读机制寻找可供 Planner 复核的来源。"""
+        if self.task.get("constraints", {}).get("offline"):
+            return []
+        path = (hypothesis_directory(self.root, hypothesis_id) / "protocols"
+                / f"metric-sources-{proposal['metric_id']}.json")
+        query = f"{proposal['display_name']} metric definition formula"
+        if path.is_file():
+            saved = read_json(path)
+            if saved.get("query") == query and saved["search"]["status"] != "UNAVAILABLE":
+                return saved["sources"]
+        search, papers = self.search_related_works(query)
+        sources = []
+        for row in self.deep_read_related_works(papers):
+            fields = row.get("full_text_fields", {})
+            if fields.get("metrics"):
+                sources.append({"paper_id": row["paper_id"], "title": row["title"],
+                                "source_url": row.get("deep_read_url") or row.get("source_url"),
+                                "fields": {"metrics": fields["metrics"]}})
+        write_json_atomic(path, {"query": query, "search": search, "sources": sources})
+        return sources
+
     def review_metric_definition(self, hypothesis: dict, proposal: dict, evidence: list[dict],
                                  entry: dict) -> dict:
         """在评价协议冻结前独立审核科学定义和 Pilot 的数据采集要求。"""
@@ -423,7 +445,12 @@ class ProtocolManagement:
         try:
             sources = verified_definition_sources(proposal, evidence)
         except ContractError as exc:
-            problems.append(issue("definition.sources", str(exc), "获取支持公式或算法定义的全文原句"))
+            candidates = self._metric_source_candidates(hypothesis["hypothesis_id"], proposal)
+            evidence = [*evidence, *candidates]
+            try:
+                sources = verified_definition_sources(proposal, evidence)
+            except ContractError:
+                problems.append(issue("definition.sources", str(exc), "选择支持公式或算法定义的全文原句"))
         definition = definition_snapshot(proposal, sources)
         if entry["task_type"] not in definition["task_types"]:
             problems.append(issue("definition.task_types", "定义不适用于当前任务类型", "提交适用于当前任务的定义"))
@@ -437,6 +464,8 @@ class ProtocolManagement:
         context = {"task_type": entry["task_type"], "dataset_ref": entry["dataset_ref"],
                    "dataset": hypothesis.get("generated_plan", {}).get("dataset", {})}
         rows = [row for row in evidence if row.get("paper_id") in draft["source_evidence_refs"]]
+        if problems and problems[0]["field"] == "definition.sources":
+            context["retrieved_definition_evidence"] = candidates
         kind = f"{METRIC_DEFINITION_REVIEW.lower()}-{definition['metric_id']}"
         record = self._versioned(kind, hypothesis["hypothesis_id"], draft, rows, problems, context,
                                  review_kind=METRIC_DEFINITION_REVIEW)
@@ -493,6 +522,7 @@ class ProtocolManagement:
                 "metric_id": proposal["metric_id"], "version": proposal["version"],
                 "definition_sha256": draft_ref["definition_sha256"],
                 "definition_status": review["verdict"], "path": review["path"], "review_sha256": digest(review),
+                "source_candidates": review["context"].get("retrieved_definition_evidence", []),
             })
         if definition_reviews:
             draft["metric_definition_reviews"] = definition_reviews

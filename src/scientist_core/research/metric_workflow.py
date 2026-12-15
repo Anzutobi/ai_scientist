@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 import subprocess
+import time
 
 from ..contracts.loader import ContractError, read_json, sha256_file, write_json_atomic
 from .metric_adapter import adapt_metric_input, build_metric_adapter, readiness
 from .metric_artifacts import MANIFEST_NAME, OBSERVATION_FIELDS, read_metric_artifact_manifest
-from .metric_implementation import build_metric_implementation, run_metric_implementation, validate_metric_implementation
+from .metric_implementation import (build_metric_implementation, metric_container, run_metric_implementation,
+                                    validate_metric_implementation)
 from .metric_registry import (
     _digest, executable_metric_bindings, get_metric_definition, load_executable_metric, publish_executable_metric,
     resolve_executable_metric,
@@ -87,6 +89,10 @@ def require_confirmation_metrics(spec: dict, pilot_bindings: dict) -> None:
                 raise MetricUnavailable("DEFINITION_REVIEW_FAILED", name)
         if any(item["observed_as"] == "training_feature_selection_sets" for item in definition["input_contract"].values()):
             raise MetricUnavailable("DATA_UNAVAILABLE", "特征选择集合的采样来源缺少独立复核")
+    try:
+        metric_container(time.monotonic() + min(15, spec["resource_budget"]["max_wall_seconds"]))
+    except (IsolationError, OSError, TimeoutError, subprocess.TimeoutExpired) as exc:
+        raise MetricUnavailable("IMPLEMENTATION_FAILED", exc) from exc
 
 
 def _build_binding(spec: dict, definition: dict, manifest: dict, manifest_path: Path, protocol, chat, deadline: float) -> dict:
@@ -109,6 +115,12 @@ def _build_binding(spec: dict, definition: dict, manifest: dict, manifest_path: 
         raise MetricUnavailable("IMPLEMENTATION_FAILED", exc) from exc
     try:
         validation = validate_metric_implementation(definition, implementation, adapter, manifest, protocol.chat)
+        if validation["verdict"] == "NEEDS_REVISION" and not assets:
+            implementation = build_metric_implementation(
+                definition, manifest, adapter, chat, revision={"previous_code": implementation["code"],
+                                                               "validator_report": validation},
+            )
+            validation = validate_metric_implementation(definition, implementation, adapter, manifest, protocol.chat)
     except ContractError as exc:
         raise MetricUnavailable("VALIDATION_FAILED", exc) from exc
     if validation["verdict"] != "APPROVED":

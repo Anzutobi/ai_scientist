@@ -1521,7 +1521,8 @@ class ExperimentManager:
             else:
                 result = self.supervisor.collect(directory, spec)
         except MetricUnavailable as error:
-            node.update(status="METRIC_PREPARATION_PENDING", error=str(error))
+            status = "METRIC_PREPARATION_PENDING" if (directory / "metric_preparation.json").is_file() else "PLANNED"
+            node.update(status=status, error=str(error))
             tree.update(status="COMPONENT_PAUSED", termination_reason=str(error))
             self._save(tree, "METRIC_PREPARATION_PAUSED", node["run_id"])
             return

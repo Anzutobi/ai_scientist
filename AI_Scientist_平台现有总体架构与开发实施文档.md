@@ -666,6 +666,22 @@ Baseline 状态至少区分：
 
 ## 4.6 数据集和指标选择
 
+现有生成式执行器的指标生命周期如下。定义和采集要求在 Pilot 前冻结。适配器与实现针对 Pilot 保存的产物结构准备，科学定义可以先独立登记。计算阶段各 seed × 实验臂产生一个标量，统计阶段沿用配对分析。
+
+```mermaid
+flowchart LR
+    Need["MetricNeed 与文献原文"] --> Def["Definition Review"]
+    Def --> Pilot["Pilot 保存原始输入和 Manifest"]
+    Pilot --> Build["Builder 生成或复用 Adapter 和 Implementation"]
+    Build --> Validator["独立 Validator · LLM_REVIEWED"]
+    Validator --> Review["独立 Implementation Review"]
+    Review --> Ready["隔离试算与 READY 绑定"]
+    Ready --> Confirm["Confirmation 冻结并验证绑定"]
+    Confirm --> Receipt["Supervisor Receipt 和 Claim Evidence"]
+```
+
+Registry 按 Definition、Implementation 与 Adapter 分别存储版本和内容摘要。已批准定义可继续等待实现。历史公式按原快照、注册摘要和协议恢复。新公式和实质修订进入完整生命周期。Pilot 缺少可信数值时保留测量待完成状态，Confirmation 启动前必须有兼容绑定。详细交付位置和运行条件见上手指南的指标生命周期一节。
+
 Planner 必须为候选数据集建立选择理由：任务匹配度、数据许可、版本、获取方式、数据规模、划分方式、是否有官方评价协议和潜在泄漏风险。
 
 指标选择至少明确：

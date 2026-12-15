@@ -47,7 +47,7 @@ def test_definition_review_approves_definition_without_registering_evaluator(tmp
         calls.append(request["protocol_review_kind"])
         return {"verdict": "APPROVED", "reason": "来源与构念一致", "issues": [], "evidence_refs": []}
 
-    protocol = ProtocolManagement(tmp_path, {}, {"question": "分类标签一致性"}, chat, "review-fixture")
+    protocol = ProtocolManagement(tmp_path, {}, {"question": "分类标签一致性", "constraints": {"offline": True}}, chat, "review-fixture")
     hypothesis, proposal, evidence = definition_case
     entry = {"task_type": "classification", "dataset_ref": "test"}
     record = protocol.review_metric_definition(hypothesis, proposal, evidence, entry)
@@ -74,7 +74,7 @@ def test_definition_hard_gate(tmp_path, monkeypatch, definition_case, classifica
         calls.append(json.loads(messages[-1]["content"])["protocol_review_kind"])
         return {"verdict": "APPROVED", "reason": "任务边界有效", "issues": [], "evidence_refs": []}
 
-    protocol = ProtocolManagement(tmp_path, {}, {"question": "分类标签一致性"}, chat, "review-fixture")
+    protocol = ProtocolManagement(tmp_path, {}, {"question": "分类标签一致性", "constraints": {"offline": True}}, chat, "review-fixture")
     hypothesis, proposal, evidence = definition_case
     entry = {"task_type": "classification" if classification else "regression", "dataset_ref": "test"}
     record = protocol.review_metric_definition(hypothesis, proposal, [] if classification else evidence, entry)

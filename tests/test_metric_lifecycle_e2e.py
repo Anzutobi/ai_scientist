@@ -1,0 +1,178 @@
+
+"""用全新的 MCC 指标穿过 Planner、审查、真实训练和 Supervisor。"""
+import json
+
+import pytest
+from sklearn.metrics import matthews_corrcoef
+
+from scientist_core.contracts.loader import now_iso, read_json, sha256_file, write_json_atomic, write_jsonl_atomic
+from scientist_core.research.execution import SupervisorAdapter
+from scientist_core.research.manager import ExperimentManager
+from scientist_core.research.metric_implementation import REVIEW_DIMENSIONS
+from scientist_core.research.metric_registry import executable_metric_bindings
+from scientist_core.research.metric_workflow import MetricUnavailable, require_confirmation_metrics
+from scientist_core.research.models import ResearchBrief
+from scientist_core.research.planner import ResearchPlanner
+from scientist_core.research.protocol_management import ProtocolManagement
+from scientist_core.research.resources import GENERATED, generated_entry
+from scientist_core.research.worker_container import IsolationError
+from scientist_core.supervisor.registry import BUNDLED_SUPERVISOR
+from tests.test_research_manager import FakePlanner, experiment, plan_fixture
+
+METRIC = "matthews_corrcoef"
+MCC_CODE = """from math import sqrt
+
+def compute_metric(inputs):
+    pairs = list(zip(inputs["true_labels"], inputs["predicted_labels"], strict=True))
+    tp = sum(a == b == 1 for a, b in pairs)
+    tn = sum(a == b == 0 for a, b in pairs)
+    fp = sum(a == 0 and b == 1 for a, b in pairs)
+    fn = sum(a == 1 and b == 0 for a, b in pairs)
+    denominator = sqrt((tp + fp) * (tp + fn) * (tn + fp) * (tn + fn))
+    return (tp * tn - fp * fn) / denominator if denominator else 0.0
+"""
+
+
+def test_new_metric_resumes_pilot_and_freezes_confirmation(tmp_path, monkeypatch):
+    """训练一次，等待计算，再由同一批 Pilot 产物准备正式实验。"""
+    root = tmp_path
+    monkeypatch.setenv("SCIENTIST_METRIC_REGISTRY", str(root / "registry"))
+    inputs = root / "inputs"
+    inputs.mkdir()
+    (inputs / "test.csv").write_text("x,y\n" + "".join(f"{i},{i % 2}\n" for i in range(60)), encoding="utf-8")
+    monkeypatch.setenv("SCIENTIST_RESOURCE_ROOT", str(inputs))
+    quote = "MCC is (TP TN - FP FN) divided by the geometric product of the marginal counts."
+    config = {
+        "task_type": "classification",
+        "dataset": {"ref": "test.csv", "source": "local:test.csv", "format": "csv", "target": "y"},
+        "metrics": {METRIC: {"recipe": "lifecycle", "definition_version": "1.0",
+                             "construct": "classification_performance", "direction": "maximize"}},
+    }
+    plan = plan_fixture()
+    candidate = plan["hypotheses"][0]
+    candidate.update(
+        candidate_experiment_id=GENERATED, generated_plan=config, dataset_candidates=["test.csv"],
+        baseline_candidates=["constant"], method_candidates=["parity"], metric_candidates=[METRIC],
+        scientific_claims=[{"claim_id": "C1", "metric": METRIC, "role": "primary", "direction": "maximize",
+                            "statement": "Parity rule achieves higher held-out MCC than a constant predictor.",
+                            "required_stage": "CONFIRMATION", "minimum_effect": 0.1}],
+        metric_needs=[{"need_id": "mcc_need", "related_claim_ids": ["C1"], "construct": "classification_performance",
+                       "needed_measurement": "四格表相关性", "why_existing_insufficient": "需要同时使用四格表的计数",
+                       "required_observations": ["标签对"], "required_data_acquisition": ["独立留出真值和预测"],
+                       "priority": "PRIMARY", "status": "OPEN"}],
+        metric_definition_proposals=[{
+            "related_metric_need_id": "mcc_need", "metric_id": METRIC, "version": "1.0", "display_name": "MCC",
+            "construct": "classification_performance", "task_types": ["classification"],
+            "definition": {"type": "mathematical", "formula": quote, "variables": {"tp": "true positives"}},
+            "direction": "maximize", "range": {"min": -1, "max": 1}, "unit": "dimensionless",
+            "aggregation": "按每个种子、实验臂的留出样本计算",
+            "input_contract": {
+                "true_labels": {"type": "array", "semantics": "留出集真值", "observed_as": "reference_values"},
+                "predicted_labels": {"type": "array", "semantics": "留出集预测", "observed_as": "predicted_values"},
+            },
+            "data_acquisition_requirements": [
+                {"observation": "reference_values", "requirement": "独立真值", "provenance": "留出折"},
+                {"observation": "predicted_values", "requirement": "逐样本预测", "provenance": "同一留出折"},
+            ],
+            "applicability": ["二分类"], "edge_cases": ["分母为零时返回 0"], "limitations": [],
+            "source_evidence": [{"paper_id": "PAPER_A", "quote": quote}],
+        }],
+    )
+    plan["hypotheses"] = [ResearchPlanner._validate_hypothesis(candidate, {"PAPER_A", "PAPER_B"},
+        ResearchBrief(plan["research_question"], "demo", {}, {}, "允许 local:test.csv"), require_claims=True)]
+    write_json_atomic(root / "plan/research_plan.v1.json", plan)
+    write_json_atomic(root / "plan/recommendation.json", {"recommended_hypothesis_id": "H1", "reason": "MCC contract"})
+    write_jsonl_atomic(root / "literature/paper_evidence.jsonl", [{
+        "title": "Binary agreement", "paper_id": "PAPER_A", "source_url": "https://example.org/mcc",
+        "fields": {"metrics": [{"quote": quote, "value": "MCC", "locator": "Methods",
+                               "evidence_level": "FULLTEXT_QUOTED"}]},
+    }])
+    roles = []
+
+    def review(messages):
+        system, payload = messages[0]["content"], json.loads(messages[-1]["content"])
+        if "Metric Validator" in system:
+            roles.append("VALIDATOR")
+            return {"verdict": "APPROVED", "issues": [], "reason": "实现符合冻结的公式和输入。",
+                    "checks": {key: {"verdict": "PASS", "reason": "已比对"} for key in REVIEW_DIMENSIONS}}
+        roles.append(payload["protocol_review_kind"])
+        return {"verdict": "APPROVED", "issues": [], "evidence_refs": [], "reason": "协议和绑定完整。"}
+
+    def worker(messages, **kwargs):
+        if "Metric Builder" in messages[0]["content"]:
+            roles.append("BUILDER")
+            return {"status": "OK", "code": MCC_CODE}
+        arm = json.loads(messages[-1]["content"])["arm"]
+        roles.append(arm)
+        return {"source": "def predict(training_rows, evaluation_features, seed, assets):\n"
+                          + ("    return [0 for row in evaluation_features]\n" if arm == "baseline" else
+                             "    return [int(row['x']) % 2 for row in evaluation_features]\n")}
+
+    class Planner(FakePlanner):
+        """固定实验设计，其余按真实 Manager 调度和核验。"""
+
+        def design_pilot(self, brief, selected, research_id, catalog, identifier, kind, previous, **context):
+            """只用已冻结的 MCC 指标进行单元评分。"""
+            entry = generated_entry(selected)
+            spec = experiment(kind, [42] if kind == "PILOT" else [42, 43, 44])
+            spec.update({key: entry[key] for key in ("executor_id", "dataset_ref", "task_type", "split_ref",
+                                                    "baseline_ref", "evaluator_ref", "metric_directions")})
+            spec.update(experiment_id=identifier, method_ref="parity", primary_metric=METRIC, secondary_metrics=[],
+                        generated_plan=selected["generated_plan"], pilot_feasibility="verified_paired_execution",
+                        experimental_procedure={arm: {"description": method, "steps": [
+                            {"operation": "fit_estimator", "method": method,
+                             "input": ["training_fold"], "output": "model"},
+                            {"operation": "predict", "method": "predict",
+                             "input": ["evaluation_fold", "model"], "output": "predictions"},
+                        ]} for arm, method in (("baseline", "constant"), ("candidate", "parity"))})
+            spec["resource_budget"]["max_evaluator_calls"] = 1
+            return spec
+
+    isolated = False
+
+    def isolated_score(definition, implementation, standard_inputs, deadline):
+        """模拟系统隔离边界，检查真实适配输入并用确定性参考值完成测试。"""
+        assert implementation["code"] == MCC_CODE
+        if not isolated:
+            raise IsolationError("fixture: isolated worker unavailable")
+        return float(matthews_corrcoef(standard_inputs["true_labels"], standard_inputs["predicted_labels"]))
+
+    monkeypatch.setattr("scientist_core.research.metric_workflow.run_metric_implementation", isolated_score)
+    monkeypatch.setattr("scientist_core.research.metric_workflow.metric_container", lambda deadline: object())
+    state = {"created_at": now_iso(), "output_layout": "by_hypothesis"}
+    task = {"question": plan["research_question"], "domain": "demo", "background": "允许 local:test.csv",
+            "budget": {"max_wall_minutes": 10, "max_cost_usd": 1, "max_experiment_cells": 12}, "constraints": {}}
+    protocol = ProtocolManagement(root, state, task, review, "fixture")
+    supervisor = SupervisorAdapter(BUNDLED_SUPERVISOR, worker_chat=worker, offline=True, trusted_generated=True)
+    manager = ExperimentManager(root, state, task, Planner(), supervisor, protocol=protocol)
+
+    assert executable_metric_bindings(METRIC, "1.0") == []
+    pending = manager.run()
+    assert pending["status"] == "COMPONENT_PAUSED", pending["termination_reason"]
+    pilot_node = pending["nodes"][-1]
+    assert pilot_node["status"] == "METRIC_PREPARATION_PENDING"
+    assert not pilot_node.get("result")
+    assert executable_metric_bindings(METRIC, "1.0") == []
+    pilot = root / "H1/runs" / pilot_node["run_id"]
+    training_hash = sha256_file(pilot / "cell-01-candidate/worker/training.json")
+    fake_confirmation = {**pilot_node["spec"], "experiment_kind": "CONFIRMATION"}
+    with pytest.raises(MetricUnavailable, match="IMPLEMENTATION_PENDING"):
+        require_confirmation_metrics(fake_confirmation, {})
+
+    isolated = True
+    completed = manager.run()
+    assert completed["status"] == "FEASIBILITY_COMPLETE", completed["termination_reason"]
+    runs = [node for node in completed["nodes"] if node.get("spec")]
+    assert [row["spec"]["experiment_kind"] for row in runs] == ["PILOT", "CONFIRMATION"]
+    assert roles.count("baseline") == roles.count("candidate") == 1
+    assert sha256_file(pilot / "cell-01-candidate/worker/training.json") == training_hash
+    ready = runs[0]["result"]["metric_bindings"]
+    assert runs[1]["spec"]["metric_bindings"] == ready
+    assert runs[1]["result"]["metrics"][f"candidate_{METRIC}"] == 1.0
+    assert executable_metric_bindings(METRIC, "1.0") == ready[METRIC]
+    assert roles.index("METRIC_DEFINITION_REVIEW") < roles.index("BUILDER") < roles.index("VALIDATOR")
+    assert roles.index("VALIDATOR") < roles.index("METRIC_IMPLEMENTATION_REVIEW")
+    snapshot = read_json(root / "research/claim_evidence.json")
+    assert snapshot["hypotheses"][0]["status"] == "SUPPORTED"
+    receipt = snapshot["claims"][0]["plans"][0]["receipt"]
+    assert all(row["binding"]["validation_level"] == "LLM_REVIEWED" for row in receipt["metric_observations"])

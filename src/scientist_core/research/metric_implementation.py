@@ -74,10 +74,12 @@ def check_metric_source(code: str) -> None:
             raise ContractError("指标实现使用了文件、反射或动态执行入口")
 
 
-def build_metric_implementation(definition: dict, manifest: dict, adapter: dict, chat: Callable) -> dict:
+def build_metric_implementation(definition: dict, manifest: dict, adapter: dict, chat: Callable, *,
+                                revision: dict | None = None) -> dict:
     """根据现有真实产物和 Adapter 生成标准化输入计算器。"""
     response = _query(chat, BUILDER_PROMPT, {"definition": definition, "manifest": manifest, "adapter": adapter,
-                                            "allowed_modules": sorted(NUMERICAL_MODULES)})
+                                            "allowed_modules": sorted(NUMERICAL_MODULES),
+                                            "revision": revision})
     if response.get("status") != "OK":
         reason = response.get("reason")
         status = "NEEDS_DEFINITION_REVISION" if response.get("status") == "NEEDS_DEFINITION_REVISION" else "IMPLEMENTATION_FAILED"
@@ -159,6 +161,14 @@ def verify_implementation(definition: dict, implementation: dict) -> None:
     check_metric_source(code)
 
 
+def metric_container(deadline: float) -> WorkerContainer:
+    """确认动态指标具有可启动的隔离后端。"""
+    container = WorkerContainer(deadline)
+    if not container.docker:
+        raise IsolationError("新指标计算需要 Docker 隔离执行")
+    return container
+
+
 def run_metric_implementation(definition: dict, implementation: dict, inputs: dict, deadline: float) -> float:
     """只在现有 Docker 隔离环境执行计算，并核验唯一有限数值输出。"""
     verify_implementation(definition, implementation)
@@ -168,9 +178,7 @@ def run_metric_implementation(definition: dict, implementation: dict, inputs: di
         and not (type(value) is int and contract[name]["type"] == "number") for name, value in inputs.items()
     ):
         raise ContractError("MISSING_REQUIRED_INPUT: 标准化输入不满足 Definition")
-    container = WorkerContainer(deadline)
-    if not container.docker:
-        raise IsolationError("新指标计算需要 Docker 隔离执行")
+    container = metric_container(deadline)
     with TemporaryDirectory(prefix="scientist-metric-") as folder:
         workspace = Path(folder)
         source, log, input_path = (workspace / name for name in ("metric.py", "output.json", "inputs.json"))
