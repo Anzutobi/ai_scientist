@@ -318,3 +318,124 @@ def publish_metric_definition(review: dict) -> dict:
     _publish_immutable(_definition_file(metric_id, version), record, "definition_sha256")
     get_metric_definition(metric_id, version)
     return reference
+
+def publish_executable_metric(review: dict) -> dict:
+    """在实现审核通过后先存两个不可变对象，最后发布可执行绑定。"""
+    from .metric_adapter import adapter_is_compatible
+    from .metric_definition import METRIC_IMPLEMENTATION_REVIEW
+    from .metric_implementation import VALIDATION_LEVEL, assert_validation_approval, verify_implementation
+
+    if (review.get("kind") != METRIC_IMPLEMENTATION_REVIEW or review.get("verdict") != "APPROVED"
+            or review.get("agent_reviewed") is not True
+            or review.get("record_sha256") != _digest({k: v for k, v in review.items() if k != "record_sha256"})):
+        raise ValueError("只接受批准的 Implementation Review 记录")
+    draft = review["draft"]
+    definition, implementation, adapter, manifest, report = (
+        draft[key] for key in ("definition", "implementation", "adapter", "manifest", "validation")
+    )
+    if _digest(draft) != review.get("draft_sha256"):
+        raise ValueError("Implementation Review 草案摘要不一致")
+    approved = get_metric_definition(definition["metric_id"], definition["version"])
+    if (approved is None or approved["snapshot"] != definition
+            or approved["definition_review_sha256"] != draft["definition_review_sha256"]):
+        raise ValueError("未绑定独立审核的定义版本")
+    verify_implementation(definition, implementation)
+    assert_validation_approval(report, definition, implementation, adapter, manifest)
+    if not adapter_is_compatible(adapter, definition, manifest):
+        raise ValueError("适配器与已审核的产物结构不兼容")
+    directory = _definition_file(definition["metric_id"], definition["version"]).with_suffix("")
+    bindings = {}
+    for kind, snapshot in (("implementation", implementation), ("adapter", adapter)):
+        identity = snapshot[f"{kind}_id"]
+        version = snapshot["version"]
+        content_hash = _digest(snapshot)
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,35}", identity) or not re.fullmatch(r"[0-9a-f.]{1,40}", version):
+            raise ValueError("指标实现或适配器的版本引用无效")
+        bindings[kind] = {"id": identity, "version": version, "sha256": content_hash}
+        object_path = directory / kind / identity / f"{version}.json"
+        _publish_immutable(object_path, {
+            "snapshot": snapshot, "sha256": content_hash, "created_at": now_iso(),
+            "initial_implementation_review_sha256": review["record_sha256"],
+        }, "sha256")
+    binding = {
+        **bindings, "definition": {"metric_id": definition["metric_id"], "version": definition["version"],
+                                   "sha256": approved["definition_sha256"]},
+        "artifact_schema_id": manifest["artifact_schema_id"], "validation_level": VALIDATION_LEVEL,
+        "validation_report_sha256": report["report_sha256"],
+        "definition_review_sha256": approved["definition_review_sha256"],
+        "implementation_review_sha256": review["record_sha256"], "status": "READY",
+    }
+    binding_hash = _digest(binding)
+    _publish_immutable(directory / "ready" / f"{binding_hash}.json", {
+        "snapshot": binding, "sha256": binding_hash, "review": review, "created_at": now_iso(),
+    }, "sha256")
+    return {**binding, "binding_sha256": binding_hash}
+
+
+def load_executable_metric(binding: dict) -> dict:
+    """按协议冻结的引用读取 READY 指标并检查全部依赖与审查摘要。"""
+    from .metric_definition import METRIC_IMPLEMENTATION_REVIEW
+    from .metric_implementation import assert_validation_approval, verify_implementation
+
+    reference = binding["definition"]
+    directory = _definition_file(reference["metric_id"], reference["version"]).with_suffix("")
+    binding_hash = binding["binding_sha256"]
+    if not re.fullmatch(r"[0-9a-f]{64}", binding_hash):
+        raise ValueError("可执行绑定摘要无效")
+    record = read_json(directory / "ready" / f"{binding_hash}.json")
+    if (_digest(record["snapshot"]) != binding_hash or record.get("sha256") != binding_hash
+            or {**record["snapshot"], "binding_sha256": binding_hash} != binding or binding["status"] != "READY"):
+        raise ValueError("可执行绑定摘要不匹配")
+    definition_record = get_metric_definition(reference["metric_id"], reference["version"])
+    if (not definition_record or definition_record["definition_sha256"] != reference["sha256"]
+            or definition_record["definition_review_sha256"] != binding["definition_review_sha256"]):
+        raise ValueError("可执行绑定与已批准的指标定义不匹配")
+    loaded = {"definition": definition_record["snapshot"]}
+    for kind in ("implementation", "adapter"):
+        ref = binding[kind]
+        if (not re.fullmatch(r"[a-z][a-z0-9_]{0,35}", ref["id"])
+                or not re.fullmatch(r"[0-9a-f.]{1,40}", ref["version"])):
+            raise ValueError("指标实现或适配器引用无效")
+        item = read_json(directory / kind / ref["id"] / f"{ref['version']}.json")
+        if item["sha256"] != ref["sha256"] or _digest(item["snapshot"]) != ref["sha256"]:
+            raise ValueError(f"指标 {kind} 对象摘要不匹配")
+        loaded[kind] = item["snapshot"]
+    review = record["review"]
+    draft = review["draft"]
+    if (review["kind"] != METRIC_IMPLEMENTATION_REVIEW or review["verdict"] != "APPROVED"
+            or review.get("agent_reviewed") is not True
+            or review["record_sha256"] != binding["implementation_review_sha256"]
+            or _digest({k: v for k, v in review.items() if k != "record_sha256"}) != review["record_sha256"]
+            or any(draft[key] != value for key, value in loaded.items())
+            or draft["validation"]["report_sha256"] != binding["validation_report_sha256"]):
+        raise ValueError("已注册的实现审核记录发生变化")
+    assert_validation_approval(draft["validation"], loaded["definition"], loaded["implementation"],
+                               loaded["adapter"], draft["manifest"])
+    verify_implementation(loaded["definition"], loaded["implementation"])
+    return loaded
+
+
+def executable_metric_bindings(metric_id: str, version: str) -> list[dict]:
+    """列出精确 Definition 版本已发布的兼容组合。"""
+    directory = _definition_file(metric_id, version).with_suffix("")
+    bindings = []
+    for path in sorted((directory / "ready").glob("*.json")):
+        record = read_json(path)
+        binding = {**record["snapshot"], "binding_sha256": path.stem}
+        if binding["definition"]["metric_id"] != metric_id or binding["definition"]["version"] != version:
+            raise ValueError("可执行绑定的版本路径不匹配")
+        load_executable_metric(binding)
+        bindings.append(binding)
+    return bindings
+
+
+def resolve_executable_metric(metric_id: str, version: str, artifact_manifest: dict) -> dict | None:
+    """按真实 Artifact Schema 解析已完整审核的可执行实现。"""
+    from .metric_adapter import adapter_is_compatible
+
+    for binding in executable_metric_bindings(metric_id, version):
+        if binding["artifact_schema_id"] == artifact_manifest["artifact_schema_id"]:
+            loaded = load_executable_metric(binding)
+            if adapter_is_compatible(loaded["adapter"], loaded["definition"], artifact_manifest):
+                return binding
+    return None

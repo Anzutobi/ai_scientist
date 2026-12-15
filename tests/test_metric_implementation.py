@@ -10,7 +10,11 @@ from scientist_core.research.metric_implementation import (
     REVIEW_DIMENSIONS, assert_validation_approval, build_metric_implementation, check_metric_source,
     validate_metric_implementation,
 )
-from scientist_core.research.metric_registry import get_metric_definition
+from scientist_core.research.metric_artifacts import artifact_schema_id
+from scientist_core.research.metric_adapter import build_metric_adapter
+from scientist_core.research.metric_registry import (
+    get_metric_definition, load_executable_metric, publish_executable_metric, resolve_executable_metric,
+)
 from scientist_core.research.protocol_management import ProtocolManagement
 from tests.test_metric_definition import definition_case
 
@@ -39,7 +43,10 @@ def test_review_stages_are_independent(tmp_path, monkeypatch, definition_case):
     protocol.review_metric_definition(hypothesis, proposal, evidence,
                                       {"task_type": "classification", "dataset_ref": "input"})
     definition = get_metric_definition("agreement", "1.0")["snapshot"]
-    adapter, manifest = {"fields": {"pairs": "labels"}}, {"fields": {"labels": {"type": "array"}}}
+    manifest = {"artifact_type": "aligned_labels", "format": "json", "schema_version": "1.0",
+                "fields": {"labels": {"type": "array", "semantic": "label_pairs"}}}
+    manifest["artifact_schema_id"] = artifact_schema_id(manifest)
+    adapter = build_metric_adapter(definition, manifest, [])
     implementation = build_metric_implementation(definition, manifest, adapter, builder)
     report = validate_metric_implementation(definition, implementation, adapter, manifest, validator)
     assert report["validation_level"] == "LLM_REVIEWED"
@@ -52,6 +59,19 @@ def test_review_stages_are_independent(tmp_path, monkeypatch, definition_case):
     approved = protocol.review_metric_implementation("H1", definition, implementation, adapter, manifest, report)
     assert approved["verdict"] == "APPROVED"
     assert calls == ["charter", METRIC_DEFINITION_REVIEW, "builder", "validator", METRIC_IMPLEMENTATION_REVIEW]
+    assert resolve_executable_metric("agreement", "1.0", manifest) is None
+    with pytest.raises(ValueError):
+        publish_executable_metric({**approved, "verdict": "REJECTED"})
+    binding = publish_executable_metric(approved)
+    assert publish_executable_metric(approved) == binding
+    assert binding["status"] == "READY"
+    assert binding["validation_level"] == "LLM_REVIEWED"
+    assert resolve_executable_metric("agreement", "1.0", manifest) == binding
+    assert resolve_executable_metric("agreement", "1.0", {**manifest, "artifact_schema_id": "a" * 64}) is None
+    assert load_executable_metric(binding) == {"definition": definition, "implementation": implementation, "adapter": adapter}
+    with pytest.raises(ValueError, match="摘要"):
+        load_executable_metric({**binding, "artifact_schema_id": "a" * 64})
+
 
 
 @pytest.mark.parametrize("code", [
