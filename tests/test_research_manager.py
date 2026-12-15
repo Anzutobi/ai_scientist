@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from scientist_core.contracts.loader import (ContractError, now_iso, read_json, sha256_file,
                                              validate_artifact, write_json_atomic)
 from scientist_core.research.manager import ExperimentManager, apply_user_research_decision
+from scientist_core.research.claims import migrate_legacy_research_plan
 from scientist_core.research.execution import ExecutionError
 from scientist_core.research.planner import PlannerError
 from tests.test_research_planner import hypothesis
@@ -39,7 +40,7 @@ def plan_fixture() -> dict:
             "existing_methods": ["KNN"], "existing_baselines": ["Raw KNN"],
             "datasets": ["Iris"], "metrics": ["accuracy"], "conflicts": [], "unknowns": [],
             "evidence_refs": ["PAPER_A", "PAPER_B"]},
-        "hypotheses": hypotheses, "created_at": now_iso(),
+        "hypotheses": hypotheses, "created_at": now_iso(), "claim_contract": "REQUIRED",
     }
     validate_artifact("research_plan", plan)
     return plan
@@ -528,6 +529,9 @@ class ManagerTests(unittest.TestCase):
                 })
                 return {"audit": audit, "resource": {"source": source["url"], "sha256": source["sha256"]}}
             prepare.side_effect = approved_audit
+            from scientist_core.research import claims as claim_lib
+            manager.claim_registry = claim_lib.build_registry(
+                self.state["run_id"], [parent, child])
             tree = {"research_id": self.state["run_id"], "research_question": self.plan["research_question"],
                     "status": "RESEARCHING", "current_hypothesis_id": "H1", "hypotheses": [parent, child],
                     "nodes": [trigger], "budget": {"cells_used": 2, "limits": {}}, "events": []}
@@ -618,13 +622,44 @@ class ManagerTests(unittest.TestCase):
         self.assertFalse((self.root / "plan" / "claims.v1.json").exists())
         self.assertFalse((self.root / "research" / "claim_evidence.json").exists())
 
+    def test_plan_missing_claim_contract_fails_closed_without_migration(self):
+        """新计划缺少 claim_contract 时阻断，不因字段缺失自动创建 Legacy Registry。"""
+        self.plan.pop("claim_contract", None)
+        write_json_atomic(self.plan_dir / "research_plan.v1.json", self.plan)
+        original = (self.plan_dir / "research_plan.v1.json").read_bytes()
+        manager = self.manager(FakePlanner(), FakeSupervisor())
+        with self.assertRaisesRegex(ContractError, "缺少 claim_contract"):
+            manager.run()
+        self.assertFalse((self.root / "plan" / "claims.v1.json").exists())
+        self.assertFalse((self.root / "plan" / "claim_contract_migration.json").exists())
+        self.assertEqual((self.plan_dir / "research_plan.v1.json").read_bytes(), original)
+
+    def test_required_claim_boundaries_reject_missing_registry_or_hypothesis_entry(self):
+        """REQUIRED 下协议预留与 Claim Evidence 都要求 Registry 与当前条目。"""
+        self.plan["claim_contract"] = "REQUIRED"
+        write_json_atomic(self.plan_dir / "research_plan.v1.json", self.plan)
+        manager = self.manager(FakePlanner(), FakeSupervisor())
+        hypothesis = self.plan["hypotheses"][0]
+        manager.claim_registry = None
+        with self.assertRaisesRegex(ContractError, "协议预留.*缺少冻结 Claim Registry"):
+            manager._reserve({}, hypothesis, "PILOT", None)
+        with self.assertRaisesRegex(ContractError, "Claim Evidence.*缺少冻结 Claim Registry"):
+            manager._write_claim_evidence({"hypotheses": [hypothesis]})
+        manager.claim_registry = {"version": 1, "hypotheses": []}
+        with self.assertRaisesRegex(ContractError, "协议预留.*缺少 H1 的 Claim 条目"):
+            manager._reserve({}, hypothesis, "PILOT", None)
+        with self.assertRaisesRegex(ContractError, "Claim Evidence.*缺少 H1 的 Claim 条目"):
+            manager._write_claim_evidence({"hypotheses": [hypothesis]})
+
     def test_legacy_plan_recovers_without_rewriting_original_plan(self):
-        """旧计划缺 claim_contract 时按 LEGACY 恢复，且不覆盖原文件。"""
+        """旧计划显式迁移后按 LEGACY 恢复，且不覆盖原文件。"""
         self.plan.pop("claim_contract", None)
         for hypothesis_item in self.plan["hypotheses"]:
             hypothesis_item.pop("scientific_claims", None)
         write_json_atomic(self.plan_dir / "research_plan.v1.json", self.plan)
         original = (self.plan_dir / "research_plan.v1.json").read_bytes()
+        migration = migrate_legacy_research_plan(self.root, reason="恢复旧版本研究记录")
+        self.assertEqual(migration["plan_sha256"], sha256_file(self.plan_dir / "research_plan.v1.json"))
         tree = self.manager(FakePlanner(), FakeSupervisor()).run()
         self.assertEqual(tree["status"], "FEASIBILITY_COMPLETE")
         self.assertEqual((self.plan_dir / "research_plan.v1.json").read_bytes(), original)
@@ -633,6 +668,7 @@ class ManagerTests(unittest.TestCase):
         self.assertTrue(registry["hypotheses"][0]["claims"][0]["legacy_unstructured"])
         summary = read_json(self.root / "plan" / "claim_registry_summary.json")
         self.assertEqual(summary["mode"], "LEGACY")
+        self.assertEqual(read_json(self.root / "plan" / "claim_contract_migration.json")["result"], "LEGACY")
 
     def test_approved_derived_hypothesis_extends_registry_and_recovers_missing_sync(self):
         """批准 H1-R1 时追加 Registry v2；仅 Research Tree 落盘时恢复可补齐。"""

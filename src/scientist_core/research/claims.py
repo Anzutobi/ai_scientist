@@ -17,13 +17,16 @@ from typing import Any, Iterable, Mapping
 
 from jsonschema import Draft7Validator
 
-from ..contracts.loader import (ContractError, load_schema, now_iso, read_json,
+from ..contracts.loader import (ContractError, load_schema, now_iso, read_json, sha256_file,
                                 validate_artifact, write_json_atomic)
 from .metric_registry import measurement_contract
 
 REGISTRY_DIR = "plan"
 REGISTRY_GLOB = "claims.v*.json"
 LEGACY_HISTORICAL = "LEGACY_UNSTRUCTURED"
+RESEARCH_PLAN_PATH = "plan/research_plan.v1.json"
+CLAIM_MIGRATION_PATH = "plan/claim_contract_migration.json"
+CLAIM_MIGRATION_SOURCE = "EXPLICIT_HISTORICAL_MIGRATION"
 
 # Measurement Plan 状态只回答"这项测量有没有完成且回执有效"。
 PLAN_STATUSES = ("PLANNED", "PENDING_STAGE", "MEASURED", "MEASUREMENT_INVALID",
@@ -73,6 +76,93 @@ def claim_contract_mode_for_research(mode: str) -> str:
     """按研究模式决定新建 ResearchPlan 的 Claim Contract 模式。"""
     return (CLAIM_MODE_NOT_APPLICABLE if str(mode or "").upper() in CLAIM_NOT_APPLICABLE_MODES
             else CLAIM_MODE_REQUIRED)
+
+
+def _valid_migration_record(root: Path, plan: Mapping, path: Path) -> dict:
+    """核验显式历史迁移记录确实对应当前 ResearchPlan 摘要。"""
+    record = read_json(path)
+    plan_path = Path(root) / RESEARCH_PLAN_PATH
+    if not isinstance(record, Mapping):
+        raise ContractError("Claim Contract 迁移记录格式无效")
+    if (record.get("schema_version") != 1 or record.get("mode") != CLAIM_MODE_LEGACY
+            or record.get("result") != CLAIM_MODE_LEGACY
+            or record.get("migration_source") != CLAIM_MIGRATION_SOURCE
+            or record.get("research_id") != plan.get("research_id")
+            or record.get("plan_path") != RESEARCH_PLAN_PATH
+            or not plan_path.is_file()
+            or record.get("plan_sha256") != sha256_file(plan_path)):
+        raise ContractError("Claim Contract 迁移记录无效，或已与当前 ResearchPlan 不一致")
+    return dict(record)
+
+
+def resolve_research_plan_contract(root: Path, plan: Mapping) -> str:
+    """解析新建/历史 ResearchPlan 的 Claim Contract 模式；缺失字段不再自动 LEGACY。"""
+    root = Path(root)
+    contract = plan.get("claim_contract")
+    migration_path = root / CLAIM_MIGRATION_PATH
+    if migration_path.is_file():
+        _valid_migration_record(root, plan, migration_path)
+        if contract not in (None, CLAIM_MODE_LEGACY):
+            raise ContractError(
+                "ResearchPlan 已显式声明 Claim Contract，但存在历史迁移记录，二者不能混用")
+        return CLAIM_MODE_LEGACY
+    if contract in (CLAIM_MODE_REQUIRED, CLAIM_MODE_NOT_APPLICABLE):
+        return str(contract)
+    if contract == CLAIM_MODE_LEGACY:
+        raise ContractError(
+            "LEGACY Claim Contract 只能通过显式历史迁移记录读取；请调用 "
+            "migrate_legacy_research_plan()")
+    if contract is None:
+        raise ContractError(
+            "ResearchPlan 缺少 claim_contract：新研究必须显式声明 REQUIRED 或 NOT_APPLICABLE；"
+            "历史计划需先调用 migrate_legacy_research_plan() 显式迁移")
+    raise ContractError(f"未知的 Claim Contract 模式: {contract!r}")
+
+
+def load_research_plan_contract(root: Path) -> str:
+    """从研究目录读取 ResearchPlan 并解析 Claim Contract，供协议绑定/校验使用。"""
+    plan_path = Path(root) / RESEARCH_PLAN_PATH
+    if not plan_path.is_file():
+        raise ContractError("缺少研究计划，无法确认 Claim Contract")
+    return resolve_research_plan_contract(Path(root), read_json(plan_path))
+
+
+def migrate_legacy_research_plan(root: Path, *, reason: str = "显式历史研究兼容迁移") -> dict:
+    """显式登记历史 ResearchPlan 的 LEGACY 身份；不修改原始 ResearchPlan。
+
+    这是唯一把缺少 claim_contract 的历史计划接入 Legacy 读取路径的入口。
+    迁移记录保存原计划摘要、来源、结果与观察到的历史产物信息。
+    """
+    root = Path(root)
+    plan_path = root / RESEARCH_PLAN_PATH
+    if not plan_path.is_file():
+        raise ContractError("缺少历史 ResearchPlan，无法迁移")
+    plan = read_json(plan_path)
+    contract = plan.get("claim_contract")
+    if contract not in (None, CLAIM_MODE_LEGACY):
+        raise ContractError("只有缺少 claim_contract 或显式为 LEGACY 的旧计划可以迁移")
+    record_path = root / CLAIM_MIGRATION_PATH
+    plan_digest = sha256_file(plan_path)
+    if record_path.is_file():
+        record = read_json(record_path)
+        if record.get("plan_sha256") != plan_digest:
+            raise ContractError("已有 Claim Contract 迁移记录与当前 ResearchPlan 摘要不一致")
+        return _valid_migration_record(root, plan, record_path)
+    record = {
+        "schema_version": 1, "research_id": plan.get("research_id"),
+        "mode": CLAIM_MODE_LEGACY, "result": CLAIM_MODE_LEGACY,
+        "migration_source": CLAIM_MIGRATION_SOURCE,
+        "reason": str(reason or "显式历史研究兼容迁移"),
+        "plan_path": RESEARCH_PLAN_PATH, "plan_sha256": plan_digest,
+        "historical_markers": {
+            "plan_created_at": plan.get("created_at"),
+            "research_tree_present": (root / "research" / "tree.json").is_file(),
+            "state_present": (root / "state.json").is_file(),
+        },
+        "migrated_at": now_iso(),
+    }
+    write_json_atomic(record_path, record)
+    return record
 
 
 def contract_sha256(entry: Mapping) -> str:
@@ -540,25 +630,25 @@ def ensure_frozen_registry(root: Path, research_id: str, hypotheses: Iterable[Ma
                            allow_legacy: bool = False,
                            mode: str = CLAIM_MODE_REQUIRED) -> dict | None:
     """读取已冻结注册表；缺失时按规划草案构建并冻结第一版，供协议编译复用。"""
+    if mode not in CLAIM_MODES:
+        raise ContractError(f"未知的 Claim Contract 模式: {mode!r}")
+    if allow_legacy and mode != CLAIM_MODE_LEGACY:
+        raise ContractError("allow_legacy 仅允许用于显式 LEGACY 模式")
     if mode == CLAIM_MODE_NOT_APPLICABLE:
         return None
-    # 显式允许历史恢复的调用保持旧 API 兼容；Manager 的 REQUIRED 路径不会传 allow_legacy。
-    if mode == CLAIM_MODE_REQUIRED and allow_legacy:
-        mode = CLAIM_MODE_LEGACY
     items = list(hypotheses)
     registry = load_registry(root)
     if registry is None:
-        registry = build_registry(research_id, items, allow_legacy=allow_legacy)
+        registry = build_registry(
+            research_id, items, allow_legacy=(mode == CLAIM_MODE_LEGACY and allow_legacy))
         freeze_registry(root, registry)
     if mode == CLAIM_MODE_REQUIRED:
         for hypothesis in items:
             entry = registry_entry(registry, hypothesis["hypothesis_id"])
             if entry is None:
-                if compile_scientific_claims(hypothesis):
-                    continue
                 raise ContractError(
                     f"REQUIRED Claim Contract 要求 {hypothesis['hypothesis_id']} "
-                    "在 Registry 中存在结构化科学主张")
+                    "在冻结 Claim Registry 中存在必需条目")
             if any(claim.get("legacy_unstructured") for claim in entry.get("claims", [])):
                 raise ContractError(
                     f"REQUIRED Claim Contract 拒绝 {hypothesis['hypothesis_id']} 的 LEGACY 自动派生条目")

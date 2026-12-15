@@ -9,7 +9,10 @@
     "schema_version": {"const": 1},
     "research_id": {"type": "string", "minLength": 8},
     "research_question": {"type": "string", "minLength": 8},
-    "claim_contract": {"enum": ["REQUIRED", "NOT_APPLICABLE", "LEGACY"]},
+    "claim_contract": {
+      "enum": ["REQUIRED", "NOT_APPLICABLE", "LEGACY"],
+      "description": "新研究必须显式声明 REQUIRED 或 NOT_APPLICABLE；历史计划缺少字段时只能通过显式 migrate_legacy_research_plan() 迁移记录进入 LEGACY，Manager 不按字段缺失自动降级。"
+    },
     "literature_synthesis": {
       "type": "object",
       "additionalProperties": false,

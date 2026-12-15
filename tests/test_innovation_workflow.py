@@ -17,6 +17,7 @@ from scientist_core.research.dataset_audit import (
     DataAnalysisError, load_innovation_dataset_audit, research_data_fit,
     prepare_innovation_dataset,
 )
+from scientist_core.research import claims as claim_lib
 from scientist_core.research.innovation import (
     InnovationDiscoveryWorkflow, _attach_prior_full_text, _substantive_revision_fields,
 )
@@ -818,6 +819,8 @@ class InnovationWorkflowTests(unittest.TestCase):
             side_effect=PlannerError("stop after validating design context"),
         ))
         manager = ExperimentManager(self.root, self.state, self.task, planner, object())
+        manager.claim_contract = claim_lib.CLAIM_MODE_REQUIRED
+        manager.claim_registry = claim_lib.build_registry(self.state["run_id"], [idea])
         manager._benchmark_evidence = lambda _: []
         tree = {"research_id": self.state["run_id"], "nodes": [{"node_type": "RESEARCH_ROOT"}],
                 "budget": {"cells_used": 0}}

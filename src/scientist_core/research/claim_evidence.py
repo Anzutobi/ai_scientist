@@ -13,8 +13,9 @@ from typing import Any, Mapping
 
 from ..contracts.loader import (ContractError, now_iso, read_json, sha256_file,
                                 validate_artifact, write_json_atomic)
-from .claims import (LEGACY_HISTORICAL, build_registry, digest, hypothesis_registration,
-                     registry_entry)
+from .claims import (CLAIM_MODE_LEGACY, CLAIM_MODE_NOT_APPLICABLE, CLAIM_MODE_REQUIRED,
+                     CLAIM_MODES, LEGACY_HISTORICAL, build_registry, digest,
+                     hypothesis_registration, registry_entry)
 from .layout import experiment_directory
 
 TERMINAL_HYPOTHESIS = {"CONTRADICTED", "INCONCLUSIVE", "FAILED_CONDITIONS", "UNVIABLE",
@@ -55,7 +56,8 @@ def _finite_number(value: Any) -> bool:
 
 
 def _receipt(root: Path, state: Mapping, claim: Mapping, plan: Mapping, index: int, node: Mapping,
-             registry_version: int, registry_sha: str, contract_sha: str) -> tuple[dict | None, str]:
+             registry_version: int, registry_sha: str, contract_sha: str,
+             mode: str = CLAIM_MODE_REQUIRED) -> tuple[dict | None, str]:
     """构造可追溯到 Claim/协议/指标/产物/监督回执的测量回执。"""
     spec, result = node["spec"], node["result"]
     metric = str(plan["metric"])
@@ -64,7 +66,13 @@ def _receipt(root: Path, state: Mapping, claim: Mapping, plan: Mapping, index: i
         return None, "实验协议未绑定生效版本"
     if not _is_hash(binding.get("record_sha256")):
         return None, "协议记录缺少稳定哈希"
-    if "claim_contract_sha256" in binding:
+    claim_fields = ("claim_registry_version", "claim_registry_sha256", "claim_contract_sha256")
+    present = [field for field in claim_fields if field in binding]
+    if mode == CLAIM_MODE_REQUIRED and len(present) != len(claim_fields):
+        return None, "REQUIRED 实验协议缺少完整 Claim Contract 绑定"
+    if present:
+        if len(present) != len(claim_fields):
+            return None, "实验协议 Claim Contract 绑定不完整"
         if binding.get("claim_contract_sha256") != contract_sha:
             return None, "协议绑定的 Claim 契约与当前假设不一致"
         if (binding.get("claim_registry_version") != registry_version
@@ -175,7 +183,7 @@ def _outcome(rule: Mapping, metrics: Mapping, result: Mapping) -> tuple[str, str
 
 def _plan_evidence(root: Path, state: Mapping, tree: Mapping, hypothesis: Mapping, claim: Mapping,
                    plan: Mapping, index: int, registry_version: int, registry_sha: str,
-                   contract_sha: str) -> dict:
+                   contract_sha: str, mode: str = CLAIM_MODE_REQUIRED) -> dict:
     """判定单个测量计划的状态并生成回执。"""
     stage = plan["required_stage"]
     record = {"plan_index": index, "metric": plan["metric"], "required_stage": stage,
@@ -206,7 +214,7 @@ def _plan_evidence(root: Path, state: Mapping, tree: Mapping, hypothesis: Mappin
         record.update(status="MEASUREMENT_INVALID", status_reason="核验结果缺少该指标")
         return record
     receipt, reason = _receipt(
-        root, state, claim, plan, index, node, registry_version, registry_sha, contract_sha)
+        root, state, claim, plan, index, node, registry_version, registry_sha, contract_sha, mode)
     if receipt is None:
         record.update(status="MEASUREMENT_INVALID", status_reason=reason)
         return record
@@ -232,9 +240,10 @@ def _failed_measurement(node: Mapping) -> tuple[str, str]:
     return "NOT_EXECUTED", f"实验执行失败，未产生有效测量 · {reason or status}"
 
 
-def _claim_status(claim: Mapping, plans: list[dict]) -> tuple[str, str]:
+def _claim_status(claim: Mapping, plans: list[dict],
+                  mode: str = CLAIM_MODE_REQUIRED) -> tuple[str, str]:
     """按 Claim 级聚合规则汇总测量结果。"""
-    if claim.get("legacy_unstructured"):
+    if mode == CLAIM_MODE_LEGACY or claim.get("legacy_unstructured"):
         return LEGACY_HISTORICAL, "旧运行派生主张，仅作历史展示，不参与新契约判定"
     required = [plans[index] for index in claim["aggregation_rule"]["required_plan_indexes"]]
     statuses = [item["status"] for item in required]
@@ -283,11 +292,22 @@ def _hypothesis_status(entry: Mapping, statuses: Mapping[str, str]) -> tuple[str
 
 
 def evaluate_hypothesis(root: Path, state: Mapping, tree: Mapping, hypothesis: Mapping,
-                        registry: Mapping, registry_sha: str) -> dict:
+                        registry: Mapping, registry_sha: str,
+                        *, mode: str = CLAIM_MODE_REQUIRED) -> dict:
     """评估一个假设的 Claim 与 Measurement Plan 状态。"""
+    if mode not in CLAIM_MODES:
+        raise ContractError(f"未知的 Claim Contract 模式: {mode!r}")
+    if mode == CLAIM_MODE_NOT_APPLICABLE:
+        raise ContractError("NOT_APPLICABLE 研究不生成 Claim Evidence")
+    if registry is None:
+        raise ContractError("缺少冻结 Claim Registry，无法评估 Claim Evidence")
     entry = registry_entry(registry, hypothesis["hypothesis_id"])
     if entry is None:
         raise ContractError(f"Claim Registry 缺少假设 {hypothesis['hypothesis_id']}")
+    if mode == CLAIM_MODE_REQUIRED and any(
+            claim.get("legacy_unstructured") for claim in entry.get("claims", [])):
+        raise ContractError(
+            f"REQUIRED 研究不能使用 {hypothesis['hypothesis_id']} 的 LEGACY Claim 条目")
     registration = hypothesis_registration(root, registry, hypothesis["hypothesis_id"])
     version = int(registration["version"])
     registration_sha = str(registration["registry_sha256"])
@@ -295,9 +315,9 @@ def evaluate_hypothesis(root: Path, state: Mapping, tree: Mapping, hypothesis: M
     claim_records, statuses = [], {}
     for claim in entry["claims"]:
         plans = [_plan_evidence(root, state, tree, hypothesis, claim, plan, index, version,
-                                registration_sha, contract_sha)
+                                registration_sha, contract_sha, mode)
                  for index, plan in enumerate(claim["measurement_plans"])]
-        status, reason = _claim_status(claim, plans)
+        status, reason = _claim_status(claim, plans, mode)
         statuses[str(claim["claim_id"])] = status
         claim_records.append({
             "claim_id": str(claim["claim_id"]), "hypothesis_id": hypothesis["hypothesis_id"],
@@ -311,19 +331,25 @@ def evaluate_hypothesis(root: Path, state: Mapping, tree: Mapping, hypothesis: M
                            "claim_statuses": statuses, "aggregation_reason": overall_reason}}
 
 
-def evaluate_tree(root: Path, state: Mapping, tree: Mapping, registry: Mapping | None) -> dict:
-    """生成全树快照；没有冻结注册表时按 legacy 规则派生并明确标注。"""
-    if registry is None:
+def evaluate_tree(root: Path, state: Mapping, tree: Mapping, registry: Mapping | None,
+                  *, mode: str = CLAIM_MODE_REQUIRED) -> dict | None:
+    """生成全树快照；REQUIRED 必须有完整 Registry，LEGACY 仅由显式模式进入。"""
+    if mode not in CLAIM_MODES:
+        raise ContractError(f"未知的 Claim Contract 模式: {mode!r}")
+    if mode == CLAIM_MODE_NOT_APPLICABLE:
+        return None
+    if mode == CLAIM_MODE_REQUIRED:
+        if registry is None:
+            raise ContractError("REQUIRED 研究缺少冻结 Claim Registry，无法生成 Claim Evidence")
+    elif registry is None:
         registry = build_registry(tree["research_id"], tree["hypotheses"], source="LEGACY_DERIVED",
                                   allow_legacy=True)
-        registry_sha = digest(registry)
-    else:
-        registry_sha = digest(registry)
+    registry_sha = digest(registry)
     snapshot = {"schema_version": 1, "research_id": tree["research_id"], "generated_at": now_iso(),
                 "registry": {"version": int(registry.get("version", 1)), "sha256": registry_sha},
                 "claims": [], "hypotheses": []}
     for hypothesis in tree["hypotheses"]:
-        result = evaluate_hypothesis(root, state, tree, hypothesis, registry, registry_sha)
+        result = evaluate_hypothesis(root, state, tree, hypothesis, registry, registry_sha, mode=mode)
         snapshot["claims"].extend(result["claims"])
         snapshot["hypotheses"].append(result["hypothesis"])
     validate_artifact("claim_evidence", snapshot)

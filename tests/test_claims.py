@@ -114,7 +114,17 @@ def run_directory(root: Path, run_id: str = "EXP001-H1", hypothesis_id: str = "H
     return directory
 
 
-def node(kind: str, metrics: dict, *, status: str = "VERIFIED", hypothesis_id: str = "H1") -> dict:
+def claim_binding(root: Path, registry: dict, hypothesis_id: str = "H1") -> dict:
+    """构造与当前首次注册版本一致的 ACTIVE 协议 Claim Binding。"""
+    registration = claim_lib.hypothesis_registration(root, registry, hypothesis_id)
+    return {"status": "ACTIVE", "version": 5, "record_sha256": HEX,
+            "claim_registry_version": registration["version"],
+            "claim_registry_sha256": registration["registry_sha256"],
+            "claim_contract_sha256": registration["claim_contract_sha256"]}
+
+
+def node(kind: str, metrics: dict, *, status: str = "VERIFIED", hypothesis_id: str = "H1",
+         binding: dict | None = None) -> dict:
     return {
         "node_id": f"EXP-{kind}", "node_type": "EXPERIMENT", "hypothesis_id": hypothesis_id,
         "run_id": f"EXP001-{hypothesis_id}" if kind == "PILOT" else f"EXP002-{hypothesis_id}",
@@ -123,7 +133,8 @@ def node(kind: str, metrics: dict, *, status: str = "VERIFIED", hypothesis_id: s
                  "secondary_metrics": ["selection_stability_jaccard"],
                  "metric_directions": {"balanced_accuracy": "maximize",
                                        "selection_stability_jaccard": "maximize"},
-                 "protocol_binding": {"status": "ACTIVE", "version": 5, "record_sha256": HEX}},
+                 "protocol_binding": binding or {"status": "ACTIVE", "version": 5,
+                                                 "record_sha256": HEX}},
         "result": {"verification_status": "VERIFIED", "metrics": metrics,
                    "evaluation_ids": ["evaluation_001"]},
         "result_visibility": "OBSERVED",
@@ -202,10 +213,60 @@ class ClaimRegistryTests(unittest.TestCase):
         """旧假设冻结时，覆盖统计把派生主张标为 LEGACY。"""
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
-            claim_lib.ensure_frozen_registry(root, "research-001", [hypothesis(None)], allow_legacy=True)
+            claim_lib.ensure_frozen_registry(
+                root, "research-001", [hypothesis(None)], allow_legacy=True, mode="LEGACY")
             summary = read_json(root / "plan" / "claim_registry_summary.json")
             self.assertEqual(summary["source"], "LEGACY_DERIVED")
             self.assertEqual(summary["legacy_ratio"], 1.0)
+
+    def test_required_registry_missing_hypothesis_entry_is_rejected(self):
+        """REQUIRED 下已存在 Registry 缺少计划中的 Hypothesis 条目时必须阻断。"""
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            h1 = scientific_hypothesis([scientific_claim()])
+            h2 = {**hypothesis([claim("C1", [plan("balanced_accuracy")])])}
+            h2["hypothesis_id"] = "H2"
+            h2["scientific_claims"] = [{"claim_id": "C1", "statement": "The candidate improves balanced accuracy.",
+                                         "metric": "balanced_accuracy", "direction": "maximize",
+                                         "required_stage": "CONFIRMATION", "minimum_effect": 0.02}]
+            registry = claim_lib.build_registry("research-001", [h1])
+            claim_lib.freeze_registry(root, registry)
+            with self.assertRaisesRegex(ContractError, "H2.*存在必需条目"):
+                claim_lib.ensure_frozen_registry(
+                    root, "research-001", [h1, h2], mode="REQUIRED")
+
+    def test_legacy_migration_is_explicit_digest_bound_and_idempotent(self):
+        """只有显式迁移入口能让旧计划进入 LEGACY，并绑定原计划摘要。"""
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            plan = {"schema_version": 1, "research_id": "research-001"}
+            write_json_atomic(root / "plan" / "research_plan.v1.json", plan)
+            original = (root / "plan" / "research_plan.v1.json").read_bytes()
+            with self.assertRaisesRegex(ContractError, "缺少 claim_contract"):
+                claim_lib.load_research_plan_contract(root)
+            record = claim_lib.migrate_legacy_research_plan(root, reason="旧版本只读恢复")
+            self.assertEqual(record["migration_source"], "EXPLICIT_HISTORICAL_MIGRATION")
+            self.assertEqual(record["result"], "LEGACY")
+            self.assertEqual(record["plan_sha256"], claim_lib.sha256_file(
+                root / "plan" / "research_plan.v1.json"))
+            self.assertEqual((root / "plan" / "research_plan.v1.json").read_bytes(), original)
+            self.assertEqual(claim_lib.load_research_plan_contract(root), "LEGACY")
+            self.assertEqual(claim_lib.migrate_legacy_research_plan(root), record)
+            write_json_atomic(root / "plan" / "research_plan.v1.json",
+                              {**plan, "claim_contract": "REQUIRED"})
+            with self.assertRaisesRegex(ContractError, "不一致"):
+                claim_lib.load_research_plan_contract(root)
+
+    def test_legacy_field_without_migration_record_is_rejected(self):
+        """仅写入 claim_contract=LEGACY 不能绕过显式历史迁移入口。"""
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_json_atomic(root / "plan" / "research_plan.v1.json", {
+                "schema_version": 1, "research_id": "research-001",
+                "claim_contract": "LEGACY",
+            })
+            with self.assertRaisesRegex(ContractError, "只能通过显式历史迁移记录"):
+                claim_lib.load_research_plan_contract(root)
 
     def test_duplicate_claim_ids_are_rejected(self):
         """claim_id 在全计划唯一，避免写作与证据引用歧义。"""
@@ -415,8 +476,10 @@ class ClaimContractAndLifecycleTests(unittest.TestCase):
             tree = {"research_id": "research-001",
                     "hypotheses": [{"hypothesis_id": "H1", "status": "ACTIVE"},
                                    {"hypothesis_id": "H1-R1", "status": "ACTIVE"}],
-                    "nodes": [node("CONFIRMATION", confirmation_metrics(0.05)),
-                              node("CONFIRMATION", confirmation_metrics(0.04), hypothesis_id="H1-R1")]}
+                    "nodes": [node("CONFIRMATION", confirmation_metrics(0.05),
+                                   binding=claim_binding(root, v2)),
+                              node("CONFIRMATION", confirmation_metrics(0.04),
+                                   hypothesis_id="H1-R1", binding=claim_binding(root, v2, "H1-R1"))]}
             snapshot = evaluate_tree(root, {"output_layout": "by_hypothesis"}, tree, v2)
             claims = {item["claim_id"]: item for item in snapshot["claims"]}
             h1_receipt = claims["H1-C1"]["plans"][0]["receipt"]
@@ -440,7 +503,8 @@ class ClaimContractAndLifecycleTests(unittest.TestCase):
             run_directory(root, "EXP002-H1")
             tree1 = {"research_id": "research-001",
                      "hypotheses": [{"hypothesis_id": "H1", "status": "ACTIVE"}],
-                     "nodes": [node("CONFIRMATION", confirmation_metrics(0.05))]}
+                     "nodes": [node("CONFIRMATION", confirmation_metrics(0.05),
+                                    binding=claim_binding(root, v1))]}
             first = evaluate_tree(root, {"output_layout": "by_hypothesis"}, tree1, v1)
             write_snapshot(root, first)
             derived = {"hypothesis_id": "H1-R1", "status": "ACTIVE",
@@ -451,8 +515,10 @@ class ClaimContractAndLifecycleTests(unittest.TestCase):
             tree2 = {"research_id": "research-001",
                      "hypotheses": [{"hypothesis_id": "H1", "status": "ACTIVE"},
                                     {"hypothesis_id": "H1-R1", "status": "ACTIVE"}],
-                     "nodes": [node("CONFIRMATION", confirmation_metrics(0.05)),
-                               node("CONFIRMATION", confirmation_metrics(0.04), hypothesis_id="H1-R1")]}
+                     "nodes": [node("CONFIRMATION", confirmation_metrics(0.05),
+                                    binding=claim_binding(root, v2)),
+                               node("CONFIRMATION", confirmation_metrics(0.04),
+                                    hypothesis_id="H1-R1", binding=claim_binding(root, v2, "H1-R1"))]}
             second = evaluate_tree(root, {"output_layout": "by_hypothesis"}, tree2, v2)
             write_snapshot(root, second)
             history = [json.loads(line) for line in
@@ -474,9 +540,13 @@ class ClaimContractAndLifecycleTests(unittest.TestCase):
             h1 = scientific_hypothesis([scientific_claim()])
             v1 = claim_lib.build_registry("research-001", [h1])
             claim_lib.freeze_registry(root, v1)
+            write_json_atomic(root / "plan" / "research_plan.v1.json", {
+                "schema_version": 1, "research_id": "research-001",
+                "claim_contract": claim_lib.CLAIM_MODE_REQUIRED,
+            })
             derived = {"hypothesis_id": "H1-R1", "status": "ACTIVE",
                        "scientific_claims": [scientific_claim()]}
-            claim_lib.extend_registry(
+            v2 = claim_lib.extend_registry(
                 root, "research-001", [h1, derived], change_reason="批准 H1-R1 后扩展 Registry")
             protocol = ProtocolManagement(
                 root, {"output_layout": "by_hypothesis"},
@@ -493,8 +563,42 @@ class ClaimContractAndLifecycleTests(unittest.TestCase):
             self.assertEqual(binding["claim_registry_version"], 1)
             self.assertEqual(binding["claim_registry_sha256"], claim_lib.registry_sha256(v1))
             self.assertEqual(binding["claim_contract_sha256"], claim_lib.contract_sha256(v1["hypotheses"][0]))
-            legacy_binding = protocol.bind(charter, evaluation, record, include_claim=False)
-            self.assertNotIn("claim_registry_version", legacy_binding)
+            derived_record = {**record, "path": "H1-R1/protocols/experiment-v001.json",
+                              "evaluation_path": "H1-R1/protocols/evaluation-v001.json",
+                              "draft": {"hypothesis_id": "H1-R1"}}
+            derived_binding = protocol.bind(
+                charter, {"verdict": "APPROVED", "path": "H1-R1/protocols/evaluation-v001.json"},
+                derived_record)
+            self.assertEqual(derived_binding["claim_registry_version"], 2)
+            self.assertEqual(derived_binding["claim_registry_sha256"], claim_lib.registry_sha256(v2))
+            self.assertEqual(derived_binding["claim_contract_sha256"],
+                             claim_lib.contract_sha256(v2["hypotheses"][1]))
+            with self.assertRaisesRegex(ContractError, "必须包含 Claim Binding"):
+                protocol.bind(charter, evaluation, record, include_claim=False)
+
+    def test_required_protocol_binding_cannot_activate_without_registry(self):
+        """REQUIRED 下缺失 Registry 时不能生成 ACTIVE 协议绑定。"""
+        from scientist_core.research.protocol_management import ProtocolManagement
+
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            write_json_atomic(root / "plan" / "research_plan.v1.json", {
+                "schema_version": 1, "research_id": "research-001",
+                "claim_contract": claim_lib.CLAIM_MODE_REQUIRED,
+            })
+            record = {"kind": "experiment", "version": 1,
+                      "path": "H1/protocols/experiment-v001.json",
+                      "draft_sha256": "a" * 64, "draft": {"hypothesis_id": "H1"},
+                      "evaluation_path": "H1/protocols/evaluation-v001.json",
+                      "verdict": "APPROVED"}
+            protocol = ProtocolManagement(
+                root, {"output_layout": "by_hypothesis"},
+                {"question": "Does the candidate improve accuracy?", "domain": "machine-learning"},
+                lambda _messages: {}, "fixture")
+            with self.assertRaisesRegex(ContractError, "缺少冻结 Claim Registry"):
+                protocol.bind({"verdict": "APPROVED"},
+                              {"verdict": "APPROVED", "path": "H1/protocols/evaluation-v001.json"},
+                              record)
 
     def test_evidence_snapshot_reports_missing_registry_entry_explicitly(self):
         """Research Tree 有假设但 Registry 缺失时，不能静默生成不完整证据。"""
@@ -688,7 +792,8 @@ class EvidenceTests(unittest.TestCase):
         registry = self.registry([c1, c2])
         run_directory(self.root, "EXP002-H1")
         tree = {"research_id": "research-001", "hypotheses": [hypothesis([c1, c2])],
-                "nodes": [node("CONFIRMATION", confirmation_metrics(-0.03))]}
+                "nodes": [node("CONFIRMATION", confirmation_metrics(-0.03),
+                               binding=claim_binding(self.root, registry))]}
         evidence = evaluate_hypothesis(self.root, self.state, tree, tree["hypotheses"][0],
                                        registry, claim_lib.registry_sha256(registry))
         statuses = {item["claim_id"]: item["status"] for item in evidence["claims"]}
@@ -702,7 +807,8 @@ class EvidenceTests(unittest.TestCase):
         registry = self.registry([c1])
         run_directory(self.root, "EXP001-H1")
         tree = {"research_id": "research-001", "hypotheses": [hypothesis([c1])],
-                "nodes": [node("PILOT", confirmation_metrics(0.05))]}
+                "nodes": [node("PILOT", confirmation_metrics(0.05),
+                               binding=claim_binding(self.root, registry))]}
         evidence = evaluate_hypothesis(self.root, self.state, tree, tree["hypotheses"][0],
                                        registry, claim_lib.registry_sha256(registry))
         self.assertEqual(evidence["claims"][0]["plans"][0]["status"], "PENDING_STAGE")
@@ -721,7 +827,8 @@ class EvidenceTests(unittest.TestCase):
         registry = claim_lib.build_registry("research-001", [scientific_hypothesis(docs)])
         run_directory(self.root, "EXP002-H1")
         tree = {"research_id": "research-001", "hypotheses": [scientific_hypothesis(docs)],
-                "nodes": [node("CONFIRMATION", confirmation_metrics(0.07, selection_sets=0.30))]}
+                "nodes": [node("CONFIRMATION", confirmation_metrics(0.07, selection_sets=0.30),
+                               binding=claim_binding(self.root, registry))]}
         evidence = evaluate_tree(self.root, self.state, tree, registry)
         statuses = {item["claim_id"]: item["status"] for item in evidence["claims"]}
         self.assertEqual(statuses["H1-C1"], "SUPPORTED")
@@ -737,8 +844,10 @@ class EvidenceTests(unittest.TestCase):
         run_directory(self.root, "EXP001-H1")
         run_directory(self.root, "EXP002-H1")
         tree = {"research_id": "research-001", "hypotheses": [scientific_hypothesis(docs)],
-                "nodes": [node("PILOT", confirmation_metrics(0.09)),
-                          node("CONFIRMATION", confirmation_metrics(-0.03))]}
+                "nodes": [node("PILOT", confirmation_metrics(0.09),
+                               binding=claim_binding(self.root, registry)),
+                          node("CONFIRMATION", confirmation_metrics(-0.03),
+                               binding=claim_binding(self.root, registry))]}
         evidence = evaluate_tree(self.root, self.state, tree, registry)
         self.assertEqual(evidence["claims"][0]["status"], "CONTRADICTED")
         self.assertEqual(evidence["hypotheses"][0]["status"], "CONTRADICTED")
@@ -766,7 +875,8 @@ class EvidenceTests(unittest.TestCase):
         registry = claim_lib.build_registry("research-001", [scientific_hypothesis(docs)])
         run_directory(self.root, "EXP002-H1")
         tree = {"research_id": "research-001", "hypotheses": [scientific_hypothesis(docs)],
-                "nodes": [node("CONFIRMATION", confirmation_metrics(0.05))]}
+                "nodes": [node("CONFIRMATION", confirmation_metrics(0.05),
+                               binding=claim_binding(self.root, registry))]}
         evidence = evaluate_tree(self.root, self.state, tree, registry)
         self.assertEqual(evidence["claims"][0]["plans"][0]["status"], "MEASUREMENT_INVALID")
         self.assertEqual(evidence["claims"][0]["status"], "UNTESTED")
@@ -778,7 +888,8 @@ class EvidenceTests(unittest.TestCase):
         registry = self.registry([c1, c2])
         run_directory(self.root, "EXP002-H1")
         tree = {"research_id": "research-001", "hypotheses": [hypothesis([c1, c2])],
-                "nodes": [node("CONFIRMATION", confirmation_metrics(0.05))]}
+                "nodes": [node("CONFIRMATION", confirmation_metrics(0.05),
+                               binding=claim_binding(self.root, registry))]}
         evidence = evaluate_hypothesis(self.root, self.state, tree, tree["hypotheses"][0],
                                        registry, claim_lib.registry_sha256(registry))
         statuses = {item["claim_id"]: item["status"] for item in evidence["claims"]}
@@ -793,11 +904,12 @@ class EvidenceTests(unittest.TestCase):
         c2 = claim("C2", [plan("selection_stability_jaccard")])
         registry = self.registry([c2])
         run_directory(self.root, "EXP001-H1")
-        failed = node("CONFIRMATION", confirmation_metrics(0.02))
+        binding = claim_binding(self.root, registry)
+        failed = node("CONFIRMATION", confirmation_metrics(0.02), binding=binding)
         failed.update(status="FAILED_POLICY", error="监督评分与概率或伪标签审计输入不一致")
         tree = {"research_id": "research-001",
                 "hypotheses": [{**hypothesis([c2]), "status": "INCONCLUSIVE"}],
-                "nodes": [node("PILOT", confirmation_metrics(0.02)), failed]}
+                "nodes": [node("PILOT", confirmation_metrics(0.02), binding=binding), failed]}
         evidence = evaluate_hypothesis(self.root, self.state, tree, tree["hypotheses"][0],
                                        registry, claim_lib.registry_sha256(registry))
         plan_record = evidence["claims"][0]["plans"][0]
@@ -816,7 +928,8 @@ class EvidenceTests(unittest.TestCase):
                 registry = self.registry([c1])
                 run_directory(self.root, "EXP002-H1")
                 tree = {"research_id": "research-001", "hypotheses": [hypothesis([c1])],
-                        "nodes": [node("CONFIRMATION", metrics)]}
+                        "nodes": [node("CONFIRMATION", metrics,
+                                       binding=claim_binding(self.root, registry))]}
                 evidence = evaluate_hypothesis(self.root, self.state, tree, tree["hypotheses"][0],
                                                registry, claim_lib.registry_sha256(registry))
                 self.assertEqual(evidence["claims"][0]["plans"][0]["status"], "MEASUREMENT_INVALID")
@@ -828,7 +941,8 @@ class EvidenceTests(unittest.TestCase):
         registry = self.registry([c1])
         run_directory(self.root, "EXP002-H1")
         tree = {"research_id": "research-001", "hypotheses": [hypothesis([c1])],
-                "nodes": [node("CONFIRMATION", confirmation_metrics(0.05))]}
+                "nodes": [node("CONFIRMATION", confirmation_metrics(0.05),
+                               binding=claim_binding(self.root, registry))]}
         evidence = evaluate_hypothesis(self.root, self.state, tree, tree["hypotheses"][0],
                                        registry, claim_lib.registry_sha256(registry))
         receipt = evidence["claims"][0]["plans"][0]["receipt"]
@@ -844,9 +958,10 @@ class EvidenceTests(unittest.TestCase):
         c1 = claim("C1", [plan("balanced_accuracy")])
         v1 = self.registry([c1])
         run_directory(self.root, "EXP002-H1")
-        tree = {"research_id": "research-001", "hypotheses": [hypothesis([c1])],
-                "nodes": [node("CONFIRMATION", confirmation_metrics(0.03))]}
-        first = evaluate_tree(self.root, self.state, tree, v1)
+        tree1 = {"research_id": "research-001", "hypotheses": [hypothesis([c1])],
+                 "nodes": [node("CONFIRMATION", confirmation_metrics(0.03),
+                                binding=claim_binding(self.root, v1))]}
+        first = evaluate_tree(self.root, self.state, tree1, v1)
         write_snapshot(self.root, first)
         self.assertEqual(first["claims"][0]["status"], "SUPPORTED")
         sha_v1 = claim_lib.registry_sha256(v1)
@@ -857,7 +972,10 @@ class EvidenceTests(unittest.TestCase):
         v2 = claim_lib.build_registry("research-001", [hypothesis([changed])], version=2, parent_sha256=sha_v1,
                                       source="HUMAN_MIGRATION", change_reason="结果可见后提高阈值",
                                       results_visible_at_change=True)
-        second = evaluate_tree(self.root, self.state, tree, v2)
+        tree2 = {"research_id": "research-001", "hypotheses": [hypothesis([changed])],
+                 "nodes": [node("CONFIRMATION", confirmation_metrics(0.03),
+                                binding=claim_binding(self.root, v2))]}
+        second = evaluate_tree(self.root, self.state, tree2, v2)
         write_snapshot(self.root, second)
         self.assertEqual(second["claims"][0]["status"], "INCONCLUSIVE")
         history = (self.root / "research/claim_evidence_history.jsonl").read_text(encoding="utf-8").splitlines()
@@ -875,9 +993,45 @@ class EvidenceTests(unittest.TestCase):
         """旧运行派生的主张不参与新契约判定。"""
         tree = {"research_id": "research-001", "hypotheses": [hypothesis(None)],
                 "nodes": [node("CONFIRMATION", confirmation_metrics(0.2))]}
-        evidence = evaluate_tree(self.root, self.state, tree, None)
+        evidence = evaluate_tree(self.root, self.state, tree, None, mode="LEGACY")
         self.assertEqual(evidence["claims"][0]["status"], "LEGACY_UNSTRUCTURED")
         self.assertEqual(evidence["hypotheses"][0]["status"], "LEGACY_UNSTRUCTURED")
+
+    def test_required_receipt_without_claim_binding_is_invalid(self):
+        """REQUIRED 下缺少 Claim Binding 的协议不能产生有效测量回执。"""
+        c1 = claim("C1", [plan("balanced_accuracy")])
+        registry = self.registry([c1])
+        run_directory(self.root, "EXP002-H1")
+        tree = {"research_id": "research-001", "hypotheses": [hypothesis([c1])],
+                "nodes": [node("CONFIRMATION", confirmation_metrics(0.05))]}
+        evidence = evaluate_hypothesis(self.root, self.state, tree, tree["hypotheses"][0],
+                                       registry, claim_lib.registry_sha256(registry))
+        record = evidence["claims"][0]["plans"][0]
+        self.assertEqual(record["status"], "MEASUREMENT_INVALID")
+        self.assertIsNone(record["receipt"])
+        self.assertIn("缺少完整 Claim Contract 绑定", record["status_reason"])
+
+    def test_not_applicable_does_not_generate_claim_evidence(self):
+        """NOT_APPLICABLE 不生成 Claim Evidence，也不隐式构建 Registry。"""
+        tree = {"research_id": "research-001", "hypotheses": [], "nodes": []}
+        self.assertIsNone(evaluate_tree(self.root, self.state, tree, None, mode="NOT_APPLICABLE"))
+
+    def test_required_evaluate_tree_requires_frozen_registry(self):
+        """REQUIRED 下 Registry 为 None 时不能隐式派生 LEGACY 证据。"""
+        tree = {"research_id": "research-001", "hypotheses": [hypothesis(None)], "nodes": []}
+        with self.assertRaisesRegex(ContractError, "REQUIRED 研究缺少冻结 Claim Registry"):
+            evaluate_tree(self.root, self.state, tree, None)
+
+    def test_legacy_claim_cannot_receive_new_contract_status(self):
+        """旧 Claim 在 LEGACY 模式下只作历史展示，在 REQUIRED 模式下直接拒绝。"""
+        legacy = claim_lib.build_registry(
+            "research-001", [hypothesis(None)], source="LEGACY_DERIVED", allow_legacy=True)
+        tree = {"research_id": "research-001", "hypotheses": [hypothesis(None)],
+                "nodes": [node("CONFIRMATION", confirmation_metrics(0.2))]}
+        evidence = evaluate_tree(self.root, self.state, tree, legacy, mode="LEGACY")
+        self.assertEqual(evidence["claims"][0]["status"], "LEGACY_UNSTRUCTURED")
+        with self.assertRaisesRegex(ContractError, "不能使用 H1 的 LEGACY Claim"):
+            evaluate_tree(self.root, self.state, tree, legacy, mode="REQUIRED")
 
 
 if __name__ == "__main__":

@@ -15,7 +15,9 @@ from ..capabilities.skills import skill_context_for
 from ..contracts.loader import (ContractError, load_schema, load_task, now_iso, read_json, sha256_file,
                                 validate_artifact, write_json_atomic)
 from .budget import remaining_seconds
-from .claims import hypothesis_registration, load_registry, registry_entry
+from .claims import (CLAIM_MODE_LEGACY, CLAIM_MODE_NOT_APPLICABLE, CLAIM_MODE_REQUIRED,
+                     hypothesis_registration, load_registry, load_research_plan_contract,
+                     registry_entry)
 from .data_intervention import experiment_pairs
 from .experiment_procedure import experiment_arms
 from .generated_evaluator import DIRECTIONS, metric_fixtures, validate_metrics
@@ -545,15 +547,38 @@ class ProtocolManagement:
                    "record_sha256": digest(record), "draft_sha256": record["draft_sha256"],
                    "charter_sha256": digest(charter), "evaluation_sha256": digest(evaluation),
                    "evaluation_path": evaluation["path"]}
+        contract = load_research_plan_contract(self.root)
         hypothesis_id = (record.get("draft") or {}).get("hypothesis_id")
-        registry = load_registry(self.root) if hypothesis_id and include_claim else None
-        if registry is not None and registry_entry(registry, hypothesis_id) is not None:
+        registry = load_registry(self.root)
+        if contract == CLAIM_MODE_REQUIRED:
+            if not hypothesis_id:
+                raise ContractError("REQUIRED 实验协议缺少 hypothesis_id，不能绑定 Claim")
+            if not include_claim:
+                raise ContractError("REQUIRED 实验协议必须包含 Claim Binding")
+            if registry is None:
+                raise ContractError("REQUIRED 研究缺少冻结 Claim Registry，不能生成 ACTIVE 协议")
+            entry = registry_entry(registry, hypothesis_id)
+            if entry is None:
+                raise ContractError(f"REQUIRED 研究缺少 {hypothesis_id} 的 Claim Registry 条目")
+            if any(claim.get("legacy_unstructured") for claim in entry.get("claims", [])):
+                raise ContractError(f"REQUIRED 研究不能绑定 {hypothesis_id} 的 LEGACY Claim")
             registration = hypothesis_registration(self.root, registry, hypothesis_id)
             binding.update(
                 claim_registry_version=registration["version"],
                 claim_registry_sha256=registration["registry_sha256"],
                 claim_contract_sha256=registration["claim_contract_sha256"],
             )
+        elif contract == CLAIM_MODE_LEGACY:
+            entry = registry_entry(registry, hypothesis_id) if registry and hypothesis_id else None
+            if include_claim and entry is not None:
+                registration = hypothesis_registration(self.root, registry, hypothesis_id)
+                binding.update(
+                    claim_registry_version=registration["version"],
+                    claim_registry_sha256=registration["registry_sha256"],
+                    claim_contract_sha256=registration["claim_contract_sha256"],
+                )
+        elif contract != CLAIM_MODE_NOT_APPLICABLE:
+            raise ContractError(f"未知的 Claim Contract 模式: {contract!r}")
         return binding
 
     def review_analysis(self, task_spec: dict, dataset_sha256: str) -> dict:
@@ -643,10 +668,17 @@ class ProtocolManagement:
                 raise ContractError("协议审核记录路径越界")
         record = read_json(self.root / binding["path"])
         evaluation = read_json(self.root / binding["evaluation_path"])
-        # 旧运行协议绑定没有 Claim 字段，兼容比较时只核验原有字段。
+        contract = load_research_plan_contract(self.root)
+        if contract == CLAIM_MODE_REQUIRED:
+            include_claim = True
+        elif contract == CLAIM_MODE_LEGACY:
+            # 仅显式 LEGACY 历史协议允许缺少 Claim 字段。
+            include_claim = "claim_registry_version" in binding
+        else:
+            include_claim = False
         expected = self.bind(
             self.charter(), evaluation, record,
-            include_claim=("claim_registry_version" in binding),
+            include_claim=include_claim,
         )
         if expected != binding:
             raise ContractError("已批准的研究协议记录已更改")

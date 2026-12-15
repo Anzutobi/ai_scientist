@@ -18,8 +18,10 @@ from ..supervisor.analysis_artifact_gate import read_approved_analysis
 from .budget import BudgetError, BudgetExhausted, CallRetryExhausted, remaining_seconds
 from .catalog import experiment_entry
 from .claim_evidence import evaluate_tree, write_snapshot
-from .claims import (CLAIM_MODE_NOT_APPLICABLE, CLAIM_MODE_REQUIRED, ensure_frozen_registry,
+from .claims import (CLAIM_MODE_LEGACY, CLAIM_MODE_NOT_APPLICABLE, CLAIM_MODE_REQUIRED,
+                     ensure_frozen_registry,
                      extend_registry, registry_coverage, registry_entry,
+                     load_research_plan_contract, resolve_research_plan_contract,
                      validate_hypothesis_claim_contract)
 from .execution import ExecutionError, SupervisorAdapter
 from .experiment_procedure import experiment_arms, indicator_control_problem
@@ -68,13 +70,12 @@ def _hypothesis_for_planner(hypothesis: dict, *, status: str | None = None) -> d
 
 def _sync_claim_registry(root: Path, tree: dict, plan: dict) -> dict | None:
     """让已批准的研究树与冻结 Registry 保持一致，支持崩溃后的幂等补齐。"""
-    contract = plan.get("claim_contract")
+    contract = resolve_research_plan_contract(Path(root), plan)
     if contract == CLAIM_MODE_NOT_APPLICABLE:
         return None
-    allow_legacy = contract != CLAIM_MODE_REQUIRED
     registry = ensure_frozen_registry(
         root, plan["research_id"], plan["hypotheses"],
-        allow_legacy=allow_legacy, mode=(contract or "LEGACY"),
+        allow_legacy=(contract == CLAIM_MODE_LEGACY), mode=contract,
     )
     if registry is None:
         return None
@@ -84,7 +85,7 @@ def _sync_claim_registry(root: Path, tree: dict, plan: dict) -> dict | None:
     )
     write_json_atomic(
         Path(root) / "plan" / "claim_registry_summary.json",
-        {**registry_coverage(registry), "mode": contract or "LEGACY"},
+        {**registry_coverage(registry), "mode": contract},
     )
     return registry
 
@@ -226,14 +227,20 @@ class ExperimentManager:
         self.protocol_revision_state = {}
         self.claim_registry: dict | None = None
         self.claim_contract: str | None = None
+        if (self.root / "plan" / "research_plan.v1.json").is_file():
+            try:
+                self.claim_contract = load_research_plan_contract(self.root)
+            except ContractError:
+                # 留给 run() 报告明确的计划契约错误；任何预留/证据边界仍按未解析模式阻断。
+                self.claim_contract = None
 
     def run(self) -> dict:
         """恢复或初始化研究树，按预算推进，直到形成可行性结论。"""
         plan = read_json(self.root / "plan" / "research_plan.v1.json")
         validate_artifact("research_plan", plan)
         tree = read_json(self.path) if self.path.exists() else self._initialize(plan)
-        # 没有契约标记的旧计划按 LEGACY 恢复；新计划必须在生成时显式写入契约。
-        self.claim_contract = plan.get("claim_contract")
+        # 缺少 claim_contract 不再是 LEGACY 的隐式入口；历史计划必须显式迁移。
+        self.claim_contract = resolve_research_plan_contract(self.root, plan)
         self.claim_registry = _sync_claim_registry(self.root, tree, plan)
         self._load_protocol_revision_state(tree)
         validate_artifact("research_tree", tree)
@@ -482,6 +489,8 @@ class ExperimentManager:
 
     def _prepare_derived_candidate(self, tree: dict, hypothesis: dict) -> None:
         """在创建任何 ExperimentSpec 前正式获取、审核衍生假设的数据集。"""
+        if self.claim_contract == CLAIM_MODE_REQUIRED and self.claim_registry is None:
+            raise ContractError("REQUIRED 研究缺少冻结 Claim Registry，不能排队衍生假设")
         if self.claim_registry is not None:
             entry = registry_entry(self.claim_registry, hypothesis["hypothesis_id"])
             if entry is None or any(claim.get("legacy_unstructured") for claim in entry.get("claims", [])):
@@ -644,13 +653,29 @@ class ExperimentManager:
         self._save(tree, "RESEARCH_INITIALIZED", plan["research_id"])
         return tree
 
+    def _required_claim_entry(self, hypothesis: dict, boundary: str) -> dict | None:
+        """按当前 Claim Contract 取得边界所需的 Registry 条目；REQUIRED 缺失即阻断。"""
+        if self.claim_contract == CLAIM_MODE_NOT_APPLICABLE:
+            return None
+        if self.claim_contract == CLAIM_MODE_REQUIRED:
+            if self.claim_registry is None:
+                raise ContractError(f"{boundary}: REQUIRED 研究缺少冻结 Claim Registry")
+            entry = registry_entry(self.claim_registry, hypothesis["hypothesis_id"])
+            if entry is None:
+                raise ContractError(
+                    f"{boundary}: REQUIRED 研究缺少 {hypothesis['hypothesis_id']} 的 Claim 条目")
+            if any(claim.get("legacy_unstructured") for claim in entry.get("claims", [])):
+                raise ContractError(
+                    f"{boundary}: REQUIRED 研究不能使用 {hypothesis['hypothesis_id']} 的 LEGACY Claim")
+            return entry
+        if self.claim_contract == CLAIM_MODE_LEGACY:
+            return (registry_entry(self.claim_registry, hypothesis["hypothesis_id"])
+                    if self.claim_registry is not None else None)
+        raise ContractError(f"{boundary}: 未解析的 Claim Contract · {self.claim_contract!r}")
+
     def _reserve(self, tree: dict, hypothesis: dict, kind: str, previous: dict | None) -> dict | None:
         """验证 Pilot 或确认实验，原子预留配对训练单元。"""
-        if (self.claim_contract == CLAIM_MODE_REQUIRED and self.claim_registry is not None
-                and registry_entry(self.claim_registry, hypothesis["hypothesis_id"]) is None):
-            raise PlannerError(
-                f"REQUIRED Claim Contract 要求 {hypothesis['hypothesis_id']} "
-                "在 Claim Registry 中登记后才能进入正式实验")
+        claim_entry = self._required_claim_entry(hypothesis, "协议预留")
         audit_statistics = None
         review = hypothesis.get("protocol_review") or {}
         human = review.get("human_review")
@@ -825,7 +850,7 @@ class ExperimentManager:
                 cells = self._validate_spec(spec, hypothesis, previous)
                 compilation = compile_protocol(
                     spec, hypothesis, spec.get("metric_directions", {}),
-                    claim_entry=registry_entry(self.claim_registry, hypothesis["hypothesis_id"]),
+                    claim_entry=claim_entry,
                 )
                 structural_problems = [(item["field"], item["reason"])
                                        for item in protocol_issues(compilation)]
@@ -2218,10 +2243,19 @@ class ExperimentManager:
 
     def _write_claim_evidence(self, tree: dict) -> None:
         """写入 Claim 证据快照；REQUIRED 不一致时明确失败并留下诊断。"""
-        if self.claim_registry is None:
+        if self.claim_contract == CLAIM_MODE_NOT_APPLICABLE:
             return
+        if self.claim_contract == CLAIM_MODE_REQUIRED:
+            if self.claim_registry is None:
+                raise ContractError("Claim Evidence: REQUIRED 研究缺少冻结 Claim Registry")
+            for hypothesis in tree.get("hypotheses", []):
+                self._required_claim_entry(hypothesis, "Claim Evidence")
+        elif self.claim_contract != CLAIM_MODE_LEGACY:
+            raise ContractError(
+                f"Claim Evidence: 未解析的 Claim Contract · {self.claim_contract!r}")
         try:
-            snapshot = evaluate_tree(self.root, self.state, tree, self.claim_registry)
+            snapshot = evaluate_tree(self.root, self.state, tree, self.claim_registry,
+                                     mode=self.claim_contract)
             write_snapshot(self.root, snapshot)
         except (ContractError, OSError, KeyError, TypeError, ValueError) as error:
             if self.claim_contract == CLAIM_MODE_REQUIRED:

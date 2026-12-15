@@ -2837,7 +2837,12 @@ ResearchPlan 的 `claim_contract` 显式区分以下模式，并以当前实现�
 | `NOT_APPLICABLE` | 明确不开展实验假设验证的业务路径（如知识综合、数据探索） | 不创建 Claim Registry，不执行 Claim Evidence 判定 |
 | `LEGACY` | 已存在的历史 ResearchPlan 恢复 | 按历史兼容规则派生 LEGACY 证据；不会自动升级为 REQUIRED |
 
-新建实验型 ResearchPlan 的生成路径（普通规划、创新规划和直接实验）显式写入 `claim_contract=REQUIRED`。只有已存在且缺少该字段的历史 `research_plan.v1.json` 才按 LEGACY 恢复；恢复不覆盖原计划文件。`NOT_APPLICABLE` 由明确研究模式/业务规则决定，不能作为绕过 Claim 校验的普通开关。
+新建实验型 ResearchPlan 的生成路径（普通规划、创新规划和直接实验）显式写入
+`claim_contract=REQUIRED`。缺少 `claim_contract` 的新计划不再自动进入 LEGACY；Manager 会直接阻断。
+历史计划必须通过独立的 `migrate_legacy_research_plan()` 显式迁移，在
+`plan/claim_contract_migration.json` 保存原计划 SHA-256、迁移来源、迁移结果与观察到的历史产物标记；
+迁移不修改或覆盖原始 `research_plan.v1.json`。迁移记录与当前计划摘要不一致时必须阻断。
+`NOT_APPLICABLE` 由明确研究模式/业务规则决定，不能作为绕过 Claim 校验的普通开关。
 
 ## 25.2 确定性 Claim 校验
 
@@ -2847,7 +2852,7 @@ ResearchPlan 的 `claim_contract` 显式区分以下模式，并以当前实现�
 
 - Planner 的假设生成与创新修订（所有执行器，不只 `python.generated.v1`），失败时使用既有验证反馈和有限修订；
 - ResearchPlan 保存前对假设池再次校验；
-- Manager 读取 REQUIRED Registry 时拒绝缺少结构化主张的 Hypothesis；
+- Manager 在读取、协议预留和生成 Claim Evidence 的边界上，REQUIRED 必须存在冻结 Registry、每个当前 Hypothesis 条目和结构化 Claim；
 - 失败诊断衍生假设的 `_prepare_derived_hypothesis()` 与用户批准写入 Research Tree 之前的校验；
 - Manager `_reserve()` 在协议编译前再次确认 REQUIRED 假设存在 Registry 条目。
 
@@ -2871,11 +2876,11 @@ H1 在 v1 注册并完成实验  → H1 的 Receipt 绑定 v1
                           → H1-R1 的 Receipt 绑定 v2
 ```
 
-`hypothesis_registration()` 通过已冻结的历史版本文件核验首次注册绑定；历史 v1 缺少逐条目字段时从最早冻结版本中按契约哈希查找。已经存在的旧快照和 Receipt 不被重写，`claim_evidence_history.jsonl` 保留历史记录。协议 `bind()` 在 `protocol_binding` 中记录首次 Claim 注册版本、Registry 摘要和契约哈希，并兼容旧协议缺少这些字段时的重新核验。实验结果的 Receipt 同时记录 `claim_contract_sha256`，用于追溯到具体 Hypothesis 的主张定义。
+`hypothesis_registration()` 通过已冻结的历史版本文件核验首次注册绑定；历史 v1 缺少逐条目字段时从最早冻结版本中按契约哈希查找。已经存在的旧快照和 Receipt 不被重写，`claim_evidence_history.jsonl` 保留历史记录。REQUIRED 下协议 `bind()` 强制在 `protocol_binding` 中记录首次 Claim 注册版本、Registry 摘要和契约哈希；缺少 Registry、条目或 Claim 字段时不能生成 ACTIVE 协议。只有显式 LEGACY 历史协议允许缺少旧 Claim 字段并被只读核验。实验结果的 Receipt 同时记录 `claim_contract_sha256`，用于追溯到具体 Hypothesis 的主张定义；REQUIRED 下缺少完整 Claim Binding 的 Receipt 记为 `MEASUREMENT_INVALID`。
 
 ## 25.5 失败与诊断
 
-REQUIRED 研究中 Registry 不一致、缺少假设条目或证据计算失败时，Manager 明确抛出错误，不静默返回；LEGACY 运行保留历史兼容执行能力，但把失败原因写入 Research Tree 事件。`evaluate_tree()` 对缺失 Registry 条目明确报错，不静默生成不完整快照。Writer 读取最新 Registry 与对应证据快照，使用逐 Claim 语义和原 Hypothesis ID，不重新判断预注册阈值。
+REQUIRED 研究中 Registry 不一致、缺少假设条目或证据计算失败时，Manager 明确抛出错误，不静默返回；LEGACY 运行保留历史兼容执行能力，但把失败原因写入 Research Tree 事件。`evaluate_tree()` 默认按 REQUIRED 要求冻结 Registry；`NOT_APPLICABLE` 不生成 Claim Evidence；只有显式传入 LEGACY 模式时才会在无 Registry 时派生历史条目。历史 LEGACY 判定始终标记为 `LEGACY_UNSTRUCTURED`，不会成为新契约的 SUPPORTED 或 CONTRADICTED。Writer 读取最新 Registry 与对应证据快照，使用逐 Claim 语义和原 Hypothesis ID，不重新判断预注册阈值。
 
 ## 25.6 当前限制
 
