@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 from pathlib import Path
 import os
@@ -16,6 +17,7 @@ from ..contracts.loader import (ContractError, now_iso, read_json, validate_arti
 from ..analysis.service import DataAnalysisError
 from ..research.budget import BudgetError, ResearchChat, remaining_seconds
 from ..research.catalog import CATALOG
+from ..research.claims import CLAIM_MODE_REQUIRED, validate_hypothesis_claim_contract
 from ..research.dataset_sources import DISCOVER, discover_sources
 from ..research.dataset_audit import load_innovation_dataset_audit, prepare_innovation_dataset
 from ..research.execution import ExecutionError, SupervisorAdapter
@@ -180,6 +182,7 @@ class ResearchPlanStage:
             hypotheses = _load_hypotheses(
                 planner, brief, synthesis, [*evidence, *enrichments], plan_dir,
                 direct_experiment=direct_experiment, direct_spec=direct_spec,
+                require_claims=not (plan_dir / "research_plan.v1.json").is_file(),
             )
             if direct_experiment and not (plan_dir / "user_experiment_spec.json").exists():
                 _write_user_experiment_spec(plan_dir, ctx.task, hypotheses[0], direct_spec)
@@ -189,7 +192,8 @@ class ResearchPlanStage:
             plan = {
                 "schema_version": 1, "research_id": ctx.state["run_id"],
                 "research_question": brief.research_question, "literature_synthesis": synthesis,
-                "hypotheses": hypotheses, "created_at": now_iso(),
+                "hypotheses": hypotheses, "claim_contract": CLAIM_MODE_REQUIRED,
+                "created_at": now_iso(),
             }
             validate_artifact("research_plan", plan)
             recommendation_path = plan_dir / "recommendation.json"
@@ -412,10 +416,13 @@ def _innovation_plan(ctx, plan_dir, brief, planner, protocol, supervisor_root, e
     if result["status"] == "KNOWLEDGE_FALLBACK":
         return _innovation_knowledge_fallback(ctx, plan_dir, brief, evidence, enrichments, result["reason"])
 
+    for hypothesis in result["hypotheses"]:
+        validate_hypothesis_claim_contract(hypothesis, source="innovation research plan")
     plan = {
         "schema_version": 1, "research_id": ctx.state["run_id"],
         "research_question": brief.research_question, "literature_synthesis": synthesis,
-        "hypotheses": result["hypotheses"], "created_at": now_iso(),
+        "hypotheses": result["hypotheses"], "claim_contract": CLAIM_MODE_REQUIRED,
+        "created_at": now_iso(),
     }
     validate_artifact("research_plan", plan)
     recommendation = result["recommendation"]
@@ -603,20 +610,23 @@ def _load_synthesis(planner, brief, evidence, enrichments, plan_dir):
 
 
 def _load_hypotheses(planner, brief, synthesis, evidence, plan_dir, *, direct_experiment=False,
-                     direct_spec=None):
+                     direct_spec=None, require_claims=True):
     """核对候选 ID 与所有引用，再保存假设池。"""
     path = plan_dir / "hypothesis_pool.jsonl"
     if path.exists():
         hypotheses = _read_jsonl(path)
     else:
-        hypotheses = planner.generate_hypotheses(brief, synthesis, evidence, CATALOG,
-                                                 direct_experiment=direct_experiment,
-                                                 direct_spec=direct_spec)
+        kwargs = {"direct_experiment": direct_experiment, "direct_spec": direct_spec}
+        if "require_claims" in inspect.signature(planner.generate_hypotheses).parameters:
+            kwargs["require_claims"] = require_claims
+        hypotheses = planner.generate_hypotheses(brief, synthesis, evidence, CATALOG, **kwargs)
     if direct_experiment and len(hypotheses) != 1:
         raise PlannerError("DIRECT_EXPERIMENT 计划必须保持单一用户假设")
     valid_ids = {row.get("evidence_id") or row.get("paper_id") for row in evidence}
     for item in hypotheses:
         validate_artifact("hypothesis", item)
+        if require_claims:
+            validate_hypothesis_claim_contract(item, source="research plan hypothesis")
         if not set(item["related_evidence_ids"]) <= valid_ids:
             raise PlannerError(f"{item['hypothesis_id']} cites an unknown evidence ID")
     if len({item["hypothesis_id"] for item in hypotheses}) != len(hypotheses):

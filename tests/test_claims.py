@@ -92,9 +92,9 @@ def pilot_spec() -> dict:
     return value
 
 
-def run_directory(root: Path, run_id: str = "EXP001-H1") -> Path:
+def run_directory(root: Path, run_id: str = "EXP001-H1", hypothesis_id: str = "H1") -> Path:
     """写入 Supervisor 回执与评价器登记，供回执绑定使用。"""
-    directory = root / "H1" / "runs" / run_id
+    directory = root / hypothesis_id / "runs" / run_id
     write_json_atomic(directory / "manifest.json", {
         "run_id": run_id, "status": "VERIFIED", "evaluation_ids": ["evaluation_001"],
         "protocol_sha256": HEX,
@@ -232,6 +232,228 @@ class ClaimRegistryTests(unittest.TestCase):
         claim_lib.validate_claim(item)
         registry = claim_lib.build_registry("research-001", [entry])
         self.assertEqual(registry["hypotheses"][0]["hypothesis_id"], "H1-R1")
+
+
+def scientific_claim(identifier: str = "C1", metric: str = "balanced_accuracy") -> dict:
+    """Registry 生命周期测试使用的最小结构化科学主张。"""
+    return {"claim_id": identifier, "statement": "The candidate improves balanced accuracy.",
+            "metric": metric, "direction": "maximize", "required_stage": "CONFIRMATION",
+            "role": "primary", "minimum_effect": 0.02}
+
+
+class ClaimContractAndLifecycleTests(unittest.TestCase):
+    """Claim Contract 校验、动态 Registry 扩展与历史版本绑定。"""
+
+    def test_required_contract_rejects_missing_claim_for_new_research(self):
+        """REQUIRED 下新假设缺少 scientific_claims 或判定规则必须失败。"""
+        with self.assertRaisesRegex(ContractError, "scientific_claims"):
+            claim_lib.validate_hypothesis_claim_contract(
+                {"hypothesis_id": "H2", "scientific_claims": []})
+        with self.assertRaisesRegex(ContractError, "未被实验指标定义覆盖"):
+            claim_lib.validate_hypothesis_claim_contract({
+                "hypothesis_id": "H2", "metric_candidates": ["macro_f1"],
+                "scientific_claims": [scientific_claim()],
+            })
+        draft = scientific_claim()
+        draft.pop("minimum_effect")
+        with self.assertRaisesRegex(ContractError, "最小效应量或统计要求"):
+            claim_lib.validate_hypothesis_claim_contract({
+                "hypothesis_id": "H2", "metric_candidates": ["balanced_accuracy"],
+                "scientific_claims": [draft],
+            })
+
+    def test_ensure_frozen_registry_rejects_missing_claims_in_required_mode(self):
+        """REQUIRED 模式不能忽略未登记且缺少主张的假设。"""
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            h1 = scientific_hypothesis([scientific_claim()])
+            claim_lib.ensure_frozen_registry(root, "research-001", [h1])
+            with self.assertRaisesRegex(ContractError, "REQUIRED Claim Contract"):
+                claim_lib.ensure_frozen_registry(
+                    root, "research-001", [h1, {"hypothesis_id": "H2"}])
+
+    def test_not_applicable_mode_does_not_create_registry(self):
+        """明确不适用的研究不创建 Claim Registry。"""
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.assertIsNone(claim_lib.ensure_frozen_registry(
+                root, "research-001", [{"hypothesis_id": "H1"}], mode="NOT_APPLICABLE"))
+            self.assertFalse((root / "plan" / "claims.v1.json").exists())
+
+    def test_required_mode_rejects_existing_legacy_entry(self):
+        """声明 REQUIRED 的计划不能继续使用历史 LEGACY 派生条目录入实验。"""
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            legacy = claim_lib.build_registry(
+                "research-001", [{"hypothesis_id": "H1", "status": "ACTIVE"}], allow_legacy=True)
+            claim_lib.freeze_registry(root, legacy)
+            with self.assertRaisesRegex(ContractError, "LEGACY"):
+                claim_lib.ensure_frozen_registry(
+                    root, "research-001", [{"hypothesis_id": "H1", "status": "ACTIVE"}],
+                    mode="REQUIRED")
+
+    def test_extend_registry_adds_new_hypothesis_without_changing_old_claims(self):
+        """批准衍生假设后生成 v2，保留 v1 全部条目和原始主张定义。"""
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            h1 = scientific_hypothesis([scientific_claim()])
+            v1 = claim_lib.build_registry("research-001", [h1])
+            claim_lib.freeze_registry(root, v1)
+            v1_file = (root / "plan" / "claims.v1.json").read_bytes()
+            derived = {"hypothesis_id": "H1-R1", "status": "ACTIVE",
+                       "scientific_claims": [scientific_claim()]}
+            v2 = claim_lib.extend_registry(
+                root, "research-001", [h1, derived], change_reason="批准失败诊断衍生的 H1-R1")
+            self.assertEqual(v2["version"], 2)
+            self.assertEqual(v2["parent_sha256"], claim_lib.registry_sha256(v1))
+            self.assertTrue(v2["results_visible_at_change"])
+            self.assertEqual([item["hypothesis_id"] for item in v2["hypotheses"]], ["H1", "H1-R1"])
+            self.assertEqual(v2["hypotheses"][0]["claims"], v1["hypotheses"][0]["claims"])
+            self.assertEqual(v2["hypotheses"][0]["registered_version"], 1)
+            self.assertEqual(v2["hypotheses"][1]["registered_version"], 2)
+            self.assertEqual(v2["hypotheses"][1]["claims"][0]["claim_id"], "H1-R1-C1")
+            self.assertEqual(v2["hypotheses"][1]["claim_aggregation"]["type"], "all_required_claims")
+            self.assertEqual((root / "plan" / "claims.v1.json").read_bytes(), v1_file)
+            with self.assertRaisesRegex(ContractError, "版本已冻结"):
+                claim_lib.freeze_registry(root, v1)
+            self.assertEqual(claim_lib.extend_registry(root, "research-001", [h1, derived]), v2)
+            self.assertFalse((root / "plan" / "claims.v3.json").exists())
+
+    def test_extend_registry_rejects_conflict_and_missing_claims(self):
+        """同 ID 不同内容必须冲突；动态新假设缺少结构化主张不能注册。"""
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            h1 = scientific_hypothesis([scientific_claim()])
+            claim_lib.freeze_registry(root, claim_lib.build_registry("research-001", [h1]))
+            conflict = scientific_hypothesis([scientific_claim()])
+            conflict["scientific_claims"][0]["statement"] = "A different scientific claim about accuracy."
+            with self.assertRaisesRegex(ContractError, "内容不一致"):
+                claim_lib.extend_registry(root, "research-001", [h1, conflict])
+            with self.assertRaisesRegex(ContractError, "缺少结构化科学主张"):
+                claim_lib.extend_registry(root, "research-001", [
+                    h1, {"hypothesis_id": "H1-R2", "status": "CANDIDATE"}])
+            self.assertEqual(claim_lib.load_registry(root)["version"], 1)
+
+    def test_unapproved_candidate_is_not_registered(self):
+        """未获批准的衍生候选不传入 Registry 同步时不产生新条目。"""
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            h1 = scientific_hypothesis([scientific_claim()])
+            claim_lib.freeze_registry(root, claim_lib.build_registry("research-001", [h1]))
+            self.assertEqual(claim_lib.extend_registry(root, "research-001", [h1])["version"], 1)
+            self.assertEqual([item["hypothesis_id"] for item in
+                              claim_lib.load_registry(root)["hypotheses"]], ["H1"])
+
+    def test_receipts_bind_to_first_registration_version(self):
+        """v2 扩展后 H1 旧回执仍绑定 v1，H1-R1 从 v2 开始。"""
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            h1 = scientific_hypothesis([scientific_claim()])
+            v1 = claim_lib.build_registry("research-001", [h1])
+            claim_lib.freeze_registry(root, v1)
+            derived = {"hypothesis_id": "H1-R1", "status": "ACTIVE",
+                       "scientific_claims": [scientific_claim()]}
+            v2 = claim_lib.extend_registry(
+                root, "research-001", [h1, derived], change_reason="批准失败诊断衍生的 H1-R1")
+            run_directory(root, "EXP002-H1")
+            run_directory(root, "EXP002-H1-R1", "H1-R1")
+            tree = {"research_id": "research-001",
+                    "hypotheses": [{"hypothesis_id": "H1", "status": "ACTIVE"},
+                                   {"hypothesis_id": "H1-R1", "status": "ACTIVE"}],
+                    "nodes": [node("CONFIRMATION", confirmation_metrics(0.05)),
+                              node("CONFIRMATION", confirmation_metrics(0.04), hypothesis_id="H1-R1")]}
+            snapshot = evaluate_tree(root, {"output_layout": "by_hypothesis"}, tree, v2)
+            claims = {item["claim_id"]: item for item in snapshot["claims"]}
+            h1_receipt = claims["H1-C1"]["plans"][0]["receipt"]
+            derived_receipt = claims["H1-R1-C1"]["plans"][0]["receipt"]
+            self.assertEqual(h1_receipt["claim_registry_version"], 1)
+            self.assertEqual(h1_receipt["claim_registry_sha256"], claim_lib.registry_sha256(v1))
+            self.assertEqual(derived_receipt["claim_registry_version"], 2)
+            self.assertEqual(derived_receipt["claim_registry_sha256"], claim_lib.registry_sha256(v2))
+            self.assertEqual(h1_receipt["claim_contract_sha256"],
+                             claim_lib.contract_sha256(v2["hypotheses"][0]))
+            self.assertEqual(derived_receipt["claim_contract_sha256"],
+                             claim_lib.contract_sha256(v2["hypotheses"][1]))
+
+    def test_registry_extension_keeps_snapshot_history_and_old_receipt(self):
+        """写快照追加历史，扩展 Registry 不重写旧快照中的回执身份。"""
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            h1 = scientific_hypothesis([scientific_claim()])
+            v1 = claim_lib.build_registry("research-001", [h1])
+            claim_lib.freeze_registry(root, v1)
+            run_directory(root, "EXP002-H1")
+            tree1 = {"research_id": "research-001",
+                     "hypotheses": [{"hypothesis_id": "H1", "status": "ACTIVE"}],
+                     "nodes": [node("CONFIRMATION", confirmation_metrics(0.05))]}
+            first = evaluate_tree(root, {"output_layout": "by_hypothesis"}, tree1, v1)
+            write_snapshot(root, first)
+            derived = {"hypothesis_id": "H1-R1", "status": "ACTIVE",
+                       "scientific_claims": [scientific_claim()]}
+            v2 = claim_lib.extend_registry(
+                root, "research-001", [h1, derived], change_reason="批准失败诊断衍生的 H1-R1")
+            run_directory(root, "EXP002-H1-R1", "H1-R1")
+            tree2 = {"research_id": "research-001",
+                     "hypotheses": [{"hypothesis_id": "H1", "status": "ACTIVE"},
+                                    {"hypothesis_id": "H1-R1", "status": "ACTIVE"}],
+                     "nodes": [node("CONFIRMATION", confirmation_metrics(0.05)),
+                               node("CONFIRMATION", confirmation_metrics(0.04), hypothesis_id="H1-R1")]}
+            second = evaluate_tree(root, {"output_layout": "by_hypothesis"}, tree2, v2)
+            write_snapshot(root, second)
+            history = [json.loads(line) for line in
+                       (root / "research" / "claim_evidence_history.jsonl").read_text(
+                           encoding="utf-8").splitlines()]
+            self.assertEqual(len(history), 2)
+            self.assertEqual(history[0]["claims"][0]["plans"][0]["receipt"]["claim_registry_version"], 1)
+            self.assertEqual(history[0]["claims"][0]["plans"][0]["receipt"]["claim_registry_sha256"],
+                             claim_lib.registry_sha256(v1))
+            second_h1 = next(item for item in second["claims"] if item["claim_id"] == "H1-C1")
+            self.assertEqual(second_h1["plans"][0]["receipt"]["claim_registry_version"], 1)
+
+    def test_protocol_binding_records_first_claim_registration_and_stays_stable(self):
+        """协议绑定记录首次 Claim 注册版本；Registry 扩展后旧假设绑定不变。"""
+        from scientist_core.research.protocol_management import ProtocolManagement
+
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            h1 = scientific_hypothesis([scientific_claim()])
+            v1 = claim_lib.build_registry("research-001", [h1])
+            claim_lib.freeze_registry(root, v1)
+            derived = {"hypothesis_id": "H1-R1", "status": "ACTIVE",
+                       "scientific_claims": [scientific_claim()]}
+            claim_lib.extend_registry(
+                root, "research-001", [h1, derived], change_reason="批准 H1-R1 后扩展 Registry")
+            protocol = ProtocolManagement(
+                root, {"output_layout": "by_hypothesis"},
+                {"question": "Does the candidate improve accuracy?", "domain": "machine-learning"},
+                lambda _messages: {}, "fixture")
+            record = {"kind": "experiment", "version": 1,
+                      "path": "H1/protocols/experiment-v001.json",
+                      "draft_sha256": "a" * 64, "draft": {"hypothesis_id": "H1"},
+                      "evaluation_path": "H1/protocols/evaluation-v001.json",
+                      "verdict": "APPROVED"}
+            charter = {"verdict": "APPROVED"}
+            evaluation = {"verdict": "APPROVED", "path": "H1/protocols/evaluation-v001.json"}
+            binding = protocol.bind(charter, evaluation, record)
+            self.assertEqual(binding["claim_registry_version"], 1)
+            self.assertEqual(binding["claim_registry_sha256"], claim_lib.registry_sha256(v1))
+            self.assertEqual(binding["claim_contract_sha256"], claim_lib.contract_sha256(v1["hypotheses"][0]))
+            legacy_binding = protocol.bind(charter, evaluation, record, include_claim=False)
+            self.assertNotIn("claim_registry_version", legacy_binding)
+
+    def test_evidence_snapshot_reports_missing_registry_entry_explicitly(self):
+        """Research Tree 有假设但 Registry 缺失时，不能静默生成不完整证据。"""
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            v1 = claim_lib.build_registry("research-001", [
+                scientific_hypothesis([scientific_claim()])])
+            claim_lib.freeze_registry(root, v1)
+            tree = {"research_id": "research-001",
+                    "hypotheses": [{"hypothesis_id": "H1", "status": "ACTIVE"},
+                                   {"hypothesis_id": "H1-R1", "status": "ACTIVE"}],
+                    "nodes": []}
+            with self.assertRaisesRegex(ContractError, "缺少假设 H1-R1"):
+                evaluate_tree(root, {"output_layout": "by_hypothesis"}, tree, v1)
 
 
 class CoverageTests(unittest.TestCase):

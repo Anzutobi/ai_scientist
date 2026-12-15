@@ -126,6 +126,74 @@ class ResultClaimTests(unittest.TestCase):
             }
             self.assertEqual(build_result_claims(root, package, {}), [])
 
+    def test_dynamic_registry_v2_keeps_h1_and_derived_claims_separate(self):
+        """Writer 读取 v2 Registry 时 H1 与 H1-R1 的 Claim/状态/支持对象不能混淆。"""
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            h1 = {"hypothesis_id": "H1", "status": "ACTIVE",
+                  "scientific_claims": [{
+                      "claim_id": "C1", "statement": "The candidate improves balanced accuracy.",
+                      "metric": "balanced_accuracy", "direction": "maximize",
+                      "required_stage": "CONFIRMATION", "minimum_effect": 0.02,
+                  }]}
+            derived = {"hypothesis_id": "H1-R1", "status": "ACTIVE",
+                       "scientific_claims": [{
+                           "claim_id": "C1", "statement": "The derived candidate improves balanced accuracy.",
+                           "metric": "balanced_accuracy", "direction": "maximize",
+                           "required_stage": "CONFIRMATION", "minimum_effect": 0.02,
+                       }]}
+            v1 = claim_lib.build_registry("research-001", [h1])
+            claim_lib.freeze_registry(root, v1)
+            v2 = claim_lib.extend_registry(
+                root, "research-001", [h1, derived], change_reason="批准 H1-R1 后扩展 Registry")
+            snapshot = {
+                "schema_version": 1, "research_id": "research-001", "generated_at": now_iso(),
+                "registry": {"version": 2, "sha256": claim_lib.registry_sha256(v2)},
+                "claims": [
+                    {"claim_id": "H1-C1", "hypothesis_id": "H1", "status": "SUPPORTED",
+                     "status_reason": "按预登记规则判断", "plans": [{
+                         "plan_index": 0, "metric": "balanced_accuracy", "required_stage": "CONFIRMATION",
+                         "evidence_tier": "CONFIRMATORY", "decision_scope": "REGISTERED_SCIENTIFIC_CLAIM",
+                         "status": "MEASURED", "status_reason": "测量有效", "outcome": "SUPPORT",
+                         "receipt": {"run_id": "EXP002-H1", "baseline_value": 0.9,
+                                     "candidate_value": 0.97, "improvement": 0.07}}]},
+                    {"claim_id": "H1-R1-C1", "hypothesis_id": "H1-R1", "status": "CONTRADICTED",
+                     "status_reason": "确认性证据反驳", "plans": [{
+                         "plan_index": 0, "metric": "balanced_accuracy", "required_stage": "CONFIRMATION",
+                         "evidence_tier": "CONFIRMATORY", "decision_scope": "REGISTERED_SCIENTIFIC_CLAIM",
+                         "status": "MEASURED", "status_reason": "测量有效", "outcome": "CONTRADICTION",
+                         "receipt": {"run_id": "EXP006-H1-R1", "baseline_value": 0.9,
+                                     "candidate_value": 0.88, "improvement": -0.02}}]},
+                ],
+                "hypotheses": [
+                    {"hypothesis_id": "H1", "status": "SUPPORTED", "claim_statuses": {"H1-C1": "SUPPORTED"}},
+                    {"hypothesis_id": "H1-R1", "status": "CONTRADICTED",
+                     "claim_statuses": {"H1-R1-C1": "CONTRADICTED"}},
+                ],
+            }
+            write_json_atomic(root / "research" / "claim_evidence.json", snapshot)
+            write_json_atomic(root / "H1" / "runs" / "EXP002-H1" / "analysis" / "dossier.json",
+                              {"run_id": "EXP002-H1"})
+            write_json_atomic(root / "H1-R1" / "runs" / "EXP006-H1-R1" / "analysis" / "dossier.json",
+                              {"run_id": "EXP006-H1-R1"})
+            package = {
+                "claim_registry": {"path": "plan/claims.v2.json",
+                                   "sha256": sha256_file(root / "plan" / "claims.v2.json")},
+                "claim_evidence": {"path": "research/claim_evidence.json",
+                                   "sha256": sha256_file(root / "research" / "claim_evidence.json")},
+                "experiment_dossiers": [
+                    {"run_id": "EXP002-H1", "dossier_path": "H1/runs/EXP002-H1/analysis/dossier.json"},
+                    {"run_id": "EXP006-H1-R1", "dossier_path": "H1-R1/runs/EXP006-H1-R1/analysis/dossier.json"},
+                ],
+            }
+            claims = build_result_claims(root, package, {})
+            self.assertEqual(len(claims), 2)
+            by_claim = {item["scientific_claim_id"]: item for item in claims}
+            self.assertEqual(by_claim["H1-C1"]["supports"], ["H1"])
+            self.assertEqual(by_claim["H1-R1-C1"]["supports"], ["H1-R1"])
+            self.assertEqual(by_claim["H1-C1"]["claim_type"], "confirmatory")
+            self.assertEqual(by_claim["H1-R1-C1"]["claim_type"], "negative_result")
+
 
 if __name__ == "__main__":
     unittest.main()

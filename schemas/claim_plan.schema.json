@@ -23,6 +23,8 @@
       "required": ["hypothesis_id", "claim_aggregation", "claims"],
       "properties": {
         "hypothesis_id": {"type": "string", "pattern": "^H[1-9][0-9]*(?:-R[1-9][0-9]*)*$"},
+        "registered_version": {"type": "integer", "minimum": 1},
+        "registered_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
         "claim_aggregation": {"$ref": "#/definitions/claim_aggregation"},
         "claims": {"type": "array", "minItems": 1, "items": {"$ref": "#/definitions/claim"}}
       }

@@ -31,6 +31,11 @@ def hypothesis(identifier: str = "H1") -> dict:
         "baseline_candidates": ["knn.raw"],
         "method_candidates": ["knn.standardized"],
         "metric_candidates": ["accuracy", "macro_f1"],
+        "scientific_claims": [{
+            "claim_id": "C1", "statement": "Feature standardization improves nearest-neighbor accuracy.",
+            "metric": "accuracy", "direction": "maximize", "required_stage": "CONFIRMATION",
+            "role": "primary", "minimum_effect": 0.01,
+        }],
         "expected_cost": {"wall_minutes": 1.0, "api_cost_usd": 0.05},
         "feasibility": {"score": 0.8, "reason": "Available CPU and data."},
         "performance_value": {"score": 0.4, "reason": "A measurable accuracy outcome."},
@@ -60,6 +65,11 @@ def forecasting_hypothesis(
         baseline_candidates=["naive_forecast"],
         method_candidates=["rolling_mean_forecast"],
         metric_candidates=[metric_name],
+        scientific_claims=[{
+            "claim_id": "C1", "statement": "A rolling forecast adaptation improves short-horizon prediction stability.",
+            "metric": metric_name, "direction": metric["direction"], "required_stage": "CONFIRMATION",
+            "role": "primary", "minimum_effect": 0.01,
+        }],
         generated_plan={
             "task_type": "regression",
             "dataset": {"ref": "demo.timeseries", "source": "discover:public", "format": "csv", "target": "value"},
@@ -145,6 +155,33 @@ class PlannerTests(unittest.TestCase):
         }]
         with self.assertRaisesRegex(PlannerError, "未被实验指标定义覆盖"):
             ResearchPlanner._validate_hypothesis(idea, {"EV_001", "EV_002"}, self.brief())
+
+    def test_claim_contract_applies_to_non_generated_executor(self):
+        """非 GENERATED 执行器同样不能绕过结构化 Claim 校验。"""
+        idea = hypothesis("H1")
+        idea.pop("scientific_claims", None)
+        with self.assertRaisesRegex(ContractError, "scientific_claims"):
+            ResearchPlanner._validate_hypothesis(
+                idea, {"EV_001", "EV_002"}, self.brief(), True)
+
+    def test_generation_retries_until_scientific_claims_are_present(self):
+        """删除科学主张会被校验反馈，Planner 必须在有限修订中补回。"""
+        valid = [hypothesis("H1"), hypothesis("H2"), hypothesis("H3")]
+        missing = json.loads(json.dumps(valid))
+        for item in missing:
+            item.pop("scientific_claims", None)
+        calls = {"count": 0}
+
+        def chat(_messages):
+            calls["count"] += 1
+            return {"hypotheses": missing if calls["count"] == 1 else valid}
+
+        planner = ResearchPlanner(chat)
+        result = planner.generate_hypotheses(
+            self.brief(), {}, [{"evidence_id": "EV_001"}, {"evidence_id": "EV_002"}], [])
+        self.assertGreaterEqual(calls["count"], 2)
+        self.assertEqual(len(result), 3)
+        self.assertTrue(all(item.get("scientific_claims") for item in result))
 
     def test_idea_revision_preserves_controller_owned_hypothesis_id(self):
         """修订稿即使重写了对象 ID，Planner 仍保留编排器分配的稳定身份。"""

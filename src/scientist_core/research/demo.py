@@ -86,9 +86,11 @@ class DemoPlanner:
 
 
 def _seed_plan(root: Path, run_id: str, question: str, entry: dict, candidates: tuple,
-               external: dict | None = None) -> None:
+               external: dict | None = None, minimum: float = 0.0) -> None:
     """写入标明来源的固定候选和演示推荐，供 Manager 正常读取。"""
     case_ref = "LOCAL_DEMO_DESIGN"
+    metric = entry["metrics"][0]
+    direction = entry.get("metric_directions", {}).get(metric, "maximize")
     hypotheses = [{
         "hypothesis_id": f"H{index}", "claim": claim,
         "mechanism": "比较两种已登记模型在固定划分上的预测表现。",
@@ -101,13 +103,18 @@ def _seed_plan(root: Path, run_id: str, question: str, entry: dict, candidates: 
         **{name: {"score": 0.5, "reason": "固定本地示例，适合检验训练与核验流程。"}
            for name in ("feasibility", "performance_value", "discovery_value")},
         "candidate_experiment_id": entry["executor_id"],
+        "scientific_claims": [{
+            "claim_id": "C1", "statement": claim, "metric": metric,
+            "direction": direction, "required_stage": "CONFIRMATION",
+            "role": "primary", "minimum_effect": minimum,
+        }],
         **({"generated_plan": external} if external else {}),
     } for index, (method, claim) in enumerate(candidates, 1)]
     plan = {
         "schema_version": 1, "research_id": run_id, "research_question": question,
         "literature_synthesis": {"summary": "在同一留出划分上比较预置模型与登记基线。", "research_gaps": [], "unknowns": [],
                                  "evidence_refs": [case_ref]},
-        "hypotheses": hypotheses, "created_at": now_iso(),
+        "hypotheses": hypotheses, "claim_contract": "REQUIRED", "created_at": now_iso(),
     }
     validate_artifact("research_plan", plan)
     write_json_atomic(root / "plan" / "research_plan.v1.json", plan)
@@ -203,7 +210,7 @@ def run_demo(name: str, output: Path | None) -> int:
     root = orchestrator.name_research_run(root, state, f"{entry['dataset_name']}本地演示")
     print(f"本地训练示例 · {entry['dataset_name']}")
     print(note)
-    _seed_plan(root, state["run_id"], question, entry, candidates, external)
+    _seed_plan(root, state["run_id"], question, entry, candidates, external, minimum)
     tree = None
     try:
         chat = partial(ResearchChat(root).request, max_tokens=2048 if name == "pretrained" else 1536) if external else None

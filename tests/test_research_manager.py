@@ -9,7 +9,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from scientist_core.contracts.loader import now_iso, read_json, sha256_file, validate_artifact, write_json_atomic
+from scientist_core.contracts.loader import (ContractError, now_iso, read_json, sha256_file,
+                                             validate_artifact, write_json_atomic)
 from scientist_core.research.manager import ExperimentManager, apply_user_research_decision
 from scientist_core.research.execution import ExecutionError
 from scientist_core.research.planner import PlannerError
@@ -581,6 +582,109 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(resumed["status"], "FEASIBILITY_COMPLETE")
         self.assertEqual(len(supervisor.runs), calls_before_resume + 1)
         self.assertEqual(supervisor.runs.count(verified["spec"]["experiment_id"]), 1)
+
+    def test_required_plan_freezes_structured_registry_before_execution(self):
+        """新实验计划声明 REQUIRED 时，Manager 必须冻结结构化 Registry。"""
+        self.plan["claim_contract"] = "REQUIRED"
+        write_json_atomic(self.plan_dir / "research_plan.v1.json", self.plan)
+        tree = self.manager(FakePlanner(), FakeSupervisor()).run()
+        self.assertEqual(tree["status"], "FEASIBILITY_COMPLETE")
+        registry = read_json(self.root / "plan" / "claims.v1.json")
+        self.assertEqual(registry["source"], "PLANNER")
+        self.assertEqual([item["hypothesis_id"] for item in registry["hypotheses"]], ["H1", "H2"])
+        summary = read_json(self.root / "plan" / "claim_registry_summary.json")
+        self.assertEqual(summary["mode"], "REQUIRED")
+        self.assertEqual(summary["legacy_claims"], 0)
+
+    def test_required_plan_with_missing_claim_cannot_enter_execution(self):
+        """REQUIRED 计划中任一 Hypothesis 缺结构化主张时，不得开始实验。"""
+        self.plan["claim_contract"] = "REQUIRED"
+        self.plan["hypotheses"][1].pop("scientific_claims")
+        write_json_atomic(self.plan_dir / "research_plan.v1.json", self.plan)
+        with self.assertRaisesRegex(ContractError, "结构化科学主张"):
+            self.manager(FakePlanner(), FakeSupervisor()).run()
+        self.assertFalse((self.root / "plan" / "claims.v1.json").exists())
+        tree = read_json(self.root / "research" / "tree.json")
+        self.assertFalse([node for node in tree["nodes"] if node.get("spec")])
+
+    def test_not_applicable_plan_skips_registry(self):
+        """NOT_APPLICABLE 明确不创建 Registry，也不写 Claim Evidence Snapshot。"""
+        self.plan["claim_contract"] = "NOT_APPLICABLE"
+        write_json_atomic(self.plan_dir / "research_plan.v1.json", self.plan)
+        manager = self.manager(FakePlanner(), FakeSupervisor())
+        tree = manager.run()
+        self.assertEqual(tree["status"], "FEASIBILITY_COMPLETE")
+        self.assertIsNone(manager.claim_registry)
+        self.assertFalse((self.root / "plan" / "claims.v1.json").exists())
+        self.assertFalse((self.root / "research" / "claim_evidence.json").exists())
+
+    def test_legacy_plan_recovers_without_rewriting_original_plan(self):
+        """旧计划缺 claim_contract 时按 LEGACY 恢复，且不覆盖原文件。"""
+        self.plan.pop("claim_contract", None)
+        for hypothesis_item in self.plan["hypotheses"]:
+            hypothesis_item.pop("scientific_claims", None)
+        write_json_atomic(self.plan_dir / "research_plan.v1.json", self.plan)
+        original = (self.plan_dir / "research_plan.v1.json").read_bytes()
+        tree = self.manager(FakePlanner(), FakeSupervisor()).run()
+        self.assertEqual(tree["status"], "FEASIBILITY_COMPLETE")
+        self.assertEqual((self.plan_dir / "research_plan.v1.json").read_bytes(), original)
+        registry = read_json(self.root / "plan" / "claims.v1.json")
+        self.assertEqual(registry["source"], "LEGACY_DERIVED")
+        self.assertTrue(registry["hypotheses"][0]["claims"][0]["legacy_unstructured"])
+        summary = read_json(self.root / "plan" / "claim_registry_summary.json")
+        self.assertEqual(summary["mode"], "LEGACY")
+
+    def test_approved_derived_hypothesis_extends_registry_and_recovers_missing_sync(self):
+        """批准 H1-R1 时追加 Registry v2；仅 Research Tree 落盘时恢复可补齐。"""
+        self.plan["claim_contract"] = "REQUIRED"
+        write_json_atomic(self.plan_dir / "research_plan.v1.json", self.plan)
+        parent = {**self.plan["hypotheses"][0], "status": "INCONCLUSIVE"}
+        child = {**self.plan["hypotheses"][0], "hypothesis_id": "H1-R1",
+                 "parent_hypothesis_id": "H1", "origin": "FAILURE_DERIVED",
+                 "novelty_status": "ACCEPTED", "feasibility_status": "FEASIBLE",
+                 "revision_count": 1,
+                 "derived_from": {"run_id": "run-trigger-0001", "finding_refs": ["finding-001"],
+                                  "decision_id": "DEC-run-trigger-0001"},
+                 "status": "CANDIDATE"}
+        tree = {"schema_version": 1, "research_id": "research-user-decision",
+                "research_question": "A sufficiently specific research question.",
+                "status": "WAITING_HUMAN", "current_hypothesis_id": None,
+                "hypotheses": [parent],
+                "nodes": [{"node_type": "EXPERIMENT", "run_id": "run-trigger-0001",
+                           "research_decision": {"decision_id": "DEC-run-trigger-0001",
+                                                 "status": "WAITING_HUMAN"}}],
+                "budget": {"cells_used": 2, "limits": {}}, "events": [],
+                "pending_decision": {"schema_version": 1, "decision_id": "DEC-run-trigger-0001",
+                    "trigger_run_id": "run-trigger-0001", "source_hypothesis_id": "H1",
+                    "proposed_action": "SPAWN_HYPOTHESIS", "target_hypothesis_id": "H1-R1",
+                    "derived_hypothesis": child,
+                    "derivation_review": {"novelty_reviews": [], "required_checks": ["NOVELTY_REVIEW"],
+                        "dataset_selection": {"selected_dataset_source_id": "source-001"},
+                        "selected_dataset_source": {"source_id": "source-001", "status": "AVAILABLE"}},
+                    "reason": "A verified finding supports a separate falsifiable mechanism.",
+                    "evidence_refs": ["analysis:finding-001"], "required_checks": ["NOVELTY_REVIEW"],
+                    "user_approval_required": True, "status": "WAITING_HUMAN"}}
+        write_json_atomic(self.root / "research/tree.json", tree)
+        self.assertFalse((self.root / "plan" / "claims.v1.json").exists())
+        applied = apply_user_research_decision(self.root, "approve")
+        self.assertEqual([item["hypothesis_id"] for item in applied["hypotheses"]], ["H1", "H1-R1"])
+        registry = read_json(self.root / "plan" / "claims.v2.json")
+        self.assertIn("H1-R1", [item["hypothesis_id"] for item in registry["hypotheses"]])
+        self.assertEqual(registry["hypotheses"][0]["claims"][0]["claim_id"], "H1-C1")
+        self.assertEqual(
+            read_json(self.root / "plan" / "claim_registry_summary.json")["version"], 2)
+        # 模拟崩溃：树已包含 H1-R1，但 Registry 仍停在 v1；恢复时自动补齐。
+        write_json_atomic(self.root / "plan" / "claims.v1.json",
+                          {**read_json(self.root / "plan" / "claims.v1.json")})
+        (self.root / "plan" / "claims.v2.json").unlink()
+        recovered = read_json(self.root / "plan" / "claims.v1.json")
+        self.assertNotIn("H1-R1", [item["hypothesis_id"] for item in recovered["hypotheses"]])
+        applied.update(status="INCONCLUSIVE")
+        write_json_atomic(self.root / "research/tree.json", applied)
+        manager = self.manager(FakePlanner(), FakeSupervisor())
+        manager.run()
+        self.assertEqual(manager.claim_registry["version"], 2)
+        self.assertIn("H1-R1", [item["hypothesis_id"] for item in manager.claim_registry["hypotheses"]])
 
 
 def manager_state() -> dict:

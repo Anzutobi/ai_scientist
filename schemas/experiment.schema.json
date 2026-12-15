@@ -24,7 +24,10 @@
         "record_sha256": {"$ref": "#/definitions/sha256"},
         "draft_sha256": {"$ref": "#/definitions/sha256"},
         "charter_sha256": {"$ref": "#/definitions/sha256"},
-        "evaluation_sha256": {"$ref": "#/definitions/sha256"}
+        "evaluation_sha256": {"$ref": "#/definitions/sha256"},
+        "claim_registry_version": {"type": "integer", "minimum": 1},
+        "claim_registry_sha256": {"$ref": "#/definitions/sha256"},
+        "claim_contract_sha256": {"$ref": "#/definitions/sha256"}
       }
     },
     "generated_plan": {"type": "object"},

@@ -13,7 +13,7 @@ from ..capabilities import llm
 from ..capabilities.skills import skill_context_for
 from ..contracts.loader import ContractError, load_schema, read_json, validate_artifact
 from .budget import BudgetError
-from .claims import compile_scientific_claims, validate_claim
+from .claims import compile_scientific_claims, validate_claim, validate_hypothesis_claim_contract
 from .data_intervention import normalize_interventions, task_interventions
 from .experiment_procedure import bind_imputation_inputs
 from .generated_evaluator import DIRECTIONS, supported_recipes, validate_metrics
@@ -300,6 +300,7 @@ class ResearchPlanner:
         direct_experiment: bool = False,
         direct_spec: Mapping[str, Any] | None = None,
         innovation_frame: Mapping[str, Any] | None = None,
+        require_claims: bool = True,
     ) -> List[Dict[str, Any]]:
         """生成并逐条校验有预测、反证条件和来源的候选假设。"""
         evidence_rows = list(evidence)
@@ -387,8 +388,10 @@ class ResearchPlanner:
                 "claim_id 用 C1、C2…；每条写 statement、metric、direction、required_stage、role，"
                 "并给出 minimum_effect 或 statistical_requirement 之一。主指标一条 role=primary；"
                 "关键护栏指标一条 role=guardrail，minimum_effect 可写成负的容忍下限。"
-                "所有主张指标必须出现在 metric_candidates 且被 generated_plan.metrics 实际测量；"
-                "主指标必须与 primary_endpoint 一致。需要形成最终科学结论的主主张与护栏主张使用 "
+                "所有主张指标必须出现在 metric_candidates，并在实际实验指标定义中可测量"
+                "（使用 generated 执行器时由 generated_plan.metrics 定义）；"
+                "主指标必须与 primary_endpoint 一致，若候选没有 primary_endpoint 则至少一条 primary 主张覆盖主指标。"
+                "需要形成最终科学结论的主主张与护栏主张使用 "
                 "required_stage=CONFIRMATION；PILOT 只用于明确标注的可行性预实验主张。"
             )
             if self.validation_feedback:
@@ -407,6 +410,7 @@ class ResearchPlanner:
             try:
                 hypotheses = self._validate_hypotheses(
                     payload.get("hypotheses"), valid_ids, brief, minimum=1 if direct_experiment else 3,
+                    require_claims=require_claims,
                 )
                 if direct_experiment and len(hypotheses) != 1:
                     raise ContractError("DIRECT_EXPERIMENT 必须只生成一个用户指定假设")
@@ -489,7 +493,8 @@ class ResearchPlanner:
                 "measurement 四个字段。构念须直接衡量研究主张，指标和方向使用本候选登记值。", context)
             endpoint = response.get("primary_endpoint", response)
             try:
-                return self._validate_hypothesis({**idea, "primary_endpoint": endpoint}, valid_ids, brief)
+                return self._validate_hypothesis(
+                    {**idea, "primary_endpoint": endpoint}, valid_ids, brief, True)
             except (ContractError, PlannerError, ValueError) as error:
                 if attempt:
                     raise ContractError(f"{idea['hypothesis_id']} 的主终点补全失败 · {error}") from error
@@ -690,7 +695,8 @@ class ResearchPlanner:
         return normalized
 
     @staticmethod
-    def _validate_hypotheses(hypotheses, valid_ids: set, brief: ResearchBrief, *, minimum: int = 3) -> List[Dict[str, Any]]:
+    def _validate_hypotheses(hypotheses, valid_ids: set, brief: ResearchBrief, *, minimum: int = 3,
+                             require_claims: bool = False) -> List[Dict[str, Any]]:
         """验证候选的结构、资源声明与引文归属。"""
         if not isinstance(hypotheses, list) or not minimum <= len(hypotheses) <= 5:
             raise ContractError("新研究需要 3–5 个候选假设")
@@ -700,11 +706,13 @@ class ResearchPlanner:
             if isinstance(hypothesis, dict) and isinstance(hypothesis.get("expected_cost"), dict):
                 cost = hypothesis["expected_cost"]
                 hypothesis["expected_cost"] = {key: cost[key] for key in ("wall_minutes", "api_cost_usd") if key in cost}
-            normalized.append(ResearchPlanner._validate_hypothesis(hypothesis, valid_ids, brief))
+            normalized.append(ResearchPlanner._validate_hypothesis(
+                hypothesis, valid_ids, brief, require_claims))
         return normalized
 
     @staticmethod
-    def _validate_hypothesis(hypothesis: dict, valid_ids: set, brief: ResearchBrief) -> dict:
+    def _validate_hypothesis(hypothesis: dict, valid_ids: set, brief: ResearchBrief,
+                             require_claims: bool = False) -> dict:
         """核验单个创意或其修订版仍符合数据、实验与引文契约。"""
         validate_artifact("hypothesis", hypothesis, source="Planner hypothesis")
         executor = hypothesis["candidate_experiment_id"]
@@ -770,6 +778,8 @@ class ResearchPlanner:
             transductive_requested = True
         if uses_evaluation_samples and not transductive_requested:
             raise PlannerError("自训练/伪标签候选把 held-out 测试样本纳入训练，存在数据泄漏", "method_candidates")
+        if require_claims:
+            validate_hypothesis_claim_contract(hypothesis, source="Planner hypothesis")
         return hypothesis
 
     def review_innovation_novelty(
@@ -905,6 +915,8 @@ class ResearchPlanner:
             "不能伪装成已加入 LIT 的稳定证据 ID。若 Gap 是待检验问题而非已确认事实，要明确标成未解决问题。"
             "若设计自训练/伪标签，只可从每个训练折内部划出无标签训练子集；不得训练于 held-out/test/evaluation 样本。"
             "不得只替换模型、数据集或参数名称。返回完整且符合附带 hypothesis schema 的对象。"
+            "必须保留或更新非空 scientific_claims，并保持主张指标、方向、Confirmation 阶段的"
+            "判定规则与实验定义一致；不能通过删除 Claim 或改为 LEGACY 绕过校验。"
             "related_evidence_ids 只能使用 valid_literature_evidence_ids 中的 ID。"
             "related_works 中以 review- 开头的检索结果只供新颖性审查，不得作为文献引用。"
             "沿用系统可执行的数据契约。"
@@ -916,8 +928,8 @@ class ResearchPlanner:
         if "target_phenomenon" in hypothesis:
             result.setdefault("target_phenomenon", hypothesis["target_phenomenon"])
         try:
-            return self._validate_hypothesis(result, valid_ids, brief)
-        except PlannerError as exc:
+            return self._validate_hypothesis(result, valid_ids, brief, True)
+        except (ContractError, PlannerError) as exc:
             context["validation_error"] = str(exc)
             context["invalid_revision"] = result
             repaired = self._ask(
@@ -930,7 +942,7 @@ class ResearchPlanner:
                 repaired.setdefault("research_question", hypothesis["research_question"])
             if "target_phenomenon" in hypothesis:
                 repaired.setdefault("target_phenomenon", hypothesis["target_phenomenon"])
-            return self._validate_hypothesis(repaired, valid_ids, brief)
+            return self._validate_hypothesis(repaired, valid_ids, brief, True)
 
     def assess_innovation_feasibility(self, brief: ResearchBrief, hypothesis: Mapping[str, Any]) -> dict:
         """在检索数据源前审核 Idea 的技术成本、预算及初步可行性。"""
@@ -1603,6 +1615,8 @@ class ResearchPlanner:
             "只返回 proposed_action、target_hypothesis_id、reason、evidence_refs、required_checks、"
             "user_approval_required。"
             "RUN_CONFIRMATION 延续当前方案，只在已复核可行性且预算允许时使用，引用本次 Pilot 的核验记录。"
+            "SPAWN_HYPOTHESIS 还必须附带完整 derived_hypothesis，包含非空 scientific_claims、"
+            "可测量的指标、Confirmation 阶段的判定规则与可执行实验定义；不得通过删除 Claim 或 LEGACY 绕过。"
             + (_pilot_guidance() if pilot else ""),
             {"run_assessment": dict(assessment), "dossier_context": dict(dossier_context),
              "remaining_hypotheses": hypotheses,
@@ -1645,6 +1659,7 @@ class ResearchPlanner:
                                                              "finding_refs": valid_findings,
                                                              "decision_id": f"DEC-{assessment['run_id']}"})
             validate_artifact("hypothesis", derived, source="Planner derived hypothesis")
+            validate_hypothesis_claim_contract(derived, source="Planner derived hypothesis")
         elif derived is not None:
             raise PlannerError("非 SPAWN_HYPOTHESIS 决策不能附加衍生假设")
         if action in {"RETRY_SAME_PROTOCOL", "REVISE_EXPERIMENT", "RUN_ADDITIONAL_EVIDENCE"}:

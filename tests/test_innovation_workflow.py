@@ -1098,6 +1098,7 @@ class InnovationPlanStageTests(unittest.TestCase):
             self.assertTrue(gate.checks[0].ok, gate.checks)
             plan = read_json(root / "plan/research_plan.v1.json")
             frame = read_json(root / "plan/innovation_frame.json")
+            self.assertEqual(plan["claim_contract"], "REQUIRED")
             self.assertEqual(frame["research_question"], task["question"])
             self.assertEqual(frame["evidence_refs"], ["EV_001"])
             self.assertEqual(read_json(root / "plan/recommendation.json")["recommended_hypothesis_id"], "H2")

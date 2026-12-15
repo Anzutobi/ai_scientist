@@ -15,7 +15,7 @@ from ..capabilities.skills import skill_context_for
 from ..contracts.loader import (ContractError, load_schema, load_task, now_iso, read_json, sha256_file,
                                 validate_artifact, write_json_atomic)
 from .budget import remaining_seconds
-from .claims import load_registry, registry_entry
+from .claims import hypothesis_registration, load_registry, registry_entry
 from .data_intervention import experiment_pairs
 from .experiment_procedure import experiment_arms
 from .generated_evaluator import DIRECTIONS, metric_fixtures, validate_metrics
@@ -505,14 +505,24 @@ class ProtocolManagement:
                 record = self._versioned("evaluation", hypothesis["hypothesis_id"], draft, evidence, problems, context)
         return record
 
-    def bind(self, charter: dict, evaluation: dict, record: dict) -> dict:
+    def bind(self, charter: dict, evaluation: dict, record: dict, *, include_claim: bool = True) -> dict:
         """为 Manager 提供可锁定的批准凭证，所有上游对象各自引用。"""
         if any(item["verdict"] != "APPROVED" for item in (charter, evaluation, record)):
             raise ContractError("协议生效需要三级审核均通过")
-        return {"status": "ACTIVE", "version": record["version"], "path": record["path"],
-                "record_sha256": digest(record), "draft_sha256": record["draft_sha256"],
-                "charter_sha256": digest(charter), "evaluation_sha256": digest(evaluation),
-                "evaluation_path": evaluation["path"]}
+        binding = {"status": "ACTIVE", "version": record["version"], "path": record["path"],
+                   "record_sha256": digest(record), "draft_sha256": record["draft_sha256"],
+                   "charter_sha256": digest(charter), "evaluation_sha256": digest(evaluation),
+                   "evaluation_path": evaluation["path"]}
+        hypothesis_id = (record.get("draft") or {}).get("hypothesis_id")
+        registry = load_registry(self.root) if hypothesis_id and include_claim else None
+        if registry is not None and registry_entry(registry, hypothesis_id) is not None:
+            registration = hypothesis_registration(self.root, registry, hypothesis_id)
+            binding.update(
+                claim_registry_version=registration["version"],
+                claim_registry_sha256=registration["registry_sha256"],
+                claim_contract_sha256=registration["claim_contract_sha256"],
+            )
+        return binding
 
     def review_analysis(self, task_spec: dict, dataset_sha256: str) -> dict:
         """审理一个数据审计或探索分析任务，并为 Supervisor 锁定批准边界。"""
@@ -601,7 +611,12 @@ class ProtocolManagement:
                 raise ContractError("协议审核记录路径越界")
         record = read_json(self.root / binding["path"])
         evaluation = read_json(self.root / binding["evaluation_path"])
-        if self.bind(self.charter(), evaluation, record) != binding:
+        # 旧运行协议绑定没有 Claim 字段，兼容比较时只核验原有字段。
+        expected = self.bind(
+            self.charter(), evaluation, record,
+            include_claim=("claim_registry_version" in binding),
+        )
+        if expected != binding:
             raise ContractError("已批准的研究协议记录已更改")
 
     def experiment(self, spec: dict, hypothesis: dict, evaluation: dict, evidence: list[dict],

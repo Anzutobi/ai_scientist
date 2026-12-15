@@ -105,6 +105,11 @@ class GeneratedExperimentTests(unittest.TestCase):
                 h.update(candidate_experiment_id=GENERATED, dataset_candidates=["test.external"],
                          baseline_candidates=["mean"], method_candidates=["warm-start linear"],
                          metric_candidates=["custom_error"], generated_plan=data)
+                h["scientific_claims"] = [{
+                    "claim_id": "C1", "statement": "Warm-start training lowers held-out absolute error.",
+                    "metric": "custom_error", "direction": "minimize", "required_stage": "CONFIRMATION",
+                    "role": "primary", "minimum_effect": 0.01,
+                }]
             def hypothesis_chat(messages):
                 """检查通用执行能力和资源契约确实对正式 Planner 开放。"""
                 prompt = json.loads(messages[-1]["content"])

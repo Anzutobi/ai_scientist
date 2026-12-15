@@ -11,9 +11,10 @@ import math
 from pathlib import Path
 from typing import Any, Mapping
 
-from ..contracts.loader import (now_iso, read_json, sha256_file, validate_artifact,
-                                write_json_atomic)
-from .claims import LEGACY_HISTORICAL, build_registry, digest, registry_entry
+from ..contracts.loader import (ContractError, now_iso, read_json, sha256_file,
+                                validate_artifact, write_json_atomic)
+from .claims import (LEGACY_HISTORICAL, build_registry, digest, hypothesis_registration,
+                     registry_entry)
 from .layout import experiment_directory
 
 TERMINAL_HYPOTHESIS = {"CONTRADICTED", "INCONCLUSIVE", "FAILED_CONDITIONS", "UNVIABLE",
@@ -54,7 +55,7 @@ def _finite_number(value: Any) -> bool:
 
 
 def _receipt(root: Path, state: Mapping, claim: Mapping, plan: Mapping, index: int, node: Mapping,
-             registry_version: int, registry_sha: str) -> tuple[dict | None, str]:
+             registry_version: int, registry_sha: str, contract_sha: str) -> tuple[dict | None, str]:
     """构造可追溯到 Claim/协议/指标/产物/监督回执的测量回执。"""
     spec, result = node["spec"], node["result"]
     metric = str(plan["metric"])
@@ -63,6 +64,12 @@ def _receipt(root: Path, state: Mapping, claim: Mapping, plan: Mapping, index: i
         return None, "实验协议未绑定生效版本"
     if not _is_hash(binding.get("record_sha256")):
         return None, "协议记录缺少稳定哈希"
+    if "claim_contract_sha256" in binding:
+        if binding.get("claim_contract_sha256") != contract_sha:
+            return None, "协议绑定的 Claim 契约与当前假设不一致"
+        if (binding.get("claim_registry_version") != registry_version
+                or binding.get("claim_registry_sha256") != registry_sha):
+            return None, "协议绑定的 Claim Registry 版本与首次注册版本不一致"
     if not result.get("evaluation_ids"):
         return None, "缺少 Supervisor 评价记录"
     directory = experiment_directory(root, state, node)
@@ -94,6 +101,7 @@ def _receipt(root: Path, state: Mapping, claim: Mapping, plan: Mapping, index: i
         "claim_id": str(claim["claim_id"]),
         "claim_registry_version": registry_version,
         "claim_registry_sha256": registry_sha,
+        "claim_contract_sha256": contract_sha,
         "measurement_plan_index": index,
         "metric_id": metric,
         "metric_version": registration.get("evaluator_ref"),
@@ -166,7 +174,8 @@ def _outcome(rule: Mapping, metrics: Mapping, result: Mapping) -> tuple[str, str
 
 
 def _plan_evidence(root: Path, state: Mapping, tree: Mapping, hypothesis: Mapping, claim: Mapping,
-                   plan: Mapping, index: int, registry_version: int, registry_sha: str) -> dict:
+                   plan: Mapping, index: int, registry_version: int, registry_sha: str,
+                   contract_sha: str) -> dict:
     """判定单个测量计划的状态并生成回执。"""
     stage = plan["required_stage"]
     record = {"plan_index": index, "metric": plan["metric"], "required_stage": stage,
@@ -196,7 +205,8 @@ def _plan_evidence(root: Path, state: Mapping, tree: Mapping, hypothesis: Mappin
     if metric not in metrics and f"candidate_{metric}" not in metrics:
         record.update(status="MEASUREMENT_INVALID", status_reason="核验结果缺少该指标")
         return record
-    receipt, reason = _receipt(root, state, claim, plan, index, node, registry_version, registry_sha)
+    receipt, reason = _receipt(
+        root, state, claim, plan, index, node, registry_version, registry_sha, contract_sha)
     if receipt is None:
         record.update(status="MEASUREMENT_INVALID", status_reason=reason)
         return record
@@ -277,11 +287,15 @@ def evaluate_hypothesis(root: Path, state: Mapping, tree: Mapping, hypothesis: M
     """评估一个假设的 Claim 与 Measurement Plan 状态。"""
     entry = registry_entry(registry, hypothesis["hypothesis_id"])
     if entry is None:
-        raise ValueError(f"Claim Registry 缺少假设 {hypothesis['hypothesis_id']}")
-    version = int(registry.get("version", 1))
+        raise ContractError(f"Claim Registry 缺少假设 {hypothesis['hypothesis_id']}")
+    registration = hypothesis_registration(root, registry, hypothesis["hypothesis_id"])
+    version = int(registration["version"])
+    registration_sha = str(registration["registry_sha256"])
+    contract_sha = str(registration["claim_contract_sha256"])
     claim_records, statuses = [], {}
     for claim in entry["claims"]:
-        plans = [_plan_evidence(root, state, tree, hypothesis, claim, plan, index, version, registry_sha)
+        plans = [_plan_evidence(root, state, tree, hypothesis, claim, plan, index, version,
+                                registration_sha, contract_sha)
                  for index, plan in enumerate(claim["measurement_plans"])]
         status, reason = _claim_status(claim, plans)
         statuses[str(claim["claim_id"])] = status

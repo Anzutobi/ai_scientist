@@ -11,7 +11,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from scientist_core.contracts.loader import now_iso, write_json_atomic, write_jsonl_atomic
+from scientist_core.contracts.loader import now_iso, read_json, write_json_atomic, write_jsonl_atomic
 from scientist_core.research.manager import ExperimentManager
 from scientist_core.stages.base import StageContext
 from scientist_core.stages.research_plan import ResearchPlanStage, _previous_plan_validation_feedback
@@ -160,7 +160,11 @@ class WorkflowTests(unittest.TestCase):
             with patch("scientist_core.stages.research_plan.ResearchChat", return_value=FakeChat()), \
                  patch("scientist_core.stages.research_plan.ResearchPlanner", StubPlanner):
                 gate = ResearchPlanStage().run(stage_ctx)
-            self.assertTrue(gate.checks[0].ok, gate.checks[0].detail)
+                self.assertTrue(gate.checks[0].ok, gate.checks[0].detail)
+                self.assertEqual(
+                    read_json(root / "plan" / "research_plan.v1.json")["claim_contract"],
+                    "REQUIRED",
+                )
 
             manager = ExperimentManager(
                 root, stage_ctx.state, task, FakePlanner(), FakeSupervisor(),

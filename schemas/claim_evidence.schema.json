@@ -67,6 +67,7 @@
         "claim_id": {"type": "string", "pattern": "^(?:H[1-9][0-9]*(?:-R[1-9][0-9]*)*-C[1-9][0-9]*|LEGACY_[A-Z0-9_]+)$"},
         "claim_registry_version": {"type": "integer", "minimum": 1},
         "claim_registry_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "claim_contract_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
         "measurement_plan_index": {"type": "integer", "minimum": 0},
         "metric_id": {"type": "string", "minLength": 1},
         "metric_version": {"type": ["string", "null"]},

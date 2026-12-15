@@ -36,6 +36,9 @@ DECISION_SCOPES = ("FEASIBILITY_ONLY", "REGISTERED_SCIENTIFIC_CLAIM", "EXPLORATO
 CLAIM_MODE_REQUIRED = "REQUIRED"
 CLAIM_MODE_NOT_APPLICABLE = "NOT_APPLICABLE"
 CLAIM_MODE_LEGACY = "LEGACY"
+CLAIM_MODES = {CLAIM_MODE_REQUIRED, CLAIM_MODE_NOT_APPLICABLE, CLAIM_MODE_LEGACY}
+# 不产生实验协议/科学结论的研究路径明确不适用 Claim 机制。
+CLAIM_NOT_APPLICABLE_MODES = {"KNOWLEDGE_SYNTHESIS", "DATA_EXPLORATION", "EXPLORATORY_ANALYSIS"}
 
 # 输入来源 -> 生成器契约。名称匹配不够，还要核对作用域、重采样次数、输出与来源。
 PRODUCER_CONTRACTS: dict[str, dict[str, Any]] = {
@@ -64,6 +67,99 @@ def digest(value: Mapping) -> str:
     """对注册表或回执做稳定 JSON 摘要，作为版本身份。"""
     data = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
+def claim_contract_mode_for_research(mode: str) -> str:
+    """按研究模式决定新建 ResearchPlan 的 Claim Contract 模式。"""
+    return (CLAIM_MODE_NOT_APPLICABLE if str(mode or "").upper() in CLAIM_NOT_APPLICABLE_MODES
+            else CLAIM_MODE_REQUIRED)
+
+
+def contract_sha256(entry: Mapping) -> str:
+    """Hypothesis 注册条目的契约身份；只覆盖主张定义，不受版本元数据影响。"""
+    return digest({"hypothesis_id": entry["hypothesis_id"],
+                   "claim_aggregation": entry["claim_aggregation"],
+                   "claims": entry["claims"]})
+
+
+def validate_hypothesis_claim_contract(hypothesis: Mapping, *, source: str = "Planner hypothesis") -> list[dict]:
+    """校验结构化科学主张满足 REQUIRED 契约，返回编译后的 Claim 列表。
+
+    该检查只做确定性的结构与语义绑定检查，不调用 LLM。Planner 修订与
+    Manager 动态衍生假设都必须通过同一检查，避免通过删除 Claim 绕过。
+    """
+    hypothesis_id = str(hypothesis.get("hypothesis_id") or "?")
+    drafts = hypothesis.get("scientific_claims")
+    if not isinstance(drafts, list) or not drafts:
+        raise ContractError(
+            f"{source}: {hypothesis_id} 必须提供非空 scientific_claims；"
+            "新研究不能因缺少 Claim 自动降级为 LEGACY")
+    try:
+        compiled = compile_scientific_claims(hypothesis)
+    except (KeyError, TypeError, ValueError) as error:
+        raise ContractError(
+            f"{source}: {hypothesis_id} 的 scientific_claims 无法编译为 Claim · {error}") from error
+    if len(compiled) != len(drafts):
+        raise ContractError(f"{source}: {hypothesis_id} 的科学主张编译数量不一致")
+    primary_endpoint = hypothesis.get("primary_endpoint") or {}
+    plan_metrics = ((hypothesis.get("generated_plan") or {}).get("metrics") or {})
+    measured = set(hypothesis.get("metric_candidates") or [])
+    if isinstance(plan_metrics, Mapping):
+        measured.update(plan_metrics)
+    if primary_endpoint.get("metric"):
+        measured.add(primary_endpoint["metric"])
+    directions = {}
+    if isinstance(plan_metrics, Mapping):
+        for metric, definition in plan_metrics.items():
+            if isinstance(definition, Mapping) and definition.get("direction"):
+                directions[metric] = definition["direction"]
+    if primary_endpoint.get("metric") and primary_endpoint.get("direction"):
+        directions[primary_endpoint["metric"]] = primary_endpoint["direction"]
+    seen: set[str] = set()
+    for draft, claim in zip(drafts, compiled):
+        claim_id = str(claim["claim_id"])
+        if claim_id in seen:
+            raise ContractError(f"{source}: {hypothesis_id} 的科学主张 ID 重复 · {claim_id}")
+        seen.add(claim_id)
+        validate_claim(claim, source=f"{source}:{claim_id}")
+        metric = str(draft["metric"])
+        if metric not in measured:
+            raise ContractError(
+                f"科学主张 {claim_id} 的指标 {metric} 未被实验指标定义覆盖")
+        if metric in directions and draft["direction"] != directions[metric]:
+            raise ContractError(
+                f"科学主张 {claim_id} 的指标方向与实验指标定义不一致")
+        stage = str(draft["required_stage"])
+        if stage == "CONFIRMATION":
+            if draft.get("evidence_tier") not in (None, "CONFIRMATORY"):
+                raise ContractError(f"科学主张 {claim_id} 的 Confirmation 证据层级不合法")
+            if draft.get("decision_scope") not in (None, "REGISTERED_SCIENTIFIC_CLAIM"):
+                raise ContractError(f"科学主张 {claim_id} 的 Confirmation 决策范围不合法")
+            if not (draft.get("statistical_requirement") or "minimum_effect" in draft):
+                raise ContractError(
+                    f"科学主张 {claim_id} 的 Confirmation 决策规则缺少最小效应量或统计要求")
+        else:
+            if draft.get("evidence_tier") not in (None, "PILOT", "EXPLORATORY"):
+                raise ContractError(f"科学主张 {claim_id} 的 Pilot 证据层级不合法")
+            if draft.get("decision_scope") not in (None, "FEASIBILITY_ONLY", "EXPLORATORY_ONLY"):
+                raise ContractError(f"科学主张 {claim_id} 的 Pilot 决策范围不合法")
+            if not (draft.get("statistical_requirement") or "minimum_effect" in draft
+                    or "minimum_value" in draft):
+                raise ContractError(
+                    f"科学主张 {claim_id} 的 Pilot 决策规则缺少最小效应量或统计要求")
+        if (draft.get("role") == "guardrail" and primary_endpoint.get("metric") == metric):
+            raise ContractError(f"科学主张 {claim_id} 不能把主终点指标登记为 guardrail")
+    if not any(str(draft["required_stage"]) == "CONFIRMATION" for draft in drafts):
+        raise ContractError(
+            f"{source}: {hypothesis_id} 必须至少包含一条 Confirmation 科学主张")
+    primary_claims = [draft for draft in drafts if draft.get("role", "primary") == "primary"]
+    if primary_endpoint.get("metric"):
+        if not any(draft["metric"] == primary_endpoint["metric"] for draft in primary_claims):
+            raise ContractError(
+                f"{source}: {hypothesis_id} 的 primary 主张必须覆盖 primary_endpoint 指标")
+    elif not primary_claims:
+        raise ContractError(f"{source}: {hypothesis_id} 必须至少登记一条 primary 科学主张")
+    return compiled
 
 
 def _claim_validator() -> Draft7Validator:
@@ -199,6 +295,39 @@ def validate_registry(registry: Any, source: str = "claim_plan") -> None:
             raise ContractError(f"{source}: {hypothesis_id} 的可选 claim 定义不一致")
         if aggregation["type"] == "preregistered" and not aggregation.get("preregistration_reason"):
             raise ContractError(f"{source}: {hypothesis_id} 的预登记汇总规则缺少理由")
+        registered_version = entry.get("registered_version")
+        if registered_version is not None:
+            if not isinstance(registered_version, int) or not 1 <= registered_version <= int(registry["version"]):
+                raise ContractError(
+                    f"{source}: {hypothesis_id} 的首次注册版本必须在当前版本范围内")
+            if "registered_sha256" not in entry:
+                raise ContractError(f"{source}: {hypothesis_id} 缺少首次注册契约哈希")
+        if "registered_sha256" in entry:
+            if entry["registered_sha256"] != contract_sha256(entry):
+                raise ContractError(
+                    f"{source}: {hypothesis_id} 的首次注册契约哈希与当前主张定义不一致")
+
+
+def _entry_for_hypothesis(hypothesis: Mapping, *, version: int, allow_legacy: bool = False) -> dict:
+    """把 Hypothesis 草案编译成一条可冻结的 Registry 条目。"""
+    hypothesis_id = hypothesis["hypothesis_id"]
+    claims = list(hypothesis.get("claims") or [])
+    if not claims:
+        claims = compile_scientific_claims(hypothesis)
+    if not claims:
+        if not allow_legacy:
+            raise ContractError(
+                f"新研究必须为 {hypothesis_id} 登记结构化科学主张；"
+                "缺少 claims 时不能自动降级为 LEGACY")
+        claims = normalize_legacy(hypothesis)
+    aggregation = (hypothesis.get("claim_aggregation")
+                   or default_claim_aggregation(claims))
+    if not aggregation.get("required_claim_ids"):
+        aggregation = default_claim_aggregation(claims)
+    entry = {"hypothesis_id": hypothesis_id, "claim_aggregation": aggregation, "claims": claims}
+    entry["registered_version"] = int(version)
+    entry["registered_sha256"] = contract_sha256(entry)
+    return entry
 
 
 def build_registry(research_id: str, hypotheses: Iterable[Mapping], *, version: int = 1,
@@ -213,22 +342,16 @@ def build_registry(research_id: str, hypotheses: Iterable[Mapping], *, version: 
     entries = []
     derived = False
     for hypothesis in hypotheses:
-        claims = list(hypothesis.get("claims") or [])
-        if not claims:
-            claims = compile_scientific_claims(hypothesis)
-        if not claims:
-            if not allow_legacy:
-                raise ContractError(
-                    f"新研究必须为 {hypothesis['hypothesis_id']} 登记结构化科学主张；"
-                    "缺少 claims 时不能自动降级为 LEGACY")
-            claims = normalize_legacy(hypothesis)
-            derived = True
+        entry = _entry_for_hypothesis(hypothesis, version=version, allow_legacy=allow_legacy)
         aggregation = (hypothesis.get("claim_aggregation")
-                       or default_claim_aggregation(claims))
+                       or entry.get("claim_aggregation"))
         if not aggregation.get("required_claim_ids"):
-            aggregation = default_claim_aggregation(claims)
-        entries.append({"hypothesis_id": hypothesis["hypothesis_id"],
-                        "claim_aggregation": aggregation, "claims": claims})
+            aggregation = default_claim_aggregation(entry["claims"])
+        entry["claim_aggregation"] = aggregation
+        entry["registered_sha256"] = contract_sha256(entry)
+        if any(claim.get("legacy_unstructured") for claim in entry["claims"]):
+            derived = True
+        entries.append(entry)
     registry = {
         "schema_version": 1, "research_id": research_id, "version": version,
         "frozen_at": frozen_at or now_iso(),
@@ -270,8 +393,8 @@ def freeze_registry(root: Path, registry: Mapping) -> tuple[str, str]:
     return path.relative_to(Path(root)).as_posix(), registry_sha256(registry)
 
 
-def load_registry(root: Path) -> dict | None:
-    """读取最新冻结版本；有多个版本时按版本号排序。"""
+def load_registry_versions(root: Path) -> list[tuple[int, dict]]:
+    """按版本号读取全部已冻结 Registry；用于核验每个 Hypothesis 的首注册版本。"""
     directory = Path(root) / REGISTRY_DIR
     records = []
     for path in directory.glob(REGISTRY_GLOB) if directory.is_dir() else []:
@@ -279,10 +402,120 @@ def load_registry(root: Path) -> dict | None:
         if match:
             records.append((int(match.group(1)), path))
     if not records:
-        return None
-    _, path = max(records)
-    registry = read_json(path)
-    validate_registry(registry, source=path.as_posix())
+        return []
+    versions = []
+    for version, path in sorted(records):
+        registry = read_json(path)
+        validate_registry(registry, source=path.as_posix())
+        versions.append((version, registry))
+    return versions
+
+
+def load_registry(root: Path) -> dict | None:
+    """读取最新冻结版本；有多个版本时按版本号排序。"""
+    versions = load_registry_versions(root)
+    return versions[-1][1] if versions else None
+
+
+def hypothesis_registration(root: Path, registry: Mapping, hypothesis_id: str) -> dict:
+    """确定 Hypothesis 首次进入 Registry 的版本/哈希，避免后续扩展重绑历史证据。"""
+    entry = registry_entry(registry, hypothesis_id)
+    if entry is None:
+        raise ContractError(f"Claim Registry 缺少假设 {hypothesis_id}")
+    contract_sha = contract_sha256(entry)
+    recorded_sha = entry.get("registered_sha256")
+    if recorded_sha is not None and recorded_sha != contract_sha:
+        raise ContractError(f"{hypothesis_id} 的首次注册契约哈希与当前主张定义不一致")
+    recorded = entry.get("registered_version")
+    versions = load_registry_versions(root)
+    by_version = {version: record for version, record in versions}
+    if isinstance(recorded, int):
+        if recorded in by_version:
+            historical = by_version[recorded]
+            historical_entry = registry_entry(historical, hypothesis_id)
+            if historical_entry is None or contract_sha256(historical_entry) != contract_sha:
+                raise ContractError(
+                    f"{hypothesis_id} 的注册版本 v{recorded} 与当前主张契约不一致")
+            return {"version": recorded, "registry_sha256": digest(historical),
+                    "claim_contract_sha256": contract_sha}
+        if recorded == int(registry.get("version", 1)):
+            # 内存中构造的注册表（未持久化）或当前版本尚未落盘时，以当前内容身份为准。
+            return {"version": recorded, "registry_sha256": digest(registry),
+                    "claim_contract_sha256": contract_sha}
+        raise ContractError(f"{hypothesis_id} 的首次注册版本 v{recorded} 缺少冻结文件，无法核验")
+    # 历史 Registry 没有逐 Hypothesis 版本字段时，从最早的冻结版本查找同一契约。
+    for version, record in versions:
+        historical_entry = registry_entry(record, hypothesis_id)
+        if historical_entry is not None and contract_sha256(historical_entry) == contract_sha:
+            return {"version": version, "registry_sha256": digest(record),
+                    "claim_contract_sha256": contract_sha}
+    if not versions and int(registry.get("version", 1)) == 1:
+        return {"version": 1, "registry_sha256": digest(registry),
+                "claim_contract_sha256": contract_sha}
+    raise ContractError(
+        f"{hypothesis_id} 缺少可核验的首次注册版本；历史运行不能伪装成新契约证据")
+
+
+def extend_registry(root: Path, research_id: str, hypotheses: Iterable[Mapping], *,
+                    change_reason: str | None = None, source: str = "PLANNER") -> dict:
+    """把已批准的新 Hypothesis 追加为下一个不可覆盖的 Registry 版本。
+
+    只追加 Registry 中不存在的 Hypothesis；已有条目保持原样，重复调用是幂等的。
+    动态新增的 Hypothesis 必须提供结构化科学主张，不继承旧研究的 LEGACY 规则。
+    """
+    current = load_registry(root)
+    items = list(hypotheses)
+    if current is None:
+        registry = build_registry(research_id, items, source=source)
+        freeze_registry(root, registry)
+        return registry
+    history = load_registry_versions(root)
+    current_version = int(current.get("version", 1))
+    next_version = current_version + 1
+    missing: list[dict] = []
+    for hypothesis in items:
+        hypothesis_id = hypothesis["hypothesis_id"]
+        existing = registry_entry(current, hypothesis_id)
+        if existing is not None:
+            if any(claim.get("legacy_unstructured") for claim in existing.get("claims", [])):
+                if compile_scientific_claims(hypothesis):
+                    raise ContractError(
+                        f"{hypothesis_id} 已作为 LEGACY 条目冻结，不能静默升级为结构化主张")
+                continue
+            expected = _entry_for_hypothesis(hypothesis, version=next_version)
+            if contract_sha256(existing) != contract_sha256(expected):
+                raise ContractError(
+                    f"{hypothesis_id} 已在 Registry 中但主张内容不一致，拒绝静默覆盖")
+            continue
+        if not compile_scientific_claims(hypothesis):
+            raise ContractError(
+                f"动态新增假设 {hypothesis_id} 缺少结构化科学主张；不能继承 LEGACY 或自动派生")
+        missing.append(_entry_for_hypothesis(hypothesis, version=next_version))
+    if not missing:
+        return current
+    entries = []
+    for old in current["hypotheses"]:
+        copied = dict(old)
+        if "registered_version" not in copied:
+            first = current_version
+            for version, record in history:
+                historical = registry_entry(record, old["hypothesis_id"])
+                if historical is not None and contract_sha256(historical) == contract_sha256(old):
+                    first = version
+                    break
+            copied["registered_version"] = first
+            copied["registered_sha256"] = contract_sha256(old)
+        entries.append(copied)
+    entries.extend(missing)
+    registry = {
+        **{key: value for key, value in current.items() if key != "hypotheses"},
+        "version": next_version, "frozen_at": now_iso(),
+        "parent_sha256": digest(current), "source": current.get("source", source),
+        "change_reason": change_reason or "动态批准新假设后扩展 Claim Registry",
+        "results_visible_at_change": True, "hypotheses": entries,
+    }
+    validate_registry(registry)
+    freeze_registry(root, registry)
     return registry
 
 
@@ -292,10 +525,26 @@ def ensure_frozen_registry(root: Path, research_id: str, hypotheses: Iterable[Ma
     """读取已冻结注册表；缺失时按规划草案构建并冻结第一版，供协议编译复用。"""
     if mode == CLAIM_MODE_NOT_APPLICABLE:
         return None
+    # 显式允许历史恢复的调用保持旧 API 兼容；Manager 的 REQUIRED 路径不会传 allow_legacy。
+    if mode == CLAIM_MODE_REQUIRED and allow_legacy:
+        mode = CLAIM_MODE_LEGACY
+    items = list(hypotheses)
     registry = load_registry(root)
     if registry is None:
-        registry = build_registry(research_id, hypotheses, allow_legacy=allow_legacy)
+        registry = build_registry(research_id, items, allow_legacy=allow_legacy)
         freeze_registry(root, registry)
+    if mode == CLAIM_MODE_REQUIRED:
+        for hypothesis in items:
+            entry = registry_entry(registry, hypothesis["hypothesis_id"])
+            if entry is None:
+                if compile_scientific_claims(hypothesis):
+                    continue
+                raise ContractError(
+                    f"REQUIRED Claim Contract 要求 {hypothesis['hypothesis_id']} "
+                    "在 Registry 中存在结构化科学主张")
+            if any(claim.get("legacy_unstructured") for claim in entry.get("claims", [])):
+                raise ContractError(
+                    f"REQUIRED Claim Contract 拒绝 {hypothesis['hypothesis_id']} 的 LEGACY 自动派生条目")
     write_json_atomic(Path(root) / REGISTRY_DIR / "claim_registry_summary.json",
                       {**registry_coverage(registry), "mode": mode})
     return registry
