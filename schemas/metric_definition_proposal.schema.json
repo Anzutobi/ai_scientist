@@ -1,0 +1,308 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "metric_definition_proposal",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "related_metric_need_id",
+    "metric_id",
+    "version",
+    "display_name",
+    "construct",
+    "task_types",
+    "definition",
+    "direction",
+    "range",
+    "unit",
+    "aggregation",
+    "input_contract",
+    "data_acquisition_requirements",
+    "applicability",
+    "edge_cases",
+    "limitations",
+    "source_evidence"
+  ],
+  "properties": {
+    "related_metric_need_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,35}$"
+    },
+    "metric_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,35}$"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]{1,5}\\.[0-9]{1,5}(\\.[0-9]{1,5})?$"
+    },
+    "parent_version": {
+      "type": "string",
+      "pattern": "^[0-9]{1,5}\\.[0-9]{1,5}(\\.[0-9]{1,5})?$"
+    },
+    "display_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 150,
+      "pattern": "\\S"
+    },
+    "aliases": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 120,
+        "pattern": "\\S"
+      },
+      "minItems": 0,
+      "maxItems": 16,
+      "uniqueItems": true
+    },
+    "construct": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120,
+      "pattern": "\\S"
+    },
+    "task_types": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "classification",
+          "regression",
+          "structured",
+          "clustering"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 4,
+      "uniqueItems": true
+    },
+    "definition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "variables"
+      ],
+      "properties": {
+        "type": {
+          "enum": [
+            "mathematical",
+            "algorithmic"
+          ]
+        },
+        "formula": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "pattern": "\\S"
+        },
+        "algorithm_description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "pattern": "\\S"
+        },
+        "variables": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1200,
+            "pattern": "\\S"
+          },
+          "maxProperties": 32
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "formula"
+          ]
+        },
+        {
+          "required": [
+            "algorithm_description"
+          ]
+        }
+      ]
+    },
+    "direction": {
+      "enum": [
+        "maximize",
+        "minimize"
+      ]
+    },
+    "range": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "min",
+        "max"
+      ],
+      "properties": {
+        "min": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "max": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      }
+    },
+    "unit": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120,
+      "pattern": "\\S"
+    },
+    "aggregation": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1200,
+      "pattern": "\\S"
+    },
+    "input_contract": {
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 24,
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_]{0,35}$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "semantics",
+          "observed_as"
+        ],
+        "properties": {
+          "type": {
+            "enum": [
+              "array",
+              "object",
+              "number",
+              "integer",
+              "string",
+              "boolean"
+            ]
+          },
+          "semantics": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1200,
+            "pattern": "\\S"
+          },
+          "observed_as": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,35}$"
+          }
+        }
+      }
+    },
+    "data_acquisition_requirements": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "observation",
+          "requirement",
+          "provenance"
+        ],
+        "properties": {
+          "observation": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,35}$"
+          },
+          "requirement": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1200,
+            "pattern": "\\S"
+          },
+          "provenance": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1200,
+            "pattern": "\\S"
+          }
+        }
+      },
+      "minItems": 1,
+      "maxItems": 24,
+      "uniqueItems": true
+    },
+    "applicability": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 1200,
+        "pattern": "\\S"
+      },
+      "minItems": 0,
+      "maxItems": 16,
+      "uniqueItems": true
+    },
+    "edge_cases": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 1200,
+        "pattern": "\\S"
+      },
+      "minItems": 1,
+      "maxItems": 16,
+      "uniqueItems": true
+    },
+    "limitations": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 1200,
+        "pattern": "\\S"
+      },
+      "minItems": 0,
+      "maxItems": 16,
+      "uniqueItems": true
+    },
+    "source_evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "paper_id",
+          "quote"
+        ],
+        "properties": {
+          "paper_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300,
+            "pattern": "\\S"
+          },
+          "quote": {
+            "type": "string",
+            "minLength": 12,
+            "maxLength": 1500,
+            "pattern": "\\S"
+          }
+        }
+      },
+      "minItems": 1,
+      "maxItems": 8,
+      "uniqueItems": true
+    }
+  }
+}

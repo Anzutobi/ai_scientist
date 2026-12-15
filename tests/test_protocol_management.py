@@ -405,10 +405,10 @@ class ProtocolTests(unittest.TestCase):
                                          "scope": "training_fold", "mechanism": "stratified"}]
         self.assertNotIn("verified_minority_fields", review(stats)["context"])
 
-    def test_project_formula_publication_requires_independent_approval(self):
-        """未批准的文献公式不共享，批准后另一研究可复用已核验定义。"""
+    def test_evaluation_blocks_new_formula_and_preserves_registered_legacy(self):
+        """新公式不能从评价协议直接注册，旧版已登记的公式仍可使用。"""
         from scientist_core.research.generated_evaluator import GeneratedEvaluator
-        from scientist_core.research.metric_registry import expand_registered_metrics, registered_metrics
+        from scientist_core.research.metric_registry import expand_registered_metrics, publish_metric, registered_metrics
 
         quote = "Twice the true positives divided by twice the true positives plus errors."
         definition = {"recipe": "confusion_formula", "direction": "maximize", "paper_id": "PAPER_A",
@@ -428,7 +428,12 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(protocol.evaluation(candidate, entry, [], {})["verdict"], "NEEDS_REVISION")
             self.assertEqual(registered_metrics(), {})
             record = protocol.evaluation(candidate, entry, evidence, {})
-            self.assertEqual(record["verdict"], "APPROVED")
+            self.assertEqual(record["verdict"], "NEEDS_REVISION")
+            self.assertEqual(registered_metrics(), {})
+            self.assertIn("独立实现审核", record["reason"])
+            publish_metric("class_one_f1", definition, "classification",
+                           {"paper_id": "PAPER_A", "quote": quote, "locator": "section 2"}, "a" * 64)
+            self.assertEqual(protocol.evaluation(candidate, entry, evidence, {})["verdict"], "APPROVED")
             resolved = expand_registered_metrics({**config, "metrics": registered_metrics()})
             score = GeneratedEvaluator({"candidate_id": "new-run", "targets": [1, 1, 0],
                                         "predictions": [1, 0, 1], "metric_definitions": resolved["metrics"]})

@@ -40,6 +40,8 @@ SCHEMA_FILES = {
     "innovation_discovery": "innovation_discovery.schema.json",
     "knowledge_report": "knowledge_report.schema.json",
     "hypothesis": "hypothesis.schema.json",
+    "metric_need": "metric_need.schema.json",
+    "metric_definition_proposal": "metric_definition_proposal.schema.json",
     "experiment": "experiment.schema.json",
     "protocol_issue": "protocol_issue.schema.json",
     "generated_plan": "generated_plan.schema.json",

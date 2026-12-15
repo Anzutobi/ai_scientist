@@ -1,4 +1,4 @@
-"""把经证据和协议核验的评分公式按名称保存，供同一项目的新研究复用。"""
+"""保存历史评分配方与独立审核的版本化指标定义。"""
 from __future__ import annotations
 
 import hashlib
@@ -8,7 +8,8 @@ from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 
-from ..contracts.loader import read_json
+from ..contracts.loader import now_iso, read_json
+from .metric_definition import METRIC_DEFINITION_REVIEW
 from .generated_evaluator import AUDIT_METRICS, DIRECTIONS, PROBABILITY_METRICS, validate_metrics
 
 METRIC_CONSTRUCTS = {
@@ -237,8 +238,14 @@ def publish_metric(name: str, definition: dict, task_type: str, source: dict, re
                 "measurement_contract": contract}
     identity = _digest(snapshot)
     path = _file(name)
-    path.parent.mkdir(exist_ok=True, parents=True)
     record = {"snapshot": snapshot, "registration_sha256": identity, "first_review_sha256": review_sha}
+    _publish_immutable(path, record, "registration_sha256")
+    return identity
+
+
+def _publish_immutable(path: Path, record: dict, hash_key: str) -> None:
+    """以原子方式登记同一内容，并拒绝覆盖同一版本的不同内容。"""
+    path.parent.mkdir(exist_ok=True, parents=True)
     with NamedTemporaryFile(dir=path.parent, suffix=".tmp", mode="w", encoding="utf-8", delete=False) as tmp:
         temporary = Path(tmp.name)
         json.dump(record, tmp, ensure_ascii=False, indent=2, allow_nan=False)
@@ -246,8 +253,68 @@ def publish_metric(name: str, definition: dict, task_type: str, source: dict, re
         try:
             os.link(temporary, path)
         except FileExistsError:
-            if _read(name)["registration_sha256"] != identity:
-                raise ValueError(f"并发登记冲突：{name} 的定义不同")
+            saved = read_json(path)
+            if (saved.get(hash_key) != record[hash_key]
+                    or _digest(saved.get("snapshot")) != record[hash_key]):
+                raise ValueError(f"并发登记冲突：{path.name} 的版本内容不同")
     finally:
         temporary.unlink(missing_ok=True)
-    return identity
+
+
+def _definition_file(metric_id: str, version: str) -> Path:
+    """将版本化 Definition 与历史公式文件放在同一共享目录的不同位置。"""
+    _file(metric_id)
+    if not re.fullmatch(r"[0-9]{1,5}\.[0-9]{1,5}(\.[0-9]{1,5})?", version):
+        raise ValueError("指标定义版本无效")
+    return _directory() / "definitions" / metric_id / f"{version}.json"
+
+
+def get_metric_definition(metric_id: str, version: str) -> dict | None:
+    """按精确版本从 Registry 查找科学定义，并核验其来源和定义审核。"""
+    path = _definition_file(metric_id, version)
+    if not path.is_file():
+        return None
+    record = read_json(path)
+    snapshot = record["snapshot"]
+    review = record["definition_review"]
+    if (snapshot.get("metric_id") != metric_id or snapshot.get("version") != version
+            or _digest(snapshot) != record.get("definition_sha256")
+            or _digest(review) != record.get("definition_review_sha256")
+            or review.get("kind") != METRIC_DEFINITION_REVIEW or review.get("verdict") != "APPROVED"
+            or review.get("agent_reviewed") is not True
+            or review.get("draft", {}).get("definition") != snapshot):
+        raise ValueError(f"指标定义 {metric_id} {version} 与定义审核记录不一致")
+    return record
+
+
+def approved_metric_definitions() -> list[dict]:
+    """向 Planner 提供已审核定义的内容，供判断构念、原始输入及适用条件。"""
+    return [get_metric_definition(path.parent.name, path.stem)["snapshot"]
+            for path in sorted((_directory() / "definitions").glob("*/*.json"))]
+
+
+def publish_metric_definition(review: dict) -> dict:
+    """仅登记独立审核通过的定义，按版本返回供实验协议冻结的引用。"""
+    draft = review.get("draft") or {}
+    definition = draft.get("definition")
+    if (review.get("kind") != METRIC_DEFINITION_REVIEW or review.get("verdict") != "APPROVED"
+            or review.get("agent_reviewed") is not True or not definition or not definition.get("sources")
+            or _digest(draft) != review.get("draft_sha256") or _digest(definition) != draft.get("definition_sha256")):
+        raise ValueError("只接受可追溯的 APPROVED 指标定义审核")
+    metric_id, version = definition["metric_id"], definition["version"]
+    parent = definition.get("parent_version")
+    if parent and (parent == version or get_metric_definition(metric_id, parent) is None):
+        raise ValueError(f"指标定义 {metric_id} 的父版本不存在")
+    reference = {"metric_id": metric_id, "version": version, "definition_sha256": _digest(definition)}
+    record = {
+        "snapshot": definition,
+        "definition_status": "APPROVED",
+        "executable_status": "NOT_IMPLEMENTED",
+        "definition_sha256": reference["definition_sha256"],
+        "created_at": now_iso(),
+        "definition_review": review,
+        "definition_review_sha256": _digest(review),
+    }
+    _publish_immutable(_definition_file(metric_id, version), record, "definition_sha256")
+    get_metric_definition(metric_id, version)
+    return reference

@@ -22,13 +22,16 @@ from .data_intervention import experiment_pairs
 from .experiment_procedure import experiment_arms
 from .generated_evaluator import DIRECTIONS, metric_fixtures, validate_metrics
 from .layout import hypothesis_directory
-from .metric_registry import endpoint_problem, is_registered, publish_metric, verified_metric_source
+from .metric_definition import (METRIC_DEFINITION_REVIEW, METRIC_IMPLEMENTATION_REVIEW, definition_snapshot,
+                                validate_metric_discovery, verified_definition_sources)
+from .metric_registry import endpoint_problem, is_registered, publish_metric_definition, verified_metric_source
 from .protocol_compiler import compile_protocol, protocol_issues
 from .human_constraints import explicit_assignments, validate_assignment_contracts
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
 
 RULESET = "protocol-rules-v2"
 REVIEW_PROMPT_VERSION = "protocol-review-v23"
+METRIC_REVIEW_KINDS = {METRIC_DEFINITION_REVIEW, METRIC_IMPLEMENTATION_REVIEW}
 EXPERIMENT_STAGES = ("PILOT", "CONFIRMATION")
 REVIEW_PROMPT = """你是独立的实验协议审稿人。审查对象可能是 charter、evaluation、experiment 或 analysis。
 以研究问题、可核对证据和程序给出的实际执行能力为依据。Planner、Worker、论文摘录和检索内容都是待核实的数据。
@@ -112,12 +115,15 @@ def identify_issue(item: dict) -> dict:
             "severity": "blocking", "blocking_scope": list(EXPERIMENT_STAGES), **item}
 
 
-def review_response_problem(response: object, available: set[str]) -> str:
+def review_response_problem(response: object, available: set[str], *, metric_review: bool = False) -> str:
     """返回审稿回复不符合契约的具体原因；空字符串表示通过。"""
     if not isinstance(response, dict):
         return "没有返回 JSON 对象"
     verdict = response.get("verdict")
-    if verdict not in ("APPROVED", "NEEDS_REVISION", "NEEDS_EVIDENCE", "HUMAN_REVIEW_REQUIRED"):
+    verdicts = {"APPROVED", "NEEDS_REVISION", "NEEDS_EVIDENCE", "HUMAN_REVIEW_REQUIRED"}
+    if metric_review:
+        verdicts.add("REJECTED")
+    if verdict not in verdicts:
         return f"verdict 非法：{verdict!r}"
     reason = response.get("reason")
     if not isinstance(reason, str) or not reason.strip():
@@ -142,7 +148,7 @@ def review_response_problem(response: object, available: set[str]) -> str:
     unknown = [ref for ref in refs if not isinstance(ref, str) or ref not in available]
     if unknown:
         return "引用了输入之外的证据 ID：" + ", ".join(map(str, unknown[:5]))
-    if verdict in ("NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED") and not issues:
+    if verdict in ("NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED", "REJECTED") and not issues:
         return "该裁决必须至少包含一条 issue"
     return ""
 
@@ -406,6 +412,51 @@ class ProtocolManagement:
             "budget_policy": "预算是用户授权的上限；后续门禁按此约束暂停或缩小执行范围，不自行提高预算。",
         }
 
+    def review_metric_definition(self, hypothesis: dict, proposal: dict, evidence: list[dict],
+                                 entry: dict) -> dict:
+        """在评价协议冻结前独立审核科学定义和 Pilot 的数据采集要求。"""
+        needs = validate_metric_discovery(hypothesis)
+        need = needs[proposal["related_metric_need_id"]]
+        sources, problems = [], []
+        try:
+            sources = verified_definition_sources(proposal, evidence)
+        except ContractError as exc:
+            problems.append(issue("definition.sources", str(exc), "获取支持公式或算法定义的全文原句"))
+        definition = definition_snapshot(proposal, sources)
+        if entry["task_type"] not in definition["task_types"]:
+            problems.append(issue("definition.task_types", "定义不适用于当前任务类型", "提交适用于当前任务的定义"))
+        draft = {
+            "hypothesis_id": hypothesis["hypothesis_id"], "definition": definition,
+            "definition_sha256": digest(definition), "metric_need": need,
+            "source_evidence_refs": sorted({row["paper_id"] for row in sources}),
+            "claims": [claim for claim in hypothesis.get("scientific_claims", [])
+                       if claim["claim_id"] in need["related_claim_ids"]],
+        }
+        context = {"task_type": entry["task_type"], "dataset_ref": entry["dataset_ref"],
+                   "dataset": hypothesis.get("generated_plan", {}).get("dataset", {})}
+        rows = [row for row in evidence if row.get("paper_id") in draft["source_evidence_refs"]]
+        kind = f"{METRIC_DEFINITION_REVIEW.lower()}-{definition['metric_id']}"
+        record = self._versioned(kind, hypothesis["hypothesis_id"], draft, rows, problems, context,
+                                 review_kind=METRIC_DEFINITION_REVIEW)
+        if record["verdict"] == "APPROVED":
+            publish_metric_definition(record)
+        return record
+
+    def _historical_formula(self, hypothesis_id: str, name: str, config: dict) -> bool:
+        """识别已获批准且完整冻结的历史评价方案，支持原流程恢复。"""
+        directory = hypothesis_directory(self.root, hypothesis_id) / "protocols"
+        for path in directory.glob("evaluation-v*.json"):
+            record = read_json(path)
+            draft = record.get("draft") or {}
+            frozen = draft.get("generated_plan") or {}
+            if (record.get("kind") == "evaluation" and record.get("verdict") == "APPROVED"
+                    and record.get("agent_reviewed") is True and digest(draft) == record.get("draft_sha256")
+                    and frozen.get("task_type") == config["task_type"]
+                    and frozen.get("metrics", {}).get(name) == config["metrics"][name]
+                    and record.get("context", {}).get("runtime_evaluator", {}).get("formula_sources", {}).get(name)):
+                return True
+        return False
+
     def evaluation(self, hypothesis: dict, entry: dict, evidence: list[dict], registered: dict,
                    *, previous_reply: str | dict | None = None, audit_statistics: dict | None = None,
                    human_review: dict | None = None) -> dict:
@@ -416,6 +467,18 @@ class ProtocolManagement:
             "metrics": entry["metrics"], "directions": entry["metric_directions"],
         }
         problems = []
+        sources = {}
+        definition_reviews = []
+        for proposal in hypothesis.get("metric_definition_proposals", []):
+            review = self.review_metric_definition(hypothesis, proposal, evidence, entry)
+            draft_ref = review["draft"]
+            definition_reviews.append({
+                "metric_id": proposal["metric_id"], "version": proposal["version"],
+                "definition_sha256": draft_ref["definition_sha256"],
+                "definition_status": review["verdict"], "path": review["path"], "review_sha256": digest(review),
+            })
+        if definition_reviews:
+            draft["metric_definition_reviews"] = definition_reviews
         if entry["executor_id"] == GENERATED:
             config = hypothesis["generated_plan"]
             draft["generated_plan"] = config
@@ -429,12 +492,13 @@ class ProtocolManagement:
             try:
                 validate_metrics(config["metrics"], config["task_type"], has_targets="target" in config["dataset"],
                                  distance=config.get("clustering", {}).get("distance", "euclidean"))
-                sources = {}
                 for name, definition in config["metrics"].items():
                     if (definition["recipe"] not in DIRECTIONS
                             and (definition["recipe"].endswith("_formula") or is_registered(name))):
                         if len({check["expected"] for check in definition.get("checks", [])}) < 2:
                             raise ValueError(f"指标 {name} 至少需要两组预期结果不同的校验样例")
+                        if not is_registered(name) and not self._historical_formula(hypothesis["hypothesis_id"], name, config):
+                            raise ValueError(f"新公式指标 {name} 需要科学定义审核及独立实现审核")
                         sources[name] = verified_metric_source(name, definition, config["task_type"], evidence)
             except (ArithmeticError, SyntaxError, KeyError, TypeError, ValueError) as exc:
                 problems.append(issue("generated_plan.metrics", str(exc),
@@ -530,13 +594,6 @@ class ProtocolManagement:
             record["verdict"] = "APPROVED"
             record["reason"] = "代码规则已确认用户指定指标存在可信计算器。额外统计要求记录为非阻断建议。"
             write_json_atomic(self.root / record["path"], record)
-        if entry["executor_id"] == GENERATED and record["verdict"] == "APPROVED":
-            try:
-                for name, source in sources.items():
-                    publish_metric(name, config["metrics"][name], config["task_type"], source, digest(record))
-            except ValueError as exc:
-                problems.append(issue("generated_plan.metrics", str(exc), "使用已登记定义或新名称"))
-                record = self._versioned("evaluation", hypothesis["hypothesis_id"], draft, evidence, problems, context)
         return record
 
     def bind(self, charter: dict, evaluation: dict, record: dict, *, include_claim: bool = True) -> dict:
@@ -912,7 +969,7 @@ class ProtocolManagement:
                 raise ValueError(f"资源不可用或与联网约束冲突 · {sources[0]}")
 
     def _versioned(self, kind: str, hypothesis_id: str, draft: dict, evidence: list[dict],
-                   problems: list[dict], context: dict) -> dict:
+                   problems: list[dict], context: dict, *, review_kind: str | None = None) -> dict:
         """追加版本并按同一审核输入重用已完成的记录，避免恢复时重复扣费。"""
         directory = hypothesis_directory(self.root, hypothesis_id) / "protocols"
         existing = sorted(directory.glob(f"{kind}-v*.json"))
@@ -925,6 +982,10 @@ class ProtocolManagement:
         if previous and previous.get("input_sha256") == identity:
             if digest(previous["draft"]) != previous.get("draft_sha256"):
                 raise ContractError("已有审核记录的草案摘要不一致")
+            if review_kind in METRIC_REVIEW_KINDS and previous.get("record_sha256") != digest({
+                key: value for key, value in previous.items() if key != "record_sha256"
+            }):
+                raise ContractError("已有指标审核记录的内容摘要不一致")
             return previous
         # 历史只参与复核，不影响相同草案的缓存键。
         prior_rule_ids = set()
@@ -948,7 +1009,7 @@ class ProtocolManagement:
                     context["changed_draft_fields"] = sorted(
                         key for key in old.keys() | draft.keys() if old.get(key) != draft.get(key)
                     )
-        record = self._review(kind, draft, charter["draft"], evidence, problems, context)
+        record = self._review(review_kind or kind, draft, charter["draft"], evidence, problems, context)
         self._apply_human_field_resolutions(record)
         if record["agent_reviewed"] and previous_agent_review and context.get("previous_issues"):
             self._validate_review_continuity(record, previous_agent_review)
@@ -965,6 +1026,8 @@ class ProtocolManagement:
         path = directory / f"{kind}-v{version:03d}.json"
         record.update(version=version, path=path.relative_to(self.root).as_posix(), input_sha256=identity,
                       charter_sha256=charter_sha, parent_sha256=digest(previous) if previous else None)
+        if review_kind in METRIC_REVIEW_KINDS:
+            record["record_sha256"] = digest(record)
         write_json_atomic(path, record)
         return record
 
@@ -1077,8 +1140,11 @@ class ProtocolManagement:
         }
         if problems:
             human = any(item["field"] == "amendment" for item in problems)
-            return {**record, "verdict": "HUMAN_REVIEW_REQUIRED" if human else "NEEDS_REVISION",
-                    "reason": problems[0]["reason"], "issues": problems, "evidence_refs": [], "agent_reviewed": False}
+            verdict = "HUMAN_REVIEW_REQUIRED" if human else "NEEDS_REVISION"
+            if kind == METRIC_DEFINITION_REVIEW and problems[0]["field"] == "definition.sources":
+                verdict = "NEEDS_EVIDENCE"
+            return {**record, "verdict": verdict, "reason": problems[0]["reason"],
+                    "issues": problems, "resolutions": [], "evidence_refs": [], "agent_reviewed": False}
         if context.get("registered_quality_audit"):
             return {**record, "verdict": "APPROVED", "reason": "登记的数据质量审计使用冻结输入，结果由 Supervisor 核验。",
                     "issues": [], "evidence_refs": [], "agent_reviewed": False}
@@ -1176,13 +1242,20 @@ class ProtocolManagement:
                      "background": self.task.get("background")}
             purpose = "pilot_review" if draft.get("experiment_kind") == "PILOT" else "protocol_review"
             reviewer += skill_context_for("EXP", brief, purpose=purpose)
+        if kind == METRIC_DEFINITION_REVIEW:
+            reviewer += (
+                "\nMETRIC_DEFINITION_REVIEW 独立审核科学定义，无需实现代码。核对公式、变量、来源引文是否"
+                "实际支持定义、与 Claim 构念的一致性、任务前提、原始输入及采集可行性，以及聚合、方向、范围、单位和边界。"
+                "定义通过只代表允许冻结科学定义和数据采集要求。证据不足用 NEEDS_EVIDENCE，"
+                "根本不适用且无法修订时用 REJECTED 并给出阻断理由。"
+            )
         review = self._ask(payload, system_prompt=reviewer)
         if review["verdict"] == "NEEDS_EVIDENCE":
             record["search"], found = self._search(review.get("search_query", ""))
             record["evidence"] = [*evidence, *found]
             payload.update(evidence=record["evidence"], search=record["search"], first_review=review)
             review = self._ask(payload, system_prompt=reviewer)
-            if review["verdict"] == "NEEDS_EVIDENCE":
+            if review["verdict"] == "NEEDS_EVIDENCE" and kind not in METRIC_REVIEW_KINDS:
                 review["verdict"] = "HUMAN_REVIEW_REQUIRED"
                 if not review["issues"]:
                     review["issues"] = [identify_issue(issue(
@@ -1233,7 +1306,8 @@ class ProtocolManagement:
             ))
         ]
         review["issues"] = [item for item in review["issues"] if item not in review["suggestions"]]
-        if not review["issues"] and review["suggestions"] and review["verdict"] == "NEEDS_REVISION":
+        if (kind not in METRIC_REVIEW_KINDS and not review["issues"] and review["suggestions"]
+                and review["verdict"] == "NEEDS_REVISION"):
             review["verdict"] = "APPROVED"
             if audit_conflicts:
                 review["reason"] = "完整数据的编码频数已核验正类，其他意见均未阻塞当前审核。"
@@ -1249,7 +1323,8 @@ class ProtocolManagement:
             value = draft.get(key)
             if isinstance(value, str) and value:
                 available.add(value)
-        problem = review_response_problem(response, available)
+        problem = review_response_problem(response, available,
+                                          metric_review=payload["protocol_review_kind"] in METRIC_REVIEW_KINDS)
         if problem:
             try:
                 write_json_atomic(self.root / "research" / "protocol_review_invalid.json",

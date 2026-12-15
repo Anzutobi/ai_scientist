@@ -39,7 +39,19 @@
           "value": {"type": "string", "minLength": 1},
           "quote": {"type": "string", "minLength": 12},
           "locator": {"type": "string", "minLength": 1},
-          "evidence_level": {"const": "FULLTEXT_QUOTED"}
+          "evidence_level": {"const": "FULLTEXT_QUOTED"},
+          "metric_details": {
+            "type": "object",
+            "propertyNames": {"enum": ["definition", "variables", "input_requirements", "task_types", "prerequisites",
+              "edge_cases", "aggregation", "range", "direction", "experiment_context", "reference_implementation"]},
+            "additionalProperties": {
+              "type": "object", "additionalProperties": false, "required": ["text", "basis"],
+              "properties": {
+                "text": {"type": "string", "minLength": 1, "maxLength": 1200},
+                "basis": {"enum": ["REPORTED", "INFERRED", "UNCONFIRMED"]}
+              }
+            }
+          }
         }
       }
     }

@@ -36,6 +36,10 @@ Return JSON only:
 {"methods": [], "baselines": [], "datasets": [], "metrics": [], "reported_results": [],
  "experimental_design": [], "useful_methods": [], "limitations": [],
  "field_evidence": [{"field": "baselines", "value": "...", "quote": "exact text from the paper"}]}
+For a metrics evidence item, optionally include metric_details. Map each supported key to
+{"text": "...", "basis": "REPORTED|INFERRED|UNCONFIRMED"}. Use the quoted evidence to support the detail.
+Keys: definition, variables, input_requirements, task_types, prerequisites, edge_cases, aggregation,
+range, direction, experiment_context, reference_implementation. Mark inferences explicitly and omit external knowledge.
 
 Rules:
 - Use only the provided text; no external knowledge.
@@ -80,7 +84,7 @@ class DeepReadResult:
     limitations: List[str] = field(default_factory=list)
     sections: List[Dict[str, str]] = field(default_factory=list)
     error: Optional[str] = None
-    field_evidence: List[Dict[str, str]] = field(default_factory=list)
+    field_evidence: List[Dict[str, Any]] = field(default_factory=list)
     fulltext_url: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
@@ -295,7 +299,7 @@ def _from_payload(
 
 def _verified_field_evidence(
     payload: Dict[str, Any], source_text: str, sections: List[Dict[str, str]]
-) -> List[Dict[str, str]]:
+) -> List[Dict[str, Any]]:
     """仅保留能在全文中找到逐字引文的结构化字段及位置。"""
     items = payload.get("field_evidence") if isinstance(payload, dict) else None
     if not isinstance(items, list):
@@ -325,12 +329,25 @@ def _verified_field_evidence(
         if identity in seen:
             continue
         seen.add(identity)
-        verified.append({
-            "field": field_name,
-            "value": value,
-            "quote": quote,
+        verified_item = {
+            "field": field_name, "value": value, "quote": quote,
             "locator": _locate_quote(source_text, quote, sections),
-        })
+        }
+        details = item.get("metric_details")
+        if field_name == "metrics" and isinstance(details, dict):
+            allowed_details = {"definition", "variables", "input_requirements", "task_types", "prerequisites",
+                               "edge_cases", "aggregation", "range", "direction", "experiment_context",
+                               "reference_implementation"}
+            detail_rows = {
+                key: {"basis": detail["basis"], "text": detail["text"].strip()[:1200]}
+                for key, detail in details.items()
+                if key in allowed_details and isinstance(detail, dict)
+                and detail.get("basis") in ("REPORTED", "INFERRED", "UNCONFIRMED")
+                and isinstance(detail.get("text"), str) and detail["text"].strip()
+            }
+            if detail_rows:
+                verified_item["metric_details"] = detail_rows
+        verified.append(verified_item)
     return verified[:40]
 
 

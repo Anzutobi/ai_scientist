@@ -20,17 +20,20 @@ EVIDENCE_FIELDS = (
 
 def build_paper_evidence(result: DeepReadResult) -> Dict[str, Any]:
     """将已验证的全文引文归入字段，未找到证据的字段保留在 unknown_fields。"""
-    fields: Dict[str, List[Dict[str, str]]] = {name: [] for name in EVIDENCE_FIELDS}
+    fields: Dict[str, List[Dict[str, Any]]] = {name: [] for name in EVIDENCE_FIELDS}
     for item in result.field_evidence:
         field_name = item.get("field")
         if field_name not in fields:
             continue
-        fields[field_name].append({
+        row = {
             "value": item["value"],
             "quote": item["quote"],
             "locator": item["locator"],
             "evidence_level": "FULLTEXT_QUOTED",
-        })
+        }
+        if field_name == "metrics" and item.get("metric_details"):
+            row["metric_details"] = item["metric_details"]
+        fields[field_name].append(row)
 
     unknown = [name for name, items in fields.items() if not items]
     if result.status == "unavailable":

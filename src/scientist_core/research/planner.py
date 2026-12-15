@@ -17,7 +17,9 @@ from .claims import compile_scientific_claims, validate_claim, validate_hypothes
 from .data_intervention import normalize_interventions, task_interventions
 from .experiment_procedure import bind_imputation_inputs
 from .generated_evaluator import DIRECTIONS, supported_recipes, validate_metrics
-from .metric_registry import METRIC_CONSTRUCTS, endpoint_problem, expand_registered_metrics, registered_metrics
+from .metric_definition import validate_metric_discovery
+from .metric_registry import (METRIC_CONSTRUCTS, approved_metric_definitions, endpoint_problem,
+                              expand_registered_metrics, registered_metrics)
 from .human_constraints import (apply_explicit_assignments, explicit_assignments,
                                 validate_assignment_contracts)
 from .models import ResearchBrief
@@ -67,9 +69,10 @@ HYPOTHESIS_SYSTEM = """你是 Research Planner 的假设生成模式。提出 3�
 不能只是研究目标、方法名称或笼统现象。metric、direction、required_stage、role 与 decision_rule 必须共同表达同一主张：
 阈值型主张的 minimum_effect 是支持门槛，改善量不大于 0 才构成方向相反，介于 0 与门槛之间是证据不足；
 显著性型主张的 statistical_requirement 必须与实验 statistical_plan 的检验、方向和显著性水平一致。
-如果研究构念需要当前指标无法测量的测量，不要编造指标名、改用近似指标或把它伪装成可验证 Claim；
-只在 scientific_claims 中保留当前真实可测的主张，并在 metric_gaps 中登记
-construct、needed_measurement、why_existing_insufficient，必要时用 related_claim_ids 指向相关可测主张。
+逐条检查 scientific_claims 要测的构念、观测量和可采集性。结合现有指标的科学定义判断是否适用，不得用名称相近的指标替代。
+若现有指标不合适，用 metric_needs 登记构念、所需观测和采集要求，关联已有 Claim，保留 metric_gaps 中仍然存在的缺口。
+如果有原文支持，用 metric_definition_proposals 提出独立的科学定义。标明边界情况和采集来源，不写计算代码或模型自报的校验数值。
+文献只提到指标名称时，记录指标定义缺口，保留继续查证的线索。
 伪标签/自训练类假设只能使用训练折内部明确划出的无标签子集。不得把 held-out、test 或 evaluation 样本并入训练；若提出 transductive setting，必须是用户明确要求并在设计与报告中明示。
 每项必须含 hypothesis_id (H1 等)、claim、mechanism、novelty_gap、related_evidence_ids、predictions、
 falsification_criteria、confounders、dataset_candidates、baseline_candidates、method_candidates、metric_candidates、
@@ -83,7 +86,7 @@ candidate_experiment_id 可以使用登记目录、python.generated.v1 或 unsup
 提供 generated_plan；packages 填 Python 导入名，例如 scikit-learn 的导入名为 sklearn。baseline_candidates 和 method_candidates 使用独立于执行后端的科学方法标识。
 若提供了 task_dataset_input，可执行实验必须使用它。研究问题或背景若明确点名数据集、Hub 仓库、文件链接或目标列，该来源与字段要求是硬约束，禁止替换成名称相似的内置数据。只有用户未指定具体来源时才可自行选择公开文件或内置数据。
 例如 sklearn.digits 的 dataset 可写 {"ref":"sklearn.digits","source":"builtin:sklearn.digits","format":"csv","target":"target"}，并且 dataset_candidates 必须包含完全相同的 "sklearn.digits"。baseline_candidates[0] 与 method_candidates 中至少一项必须是不同方法标识，二者都须是 worker 已知能力中可实现的不同机制，不可重复填写同一方法。
-如果已有证据不足，明确把缺项写入 novelty_gap 和 confounders，不要把未知内容写成事实。自定义指标仅能使用 generated_plan_schema 登记的 recipe；逐样本均值公式必须提供至少两组可独立核算且 expected 不同的 checks。
+如果已有证据不足，明确把缺项写入 novelty_gap 和 confounders，不要把未知内容写成事实。可复用已有登记公式，新提出的公式只提交科学定义。
 只返回 JSON 对象，格式为 {"hypotheses": [...]}。
 """
 
@@ -324,6 +327,9 @@ class ResearchPlanner:
             "generated_experiment_capability": GENERATED_CAPABILITY,
             "registered_metrics": registered_metrics(),
             "metric_constructs": METRIC_CONSTRUCTS,
+            "approved_metric_definitions": approved_metric_definitions(),
+            "metric_need_schema": load_schema("metric_need"),
+            "metric_definition_proposal_schema": load_schema("metric_definition_proposal"),
             "metric_sources": [{"paper_id": row["paper_id"], "metrics": row.get("fields", {}).get("metrics", [])[:3]}
                                for row in evidence_rows if row.get("paper_id") and row.get("fields", {}).get("metrics")][:8],
             "generated_plan_schema": load_schema("generated_plan"),
@@ -731,6 +737,7 @@ class ResearchPlanner:
                              require_claims: bool = False) -> dict:
         """核验单个创意或其修订版仍符合数据、实验与引文契约。"""
         validate_artifact("hypothesis", hypothesis, source="Planner hypothesis")
+        validate_metric_discovery(hypothesis)
         executor = hypothesis["candidate_experiment_id"]
         if executor == GENERATED:
             if _requires_missing_indicator_control(brief.research_question):

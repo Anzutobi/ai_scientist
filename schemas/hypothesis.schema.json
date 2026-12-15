@@ -87,6 +87,8 @@
     "related_evidence_ids": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
     "predictions": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 8}},
     "falsification_criteria": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 8}},
+    "metric_needs": {"type": "array", "maxItems": 10, "items": {"type": "object"}},
+    "metric_definition_proposals": {"type": "array", "maxItems": 10, "items": {"type": "object"}},
     "metric_gaps": {
       "type": "array",
       "items": {

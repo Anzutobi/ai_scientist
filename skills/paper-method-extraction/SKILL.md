@@ -21,7 +21,8 @@ triggers: [deep-read, full-text, methods, baselines, 方法, 基线]
 - **methods**：论文的核心方法、关键机制与训练/推断流程，优先使用简短可辨认的描述。
 - **baselines**：论文实际比较的方法；区分论文提出的方法与复现/引用的基线。
 - **datasets**：数据集名称、任务、规模或划分信息（若原文给出）。
-- **metrics**：论文报告的主指标与辅助指标；注明指标前提（如概率、正类定义）若原文明确。
+- **metrics** 记录主指标和辅助指标。在对应的 field_evidence 项附 metric_details，尽量提取公式或算法、变量含义、原始输入、适用任务、前提、边界、聚合、范围、方向和作者使用场景。原文有给出官方文档或参考实现时保留引用位置。
+- metric_details 内每项记录 text 和 basis。作者明确报告用 REPORTED，上下文推断用 INFERRED，原文不足以确认用 UNCONFIRMED。外部知识需在后续 Planner 阶段单独引证，全文抽取只使用给出的文本。
 - **reported_results**：作者报告的关键数值或方向；不得编造数值。
 - **experimental_design**：比较组、消融、控制、数据划分、重复/统计方案、评价协议。
 - **useful_methods**：可迁移到当前研究的方法、对照设计或工程实践。
