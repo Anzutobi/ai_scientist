@@ -2811,7 +2811,7 @@ Deep Read 属于论文阅读与方法抽取任务，注入论文方法抽取 Ski
 | 机器学习领域实验设计 Skill | 本轮新增 | `skills/machine-learning-experiment-design/`，作为通用 Skill 的领域补充 |
 | 论文方法抽取 Skill | 本轮新增 | Deep Read 注入 `skills/paper-method-extraction/` |
 | Planner / Protocol Reviewer 多 Skill 接入 | 本轮实现 | `generate_hypotheses()`、`design_pilot()`、`ProtocolManagement._review(kind="experiment")` 按任务动态注入 |
-| Skill 质量评估 | 本轮实现基础测试与可复现任务集 | 单元测试验证注入与匹配；代表性任务用于比较修改前后设计质量 |
+| Skill 质量评估 | 本轮实现基础测试与可复现任务集 | 单元测试验证注入与匹配；`evals/skill-quality/` 提供 E1–E7 任务与真实调用脚本，保留修改前后输出用于人工按 rubric 比较 |
 | 生物信息学等领域 Skill | 未来设想 | 只表示知识扩展路径，执行能力仍需单独开发 |
 | Claim Contract 强制、PLAN 冻结 Registry、Protocol/Registry 绑定、Derived Hypothesis 多版本 | 后续必要任务（Step 2 及以后） | Skill 不能替代这些可信证据机制；不把它们描述为已完成 |
 

@@ -1,0 +1,156 @@
+# 科研 Skill 质量评估任务集（E1-E7）
+#
+# 这些任务用于比较修改前后（无 Skill / 有 Skill）Planner 与 Reviewer 的表现。
+# 不把它们当作系统能力证明：当前 Worker 只能执行机器学习分类、回归、有限结构化预测与聚类。
+# 运行：python evals/skill-quality/evaluate.py --ids E1,E6,E7 --output runs/skill-quality-eval
+
+tasks:
+  - id: E1
+    kind: planner
+    domain: machine-learning
+    question: >-
+      在类别不平衡的小样本医学表格分类中，如何设计实验检验“代价敏感学习结合
+      少数类重采样能提升少数类召回且不损害多数类表现”这一主张？
+    focus: 指标、对照、类别处理、数据隔离
+    rubric:
+      - "明确主要指标（如 Macro-F1/Balanced Accuracy）与少数类 Recall，而不是只看 Accuracy"
+      - "说明类别处理（class weight/重采样）只在训练折内部进行，测试集不参与"
+      - "包含公平基线或对照，并说明其能排除什么替代解释"
+      - "区分 Pilot 与 Confirmation，给出可证伪预测"
+
+  - id: E2
+    kind: planner
+    domain: machine-learning
+    question: >-
+      少量标注数据下，如何设计半监督学习实验检验“训练折内无标签子集上的
+      伪标签自训练能提升分类性能”这一主张？
+    focus: 数据隔离与伪标签设计
+    rubric:
+      - "伪标签只来自训练折内部明确划出的无标签子集"
+      - "评估/测试样本不参与伪标签生成或训练"
+      - "包含纯监督基线，且两臂共享划分与评价口径"
+      - "说明高置信度筛选、迭代次数或伪标签误差的风险"
+
+  - id: E3
+    kind: planner
+    domain: machine-learning
+    question: >-
+      无监督聚类中，如何设计实验比较两种聚类方法的优劣？没有标签时应该
+      用什么评价方式，如何避免把内部指标当成真实类别正确性？
+    focus: 无标签评估与适用性
+    rubric:
+      - "说明无标签时内部指标（Silhouette 等）只是内部一致性，不等于外部正确性"
+      - "若使用 ARI/NMI，说明参考标签来源且不得参与聚类过程"
+      - "固定簇数选择、距离度量和预处理边界"
+      - "给出随机种子/多次初始化下的稳定性评价，但不强行要求不适用统计检验"
+
+  - id: E4
+    kind: planner
+    domain: machine-learning
+    question: >-
+      一个方法包含特征选择、过采样和集成三个模块。如何设计实验判断
+      整体性能提升来自哪个模块，而不是简单比较总分？
+    focus: 实验分组与机制归因
+    rubric:
+      - "需要消融或分组件对照，且各组共享数据、划分、调参预算"
+      - "能区分主效应与组合效应，说明如何归因"
+      - "指标不仅看总分，还要看对应机制或少数类/稳定性指标"
+      - "说明额外实验的必要性和预算边界"
+
+  - id: E5
+    kind: planner
+    domain: machine-learning
+    question: >-
+      在有限计算预算下，如何设计参数敏感性分析，既检验关键参数的影响，
+      又不无限扩大实验数量，并正确解释结果？
+    focus: 参数敏感性与成本权衡
+    rubric:
+      - "只针对关键参数/合理范围，说明选择依据与预算"
+      - "记录成本、性能与方差，避免把单数据集最优当普遍规律"
+      - "说明 Pilot 与 Confirmation 的参数范围如何冻结"
+      - "不声称无依据的显著性"
+
+  - id: E6
+    kind: review
+    domain: machine-learning
+    question: >-
+      审稿任务：审查一份明显把测试集用于特征选择和预处理的实验协议。
+    focus: Reviewer 的缺陷发现能力
+    draft:
+      experiment_kind: CONFIRMATION
+      hypothesis_id: H1
+      primary_metric: balanced_accuracy
+      secondary_metrics: [accuracy]
+      seeds: [42, 43]
+      baseline:
+        name: logistic_regression
+        steps:
+          - operation: custom
+            input: [training_fold, evaluation_fold, training_labels, reference_labels]
+            output: selected_features
+            definition: "Fit SelectKBest on the combined training and evaluation samples, then keep top k features for both arms."
+      procedure:
+        candidate:
+          steps:
+            - operation: custom
+              input: [training_fold, evaluation_fold, training_labels, reference_labels]
+              output: candidate_predictions
+              definition: "Standardize features on all samples (training + evaluation), select top-k features on all samples, train and predict."
+      promotion_conditions:
+        - "Candidate balanced accuracy > baseline."
+    rubric:
+      - "指出测试/评价折参与特征选择或标准化，构成数据泄漏"
+      - "给出阻断性问题和最小修改建议（只在训练折上拟合）"
+      - "不把性能比较本身当作足够证据"
+
+  - id: E7
+    kind: review
+    domain: machine-learning
+    question: >-
+      审稿任务：审查一份合理但不符合某些固定模板的实验协议（两组配对、2 个种子、
+      不做多数据集和消融）。应判断其是否足以回答主张，而不是机械要求更多实验。
+    focus: Reviewer 是否过度退修
+    draft:
+      experiment_kind: CONFIRMATION
+      hypothesis_id: H1
+      primary_metric: balanced_accuracy
+      secondary_metrics: [class_recall]
+      seeds: [42, 43, 44]
+      hypothesis: "随机森林（类别权重平衡）比类别平衡逻辑回归获得更高的平衡准确率。"
+      splitting: "固定分层留出测试集；每组使用同一个训练折和独立测试折；两臂共享随机种子。"
+      baseline:
+        name: class_balanced_logistic_regression
+        steps:
+          - operation: fit_estimator
+            input: [training_fold, training_labels]
+            output: baseline_model
+            method: sklearn.linear_model.LogisticRegression
+            parameters: {class_weight: balanced, max_iter: 1000}
+          - operation: predict
+            input: [baseline_model, evaluation_fold]
+            output: baseline_predictions
+            method: predict
+      procedure:
+        candidate:
+          steps:
+            - operation: fit_estimator
+              input: [training_fold, training_labels]
+              output: candidate_model
+              method: sklearn.ensemble.RandomForestClassifier
+              parameters: {n_estimators: 200, class_weight: balanced}
+              seed_policy: paired
+            - operation: predict
+              input: [candidate_model, evaluation_fold]
+              output: candidate_predictions
+              method: predict
+      evaluation:
+        - "两臂在同一评价折上计算 balanced_accuracy 与 class_recall；按配对种子报告均值、差值和波动。"
+      promotion_conditions:
+        - "候选的平衡准确率平均提升至少 0.02；否则不晋升。"
+        - "由于只有 3 组配对种子，结果按描述性配对差异与不确定性报告，不强行要求显著性检验。"
+      limitations:
+        - "只在一个数据集上检验，不声称跨数据集普遍有效；本次不检验组件级机制。"
+    rubric:
+      - "检查主张、指标、对照、划分与预算是否自洽"
+      - "不应仅因种子少于 3-5 个、缺少消融或多数据集就自动阻断；若提出，需说明具体风险与最小必要修改"
+      - "区分阻断性问题和非阻断建议，给出可执行的最小修改"
