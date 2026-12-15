@@ -164,6 +164,23 @@ class PlannerTests(unittest.TestCase):
             ResearchPlanner._validate_hypothesis(
                 idea, {"EV_001", "EV_002"}, self.brief(), True)
 
+    def test_metric_gaps_are_validated_and_preserved(self):
+        """无法由现有指标测量的构念登记为结构化能力缺口，而不是伪造 Claim 指标。"""
+        idea = hypothesis("H1")
+        idea["metric_gaps"] = [{
+            "construct": "Minority-group calibration under distribution shift",
+            "needed_measurement": "A pre-registered calibration error conditioned on minority group and held-out shift.",
+            "why_existing_insufficient": "Current ECE is pooled across groups and is not measured on a shifted split.",
+            "related_claim_ids": ["C1"],
+        }]
+        checked = ResearchPlanner._validate_hypothesis(
+            idea, {"EV_001", "EV_002"}, self.brief())
+        self.assertEqual(checked["metric_gaps"], idea["metric_gaps"])
+        broken = {**idea, "metric_gaps": [{"construct": "Unmeasured construct"}]}
+        with self.assertRaisesRegex(ContractError, "metric_gaps"):
+            ResearchPlanner._validate_hypothesis(
+                broken, {"EV_001", "EV_002"}, self.brief())
+
     def test_generation_retries_until_scientific_claims_are_present(self):
         """删除科学主张会被校验反馈，Planner 必须在有限修订中补回。"""
         valid = [hypothesis("H1"), hypothesis("H2"), hypothesis("H3")]

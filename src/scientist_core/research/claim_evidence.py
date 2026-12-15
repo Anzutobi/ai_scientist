@@ -50,6 +50,50 @@ def _stage_nodes(tree: Mapping, hypothesis_id: str, stage: str) -> list[dict]:
             and node["spec"].get("experiment_kind") == stage]
 
 
+def _approved_statistical_analysis(root: Path, state: Mapping, node: Mapping
+                                   ) -> tuple[Mapping | None, str | None, str | None, str | None]:
+    """读取并复核已获 Supervisor 批准的 ErrorAnalysis 统计计划与结果。"""
+    summary = node.get("error_analysis")
+    if not isinstance(summary, Mapping):
+        return None, None, None, "缺少确认性统计分析"
+    relative = summary.get("directory")
+    if (not isinstance(relative, str) or not relative
+            or Path(relative).is_absolute() or ".." in Path(relative).parts):
+        return None, None, None, "ErrorAnalysis 产物路径无效"
+    directory = experiment_directory(root, state, node)
+    folder = (directory / relative).resolve()
+    if not folder.is_relative_to(directory.resolve()):
+        return None, None, None, "ErrorAnalysis 产物路径越界"
+    try:
+        from ..supervisor.analysis_artifact_gate import read_approved_analysis
+
+        record, _receipt = read_approved_analysis(
+            folder, expected_record_sha256=summary.get("record_sha256"))
+    except (ContractError, OSError, ValueError) as error:
+        return None, None, None, f"确认性统计分析未通过核验 · {error}"
+    if (record.get("experiment_run_id") != node.get("run_id")
+            or record.get("hypothesis_id") != node.get("hypothesis_id")):
+        return None, None, None, "确认性统计分析不属于当前运行"
+    analysis_path = folder / "analysis.json"
+    if not analysis_path.is_file():
+        return None, None, None, "缺少确认性统计分析报告"
+    try:
+        analysis = read_json(analysis_path)
+    except (OSError, ValueError) as error:
+        return None, None, None, f"确认性统计分析报告无效 · {error}"
+    spec = node.get("spec") if isinstance(node.get("spec"), Mapping) else {}
+    if (analysis.get("run_id") != node.get("run_id")
+            or analysis.get("hypothesis_id") != node.get("hypothesis_id")
+            or (spec.get("experiment_id")
+                and analysis.get("experiment_id") != spec.get("experiment_id"))):
+        return None, None, None, "确认性统计分析报告与当前实验不一致"
+    stats = analysis.get("metric_diagnostics")
+    if not isinstance(stats, Mapping):
+        return None, None, None, "确认性统计分析缺少指标诊断"
+    return (stats, str(record.get("task_id") or analysis.get("analysis_id")),
+            sha256_file(analysis_path), None)
+
+
 def _finite_number(value: Any) -> bool:
     """只接受有限数值；bool 不是测量值，NaN/Inf 也不能进入回执。"""
     return type(value) in (int, float) and math.isfinite(value)
@@ -143,7 +187,8 @@ def _optional_float(value: Any) -> float | None:
     return float(value) if _finite_number(value) else None
 
 
-def _outcome(rule: Mapping, metrics: Mapping, result: Mapping) -> tuple[str, str]:
+def _outcome(rule: Mapping, metrics: Mapping, result: Mapping,
+             statistical_analysis: Mapping | None = None) -> tuple[str, str]:
     """按预登记规则给出支持/反驳/不确定；不重算统计量。"""
     kind = rule["type"]
     metric = str(rule["metric"])
@@ -171,13 +216,37 @@ def _outcome(rule: Mapping, metrics: Mapping, result: Mapping) -> tuple[str, str
         return "INCONCLUSIVE", "改善量为正但未达到预登记阈值"
     if kind == "significance":
         analysis = result.get("confirmation_analysis")
-        if not isinstance(analysis, Mapping):
+        if isinstance(analysis, Mapping):
+            if analysis.get("meets_registered_thresholds"):
+                return "SUPPORT", ""
+            if improvement <= 0:
+                return "CONTRADICTION", "方向与预登记假设相反"
+            return "INCONCLUSIVE", "未同时满足统计显著性与效应量门槛"
+        if not isinstance(statistical_analysis, Mapping):
             return "INVALID", "缺少确认性统计分析"
-        if analysis.get("meets_registered_thresholds"):
+        plan = statistical_analysis.get("analysis_plan")
+        metric_record = (statistical_analysis.get("metrics") or {}).get(metric)
+        requirement = rule.get("statistical_requirement")
+        if not isinstance(plan, Mapping) or not isinstance(metric_record, Mapping):
+            return "INVALID", "确认性统计分析缺少该指标的检验记录"
+        if not isinstance(requirement, Mapping):
+            return "INVALID", "显著性规则缺少统计要求"
+        if (plan.get("test") != requirement.get("test")
+                or plan.get("alternative") != requirement.get("alternative")
+                or abs(float(plan.get("alpha", 0)) - float(requirement.get("alpha", 0))) > 1e-9):
+            return "INVALID", "确认性统计分析未按预登记检验计划执行"
+        p_value = metric_record.get("p_adjusted")
+        if not _finite_number(p_value):
+            p_value = metric_record.get("p_value")
+        if not _finite_number(p_value):
+            return "INCONCLUSIVE", "统计检验未产生可用 p 值"
+        threshold = rule.get("minimum_effect")
+        if (improvement > 0 and float(p_value) < float(requirement["alpha"])
+                and (threshold is None or improvement >= threshold)):
             return "SUPPORT", ""
         if improvement <= 0:
             return "CONTRADICTION", "方向与预登记假设相反"
-        return "INCONCLUSIVE", "未同时满足统计显著性与效应量门槛"
+        return "INCONCLUSIVE", "未达到预登记统计显著性或最小效应量门槛"
     return "INVALID", f"不支持的决策规则 {kind}"
 
 
@@ -218,7 +287,17 @@ def _plan_evidence(root: Path, state: Mapping, tree: Mapping, hypothesis: Mappin
     if receipt is None:
         record.update(status="MEASUREMENT_INVALID", status_reason=reason)
         return record
-    outcome, detail = _outcome(plan["decision_rule"], metrics, node["result"])
+    statistical_analysis = None
+    if (plan["decision_rule"]["type"] == "significance"
+            and not isinstance(node["result"].get("confirmation_analysis"), Mapping)):
+        statistical_analysis, report_id, report_sha, reason = _approved_statistical_analysis(
+            root, state, node)
+        if reason:
+            record.update(status="MEASUREMENT_INVALID", status_reason=reason)
+            return record
+        receipt["statistical_report_id"] = report_id
+        receipt["statistical_report_sha256"] = report_sha
+    outcome, detail = _outcome(plan["decision_rule"], metrics, node["result"], statistical_analysis)
     if outcome == "INVALID":
         record.update(status="MEASUREMENT_INVALID", status_reason=detail)
         return record
@@ -251,9 +330,10 @@ def _claim_status(claim: Mapping, plans: list[dict],
     preliminary = (claim["decision_scope"] == "FEASIBILITY_ONLY"
                    or claim["evidence_tier"] == "PILOT")
     if preliminary:
+        if any(status in {"NOT_EXECUTED", "MEASUREMENT_INVALID"} for status in statuses):
+            return "UNTESTED", "要求的 Pilot 测量未完成或回执无效"
         if any(status != "MEASURED" for status in statuses):
-            terminal = any(status == "NOT_EXECUTED" for status in statuses)
-            return ("UNTESTED", "要求的测量未全部完成") if terminal else ("PENDING", "等待 Pilot 测量")
+            return "PENDING", "等待 Pilot 测量"
         if any(outcome == "CONTRADICTION" for outcome in outcomes):
             return "PRELIMINARY_CONTRADICTION", "Pilot 证据与可行性主张相反"
         if all(outcome == "SUPPORT" for outcome in outcomes):

@@ -7,7 +7,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from scientist_core.contracts.loader import ContractError, now_iso, read_json, write_json_atomic
+from scientist_core.contracts.loader import (ContractError, now_iso, read_json, sha256_file,
+                                             write_json_atomic)
 from scientist_core.research import claims as claim_lib
 from scientist_core.research.claim_evidence import evaluate_hypothesis, evaluate_tree, write_snapshot
 from scientist_core.research.metric_registry import measurement_contract
@@ -112,6 +113,78 @@ def run_directory(root: Path, run_id: str = "EXP001-H1", hypothesis_id: str = "H
     })
     write_json_atomic(directory / "resources" / "manifest.json", {"files": []})
     return directory
+
+
+def approved_analysis(root: Path, run_id: str = "EXP002-H1", hypothesis_id: str = "H1", *,
+                      metric: str = "balanced_accuracy", improvement: float = 0.05,
+                      p_adjusted: float = 0.01, test: str = "paired_t_test",
+                      alternative: str = "greater", alpha: float = 0.05) -> dict:
+    """写入已批准 ErrorAnalysis 统计报告，并返回节点上的错误分析摘要。"""
+    directory = root / hypothesis_id / "runs" / run_id
+    folder = directory / "analysis" / "error_analysis"
+    folder.mkdir(parents=True, exist_ok=True)
+    stats = {
+        "schema_version": 1, "run_id": run_id, "research_id": "research-001",
+        "hypothesis_id": hypothesis_id, "experiment_id": run_id, "experiment_kind": "CONFIRMATION",
+        "primary_metric": metric, "seed_count": 3, "sample_level_available": False,
+        "features_available": False,
+        "analysis_plan": {
+            "analysis_unit": "paired_seed", "test": test, "alternative": alternative,
+            "alpha": alpha, "confidence_level": 0.95, "effect_size": "cohen_dz",
+            "multiplicity_correction": "none", "comparator": "baseline", "preregistered": True,
+            "interpretation": "preregistered",
+        },
+        "metrics": {metric: {
+            "direction": "maximize", "paired_delta": {"mean": improvement},
+            "paired_improvement": {"mean": improvement},
+            "test": {"test": test, "n": 3, "p_value": p_adjusted,
+                     "confidence_interval": [0.0, 0.1], "usable": True},
+            "p_value": p_adjusted, "p_adjusted": p_adjusted,
+            "confidence_interval": [0.0, 0.1], "direction_consistency": 1.0,
+            "ci95": [0.0, 0.1], "effect_size": 0.5,
+            "sensitivity_leave_one_seed_out": {"available": True},
+        }},
+        "limitations": [], "generated_at": now_iso(), "exploration_questions": [],
+    }
+    report = {
+        "schema_version": 1, "analysis_id": f"AN-{run_id}", "research_id": "research-001",
+        "hypothesis_id": hypothesis_id, "experiment_id": run_id, "run_id": run_id,
+        "status": "COMPLETED",
+        "source": {"verification_status": "VERIFIED"}, "scope": {
+            "experiment_kind": "CONFIRMATION", "primary_metric": metric, "seed_count": 3,
+        },
+        "metric_diagnostics": stats, "findings": [], "exploration_candidates": [],
+        "limitations": [],
+    }
+    write_json_atomic(folder / "stats.json", stats)
+    write_json_atomic(folder / "analysis.json", report)
+    outputs = {name: sha256_file(folder / name) for name in ("stats.json", "analysis.json")}
+    record = {
+        "schema_version": 1, "task_id": f"error-analysis-{run_id}",
+        "research_id": "research-001", "hypothesis_id": hypothesis_id,
+        "experiment_run_id": run_id, "analysis_type": "error_diagnostic",
+        "status": "COMPLETED", "verification_status": "VERIFIED", "source_sha256": HEX,
+        "source_manifest_sha256": sha256_file(directory / "manifest.json"),
+        "source_result_sha256": "c" * 64, "experiment_protocol_sha256": "d" * 64,
+        "output_files": outputs, "generated_at": now_iso(), "limitations": [],
+    }
+    write_json_atomic(folder / "analysis_record.json", record)
+    (folder / "supervisor").mkdir(parents=True, exist_ok=True)
+    audit = folder / "supervisor" / "audit.jsonl"
+    audit.write_text('{"kind":"ANALYSIS_ARTIFACT_APPROVED"}\n', encoding="utf-8")
+    receipt = {
+        "artifact_state": "APPROVED", "analysis_id": record["task_id"],
+        "source_sha256": record["source_sha256"],
+        "analysis_record_sha256": sha256_file(folder / "analysis_record.json"),
+        "audit_sha256": sha256_file(audit), "file_hashes": outputs,
+    }
+    write_json_atomic(folder / "supervisor" / "artifact_receipt.json", receipt)
+    return {
+        "status": record["status"], "directory": "analysis/error_analysis",
+        "record_sha256": sha256_file(folder / "analysis_record.json"),
+        "source_sha256": record["source_sha256"],
+        "artifact_receipt": "analysis/error_analysis/supervisor/artifact_receipt.json",
+    }
 
 
 def claim_binding(root: Path, registry: dict, hypothesis_id: str = "H1") -> dict:
@@ -622,7 +695,7 @@ class CoverageTests(unittest.TestCase):
         """只写 selection_sets 不等于输入存在，必须核对流程与作用域。"""
         good = claim("C1", [plan(
             "selection_stability_jaccard", scope="EXPLORATORY_ONLY", tier="EXPLORATORY",
-            input_source="selection_sets",
+            input_source="selection_sets", role="secondary",
             producer={"operation": "repeated_subsampling", "scope": "training_fold_only",
                       "minimum_resamples": 10, "required_outputs": ["selection_sets"]})],
             scope="EXPLORATORY_ONLY", tier="EXPLORATORY")
@@ -772,6 +845,21 @@ class CoverageTests(unittest.TestCase):
                 self.assertEqual(claim_lib.coverage_issues(
                     candidate, spec, {"claims": claims, "claim_aggregation": {}}), [])
 
+    def test_claim_roles_must_align_with_experiment_primary_metric(self):
+        """primary 主张必须对应实验主指标，guardrail 不能冒充主指标。"""
+        primary_mismatch = spec()
+        primary_mismatch["primary_metric"] = "accuracy"
+        primary_mismatch["secondary_metrics"] = ["balanced_accuracy", "selection_stability_jaccard"]
+        primary_mismatch["metric_directions"]["accuracy"] = "maximize"
+        item = claim("C1", [plan("balanced_accuracy")])
+        problems = claim_lib.coverage_issues(
+            hypothesis([item]), primary_mismatch, {"claims": [item], "claim_aggregation": {}})
+        self.assertTrue(any("primary 科学主张必须" in entry["reason"] for entry in problems))
+        guardrail = claim("C1", [plan("balanced_accuracy", role="guardrail")])
+        problems = claim_lib.coverage_issues(
+            hypothesis([guardrail]), spec(), {"claims": [guardrail], "claim_aggregation": {}})
+        self.assertTrue(any("guardrail 主张不能" in entry["reason"] for entry in problems))
+
 
 class EvidenceTests(unittest.TestCase):
     """确定性 Claim 判定与回执。"""
@@ -878,6 +966,63 @@ class EvidenceTests(unittest.TestCase):
                 "nodes": [node("CONFIRMATION", confirmation_metrics(0.05),
                                binding=claim_binding(self.root, registry))]}
         evidence = evaluate_tree(self.root, self.state, tree, registry)
+        self.assertEqual(evidence["claims"][0]["plans"][0]["status"], "MEASUREMENT_INVALID")
+        self.assertEqual(evidence["claims"][0]["status"], "UNTESTED")
+
+    def test_significance_claim_uses_approved_statistical_analysis(self):
+        """显著性主张必须读取已批准统计分析，而不是只看数值改善。"""
+        docs = [{
+            "claim_id": "C1", "statement": "The candidate improves balanced accuracy significantly.",
+            "metric": "balanced_accuracy", "direction": "maximize",
+            "required_stage": "CONFIRMATION",
+            "statistical_requirement": {"test": "paired_t_test", "alternative": "greater", "alpha": 0.05},
+        }]
+        registry = claim_lib.build_registry("research-001", [scientific_hypothesis(docs)])
+        run_directory(self.root, "EXP002-H1")
+        node_item = node("CONFIRMATION", confirmation_metrics(0.05),
+                         binding=claim_binding(self.root, registry))
+        node_item["error_analysis"] = approved_analysis(self.root)
+        tree = {"research_id": "research-001", "hypotheses": [scientific_hypothesis(docs)],
+                "nodes": [node_item]}
+        evidence = evaluate_tree(self.root, self.state, tree, registry)
+        plan = evidence["claims"][0]["plans"][0]
+        self.assertEqual(plan["status"], "MEASURED")
+        self.assertEqual(evidence["claims"][0]["status"], "SUPPORTED")
+        self.assertTrue(plan["receipt"]["statistical_report_id"])
+        self.assertRegex(plan["receipt"]["statistical_report_sha256"], r"^[0-9a-f]{64}$")
+
+    def test_non_significant_positive_effect_is_not_supported(self):
+        """统计检验不显著时，正向改善只能判为证据不足。"""
+        docs = [{
+            "claim_id": "C1", "statement": "The candidate improves balanced accuracy significantly.",
+            "metric": "balanced_accuracy", "direction": "maximize",
+            "required_stage": "CONFIRMATION",
+            "statistical_requirement": {"test": "paired_t_test", "alternative": "greater", "alpha": 0.05},
+        }]
+        registry = claim_lib.build_registry("research-001", [scientific_hypothesis(docs)])
+        run_directory(self.root, "EXP002-H1")
+        node_item = node("CONFIRMATION", confirmation_metrics(0.05),
+                         binding=claim_binding(self.root, registry))
+        node_item["error_analysis"] = approved_analysis(self.root, p_adjusted=0.2)
+        tree = {"research_id": "research-001", "hypotheses": [scientific_hypothesis(docs)],
+                "nodes": [node_item]}
+        evidence = evaluate_tree(self.root, self.state, tree, registry)
+        self.assertEqual(evidence["claims"][0]["plans"][0]["outcome"], "INCONCLUSIVE")
+        self.assertEqual(evidence["claims"][0]["status"], "INCONCLUSIVE")
+
+    def test_invalid_pilot_measurement_is_not_reported_as_pending(self):
+        """Pilot 回执无效时必须显示未检验，不能伪装成仍在等待测量。"""
+        item = claim("C1", [plan(
+            "balanced_accuracy", stage="PILOT", scope="FEASIBILITY_ONLY", tier="PILOT",
+            rule={"type": "feasibility_threshold", "metric": "balanced_accuracy",
+                  "direction": "maximize", "minimum_value": 0.8})],
+            scope="FEASIBILITY_ONLY", tier="PILOT")
+        registry = self.registry([item])
+        run_directory(self.root, "EXP001-H1")
+        tree = {"research_id": "research-001", "hypotheses": [hypothesis([item])],
+                "nodes": [node("PILOT", confirmation_metrics(0.05))]}
+        evidence = evaluate_hypothesis(self.root, self.state, tree, tree["hypotheses"][0],
+                                       registry, claim_lib.registry_sha256(registry))
         self.assertEqual(evidence["claims"][0]["plans"][0]["status"], "MEASUREMENT_INVALID")
         self.assertEqual(evidence["claims"][0]["status"], "UNTESTED")
 
@@ -1010,6 +1155,33 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(record["status"], "MEASUREMENT_INVALID")
         self.assertIsNone(record["receipt"])
         self.assertIn("缺少完整 Claim Contract 绑定", record["status_reason"])
+
+    def test_derived_hypothesis_does_not_inherit_parent_claim_evidence(self):
+        """v2 新登记的 H1-R1 不能复用 H1 的旧测量回执。"""
+        h1 = scientific_hypothesis([scientific_claim()])
+        derived = {**h1, "hypothesis_id": "H1-R1",
+                   "scientific_claims": [scientific_claim()]}
+        v1 = claim_lib.build_registry("research-001", [h1])
+        claim_lib.freeze_registry(self.root, v1)
+        v2 = claim_lib.extend_registry(
+            self.root, "research-001", [h1, derived],
+            change_reason="批准 H1-R1 后扩展 Registry")
+        run_directory(self.root, "EXP002-H1")
+        tree = {
+            "research_id": "research-001",
+            "hypotheses": [{"hypothesis_id": "H1", "status": "ACTIVE"},
+                           {"hypothesis_id": "H1-R1", "status": "ACTIVE"}],
+            "nodes": [node("CONFIRMATION", confirmation_metrics(0.05),
+                           binding=claim_binding(self.root, v2))],
+        }
+        evidence = evaluate_tree(self.root, self.state, tree, v2)
+        hypotheses = {item["hypothesis_id"]: item for item in evidence["hypotheses"]}
+        self.assertEqual(hypotheses["H1"]["status"], "SUPPORTED")
+        self.assertNotEqual(hypotheses["H1-R1"]["status"], "SUPPORTED")
+        derived_claims = [claim for claim in evidence["claims"] if claim["hypothesis_id"] == "H1-R1"]
+        self.assertTrue(derived_claims)
+        self.assertTrue(all(plan["receipt"] is None
+                            for claim in derived_claims for plan in claim["plans"]))
 
     def test_not_applicable_does_not_generate_claim_evidence(self):
         """NOT_APPLICABLE 不生成 Claim Evidence，也不隐式构建 Registry。"""

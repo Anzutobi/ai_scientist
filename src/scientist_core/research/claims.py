@@ -821,6 +821,17 @@ def coverage_issues(hypothesis: Mapping, spec: Mapping, entry: Mapping) -> list[
             # 第二层：只有当前实验阶段才检查指标声明、统计计划和流程执行。
             if plan["required_stage"] != stage:
                 continue
+            primary_metric = spec.get("primary_metric")
+            if plan.get("role") == "primary" and primary_metric and metric != primary_metric:
+                issues.append({
+                    "field": path,
+                    "reason": f"primary 科学主张必须由当前阶段实验主指标 {primary_metric} 测量",
+                })
+            if plan.get("role") == "guardrail" and primary_metric and metric == primary_metric:
+                issues.append({
+                    "field": path,
+                    "reason": "guardrail 主张不能与实验主指标共用同一指标",
+                })
             if metric not in declared:
                 issues.append({"field": path,
                                "reason": f"当前阶段 {stage} 的实验没有声明指标 {metric}"})

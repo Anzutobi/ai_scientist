@@ -330,7 +330,7 @@ def _claim_registry_consistent(claims: list[dict], statuses: dict[str, str]) -> 
         if supports - set(statuses):
             return False
         if claim.get("claim_type") == "confirmatory" and any(
-                statuses.get(hypothesis_id) == "CONTRADICTED" for hypothesis_id in supports):
+                statuses.get(hypothesis_id) != "SUPPORTED" for hypothesis_id in supports):
             return False
     return True
 

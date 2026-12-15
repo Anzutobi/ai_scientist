@@ -565,7 +565,7 @@ class ResearchWriterTests(unittest.TestCase):
             self.assertIn("95% confidence interval", tex)
 
     def test_writer_claim_registry_gate_rejects_confirmatory_contradiction(self):
-        """被 Claim 证据快照反驳的假设不能被写成确认性结论。"""
+        """只有 SUPPORTED 的假设才能被写成确认性结论。"""
         from scientist_core.research.writer import _claim_registry_consistent
 
         claim = {"claim_type": "confirmatory", "supports": ["H1"]}
@@ -574,6 +574,9 @@ class ResearchWriterTests(unittest.TestCase):
             [{**claim, "claim_type": "negative_result"}], {"H1": "CONTRADICTED"}))
         self.assertTrue(_claim_registry_consistent([claim], {"H1": "SUPPORTED"}))
         self.assertFalse(_claim_registry_consistent([{**claim, "supports": ["H9"]}], {"H1": "SUPPORTED"}))
+        for status in ("INCONCLUSIVE", "UNTESTED", "MEASUREMENT_INVALID",
+                       "PRELIMINARY_SUPPORT", "LEGACY_UNSTRUCTURED"):
+            self.assertFalse(_claim_registry_consistent([claim], {"H1": status}))
 
     def test_writer_uses_deterministic_result_claim_as_single_quantitative_source(self):
         """程序结果 Claim 是定量事实唯一来源，重复数字的 LLM Claim 被丢弃。"""

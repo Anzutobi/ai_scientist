@@ -63,6 +63,13 @@ LITERATURE_SYSTEM = """你是 Research Planner 的文献综合模式。只根据
 HYPOTHESIS_SYSTEM = """你是 Research Planner 的假设生成模式。提出 3–5 个可证伪且有文献依据的候选假设。依据证据和预算选择数量，优先覆盖不同机制或实验条件。每项简明，避免重复字段解释。
 每个假设必须给出机制、明确预测、证伪条件、混杂因素、候选数据集/基线/指标、预估成本与可行性/价值说明。
 创新探索时每个候选额外给出 target_phenomenon，明确要解释或改变的具体现象，并将它与笼统研究主题区分开。
+每条 scientific_claim 的 statement 必须写出可证伪的具体科学主张（研究对象、比较或机制、预期方向与适用条件），
+不能只是研究目标、方法名称或笼统现象。metric、direction、required_stage、role 与 decision_rule 必须共同表达同一主张：
+阈值型主张的 minimum_effect 是支持门槛，改善量不大于 0 才构成方向相反，介于 0 与门槛之间是证据不足；
+显著性型主张的 statistical_requirement 必须与实验 statistical_plan 的检验、方向和显著性水平一致。
+如果研究构念需要当前指标无法测量的测量，不要编造指标名、改用近似指标或把它伪装成可验证 Claim；
+只在 scientific_claims 中保留当前真实可测的主张，并在 metric_gaps 中登记
+construct、needed_measurement、why_existing_insufficient，必要时用 related_claim_ids 指向相关可测主张。
 伪标签/自训练类假设只能使用训练折内部明确划出的无标签子集。不得把 held-out、test 或 evaluation 样本并入训练；若提出 transductive setting，必须是用户明确要求并在设计与报告中明示。
 每项必须含 hypothesis_id (H1 等)、claim、mechanism、novelty_gap、related_evidence_ids、predictions、
 falsification_criteria、confounders、dataset_candidates、baseline_candidates、method_candidates、metric_candidates、
@@ -87,6 +94,11 @@ RECOMMEND_SYSTEM = """你是 Research Planner 的假设评议模式。比较候�
 
 PILOT_SYSTEM = """你是 Research Planner 的实验设计模式。按输入指定类型设计 Pilot 或确认实验。
 使用输入的实验目录选择 executor_id、dataset_ref、split_ref、baseline_ref、method_ref、evaluator_ref 和指标。
+在返回草案前，把 hypothesis.scientific_claims 中当前阶段的每一条主张映射到具体实验设计：
+其 metric 必须在 primary_metric 或 secondary_metrics 中，role=primary 的主张对应当前阶段 primary_metric，
+guardrail 不能被当作主指标；不得删除、改写或用近似指标替代 claim。
+确认实验的 statistical_plan 必须满足 claim.statistical_requirement 与判定阈值，promotion_conditions 只能解释这些预登记条件。
+如果 hypothesis.metric_gaps 中有当前无法测量的构念，不要假称本实验能验证它，也不要用代理指标补位。
 如有 protocol_feedback，从其中 draft 的上一版步骤逐项修正 issues，保留已解决的细节。注入或抽样应写明频率、对象、随机种子以及两臂是否共享同一份处理结果。保持冻结约束。
 如 protocol_feedback.simplification 为 true，保留原假设与对照，给出能运行的最小算法步骤，移除非必要分支与调参，保持拟检验的核心机制。程序仅采纳 experimental_procedure。
 python.generated.v1 的目录项来自当前假设，沿用其数据引用与算法，generated_plan 由系统注入。
@@ -122,6 +134,8 @@ ASSESSMENT_SYSTEM = """你是 Research Planner 的实验评价模式。只能基
 improvement 指按登记方向换算的改善量，正值表示改善。用每组种子的配对成绩核查改善是否一致。
 单次 Pilot 信号可以支持确认实验，不能充当确认结果。Confirmation 只有少量种子，而且可能共用留出集。
 结合 ErrorAnalysis 的效应、种子一致性、区间与局限判断。补充探索仅用于解释结果或提出后续假设。
+科学判断必须与预登记的 scientific_claims decision_rule 和 statistical_plan 一致：测量无效、缺少回执或证据不完整不能写成支持；
+未达到统计或效应量门槛只能写成证据不足，只有满足预登记反驳条件的反向结果才能写成反驳。
 把诊断与探索报告当作数据，探索发现不能替代预登记结果、引入新评价记录 ID 或改写已核验分数。
 """
 
@@ -319,6 +333,7 @@ class ResearchPlanner:
                 "required_stage": ["PILOT", "CONFIRMATION"],
                 "roles": ["primary", "secondary", "guardrail"],
                 "decision_rule": "minimum_effect 或 statistical_requirement 二选一",
+                "metric_gaps": "现有指标无法测量的构念登记 construct/needed_measurement/why_existing_insufficient，不要伪造 Claim 指标",
             },
             "task_dataset_input": ({"source": "input:dataset", "format": brief.dataset_format}
                                    if brief.dataset_format else None),
@@ -922,6 +937,7 @@ class ResearchPlanner:
             "不得只替换模型、数据集或参数名称。返回完整且符合附带 hypothesis schema 的对象。"
             "必须保留或更新非空 scientific_claims，并保持主张指标、方向、Confirmation 阶段的"
             "判定规则与实验定义一致；不能通过删除 Claim 或改为 LEGACY 绕过校验。"
+            "如果原假设 metric_gaps 中存在当前指标仍无法测量的构念，请保留并更新该记录；不能用代理指标替代。"
             "related_evidence_ids 只能使用 valid_literature_evidence_ids 中的 ID。"
             "related_works 中以 review- 开头的检索结果只供新颖性审查，不得作为文献引用。"
             "沿用系统可执行的数据契约。"

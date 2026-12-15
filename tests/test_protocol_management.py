@@ -12,6 +12,7 @@ from scientist_core.research.generated_worker import train
 from scientist_core.research.manager import ExperimentManager
 from scientist_core.research.protocol_management import ProtocolChangeRequested, ProtocolManagement, digest
 from scientist_core.research.resources import GENERATED, generated_entry
+from scientist_core.research.writer import build_writer_input
 from tests.test_research_manager import FakePlanner, FakeSupervisor, experiment, plan_fixture
 
 APPROVE = {"verdict": "APPROVED", "reason": "设计和已核对的证据支持有限范围的试验。",
@@ -44,6 +45,81 @@ class ProtocolTests(unittest.TestCase):
         """用不同接口注入 Planner 和独立审稿人。"""
         protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
         return ExperimentManager(self.root, self.state, self.task, planner, self.supervisor, protocol=protocol)
+
+    def test_required_claim_evidence_reaches_supported_through_protocol_binding(self):
+        """真实 Manager/Protocol 绑定与已核验结果可让确认性 Claim 得到 SUPPORTED。"""
+        manager = self.manager(FakePlanner(), lambda _: APPROVE)
+        tree = manager.run()
+        self.assertEqual(tree["status"], "FEASIBILITY_COMPLETE")
+        evidence = read_json(self.root / "research" / "claim_evidence.json")
+        statuses = {item["hypothesis_id"]: item["status"] for item in evidence["hypotheses"]}
+        self.assertEqual(statuses["H1"], "SUPPORTED")
+        self.assertTrue(all(claim["status"] == "SUPPORTED" for claim in evidence["claims"]
+                            if claim["hypothesis_id"] == "H1"))
+
+    def test_contradicted_claim_prevents_manager_success_terminal_state(self):
+        """数值结果反驳预登记 Claim 时，Manager 不能保留成功终态。"""
+        class ContradictingSupervisor(FakeSupervisor):
+            def execute(self, research_id, spec, directory, pilot_directory=None):
+                result = super().execute(research_id, spec, directory, pilot_directory)
+                result["metrics"].update(
+                    baseline_accuracy=0.9, candidate_accuracy=0.8,
+                    delta_accuracy=-0.1, improvement_accuracy=-0.1,
+                    baseline_macro_f1=0.9, candidate_macro_f1=0.8,
+                    delta_macro_f1=-0.1, improvement_macro_f1=-0.1,
+                )
+                return result
+
+        supervisor = ContradictingSupervisor()
+        supervisor.evaluators = self.supervisor.evaluators
+        self.supervisor = supervisor
+        tree = self.manager(FakePlanner(), lambda _: APPROVE).run()
+        self.assertEqual(tree["status"], "INCONCLUSIVE")
+        evidence = read_json(self.root / "research" / "claim_evidence.json")
+        statuses = {item["hypothesis_id"]: item["status"] for item in evidence["hypotheses"]}
+        self.assertEqual(statuses["H1"], "CONTRADICTED")
+        self.assertEqual(next(item for item in tree["hypotheses"]
+                             if item["hypothesis_id"] == "H1")["status"], "CONTRADICTED")
+
+    def test_invalid_measurement_prevents_manager_success_terminal_state(self):
+        """Claim 回执无效时，Manager 不能以确认成功终态结束。"""
+        class MissingRegistrationSupervisor(FakeSupervisor):
+            def execute(self, research_id, spec, directory, pilot_directory=None):
+                result = super().execute(research_id, spec, directory, pilot_directory)
+                (directory / "evaluator_registration.json").unlink()
+                return result
+
+        supervisor = MissingRegistrationSupervisor()
+        supervisor.evaluators = self.supervisor.evaluators
+        self.supervisor = supervisor
+        tree = self.manager(FakePlanner(), lambda _: APPROVE).run()
+        self.assertEqual(tree["status"], "INCONCLUSIVE")
+        evidence = read_json(self.root / "research" / "claim_evidence.json")
+        h1_plans = [plan for claim in evidence["claims"] if claim["hypothesis_id"] == "H1"
+                    for plan in claim["plans"]]
+        self.assertTrue(any(plan["status"] == "MEASUREMENT_INVALID" for plan in h1_plans))
+
+    def test_protocol_blocked_manager_cannot_reach_reportable_success_stage(self):
+        """候选协议被阻断或等待人工时，Writer 不能生成论文。"""
+        def blocking_reviewer(messages):
+            payload = json.loads(messages[-1]["content"])
+            if payload.get("protocol_review_kind") in {"charter", "evaluation"}:
+                return APPROVE
+            return {"verdict": "NEEDS_REVISION", "reason": "阻断测试协议的固定缺陷。",
+                    "issues": [{"issue_id": "blocking-protocol", "category": "protocol",
+                                "field": "promotion_conditions", "reason": "测试用阻断缺陷。",
+                                "action": "必须修订该字段"}], "evidence_refs": []}
+
+        tree = self.manager(FakePlanner(), blocking_reviewer).run()
+        self.assertIn(tree["status"], {"PROTOCOL_BLOCKED", "WAITING_HUMAN"})
+        self.assertTrue(all(item["status"] == "BLOCKED_PROTOCOL"
+                            for item in tree["hypotheses"]))
+        write_json_atomic(self.root / "state.json", self.state)
+        (self.root / "task.yaml").write_text(
+            (Path(__file__).resolve().parents[1] / "configs/feasibility_task.yaml").read_text(
+                encoding="utf-8"), encoding="utf-8")
+        with self.assertRaisesRegex(ContractError, "not reached a reportable outcome"):
+            build_writer_input(self.root)
 
     def test_outdated_charter_review_is_versioned_with_idea_phase_context(self):
         """新审查规则复核旧版 Charter，并说明创新候选在后续阶段生成。"""

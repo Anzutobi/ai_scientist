@@ -128,9 +128,21 @@ class FakeSupervisor:
         seeds = spec["seeds"]
         metric_base = {"PILOT": 0.8, "CONFIRMATION": 0.81}[spec["experiment_kind"]]
         metrics = {"baseline_accuracy": metric_base, "candidate_accuracy": metric_base + 0.05,
-                   "delta_accuracy": 0.05, "delta_accuracy_sd": 0.01,
+                   "delta_accuracy": 0.05, "improvement_accuracy": 0.05,
+                   "delta_accuracy_sd": 0.01,
                    "baseline_macro_f1": metric_base, "candidate_macro_f1": metric_base + 0.05,
-                   "delta_macro_f1": 0.05, "delta_macro_f1_sd": 0.01, "n_seeds": float(len(seeds))}
+                   "delta_macro_f1": 0.05, "improvement_macro_f1": 0.05,
+                   "delta_macro_f1_sd": 0.01, "n_seeds": float(len(seeds))}
+        directory.mkdir(parents=True, exist_ok=True)
+        write_json_atomic(directory / "manifest.json", {
+            "run_id": directory.name, "status": "VERIFIED",
+            "evaluation_ids": ["evaluation-1", "evaluation-2"], "protocol_sha256": "a" * 64,
+        })
+        write_json_atomic(directory / "evaluator_registration.json", {
+            "evaluator_ref": "generated.metrics.v1", "status": "APPROVED",
+            "implementation_sha256": "a" * 64,
+        })
+        write_json_atomic(directory / "resources" / "manifest.json", {"files": []})
         result = {"run_id": directory.name, "verification_status": "VERIFIED", "metrics": metrics,
                   "evaluation_ids": ["evaluation-1", "evaluation-2"], "cells": []}
         self.results[directory.name] = result

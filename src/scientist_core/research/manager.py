@@ -2257,12 +2257,36 @@ class ExperimentManager:
             snapshot = evaluate_tree(self.root, self.state, tree, self.claim_registry,
                                      mode=self.claim_contract)
             write_snapshot(self.root, snapshot)
+            if self.claim_contract == CLAIM_MODE_REQUIRED and self.protocol is not None:
+                self._reconcile_claim_outcome(tree, snapshot)
         except (ContractError, OSError, KeyError, TypeError, ValueError) as error:
             if self.claim_contract == CLAIM_MODE_REQUIRED:
                 raise ContractError(f"Claim Evidence 生成失败 · {error}") from error
             # 历史 LEGACY 运行保留可恢复执行，但把失败原因写入 Research Tree 事件。
             self._save(tree, "CLAIM_EVIDENCE_FAILED", tree.get("research_id") or "research",
                        details={"reason": str(error)[:500]})
+
+    def _reconcile_claim_outcome(self, tree: dict, snapshot: dict) -> None:
+        """防止 Planner 成功终态与确定性 Claim Evidence 冲突；只降级为证据不足或反驳。"""
+        if tree.get("status") != "FEASIBILITY_COMPLETE":
+            return
+        evidence_statuses = {
+            item["hypothesis_id"]: item["status"] for item in snapshot.get("hypotheses", [])
+        }
+        supported = {key for key, value in evidence_statuses.items() if value == "SUPPORTED"}
+        confirmed = {item["hypothesis_id"] for item in tree.get("hypotheses", [])
+                     if item.get("status") == "CONFIRMED_WITHIN_SCOPE"}
+        if (confirmed and confirmed <= supported) or (not confirmed and supported):
+            return
+        for hypothesis in tree.get("hypotheses", []):
+            if hypothesis.get("status") != "CONFIRMED_WITHIN_SCOPE":
+                continue
+            evidence_status = evidence_statuses.get(hypothesis["hypothesis_id"])
+            hypothesis["status"] = (
+                "CONTRADICTED" if evidence_status == "CONTRADICTED" else "INCONCLUSIVE")
+        tree["status"] = "INCONCLUSIVE"
+        tree["termination_reason"] = "确定性 Claim Evidence 未支持确认性结论，研究不能以成功终态结束。"
+        self._save(tree, "CLAIM_EVIDENCE_BLOCKED_CONCLUSION", tree["research_id"])
 
 
 def _render_derived_hypothesis(hypothesis: dict, audit: dict) -> str:
