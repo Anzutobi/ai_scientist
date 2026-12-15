@@ -9,7 +9,7 @@ import re
 from tempfile import NamedTemporaryFile
 
 from ..contracts.loader import read_json
-from .generated_evaluator import DIRECTIONS, validate_metrics
+from .generated_evaluator import AUDIT_METRICS, DIRECTIONS, PROBABILITY_METRICS, validate_metrics
 
 METRIC_CONSTRUCTS = {
     "accuracy": ("classification_performance",),
@@ -29,6 +29,92 @@ METRIC_CONSTRUCTS = {
     "silhouette": ("clustering_quality",),
     "exact_match": ("exact_match", "classification_performance"),
 }
+
+# Metric Raw Inputs 与 Metric Result/Statistical Aggregation 分开登记。
+# 当前执行器只支持这些真实存在的输入来源；未知指标不使用隐式默认契约。
+PREDICTION_RECIPES = (set(DIRECTIONS) - PROBABILITY_METRICS - AUDIT_METRICS
+                      - {"silhouette", "selection_stability_jaccard"}) | {
+                          "mean_formula", "confusion_formula"}
+
+
+def _contract(input_source: str, *, operation: str, scope: str, outputs: list[str],
+              raw_inputs: list[str], provenance: str, aggregation: str = "paired_improvement",
+              limitation: str | None = None, formal_claim_allowed: bool = True) -> dict:
+    producer = {"operation": operation, "scope": scope, "required_outputs": list(outputs)}
+    if input_source == "selection_sets":
+        producer["minimum_resamples"] = 2
+    contract = {
+        "input_source": input_source, "input_producer": producer,
+        "raw_inputs": list(raw_inputs), "metric_result": "scalar_metric_value",
+        "statistical_aggregation": aggregation, "analysis_unit": "paired_seed",
+        "provenance": provenance, "formal_claim_allowed": formal_claim_allowed,
+    }
+    if limitation:
+        contract["limitation"] = limitation
+    return contract
+
+
+def measurement_contract(metric_name: str, definition: dict | None = None) -> dict | None:
+    """返回指标原始输入、Producer 与统计聚合的分层契约；未知指标返回 None。"""
+    recipe = _metric_recipe(metric_name, definition)
+    if recipe is None:
+        return None
+    if recipe in PROBABILITY_METRICS:
+        return _contract(
+            "probabilities", operation="probability_predictions", scope="feature_matrix_only",
+            outputs=["predictions", "probabilities"],
+            raw_inputs=["predictions", "probabilities", "reference_labels"],
+            provenance="execution_bound",
+        )
+    if recipe == "silhouette":
+        return _contract(
+            "features", operation="training_fold_split", scope="feature_matrix_only",
+            outputs=["features", "predictions"], raw_inputs=["features", "cluster_assignments"],
+            provenance="execution_bound",
+        )
+    if recipe in AUDIT_METRICS:
+        return _contract(
+            "pseudo_label_audit", operation="pseudo_label_pool", scope="training_fold_only",
+            outputs=["pseudo_label_audit"], raw_inputs=["pseudo_label_audit"],
+            provenance="executor_audited",
+        )
+    if recipe == "selection_stability_jaccard":
+        return _contract(
+            "selection_sets", operation="repeated_subsampling", scope="training_fold_only",
+            outputs=["selection_sets"], raw_inputs=["selection_sets"],
+            provenance="worker_reported_only", aggregation="paired_improvement",
+            limitation=("当前 Executor 只核验 Worker 返回的多个特征集合，未独立验证其来自重复子采样；"
+                        "缺少可核验的 resample_id、训练折哈希或选择器哈希，不能据此宣称完整过程溯源。"),
+            formal_claim_allowed=False,
+        )
+    if recipe in PREDICTION_RECIPES:
+        return _contract(
+            "predictions", operation="metric_only", scope="feature_matrix_only",
+            outputs=["predictions"], raw_inputs=["predictions", "reference_labels"],
+            provenance="execution_bound",
+        )
+    return None
+
+
+def _metric_recipe(metric_name: str, definition: dict | None) -> str | None:
+    if isinstance(definition, dict) and definition.get("recipe"):
+        recipe = str(definition["recipe"])
+        if recipe != "registered":
+            return recipe
+        return _registered_recipe(metric_name)
+    if metric_name in DIRECTIONS:
+        return metric_name
+    return _registered_recipe(metric_name)
+
+
+def _registered_recipe(metric_name: str) -> str | None:
+    try:
+        path = _file(metric_name)
+    except ValueError:
+        return None
+    if not path.is_file():
+        return None
+    return str(_read(metric_name)["snapshot"]["definition"].get("recipe"))
 
 
 def endpoint_problem(hypothesis: dict, directions: dict) -> str | None:
@@ -77,6 +163,10 @@ def _read(name: str) -> dict:
     if (snapshot.get("name") != name or _digest(snapshot) != record.get("registration_sha256")
             or not re.fullmatch(r"[0-9a-f]{64}", record.get("first_review_sha256", ""))):
         raise ValueError(f"登记指标 {name} 的内容与摘要不符")
+    if "measurement_contract" in snapshot:
+        expected = measurement_contract(name, snapshot.get("definition"))
+        if expected != snapshot["measurement_contract"]:
+            raise ValueError(f"登记指标 {name} 的测量输入契约与定义不一致")
     return record
 
 
@@ -140,7 +230,11 @@ def publish_metric(name: str, definition: dict, task_type: str, source: dict, re
     validate_metrics({name: definition}, task_type)
     if not re.fullmatch(r"[0-9a-f]{64}", review_sha):
         raise ValueError("项目登记需要已批准审核记录的 SHA-256")
-    snapshot = {"name": name, "definition": definition, "task_type": task_type, "source": source}
+    contract = measurement_contract(name, definition)
+    if contract is None:
+        raise ValueError(f"指标 {name} 的配方没有可核验的测量输入契约")
+    snapshot = {"name": name, "definition": definition, "task_type": task_type, "source": source,
+                "measurement_contract": contract}
     identity = _digest(snapshot)
     path = _file(name)
     path.parent.mkdir(exist_ok=True, parents=True)

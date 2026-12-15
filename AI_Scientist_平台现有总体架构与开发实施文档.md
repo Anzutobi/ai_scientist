@@ -2884,6 +2884,36 @@ REQUIRED 研究中 Registry 不一致、缺少假设条目或证据计算失败�
 - 未提供任意 Claim 修改的通用迁移流程；人工迁移仍需经过完整版本冻结与历史证据保留。
 - 本机制只解决当前真实支持的 Claim/测量路径，不等同于覆盖所有领域的通用方法注册中心。
 
+## 25.7 Step 2A：Measurement Contract
+
+Claim 的测量来源不再统一写成 `metric_value / metric_only`。`metric_registry.py` 按现有
+Evaluator 配方提供真实输入契约，并区分三个层次：
+
+1. **Metric Raw Inputs**：计算指标需要的预测、概率、特征/簇分配、审计记录或特征集合；
+2. **Metric Result**：评分器计算的最终指标值，由 Supervisor 核验；
+3. **Statistical Aggregation**：不同实验臂/种子/实验单位之间的配对改善与统计汇总。
+
+当前映射：
+
+| 指标配方 | 原始输入来源 | Producer | 说明 |
+|---|---|---|---|
+| accuracy、macro_f1、balanced_accuracy、mae、rmse、ari、nmi、公式误差等预测型指标 | `predictions` | `metric_only` + `predictions` 输出 | 参考标签由评价器从隔离的 reference 提供，不由 Worker 传入 |
+| ece、brier_score、probability_formula | `probabilities` | `probability_predictions` + `predictions/probabilities` 输出 | 需要概率矩阵与参考标签 |
+| silhouette | `features` | `training_fold_split` + `features/predictions` 输出 | 需要特征表示与簇分配 |
+| pseudo_label_accuracy、pseudo_label_coverage、audit_formula | `pseudo_label_audit` | `pseudo_label_pool` + `pseudo_label_audit` 输出 | Executor 从冻结训练折审计标签核验 Worker pseudo_labels 后生成 |
+| selection_stability_jaccard | `selection_sets` | `repeated_subsampling` + `selection_sets` 输出 | 仅核验 Worker 返回多个集合；不虚构 resample_id、training_fold_sha256 或 selection_method_hash |
+
+已注册的自定义指标在发布快照中保存对应 `measurement_contract`，该字段与定义一起参与
+`registration_sha256`；旧注册记录仍按兼容方式读取。未知指标或没有明确契约的配方不会被
+自动赋予 `metric_value / metric_only`，会在编译 Claim 时明确失败。
+
+`selection_stability_jaccard` 的当前执行器没有独立的重复子采样来源记录；契约将其标记为
+来源受限并禁止用于 Confirmation 的正式科学结论（可保留为探索性/可行性测量）。若要提升为
+完整正式证据，需要后续执行器记录可独立核验的重复单位、训练折身份与选择器身份，而不是在
+Planner Prompt 或测试夹具中伪造这些字段。
+
+本步骤不改变 Claim 最终状态判定语义，也不实施完整的 Step 2B。
+
 ---
 
 # 附录 A：主要现有目录与目标模块映射

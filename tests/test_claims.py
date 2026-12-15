@@ -10,6 +10,7 @@ import unittest
 from scientist_core.contracts.loader import ContractError, now_iso, read_json, write_json_atomic
 from scientist_core.research import claims as claim_lib
 from scientist_core.research.claim_evidence import evaluate_hypothesis, evaluate_tree, write_snapshot
+from scientist_core.research.metric_registry import measurement_contract
 from scientist_core.research.protocol_compiler import compile_protocol
 
 HEX = "a" * 64
@@ -17,12 +18,18 @@ HEX = "a" * 64
 
 def plan(metric: str, *, stage: str = "CONFIRMATION", scope: str = "REGISTERED_SCIENTIFIC_CLAIM",
          tier: str = "CONFIRMATORY", rule: dict | None = None, producer: dict | None = None,
-         input_source: str = "metric_value", role: str = "primary") -> dict:
+         input_source: str | None = None, role: str = "primary") -> dict:
     """构造一条测量方案。"""
+    contract = measurement_contract(metric, None)
+    if input_source is None:
+        input_source = contract["input_source"] if contract else "metric_value"
+    if producer is None:
+        producer = (json.loads(json.dumps(contract["input_producer"])) if contract
+                    else {"operation": "metric_only", "scope": "feature_matrix_only"})
     return {
         "metric": metric, "role": role, "required_for_claim": True, "required_stage": stage,
         "analysis_unit": "paired_seed", "input_source": input_source,
-        "input_producer": producer or {"operation": "metric_only", "scope": "feature_matrix_only"},
+        "input_producer": producer,
         "aggregation": "paired_improvement",
         "decision_rule": rule or {"type": "confirmation_threshold", "metric": metric,
                                   "direction": "maximize", "minimum_effect": 0.02,
@@ -244,6 +251,54 @@ def scientific_claim(identifier: str = "C1", metric: str = "balanced_accuracy") 
 class ClaimContractAndLifecycleTests(unittest.TestCase):
     """Claim Contract 校验、动态 Registry 扩展与历史版本绑定。"""
 
+    def test_compiled_claims_inherit_actual_metric_raw_inputs(self):
+        """编译后的测量来源必须区分预测、概率、特征、审计与稳定性集合。"""
+        metrics = {
+            "accuracy": {"recipe": "accuracy", "direction": "maximize"},
+            "ece": {"recipe": "ece", "direction": "minimize"},
+            "silhouette": {"recipe": "silhouette", "direction": "maximize"},
+            "ari": {"recipe": "ari", "direction": "maximize"},
+            "nmi": {"recipe": "nmi", "direction": "maximize"},
+            "selection_stability_jaccard": {"recipe": "selection_stability_jaccard", "direction": "maximize"},
+            "pseudo_label_accuracy": {"recipe": "pseudo_label_accuracy", "direction": "maximize"},
+        }
+        hypothesis = {
+            "hypothesis_id": "H1", "metric_candidates": list(metrics),
+            "generated_plan": {"metrics": metrics},
+            "scientific_claims": [
+                {"claim_id": f"C{index}", "statement": f"Metric {name} improves the target outcome.",
+                 "metric": name, "direction": definition["direction"],
+                 "required_stage": "CONFIRMATION", "minimum_effect": 0.01}
+                for index, (name, definition) in enumerate(metrics.items(), 1)
+            ],
+        }
+        compiled = {claim["measurement_plans"][0]["metric"]: claim["measurement_plans"][0]
+                    for claim in claim_lib.compile_scientific_claims(hypothesis)}
+        self.assertEqual(compiled["accuracy"]["input_source"], "predictions")
+        self.assertEqual(compiled["ece"]["input_source"], "probabilities")
+        self.assertTrue({"predictions", "probabilities"} <=
+                        set(compiled["ece"]["input_producer"]["required_outputs"]))
+        self.assertEqual(compiled["silhouette"]["input_source"], "features")
+        self.assertTrue({"features", "predictions"} <=
+                        set(compiled["silhouette"]["input_producer"]["required_outputs"]))
+        self.assertEqual(compiled["ari"]["input_source"], "predictions")
+        self.assertEqual(compiled["nmi"]["input_source"], "predictions")
+        self.assertEqual(compiled["pseudo_label_accuracy"]["input_source"], "pseudo_label_audit")
+        self.assertEqual(compiled["selection_stability_jaccard"]["input_source"], "selection_sets")
+        self.assertNotIn("metric_value", {plan["input_source"] for plan in compiled.values()})
+
+    def test_unknown_metric_has_no_default_measurement_contract(self):
+        """未知指标不能自动套用 metric_value / metric_only。"""
+        with self.assertRaisesRegex(ContractError, "没有可核验的测量输入契约"):
+            claim_lib.compile_scientific_claims({
+                "hypothesis_id": "H1",
+                "scientific_claims": [{
+                    "claim_id": "C1", "statement": "Unknown metric improves the outcome.",
+                    "metric": "unknown_metric", "direction": "maximize",
+                    "required_stage": "PILOT", "minimum_effect": 0.01,
+                }],
+            })
+
     def test_required_contract_rejects_missing_claim_for_new_research(self):
         """REQUIRED 下新假设缺少 scientific_claims 或判定规则必须失败。"""
         with self.assertRaisesRegex(ContractError, "scientific_claims"):
@@ -461,10 +516,12 @@ class CoverageTests(unittest.TestCase):
 
     def test_selection_sets_require_producer_and_training_scope(self):
         """只写 selection_sets 不等于输入存在，必须核对流程与作用域。"""
-        good = claim("C1", [plan("selection_stability_jaccard", input_source="selection_sets", producer={
-            "operation": "repeated_subsampling", "scope": "training_fold_only", "minimum_resamples": 10,
-            "required_outputs": ["selection_sets", "resample_ids", "source_fold_id"],
-            "required_provenance": ["training_fold_sha256", "selection_method_hash"]})])
+        good = claim("C1", [plan(
+            "selection_stability_jaccard", scope="EXPLORATORY_ONLY", tier="EXPLORATORY",
+            input_source="selection_sets",
+            producer={"operation": "repeated_subsampling", "scope": "training_fold_only",
+                      "minimum_resamples": 10, "required_outputs": ["selection_sets"]})],
+            scope="EXPLORATORY_ONLY", tier="EXPLORATORY")
         self.assertEqual(claim_lib.coverage_issues(hypothesis([good]), spec(),
                                                    {"claims": [good], "claim_aggregation": {}}), [])
         broken = json.loads(json.dumps(good))
@@ -475,10 +532,12 @@ class CoverageTests(unittest.TestCase):
 
     def test_missing_producer_step_is_blocked(self):
         """草案没有产生 selection_sets 的步骤时，协议不能通过。"""
-        item = claim("C1", [plan("selection_stability_jaccard", input_source="selection_sets", producer={
-            "operation": "repeated_subsampling", "scope": "training_fold_only", "minimum_resamples": 10,
-            "required_outputs": ["selection_sets", "resample_ids", "source_fold_id"],
-            "required_provenance": ["training_fold_sha256", "selection_method_hash"]})])
+        item = claim("C1", [plan(
+            "selection_stability_jaccard", scope="EXPLORATORY_ONLY", tier="EXPLORATORY",
+            input_source="selection_sets",
+            producer={"operation": "repeated_subsampling", "scope": "training_fold_only",
+                      "minimum_resamples": 10, "required_outputs": ["selection_sets"]})],
+            scope="EXPLORATORY_ONLY", tier="EXPLORATORY")
         bare = spec()
         bare["experimental_procedure"] = {"candidate": {"steps": [{"operation": "fit_estimator",
                                                                    "input": ["training_fold"],
@@ -514,10 +573,12 @@ class CoverageTests(unittest.TestCase):
 
     def test_compiler_reports_claim_coverage_check(self):
         """compile_protocol 把覆盖问题纳入确定性检查。"""
-        item = claim("C1", [plan("selection_stability_jaccard", input_source="selection_sets", producer={
-            "operation": "repeated_subsampling", "scope": "training_fold_only", "minimum_resamples": 10,
-            "required_outputs": ["selection_sets", "resample_ids", "source_fold_id"],
-            "required_provenance": ["training_fold_sha256", "selection_method_hash"]})])
+        item = claim("C1", [plan(
+            "selection_stability_jaccard", scope="EXPLORATORY_ONLY", tier="EXPLORATORY",
+            input_source="selection_sets",
+            producer={"operation": "repeated_subsampling", "scope": "training_fold_only",
+                      "minimum_resamples": 10, "required_outputs": ["selection_sets"]})],
+            scope="EXPLORATORY_ONLY", tier="EXPLORATORY")
         bare = spec()
         bare["experimental_procedure"] = {"candidate": {"steps": []}}
         compilation = compile_protocol(bare, hypothesis([item]), bare["metric_directions"],
@@ -529,28 +590,83 @@ class CoverageTests(unittest.TestCase):
 
     def test_confirmation_measurement_does_not_block_pilot(self):
         """Confirmation 专用的 selection_sets 不要求 Pilot 流程产生。"""
-        item = claim("C1", [plan("selection_stability_jaccard", input_source="selection_sets", producer={
-            "operation": "repeated_subsampling", "scope": "training_fold_only", "minimum_resamples": 10,
-            "required_outputs": ["selection_sets", "resample_ids", "source_fold_id"],
-            "required_provenance": ["training_fold_sha256", "selection_method_hash"]})])
+        item = claim("C1", [plan(
+            "selection_stability_jaccard", input_source="selection_sets",
+            producer={"operation": "repeated_subsampling", "scope": "training_fold_only",
+                      "minimum_resamples": 10, "required_outputs": ["selection_sets"]})])
         problems = claim_lib.coverage_issues(hypothesis([item]), pilot_spec(),
                                              {"claims": [item], "claim_aggregation": {}})
         self.assertEqual(problems, [])
 
-    def test_pilot_stage_still_requires_declared_metric_and_producer(self):
-        """Pilot 阶段自己的测量仍要指标声明和合法流程。"""
+    def test_prediction_metric_does_not_require_a_fake_procedure_step(self):
+        """普通预测指标由 Worker/Evaluator 契约提供 predictions，不要求伪造协议步骤。"""
         item = claim("C1", [plan(
             "balanced_accuracy", stage="PILOT", scope="FEASIBILITY_ONLY", tier="PILOT",
             input_source="predictions",
             producer={"operation": "metric_only", "scope": "feature_matrix_only",
                       "required_outputs": ["predictions"]},
             rule={"type": "feasibility_threshold", "metric": "balanced_accuracy",
-                  "direction": "maximize", "minimum_value": 0.8})])
+                  "direction": "maximize", "minimum_value": 0.8})],
+            scope="FEASIBILITY_ONLY", tier="PILOT")
         bare = pilot_spec()
         bare["experimental_procedure"] = {"candidate": {"steps": []}}
         problems = claim_lib.coverage_issues(hypothesis([item]), bare,
                                              {"claims": [item], "claim_aggregation": {}})
-        self.assertTrue(any("没有产生 predictions" in entry["reason"] for entry in problems))
+        self.assertEqual(problems, [])
+
+    def test_pilot_selection_sets_still_requires_declared_metric_and_producer(self):
+        """Pilot 中存在 selection_sets 主张时，仍要声明指标与产生步骤。"""
+        item = claim("C1", [plan(
+            "selection_stability_jaccard", stage="PILOT", scope="FEASIBILITY_ONLY",
+            tier="PILOT", input_source="selection_sets",
+            producer={"operation": "repeated_subsampling", "scope": "training_fold_only",
+                      "minimum_resamples": 2, "required_outputs": ["selection_sets"]},
+            rule={"type": "feasibility_threshold", "metric": "selection_stability_jaccard",
+                  "direction": "maximize", "minimum_value": 0.8})],
+            scope="FEASIBILITY_ONLY", tier="PILOT")
+        bare = pilot_spec()
+        bare["secondary_metrics"] = ["selection_stability_jaccard"]
+        bare["metric_directions"]["selection_stability_jaccard"] = "maximize"
+        bare["experimental_procedure"] = {"candidate": {"steps": []}}
+        problems = claim_lib.coverage_issues(hypothesis([item]), bare,
+                                             {"claims": [item], "claim_aggregation": {}})
+        self.assertTrue(any("没有产生 selection_sets" in entry["reason"] for entry in problems))
+
+    def test_jaccard_formal_confirmation_requires_verifiable_source(self):
+        """Jaccard 的 Worker 自报 selection_sets 不能作为正式确认性结论的来源证据。"""
+        item = claim("C1", [plan(
+            "selection_stability_jaccard", input_source="selection_sets",
+            producer={"operation": "repeated_subsampling", "scope": "training_fold_only",
+                      "minimum_resamples": 2, "required_outputs": ["selection_sets"]})])
+        problems = claim_lib.coverage_issues(hypothesis([item]), spec(),
+                                             {"claims": [item], "claim_aggregation": {}})
+        self.assertTrue(any("不能用于 Confirmation 正式科学结论" in entry["reason"]
+                            for entry in problems))
+
+    def test_probability_and_clustering_contracts_are_checked_against_raw_inputs(self):
+        """概率与聚类指标分别使用自身原始输入，不套用 metric_value 或预测输入。"""
+        for metric, direction, source in (
+            ("ece", "minimize", "probabilities"),
+            ("silhouette", "maximize", "features"),
+        ):
+            with self.subTest(metric=metric):
+                generated = {"metrics": {metric: {"recipe": metric, "direction": direction}}}
+                candidate = {
+                    "hypothesis_id": "H1", "metric_candidates": [metric],
+                    "generated_plan": generated,
+                    "scientific_claims": [{
+                        "claim_id": "C1", "statement": f"{metric} measures the target outcome.",
+                        "metric": metric, "direction": direction, "required_stage": "CONFIRMATION",
+                        "minimum_effect": 0.01,
+                    }],
+                }
+                claims = claim_lib.validate_hypothesis_claim_contract(candidate)
+                self.assertEqual(claims[0]["measurement_plans"][0]["input_source"], source)
+                spec = {"experiment_kind": "CONFIRMATION", "primary_metric": metric,
+                        "secondary_metrics": [], "metric_directions": {metric: direction},
+                        "generated_plan": generated}
+                self.assertEqual(claim_lib.coverage_issues(
+                    candidate, spec, {"claims": claims, "claim_aggregation": {}}), [])
 
 
 class EvidenceTests(unittest.TestCase):

@@ -5,9 +5,10 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 from scientist_core.contracts.loader import validate_artifact
-from scientist_core.research.generated_evaluator import score, validate_metrics
+from scientist_core.research.generated_evaluator import score, supported_recipes, validate_metrics
 from scientist_core.research.metric_registry import (
-    endpoint_problem, expand_registered_metrics, publish_metric, registered_metrics, verified_metric_source,
+    endpoint_problem, expand_registered_metrics, measurement_contract, publish_metric,
+    registered_metrics, verified_metric_source,
 )
 
 
@@ -20,6 +21,18 @@ class MetricRegistrationTests(unittest.TestCase):
         self.assertEqual(validate_metrics(raw["metrics"], "classification"), {"macro_f1": [0, 1]})
         frozen = expand_registered_metrics(raw)
         self.assertNotIn("checks", frozen["metrics"]["macro_f1"])
+
+    def test_measurement_contracts_cover_all_currently_supported_recipes(self):
+        """当前支持的配方都有明确原始输入契约，不再默认使用 metric_value。"""
+        for task_type, has_targets in (("classification", True), ("regression", True),
+                                       ("structured", True), ("clustering", True),
+                                       ("clustering", False)):
+            for recipe in supported_recipes(task_type, has_targets=has_targets):
+                with self.subTest(task_type=task_type, recipe=recipe, has_targets=has_targets):
+                    contract = measurement_contract(
+                        recipe, {"recipe": recipe, "direction": "maximize"})
+                    self.assertIsNotNone(contract)
+                    self.assertNotEqual(contract["input_source"], "metric_value")
 
     def test_formula_receives_fixed_independent_inputs(self):
         """只通过手填样例的公式还须在独立输入上产生有限值。"""
@@ -81,6 +94,26 @@ class MetricRegistrationTests(unittest.TestCase):
                 verified_metric_source("sensitivity", {**definition, "positive_label": 0}, "classification", evidence)
             with self.assertRaisesRegex(ValueError, "版本"):
                 expand_registered_metrics({"task_type": "regression", "metrics": refs})
+
+    def test_registered_metric_snapshot_includes_immutable_measurement_contract(self):
+        """已注册自定义指标的输入契约进入不可变快照并参与注册摘要。"""
+        quote = "Sensitivity is the proportion of correctly detected positives."
+        evidence = [{"paper_id": "paper-1", "source_url": "https://example.org/paper",
+                     "fields": {"metrics": [{"quote": quote, "locator": "Methods"}]}}]
+        definition = {"recipe": "confusion_formula", "direction": "maximize", "positive_label": 1,
+                      "paper_id": "paper-1", "source_quote": quote, "formula": "tp/max(1,tp+fn)",
+                      "checks": [{"targets": [1, 0], "predictions": [1, 1], "expected": 1},
+                                 {"targets": [1, 1], "predictions": [0, 1], "expected": .5}]}
+        with tempfile.TemporaryDirectory() as folder, patch.dict("os.environ", SCIENTIST_METRIC_REGISTRY=folder):
+            source = verified_metric_source("sensitivity", definition, "classification", evidence)
+            publish_metric("sensitivity", definition, "classification", source, "a" * 64)
+            import json
+            from pathlib import Path
+            record = json.loads((Path(folder) / "metric-sensitivity.json").read_text(encoding="utf-8"))
+            contract = record["snapshot"]["measurement_contract"]
+            self.assertEqual(contract, measurement_contract("sensitivity", definition))
+            self.assertEqual(contract["input_source"], "predictions")
+            self.assertIn("registration_sha256", record)
 
     def test_probability_and_pseudo_label_scores_use_distinct_inputs(self):
         """用手算参考核对多类 Brier、ECE、训练池覆盖率和准确率。"""

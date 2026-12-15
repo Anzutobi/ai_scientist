@@ -746,7 +746,11 @@ class ResearchPlanner:
             if hypothesis.get("scientific_claims"):
                 claim_ids = set()
                 measured = set(hypothesis.get("metric_candidates", [])) | set(config["metrics"])
-                for claim in compile_scientific_claims(hypothesis):
+                try:
+                    compiled = compile_scientific_claims(hypothesis)
+                except ContractError as exc:
+                    raise PlannerError(str(exc), "scientific_claims") from exc
+                for claim in compiled:
                     validate_claim(claim, source="Planner scientific claim")
                     if claim["claim_id"] in claim_ids:
                         raise PlannerError("科学主张 ID 必须唯一", "scientific_claims")

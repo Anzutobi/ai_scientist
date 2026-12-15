@@ -19,6 +19,7 @@ from jsonschema import Draft7Validator
 
 from ..contracts.loader import (ContractError, load_schema, now_iso, read_json,
                                 validate_artifact, write_json_atomic)
+from .metric_registry import measurement_contract
 
 REGISTRY_DIR = "plan"
 REGISTRY_GLOB = "claims.v*.json"
@@ -44,21 +45,20 @@ CLAIM_NOT_APPLICABLE_MODES = {"KNOWLEDGE_SYNTHESIS", "DATA_EXPLORATION", "EXPLOR
 PRODUCER_CONTRACTS: dict[str, dict[str, Any]] = {
     "metric_value": {"operations": {"metric_only"}, "scopes": None,
                      "outputs": set(), "provenance": set()},
-    "predictions": {"operations": {"metric_only", "training_fold_split", "probability_predictions"},
+    "predictions": {"operations": {"metric_only"},
                     "scopes": None, "outputs": {"predictions"}, "provenance": set()},
     "probabilities": {"operations": {"probability_predictions"}, "scopes": None,
-                      "outputs": {"probabilities"}, "provenance": set()},
-    "features": {"operations": {"training_fold_split", "repeated_subsampling"}, "scopes": None,
-                 "outputs": {"features"}, "provenance": set()},
+                      "outputs": {"predictions", "probabilities"}, "provenance": set()},
+    "features": {"operations": {"training_fold_split"}, "scopes": None,
+                 "outputs": {"features", "predictions"}, "provenance": set()},
     "selection_sets": {
         "operations": {"repeated_subsampling"}, "scopes": {"training_fold_only"},
         "minimum_resamples": 2,
-        "outputs": {"selection_sets", "resample_ids", "source_fold_id"},
-        "provenance": {"training_fold_sha256", "selection_method_hash"},
+        "outputs": {"selection_sets"}, "provenance": set(),
     },
     "pseudo_label_audit": {
         "operations": {"pseudo_label_pool"}, "scopes": {"training_fold_only"},
-        "outputs": {"pseudo_label_audit"}, "provenance": {"training_fold_sha256"},
+        "outputs": {"pseudo_label_audit"}, "provenance": set(),
     },
 }
 
@@ -221,10 +221,26 @@ def normalize_legacy(hypothesis: Mapping, historical_status: str | None = None) 
     }]
 
 
+def _metric_definition(hypothesis: Mapping, metric: str) -> dict | None:
+    generated = hypothesis.get("generated_plan")
+    metrics = generated.get("metrics") if isinstance(generated, Mapping) else None
+    if isinstance(metrics, Mapping) and isinstance(metrics.get(metric), Mapping):
+        return dict(metrics[metric])
+    return None
+
+
 def compile_scientific_claims(hypothesis: Mapping) -> list[dict]:
     """把 Planner 声明的结构化科学主张编译成 Registry Claim；未声明时返回空列表。"""
     claims = []
     for draft in hypothesis.get("scientific_claims") or []:
+        metric = str(draft["metric"])
+        contract = measurement_contract(metric, _metric_definition(hypothesis, metric))
+        if contract is None:
+            raise ContractError(
+                f"科学主张 {hypothesis['hypothesis_id']}-{draft['claim_id']} 的指标 {metric} "
+                "未被实验指标定义覆盖或没有可核验的测量输入契约")
+        producer = dict(contract["input_producer"])
+        producer["required_outputs"] = list(producer.get("required_outputs") or [])
         stage = str(draft["required_stage"])
         tier = (draft.get("evidence_tier")
                 or ("CONFIRMATORY" if stage == "CONFIRMATION" else "PILOT"))
@@ -248,11 +264,12 @@ def compile_scientific_claims(hypothesis: Mapping) -> list[dict]:
             "evidence_tier": tier, "decision_scope": scope,
             "provenance": "PLANNER", "evidence_eligibility": "NEW_CONTRACT",
             "measurement_plans": [{
-                "metric": draft["metric"], "role": draft.get("role", "primary"),
-                "required_for_claim": True, "required_stage": stage, "analysis_unit": "paired_seed",
-                "input_source": "metric_value",
-                "input_producer": {"operation": "metric_only", "scope": "feature_matrix_only"},
-                "aggregation": "paired_improvement", "decision_rule": rule,
+                "metric": metric, "role": draft.get("role", "primary"),
+                "required_for_claim": True, "required_stage": stage,
+                "analysis_unit": contract["analysis_unit"],
+                "input_source": contract["input_source"],
+                "input_producer": producer,
+                "aggregation": contract["statistical_aggregation"], "decision_rule": rule,
             }],
             "aggregation_rule": {"type": "all_required_evidence", "required_plan_indexes": [0]},
         })
@@ -587,7 +604,7 @@ def _producer_execution_issues(claim_id: str, index: int, plan: Mapping,
                                procedure: Mapping) -> list[dict]:
     """当前阶段执行检查：草案流程是否按合法作用域产生该输入。"""
     source = str(plan["input_source"])
-    if source == "metric_value":
+    if source in {"metric_value", "predictions", "probabilities", "features"}:
         return []
     producer = plan["input_producer"]
     outputs = set(producer.get("required_outputs") or [])
@@ -599,7 +616,10 @@ def _producer_execution_issues(claim_id: str, index: int, plan: Mapping,
         blob = " ".join(str(step.get(key, "")) for key in ("operation", "method", "definition", "method_ref"))
         blob += " " + " ".join(str(item) for item in (step.get("diagnostics") or []))
         blob += " " + " ".join(str(item) for item in (step.get("additional_outputs") or []))
-        if producer["operation"] in blob or (outputs and any(name in blob for name in outputs)):
+        aliases = {"pseudo_label_audit": ("pseudo_label_audit", "pseudo_labels", "pseudo_label_pool")}
+        if (producer["operation"] in blob
+                or (outputs and any(name in blob for name in outputs))
+                or any(alias in blob for alias in aliases.get(source, ()))):
             matched = step
     if matched is None:
         return [{"field": path, "reason": f"草案流程没有产生 {source} 的步骤"}]
@@ -610,6 +630,14 @@ def _producer_execution_issues(claim_id: str, index: int, plan: Mapping,
     if source == "selection_sets" and "training_fold" not in inputs:
         issues.append({"field": path, "reason": "特征选择集合必须来自训练折"})
     return issues
+
+
+def _metric_contract_for(hypothesis: Mapping, spec: Mapping, metric: str) -> dict | None:
+    """按当前假设或实验 Spec 的指标定义解析原始输入契约。"""
+    definition = _metric_definition(hypothesis, metric)
+    if definition is None:
+        definition = _metric_definition(spec, metric)
+    return measurement_contract(metric, definition)
 
 
 def coverage_issues(hypothesis: Mapping, spec: Mapping, entry: Mapping) -> list[dict]:
@@ -661,6 +689,25 @@ def coverage_issues(hypothesis: Mapping, spec: Mapping, entry: Mapping) -> list[
             # 第一层：静态能力与契约完整性。
             if metric not in universe:
                 issues.append({"field": path, "reason": f"指标 {metric} 未在假设的指标候选中登记"})
+            contract = _metric_contract_for(hypothesis, spec, metric)
+            if contract is None:
+                issues.append({"field": path,
+                               "reason": f"指标 {metric} 没有可核验的测量输入契约"})
+            else:
+                if plan["input_source"] != contract["input_source"]:
+                    issues.append({
+                        "field": path,
+                        "reason": (f"指标 {metric} 的原始输入应为 {contract['input_source']}，"
+                                   f"不能声明为 {plan['input_source']}"),
+                    })
+                if (not contract.get("formal_claim_allowed", True)
+                        and stage == "CONFIRMATION"
+                        and claim["decision_scope"] == "REGISTERED_SCIENTIFIC_CLAIM"):
+                    issues.append({
+                        "field": path,
+                        "reason": (f"指标 {metric} 缺少可独立核验的测量来源记录，"
+                                   "不能用于 Confirmation 正式科学结论"),
+                    })
             if rule["metric"] != metric:
                 issues.append({"field": f"{path}.decision_rule.metric",
                                "reason": "判定规则的指标与测量指标不一致"})
