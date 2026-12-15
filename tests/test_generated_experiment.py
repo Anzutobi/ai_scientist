@@ -10,6 +10,7 @@ from unittest.mock import patch
 from scientist_core.contracts.loader import now_iso, read_json, write_json_atomic
 from scientist_core.research.execution import SupervisorAdapter
 from scientist_core.research.generated_evaluator import validate_metrics
+from scientist_core.research.metric_artifacts import MANIFEST_NAME, read_metric_artifact_manifest
 from scientist_core.research.generated_worker import _repair_hint
 from scientist_core.research.manager import ExperimentManager
 from scientist_core.research.models import ResearchBrief
@@ -206,6 +207,14 @@ class GeneratedExperimentTests(unittest.TestCase):
                 self.assertEqual(node["spec"]["promotion_conditions"], ["Lower error on paired holdout."])
             pilot, confirmation = [root / "H1/runs" / node["run_id"] for node in nodes]
             self.assertEqual(read_json(pilot / "resources/manifest.json"), read_json(confirmation / "resources/manifest.json"))
+            for directory, expected_split in ((pilot, "PILOT"), (confirmation, "CONFIRMATION")):
+                cell = directory / "cell-01-baseline"
+                manifest, artifact = read_metric_artifact_manifest(cell / MANIFEST_NAME)
+                self.assertEqual(manifest["provenance"]["dataset_split"], expected_split)
+                self.assertEqual(manifest["provenance"]["arm"], "baseline")
+                self.assertEqual(manifest["fields"]["targets"]["semantic"], "reference_values")
+                self.assertEqual(manifest["row_count"], len(read_json(artifact)["sample_ids"]))
+                self.assertIn(MANIFEST_NAME, read_json(cell / "verified.json")["inputs"])
             pilot_split = read_json(pilot / "cell-01-baseline/split.json")
             confirmation_split = read_json(confirmation / "cell-01-baseline/split.json")
             self.assertEqual(pilot_split, read_json(pilot / "cell-01-candidate/split.json"))

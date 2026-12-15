@@ -29,6 +29,7 @@ from .data_intervention import experiment_pairs
 from .experiment_procedure import experiment_arms
 from .generated_worker import (DEFAULT_WORKER_REPAIRS, GeneratedWorkerError, WorkerRepairExhausted,
                                audit_evaluator_inputs, prepare_cells, train)
+from .metric_artifacts import write_cell_metric_manifest
 from .layout import filesystem_path
 from .planner import PlannerError
 from .protocol_management import verify_binding
@@ -930,7 +931,11 @@ class SupervisorAdapter:
                 training = read_json(cell / "worker/training_data.json")
                 if training.get("output_fields"):
                     payload.update(audit_evaluator_inputs(prediction, training, reference, split))
+        if spec["executor_id"] == GENERATED:
+            payload["sample_ids"] = prediction["sample_ids"]
         write_json_atomic(cell / "evaluator_input.json", payload)
+        if spec["executor_id"] == GENERATED:
+            write_cell_metric_manifest(cell, spec, split, payload)
 
     def _invoke(self, module: str, args: list, directory: Path, deadline: float, failure: str) -> None:
         """在限时、隔离包导入路径的子进程中运行固定入口。"""

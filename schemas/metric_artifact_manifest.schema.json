@@ -1,0 +1,41 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object", "additionalProperties": false,
+  "required": ["artifact_id", "artifact_schema_id", "schema_version", "path", "format",
+    "artifact_type", "sha256", "fields", "row_count", "producer", "provenance"],
+  "properties": {
+    "artifact_id": {"type": "string", "minLength": 1},
+    "artifact_schema_id": {"$ref": "#/definitions/hash"},
+    "schema_version": {"const": "1.0"},
+    "path": {"type": "string", "minLength": 1},
+    "format": {"enum": ["json", "csv"]},
+    "artifact_type": {"type": "string", "minLength": 1},
+    "sha256": {"$ref": "#/definitions/hash"},
+    "fields": {
+      "type": "object", "minProperties": 1,
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false, "required": ["semantic", "type", "shape"],
+        "properties": {
+          "semantic": {"type": "string", "minLength": 1},
+          "type": {"enum": ["array", "number", "integer", "string", "boolean", "object"]},
+          "shape": {"type": "array", "items": {"type": ["integer", "null"], "minimum": 0}}
+        }
+      }
+    },
+    "row_count": {"type": "integer", "minimum": 0},
+    "producer": {"type": "string", "minLength": 1},
+    "provenance": {
+      "type": "object", "additionalProperties": false,
+      "required": ["experiment_id", "dataset_split", "seed", "arm", "method", "split_sha256"],
+      "properties": {
+        "experiment_id": {"type": "string", "minLength": 1},
+        "dataset_split": {"enum": ["PILOT", "CONFIRMATION"]},
+        "seed": {"type": "integer", "minimum": 0},
+        "arm": {"enum": ["baseline", "candidate", "control"]},
+        "method": {"type": "string", "minLength": 1},
+        "split_sha256": {"$ref": "#/definitions/hash"}
+      }
+    }
+  },
+  "definitions": {"hash": {"type": "string", "pattern": "^[a-f0-9]{64}$"}}
+}

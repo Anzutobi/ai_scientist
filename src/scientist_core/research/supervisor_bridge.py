@@ -13,6 +13,7 @@ from ..supervisor.experiment_gateway import ToolGateway
 from ..supervisor.protocol import Protocol
 from ..supervisor.registry import registry_paths
 from ..supervisor.tool_interface import dispatch_function_call
+from .metric_artifacts import MANIFEST_NAME, read_metric_artifact_manifest
 from .layout import filesystem_path
 from .protocol_management import verify_binding
 from .resources import GENERATED
@@ -61,6 +62,11 @@ def verify_cell(cell: Path, external_root: Path, research_id: str, experiment_id
             raise ValueError("评价器实现路径越界")
     paths = (cell.parent / "runtime_protocol.yaml", cell / "evaluator_input.json",
              cell.parent / "worker_task.md")
+    metric_manifest_path = cell / MANIFEST_NAME
+    if metric_manifest_path.is_file():
+        metric_manifest, _ = read_metric_artifact_manifest(metric_manifest_path)
+        if metric_manifest["provenance"]["experiment_id"] != experiment_id:
+            raise ValueError("指标原始产物与实验身份不匹配")
     run_dir = cell / "supervisor" / run_id
     gateway = ToolGateway(
         run_dir, *paths, experiment_id=experiment_id, task_id=research_id,
@@ -112,6 +118,8 @@ def verify_cell(cell: Path, external_root: Path, research_id: str, experiment_id
         training_data = cell / "worker/training_data.json"
         if training_data.is_file():
             input_paths.append(training_data)
+        if metric_manifest_path.is_file():
+            input_paths.append(metric_manifest_path)
         counts = read_json(cell / "split.json").get("sample_counts")
         write_json_atomic(cell / "verified.json", {
             **({"sample_counts": counts} if counts else {}),
