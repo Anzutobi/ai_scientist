@@ -149,8 +149,7 @@ python -m scientist_core study --data "D:\我的数据\samples.csv"
 
 `MEM` 和 `EVOLVE` 的设计文档保留在仓库中，但当前仍是占位阶段，不能描述为已经接入的执行路径。
 
-所有阶段的可执行方法都在 `skills/`；运行时不再有单独的提示词文件，编排层把
-「阶段契约 + 技能 + 本次输入路径」拼成一次调用，见 [skills/README.md](skills/README.md)。
+各阶段的科研方法与领域经验以 Skill 形式沉淀在 `skills/`，运行时按阶段、任务领域和用途动态加载多个 Skill；编排层把「阶段契约 + 技能 + 本次输入路径」拼成一次调用，见 [skills/README.md](skills/README.md) 与总体架构文档第 24 章。
 
 阶段与子服务之间用文件契约持久化检查点；同一 Manager 调用中的服务也可以使用类型化 Python 对象。持久化状态、原始运行和 Supervisor 回执仍通过 Schema 与 hash 复核，具体契约见 [schemas/](schemas/) 和 [docs/07-contracts.md](docs/07-contracts.md)。
 
@@ -189,7 +188,7 @@ budget/component/supervision stop → resumable or approval-gated checkpoint
 | 运行时 | Hono server + Electron + SolidJS 工作台 | 单进程 CLI / Python 包 | 毕设不需要 UI 与多端，复核用文件即可 |
 | Agent | 1 个 lead + Explore/Execute 子 agent | 1 个 lead，阶段内串行 | 先验证「流水线」是否成立，再谈并行 |
 | 工具 | shell / LSP / MCP / 54 项科学能力 | shell、Python、HTTP 检索、文件 | 能力少但每个都记 provenance |
-| 技能 | 数百个 skill 包 | 7 个技能包 | 全部阶段方法沉淀为技能，按需加载 |
+| 技能 | 数百个 skill 包 | 通用+领域 Skill 包 | 方法沉淀为 Skill，按阶段/领域/用途动态加载多个 |
 | 计算 | 本地 + SSH/Slurm/Modal | 本地进程（可选单机 GPU） | 复现优先，不做调度器 |
 | 模型 | 75+ provider | 1 个 OpenAI 兼容端点 + 本地模型 | 白名单硬校验，避免静默换模型 |
 | 评审 | 人工在工作台里看 | 门禁 + 5 类人工确认点（连续失败 / 付费或受限资源 / 协议修订 / 评估口径变更 / 最终交付） | 把「人看什么」固化成检查项 |
@@ -217,7 +216,7 @@ ai_scientist/
 │   ├── 08-memory.md           记忆：三层结构、写入/检索/淘汰
 │   └── 09-thin-runtime.md     薄运行时：定义与 OpenScience 的落点
 ├── schemas/                   JSON Schema（task / evidence / plan / run / issue / proposal / memory）
-├── skills/                    可执行技能（文献/方案/执行/分析/写作/迭代/记忆）
+├── skills/                    科研方法 Skill（通用实验设计/机器学习/预实验/论文方法抽取等）
 ├── configs/example_task.yaml  任务配置示例
 ├── evals/tasks/               自迭代回归用的固定任务集
 ├── runs/                      每次运行的产物（当前为空）
@@ -296,8 +295,10 @@ py -m scientist_core skills list
 py -m scientist_core skills show literature-review
 ```
 
-LIT 的 query planner / claim extraction 会注入 `literature-review`，深度阅读注入
-`experiment-design`；没有技能目录时自动跳过，不影响调用。
+LIT 的 query planner / claim extraction 注入 `literature-review`，Deep Read 注入
+`paper-method-extraction`；Planner 的假设生成与实验设计、ProtocolManagement 的实验审稿
+按任务 domain 与用途加载通用 `experiment-design`、`machine-learning-experiment-design`
+和 `pilot-experiment`。没有技能目录或没有匹配的领域 Skill 时自动跳过，不影响调用。
 
 强制只用规则：`--planner rules`（或 `SCIENTIST_PLANNER=rules`）。
 

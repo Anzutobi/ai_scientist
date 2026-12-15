@@ -15,6 +15,8 @@
 
 **当前实现**：Research PLAN 由 Planner 依据 LIT 证据生成并校验假设，协议在 EXP 设计阶段交给 ProtocolManagement 审核。创新模式先把 3–5 个候选写入 Idea 工作流，按最近邻检索逐项审查，最多修订两次；排除不可行候选，只对前 3 个探测数据源。Planner 冻结一个 Idea 和一个精确 DatasetSourceCandidate 后，PLAN 正式下载数据，通过 DA Worker 统计、Supervisor ArtifactGate 审核和 Planner 数据适用性确认。只有审核适用时才把该 Idea 标记为可调度并进入 EXP。未获得足够文献或可用数据时回退到知识综合。
 
+PLAN 的假设生成以及后续 EXP 的实验设计、协议审稿都按任务领域动态加载通用的 `experiment-design` Skill 与匹配的领域 Skill（如 `machine-learning-experiment-design`）；Skill 提供方法与反模式判断，不替代 Schema、Protocol Compiler、Claim Registry 或 Supervisor。领域扩展只需新增 `skills/<name>/SKILL.md` 元数据与正文，执行端能力仍需单独扩展。详见总体架构文档第 24 章与 `skills/README.md`。
+
 ---
 
 ## 2. 输入

@@ -2738,6 +2738,93 @@ Research Planner 提供科学决策，Experiment Manager 管理 Research Tree �
 
 ---
 
+# 24. Domain Knowledge Skills：基于动态专业知识加载的科研规划与审查
+
+## 24.1 设计目标
+
+专业知识主要以 Markdown Skill 的形式沉淀，按研究阶段、任务领域和研究类型动态加载。通用科研内核不提前知道所有领域的实验流程；面对新的研究问题，模型通过通用科研设计 Skill 与匹配的领域 Skill 获得方法知识，再自主构建研究方案。
+
+采用的整体路线是：**通用科研内核 + Skill 形式沉淀专业知识 + 根据研究任务动态加载 Skill + Planner 自主组合方法 + Reviewer 独立审核**。
+
+本方案不建设 Research Capability Registry、Method Registry、Workflow Registry、Experiment Design Registry、领域专用 Agent 集群或大量预定义实验流程模板；也不为了形式上的通用性把当前只有机器学习任务的规划框架硬编码成机器学习模板。
+
+## 24.2 三类不同职责
+
+| 层 | 职责 | 不能做什么 |
+|---|---|---|
+| Skill | 帮助模型理解领域方法、选择研究设计、设计实验、识别常见缺陷和反模式 | 不能成为可执行规则数据库，不能代替程序化约束 |
+| Schema / Protocol Compiler / 确定性检查 | 验证结构化对象、执行约束、协议字段绑定、预算与数据血缘 | 不负责解释领域方法为什么合理 |
+| Claim Registry / Evidence / Supervisor | 绑定科学主张、实际测量输入、核验结果、证据来源与可信执行 | 不被 Planner 或 Skill 自述替代 |
+
+Skill 可以建议方法，但不能让系统认为某个建议方法已经具备可执行能力。模型必须尊重当前 Worker、Evaluator、数据格式和运行环境的真实能力边界；Skill 中的推荐不得绕开 Schema、Protocol Compiler、Claim Registry 或 Supervisor。
+
+## 24.3 Planner 与 Reviewer 如何使用 Skill
+
+Planner 与 Reviewer 加载同一份通用设计知识与领域知识，但承担不同角色。
+
+**Planner** 使用 Skill 完成：研究问题理解、假设形成、方法选择、实验分组与对照设计、指标与统计方案选择，并形成可执行、可证伪的实验方案。Skill 是思考与设计依据，不是固定工作流；Planner 仍需依据证据、预算、数据和执行能力自主权衡。
+
+**Reviewer（ProtocolManagement）** 以独立审稿人的角度审查假设与实验方案：检查实验是否真的能区分主张与替代解释；对照、测量和统计方案是否合理；是否存在数据泄漏、混杂因素、不可执行的步骤或证据与结论范围不匹配；指出具体字段路径、错误原因、对科学结论的影响和最小必要修改；区分阻断性问题与非阻断改进建议。Reviewer 不因为 Skill 推荐某类实验就强制要求所有方案包含该实验。
+
+## 24.4 动态加载机制
+
+Skill 文件位于 `skills/<name>/SKILL.md`。frontmatter 保留原有的 `name`、`description` 兼容性，并允许可选元数据：
+
+```yaml
+---
+name: machine-learning-experiment-design
+description: 帮助模型设计严谨的机器学习实验
+stages: [PLAN, EXP]
+domains: [machine-learning, machine learning, ml]
+triggers: [classification, regression, clustering]
+purposes: [hypothesis, experiment_design, protocol_review]
+---
+```
+
+元数据只用于发现和匹配 Skill，不构成新的能力注册中心。加载器 `capabilities/skills.py` 提供轻量的 `resolve_skills(stage, brief, purpose)`：
+
+- 一个阶段可以加载多个 Skill：通用科研设计 Skill、阶段默认 Skill 与匹配的领域 Skill；
+- 领域 Skill 必须与任务 domain 匹配，领域不匹配时不得加载其他领域的专业指导；
+- 匹配领域 Skill 时同时参考任务类型与研究问题关键词，但不以触发词覆盖领域边界；
+- 没有找到领域 Skill 时仍使用通用科研指导；
+- 保留 `load_skill()`、`skill_for_stage()`、`skill_context()` 的兼容性；
+- 不用额外 LLM 调用选择 Skill，采用可测试的元数据匹配；
+- 注入内容有总字符预算，超预算时按整章取舍并明确列出省略章节，不把正文简单截断到只剩开头而丢掉审查与反模式内容。
+
+Deep Read 属于论文阅读与方法抽取任务，注入论文方法抽取 Skill，而不是按 PLAN 阶段映射注入实验设计 Skill。
+
+## 24.5 未来领域扩展方式
+
+先建立跨领域的通用实验设计 Skill 与机器学习领域 Skill。未来需要生物信息学等方向时，可以新增 `skills/bioinformatics-*/SKILL.md`，通过元数据在相关阶段动态加载，无需修改整个科研内核，也无需新建一套领域 Agent。
+
+必须明确：当前只有 **Skill 知识层面**的扩展能力。执行端的 Worker 工具、数据加载格式、评价器、环境隔离和领域数据契约仍需逐一扩展；仅仅添加一个生物信息学 Skill 不代表系统已经具备端到端生物信息学实验能力。当前系统实际支持的执行范围仍是机器学习分类、回归及有限结构化预测和聚类任务。
+
+## 24.6 当前实现状态与边界
+
+本节区分现有代码、本轮修改和后续设想；判断以 `src/`、`schemas/` 和测试为准。
+
+| 项目 | 状态 | 说明 |
+|---|---|---|
+| 分阶段单一 Skill 注入 | 原有已实现 | `capabilities/skills.py` 的 `STAGE_SKILLS`、`skill_context()` 接入 LIT query/claim、PLAN 深读、Planner Pilot 设计、协议审稿等 |
+| 多 Skill 元数据与动态匹配 | 本轮实现 | `stages/domains/triggers/purposes` 元数据、`resolve_skills()`、字符预算和兼容接口 |
+| 通用实验设计 Skill | 本轮更新 | `skills/experiment-design/` 对齐当前 PLAN/EXP/ProtocolManagement/Supervisor/Claim Evidence 流程，删除过时的 `protocol.json`/`plan.sha1` 描述 |
+| 机器学习领域实验设计 Skill | 本轮新增 | `skills/machine-learning-experiment-design/`，作为通用 Skill 的领域补充 |
+| 论文方法抽取 Skill | 本轮新增 | Deep Read 注入 `skills/paper-method-extraction/` |
+| Planner / Protocol Reviewer 多 Skill 接入 | 本轮实现 | `generate_hypotheses()`、`design_pilot()`、`ProtocolManagement._review(kind="experiment")` 按任务动态注入 |
+| Skill 质量评估 | 本轮实现基础测试与可复现任务集 | 单元测试验证注入与匹配；代表性任务用于比较修改前后设计质量 |
+| 生物信息学等领域 Skill | 未来设想 | 只表示知识扩展路径，执行能力仍需单独开发 |
+| Claim Contract 强制、PLAN 冻结 Registry、Protocol/Registry 绑定、Derived Hypothesis 多版本 | 后续必要任务（Step 2 及以后） | Skill 不能替代这些可信证据机制；不把它们描述为已完成 |
+
+## 24.7 开发原则
+
+1. **在合理规范约束下最大化 AI 的科研探索能力**：优先补通用契约、确定性校验、Skill 知识和动态加载机制，减少人工介入与人工维护。
+2. **不针对某次测试任务拟合式硬编码**：不要只为某个任务增加工作流限制、字段特判或扩白名单；先抽象同类失败对应的系统能力缺口，再用不同任务或机制的用例验证。
+3. **Skill 不变成执行规则数据库**：技能给模型知识和方法判断，程序化约束由 Schema、Compiler、Claim Registry 与 Supervisor 负责。
+4. **保留真实执行边界**：Skill 中的方法建议必须能映射到当前 Worker/Evaluator/数据格式；不能执行的方案要明确记录能力边界，不能伪装成可执行步骤。
+5. **Reviewer 独立且克制**：既要发现真正影响实验有效性的缺陷，也不能因为方案不符合某个固定模板而过度退修。
+
+---
+
 # 附录 A：主要现有目录与目标模块映射
 
 以下映射依据用户提供的项目说明，不代表已经完成迁移。
