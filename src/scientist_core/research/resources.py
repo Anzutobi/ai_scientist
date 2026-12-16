@@ -70,7 +70,7 @@ def validate_dataset_source(dataset: dict, input_format: str | None, *, pending:
     elif not pending:
         for url in (source, *dataset.get("fallback_sources", [])):
             if url.startswith("https://"):
-                validate_public_dataset_url(url)
+                validate_public_dataset_url(url, allowed_host=dataset.get("source_metadata", {}).get("allowed_host"))
 
 
 def validate_local_sources(config: dict, background: str) -> None:
@@ -126,7 +126,7 @@ class _PublicRedirect(HTTPRedirectHandler):
 
 
 def _fetch(source: str, target: Path, root: Path | None, limit: int, deadline: float,
-           *, public_dataset: bool = False, archive: bool = False) -> int:
+           *, public_dataset: bool = False, archive: bool = False, allowed_host=None) -> int:
     """按时间与字节上限保存公开下载或已授权的本地文件。"""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -139,7 +139,8 @@ def _fetch(source: str, target: Path, root: Path | None, limit: int, deadline: f
             raise ValueError("本地资源不存在或位于授权目录之外")
         incoming = original.open("rb")
     elif public_dataset:
-        incoming = open_public_dataset(source, deadline)
+        options = {"allowed_host": allowed_host} if allowed_host else {}
+        incoming = open_public_dataset(source, deadline, **options)
     else:
         _public_url(source)
         incoming = build_opener(_PublicRedirect()).open(
@@ -285,7 +286,8 @@ def _prepare_file(resource: dict, destination: Path, root: Path | None, limit: i
                     count = _write_builtin(source.removeprefix("builtin:"), downloaded, limit, deadline)
                 else:
                     count = _fetch(source, downloaded, root, limit, deadline,
-                                   public_dataset=is_dataset and source.startswith("https://"), archive=archive)
+                                   public_dataset=is_dataset and source.startswith("https://"), archive=archive,
+                                   allowed_host=resource.get("source_metadata", {}).get("allowed_host"))
                 if is_dataset and resource.get("size_bytes") not in (None, count):
                     raise ValueError("下载大小与来源探测记录不一致")
                 raw_hash = sha256_file(downloaded)

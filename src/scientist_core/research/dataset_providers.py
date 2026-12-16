@@ -58,7 +58,7 @@ def license_status(name: str | None) -> str:
 
 def _candidate(provider: str, identifier: str, name: str, **info) -> dict:
     """同时提供稳定的文件身份和旧版工作流消费的字段。"""
-    canonical = info.get("canonical_dataset_id") or f"{provider}:{identifier}"
+    canonical = info.get("canonical_dataset_id", f"{provider}:{identifier}")
     url = info.get("url")
     if url:
         parsed = urlsplit(url)
@@ -75,7 +75,7 @@ def _candidate(provider: str, identifier: str, name: str, **info) -> dict:
         "provider_dataset_id": identifier, "name": name, "url": url, "download_url": url,
         "format": file_type, "file_type": file_type, "version": version,
         "license_status": license_status(info.get("license")),
-        "access_status": "METADATA_ONLY", "status": "METADATA_ONLY",
+        "access_status": info.get("access_status", "METADATA_ONLY"), "status": "METADATA_ONLY",
         "format_status": "SUPPORTED" if file_type in FORMATS else "UNSUPPORTED_FORMAT",
         "identity_status": "UNRESOLVED", "warnings": info.get("warnings", []),
     }

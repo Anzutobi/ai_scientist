@@ -29,12 +29,15 @@ _API_QUERIES = {
 }
 
 
-def validate_public_dataset_url(url: str, *, redirect: bool = False, metadata: bool = False) -> None:
+def validate_public_dataset_url(url: str, *, redirect: bool = False, metadata: bool = False,
+                                allowed_host: str | None = None) -> None:
     """在来源录入及每次联网前限制协议、端口和平台域名。"""
     if any(ord(char) <= 32 or ord(char) == 127 for char in url) or "\\" in url:
         raise ValueError("公开数据集 URL 含无效字符")
     address = urlsplit(url)
     hosts = _HOSTS | _STORAGE_HOSTS if redirect else _HOSTS
+    if allowed_host:
+        hosts = hosts | {allowed_host}
     if metadata and address.path == "/res/v1/web/search":
         hosts = hosts | {"api.search.brave.com"}
     if (address.scheme != "https" or address.hostname not in hosts or address.username is not None
@@ -55,9 +58,9 @@ def validate_public_dataset_url(url: str, *, redirect: bool = False, metadata: b
             raise ValueError("公开数据地址不接受鉴权或其他自定义查询参数")
 
 
-def _check_endpoint(url: str, *, redirect: bool = False, metadata: bool = False) -> None:
+def _check_endpoint(url: str, *, redirect: bool = False, metadata: bool = False, allowed_host=None) -> None:
     """连接前拒绝解析到非公网的下载端点。"""
-    validate_public_dataset_url(url, redirect=redirect, metadata=metadata)
+    validate_public_dataset_url(url, redirect=redirect, metadata=metadata, allowed_host=allowed_host)
     addresses = socket.getaddrinfo(urlsplit(url).hostname, 443, type=socket.SOCK_STREAM)
     if not addresses or any(not ipaddress.ip_address(row[4][0]).is_global for row in addresses):
         raise ValueError("公开数据集端点未解析到公网")
@@ -69,15 +72,16 @@ class _DatasetRedirect(HTTPRedirectHandler):
     max_redirections = 4
     max_repeats = 1
 
-    def __init__(self, deadline: float) -> None:
+    def __init__(self, deadline: float, allowed_host=None) -> None:
         """让重定向共享当前下载或探测时限。"""
         self.deadline = deadline
+        self.allowed_host = allowed_host
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         """在发出跳转请求前复查端点，探测请求仍使用 HEAD。"""
         if req.has_header("X-subscription-token"):
             raise ValueError("保护外部搜索的请求凭据")
-        _check_endpoint(newurl, redirect=True)
+        _check_endpoint(newurl, redirect=True, allowed_host=self.allowed_host)
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("公开数据源跳转超过时限")
@@ -92,12 +96,12 @@ class _DatasetRedirect(HTTPRedirectHandler):
 
 
 def open_public_dataset(url: str, deadline: float, *, method: str = "GET",
-                        metadata: bool = False, headers: dict | None = None):
+                        metadata: bool = False, headers: dict | None = None, allowed_host=None):
     """打开匿名数据请求，禁用隐式代理和内容压缩。"""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("公开数据源检查或下载超时")
-    _check_endpoint(url, metadata=metadata)
+    _check_endpoint(url, metadata=metadata, allowed_host=allowed_host)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("公开数据源解析超过时限")
@@ -105,7 +109,7 @@ def open_public_dataset(url: str, deadline: float, *, method: str = "GET",
                       headers={"User-Agent": "AI-Scientist/1.0", "Accept-Encoding": "identity"})
     for key, value in (headers or {}).items():
         request.add_unredirected_header(key, value)
-    return build_opener(ProxyHandler({}), _DatasetRedirect(deadline)).open(request, timeout=min(remaining, 5))
+    return build_opener(ProxyHandler({}), _DatasetRedirect(deadline, allowed_host)).open(request, timeout=min(remaining, 5))
 
 
 def dataset_size(headers, byte_limit: int, *, archive: bool = False) -> int | None:
@@ -162,8 +166,9 @@ def _probe(candidate: dict, file_type: str, byte_limit: int, deadline: float) ->
             result["access_status"] = "SIZE_LIMIT"
             raise ValueError("仓库记录的文件大小超出额度")
         archive = candidate.get("container_format") == "zip"
+        options = {"allowed_host": candidate["allowed_host"]} if candidate.get("allowed_host") else {}
         try:
-            with open_public_dataset(candidate["url"], deadline, method="HEAD") as response:
+            with open_public_dataset(candidate["url"], deadline, method="HEAD", **options) as response:
                 if response.status != 200:
                     raise HTTPError(candidate["url"], response.status, "HEAD", response.headers, None)
                 size = dataset_size(response.headers, byte_limit, archive=archive)
@@ -173,7 +178,7 @@ def _probe(candidate: dict, file_type: str, byte_limit: int, deadline: float) ->
                 raise
             head.close()
             result.update(probe_method="RANGE_GET", head_status="HEAD_UNSUPPORTED")
-            with open_public_dataset(candidate["url"], deadline, headers={"Range": "bytes=0-0"}) as response:
+            with open_public_dataset(candidate["url"], deadline, headers={"Range": "bytes=0-0"}, **options) as response:
                 if response.status not in {200, 206}:
                     raise HTTPError(candidate["url"], response.status, "Range GET", response.headers, None)
                 size = dataset_size(response.headers, byte_limit, archive=archive)

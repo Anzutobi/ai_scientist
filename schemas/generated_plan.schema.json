@@ -53,7 +53,7 @@
       "required": ["source_id", "canonical_dataset_id", "provider", "provider_dataset_id", "license_status", "requested_ref"],
       "properties": {
         "source_id": {"type": "string", "pattern": "^[a-f0-9]{16}$"},
-        "canonical_dataset_id": {"type": "string", "minLength": 1}, "provider": {"type": "string"},
+        "canonical_dataset_id": {"type": ["string", "null"], "minLength": 1}, "provider": {"type": "string"},
         "provider_dataset_id": {"type": "string"}, "landing_page": {"type": "string"},
         "doi": {"type": "string"}, "license_status": {"enum": ["VERIFIED", "LICENSE_UNVERIFIED", "LICENSE_RESTRICTED"]},
         "fields": {"type": "array", "items": {"type": "object", "required": ["name", "role"],
@@ -63,7 +63,13 @@
         "updated_at": {"type": "string"}, "published_at": {"type": "string"},
         "md5": {"type": "string"}, "warnings": {"type": "array", "items": {"type": "string"}},
         "rows": {"type": ["integer", "string"]}, "feature_count": {"type": ["integer", "string"]},
-        "requested_ref": {"type": "string"}
+        "requested_ref": {"type": "string"},
+        "provenance": {"enum": ["USER_EXPLICIT_URL", "USER_LOCAL_FILE", "AUTOMATIC_PROVIDER",
+          "BUILTIN_CATALOG", "PLANNER_PROPOSED", "PAPER_EVIDENCE", "LEGACY_FROZEN"]},
+        "allowed_host": {"type": "string"}, "constraints_sha256": {"$ref": "#/definitions/hash"},
+        "license_evidence": {"type": "string"}, "match_evidence": {"type": "object"},
+        "identity_status": {"type": "string"}, "file_name": {"type": "string"},
+        "lead_provenance": {"type": "array", "items": {"type": "string"}}
       }
     },
     "revision": {"type": "string"}, "license": {"type": "string"}, "sha256": {"$ref": "#/definitions/hash"},

@@ -10,9 +10,10 @@ import time
 from urllib.parse import urlsplit, urlunsplit
 
 from .catalog import load_dataset_bundle
-from .dataset_constraints import dataset_digest, parse_dataset_constraints, task_dataset_digest
+from .dataset_constraints import dataset_digest, parse_dataset_constraints, task_dataset_digest, text_urls
 from .dataset_catalog import dataset_catalog, dataset_name_key, find_datasets
 from .dataset_formats import format_supported
+from .dataset_pages import page_candidates
 from .dataset_providers import FORMATS, _candidate, _file_format, match_evidence, search_providers
 
 _URL = re.compile(r"""https://[^\s<>"'，。；）]+""")
@@ -179,7 +180,7 @@ def _builtin_candidate(row: dict, request: dict, source: str) -> dict | None:
                                         for name in row.get("feature_names", [])],
         rows=row["rows"], feature_count=row["feature_count"],
         target_classes=row.get("target_classes"), equivalence=equivalence,
-        task_types=row["task_types"], preferred_builtin=exact_builtin, domains=row["domains"],
+        task_types=row["task_types"], preferred_builtin=exact_builtin, domains=row["domains"], provenance="BUILTIN_CATALOG",
         modalities=[row["modality"]],
     )
     implementation["fields"].append({"name": "target", "role": "target", "type": "unknown"})
@@ -195,9 +196,11 @@ def _evaluate(row: dict, request: dict, deadline: float, byte_limit: int, probe,
         if request["file_name"] and not row.get("container_member"):
             row["container_member"] = request["file_name"]
         row["file_type"] = row["format"] = _file_format(row.get("container_member"))
-    row["identity_status"] = "MATCHED" if identity_match else "UNVERIFIED_IDENTITY"
+    row["identity_status"] = "MATCHED" if identity_match and row.get("canonical_dataset_id") else "UNVERIFIED_IDENTITY"
     row["format_status"] = "SUPPORTED" if format_supported(row.get("file_type")) else "UNSUPPORTED_FORMAT"
     row["user_specified_source"] = explicit
+    row.setdefault("provenance", "AUTOMATIC_PROVIDER")
+    row["constraints_sha256"] = request["constraints_sha256"]
     reason = None
     fields = row.get("fields", [])
     targets = {field["name"].casefold() for field in fields if field["role"] == "target"}
@@ -232,10 +235,10 @@ def _evaluate(row: dict, request: dict, deadline: float, byte_limit: int, probe,
         reason = "DATA_REQUIREMENT_UNVERIFIED"
     elif request["required_format"] and request["required_format"] != row.get("file_type"):
         reason = "FORMAT_MISMATCH"
-    elif row["format_status"] != "SUPPORTED":
-        reason = row["format_status"]
     elif not row.get("url"):
         reason = row.get("access_status", "METADATA_ONLY")
+    elif row["format_status"] != "SUPPORTED":
+        reason = row["format_status"]
     elif row["license_status"] == "LICENSE_RESTRICTED":
         reason = "LICENSE_RESTRICTED"
     elif request["offline"] and row["url"].startswith("https://"):
@@ -288,8 +291,10 @@ def resolve_sources(hypothesis: dict, evidence: list[dict], task: dict, *, deadl
     if request["url"]:
         locked_url = request["url"]
         direct = _candidate("explicit", "url", request["requested_ref"], url=locked_url,
+                            canonical_dataset_id=None, provenance="USER_EXPLICIT_URL",
+                            allowed_host=urlsplit(locked_url).hostname,
                             file_type=_file_format(locked_url) if _file_format(locked_url) in FORMATS else dataset["format"],
-                            license=dataset.get("license") if dataset.get("source_metadata") else None,
+                            license=None,
                             revision=request["revision"], sha256=request["sha256"])
         official_id = _url_identity(locked_url)
         if official_id and direct["url"] and not request["offline"] and not dataset.get("source_metadata"):
@@ -302,16 +307,16 @@ def resolve_sources(hypothesis: dict, evidence: list[dict], task: dict, *, deadl
                     direct["sha256"] = request["sha256"]
             elif any(row["license_status"] == "LICENSE_RESTRICTED" for row in registered):
                 direct["license_status"] = "LICENSE_RESTRICTED"
-        if official_id and direct["provider"] == "explicit":
-            direct["canonical_dataset_id"] = official_id
         if not direct["url"]:
             direct.update(url=None, download_url=None, access_status="REJECTED_UNSAFE_URL")
         identities = set(request["identities"])
-        matches = not identities or direct["canonical_dataset_id"] in identities or official_id in identities
+        matches = not identities or _identity_match(direct, request, set())
         rows.append(_evaluate(direct, request, deadline, byte_limit, probe,
                               explicit=True, identity_match=matches))
     elif source.startswith(("local:", "input:")):
-        row = _candidate("local", dataset["ref"], dataset["ref"], url=source, file_type=dataset["format"])
+        row = _candidate("local", dataset["ref"], dataset["ref"], url=source, file_type=dataset["format"],
+                         canonical_dataset_id=None, provenance="USER_LOCAL_FILE" if request["source_lock"] == source
+                         else "PLANNER_PROPOSED", sha256=request["sha256"])
         rows.append(_evaluate(row, request, deadline, byte_limit, probe,
                               explicit=request["source_lock"] == source, identity_match=not request["identities"]))
     else:
@@ -337,7 +342,7 @@ def resolve_sources(hypothesis: dict, evidence: list[dict], task: dict, *, deadl
                     and row["provider"] in {"huggingface", "zenodo"}):
                 repo_files.setdefault((row["provider"], row["provider_dataset_id"], row.get("version")), set()).add(row["url"])
         provider_rows.sort(key=lambda row: -row.get("match_evidence", {}).get("confidence", 0))
-        for raw in provider_rows[:36]:
+        for raw in (item for item in provider_rows[:36] if item["provider"] != "web"):
             row = {**raw}
             group = (row["provider"], row["provider_dataset_id"], row.get("version"))
             key = (*group, row.get("url"), row.get("container_member"))
@@ -353,21 +358,50 @@ def resolve_sources(hypothesis: dict, evidence: list[dict], task: dict, *, deadl
                 rows.append({**row, "status": "UNAVAILABLE", "identity_status": "MATCHED", "selection_status": "AMBIGUOUS"})
             else:
                 rows.append(_evaluate(row, request, deadline, byte_limit, probe, identity_match=match))
-        if source.startswith("https://") and not any(row.get("url") == source for row in rows):
-            # 模型提出的直链只有经过独立元数据核对才能自动采用。
-            rows.append(_candidate("unverified", dataset["ref"], dataset["ref"], url=_safe_label(source), file_type=dataset["format"]))
         if not request["offline"]:
             citations = set(hypothesis.get("related_evidence_ids", []))
-            urls = set()
+            leads = {row["landing_page"]: "AUTOMATIC_PROVIDER" for row in provider_rows if row["provider"] == "web"}
             for paper in evidence:
-                paper_id = paper.get("paper_id") or paper.get("evidence_id")
-                if paper_id in citations:
-                    for url in _URL.findall(json.dumps(paper, ensure_ascii=False)):
-                        if re.search(r"\.(csv|tsv|jsonl?|arff|parquet|zip)$", url, re.I):
-                            urls.add(url)
-            for url in sorted(urls)[:4]:
-                if not any(row.get("url") == url for row in rows):
-                    rows.append(_candidate("literature", dataset["ref"], dataset["ref"], url=url))
+                if (paper.get("paper_id") or paper.get("evidence_id")) in citations:
+                    leads.update(dict.fromkeys(text_urls(json.dumps(paper, ensure_ascii=False)), "PAPER_EVIDENCE"))
+            if source.startswith(("https://", "http://")):
+                leads[source] = "PLANNER_PROPOSED"
+            for url, provenance in list(leads.items())[:6]:
+                previous = next((row for row in rows if row.get("url") == url), None)
+                if previous:
+                    previous.setdefault("lead_provenance", []).append(provenance)
+                    continue
+                recognized = _url_identity(url)
+                if recognized and recognized not in {row.get("canonical_dataset_id") for row in rows}:
+                    found = _search_queries([recognized], deadline, get_metadata, request)
+                    for name, report in found.items():
+                        if report["status"] == "FOUND":
+                            providers.setdefault(name, report)
+                            for row in report["candidates"]:
+                                if url in {row.get("url"), row.get("landing_page")} or _file_format(url) not in FORMATS:
+                                    match = _identity_match(row, request, names)
+                                    rows.append(_evaluate({**row, "provenance": provenance}, request, deadline,
+                                                          byte_limit, probe, identity_match=match))
+                    if any(row.get("url") == url or row.get("landing_page") == url for row in rows):
+                        continue
+                if _file_format(url) in FORMATS | {"zip"}:
+                    clues = [_candidate("web", _safe_label(url), "数据文件线索", url=url,
+                                        canonical_dataset_id=None, provenance=provenance,
+                                        allowed_host=urlsplit(url).hostname)]
+                elif _file_format(url) == "pdf":
+                    clues = [_candidate("web", _safe_label(url), "文献", landing_page=_safe_label(url),
+                                        canonical_dataset_id=None, provenance=provenance)]
+                else:
+                    clues = page_candidates(url, query, provenance, deadline, required_file=request["file_name"])
+                for row in clues:
+                    match = (not request["identities"] and row.get("dataset_description")
+                             and match_evidence(query, row)["match_type"] == "EXACT_NAME")
+                    # 文件线索仍实际探测，保留访问结果和身份状态。
+                    if row.get("url") and not match and format_supported(row.get("file_type")):
+                        checked = probe(row, row["file_type"], byte_limit, deadline)
+                        row.update(access_status=checked.get("access_status", checked["status"]))
+                    rows.append(_evaluate(row, request, deadline, byte_limit, probe, identity_match=bool(
+                        match or not row.get("url") and not request["identities"])))
     rows.sort(key=lambda row: _rank({**row, "status": row.get("status", "UNAVAILABLE")}, request))
     usable = [row for row in rows if row.get("status") == "AVAILABLE"]
     identities = {row["canonical_dataset_id"] for row in usable}
@@ -418,8 +452,8 @@ def freeze_dataset_source(hypothesis: dict, selected: dict) -> None:
     old = config["dataset"]
     dataset = {key: value for key, value in old.items() if key != "fallback_sources"}
     source = selected["url"]
-    if not source:
-        raise ValueError("可执行数据候选必须含有具体文件")
+    if not source or selected.get("status") != "AVAILABLE":
+        raise ValueError("可执行数据候选必须含有通过核验的具体文件")
     dataset["source"] = source
     for key, field in (("version", "revision"), ("license", "license"), ("sha256", "sha256"),
                        ("size_bytes", "size_bytes"), ("container_format", "container_format"),
@@ -435,16 +469,19 @@ def freeze_dataset_source(hypothesis: dict, selected: dict) -> None:
             hypothesis["dataset_candidates"] = [ref if value == old["ref"] else value
                                                  for value in hypothesis.get("dataset_candidates", [old["ref"]])]
             dataset.update(ref=ref, target="target", delimiter=",")
-    if selected.get("canonical_dataset_id"):
+    if selected.get("source_id"):
         targets = [row["name"] for row in selected.get("fields", []) if row["role"] == "target"]
         if len(targets) == 1 and dataset.get("target") in (None, "target", targets[0]) and config["task_type"] != "clustering":
             dataset["target"] = targets[0]
         supplied_metadata = {
             key: selected[key] for key in ("canonical_dataset_id", "provider", "provider_dataset_id", "landing_page",
                                            "doi", "license_status", "fields", "target_classes", "equivalence",
-                                           "updated_at", "published_at", "md5", "warnings", "rows", "feature_count")
+                                           "updated_at", "published_at", "md5", "warnings", "rows", "feature_count",
+                                           "provenance", "allowed_host", "constraints_sha256", "lead_provenance",
+                                           "license_evidence", "match_evidence", "identity_status", "file_name")
             if selected.get(key) is not None
         }
+        supplied_metadata["canonical_dataset_id"] = selected.get("canonical_dataset_id")
         existing = old.get("source_metadata", {})
         dataset["source_metadata"] = {**supplied_metadata,
             "requested_ref": existing.get("requested_ref", old["ref"]), "source_id": selected["source_id"]}
