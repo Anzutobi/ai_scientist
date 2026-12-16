@@ -751,6 +751,8 @@ class ResearchPlanner:
                 _missing_indicator_control(hypothesis)
             if not isinstance(hypothesis.get("generated_plan"), dict):
                 raise PlannerError("通用实验需要 generated_plan")
+            if "source_metadata" in hypothesis["generated_plan"].get("dataset", {}):
+                raise PlannerError("数据源元数据由 Resolver 验证后登记", "generated_plan.dataset.source_metadata")
             config = normalize_interventions(expand_registered_metrics({
                 **hypothesis["generated_plan"], **task_interventions(brief.research_question),
             }))

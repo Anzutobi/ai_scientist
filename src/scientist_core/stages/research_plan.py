@@ -431,8 +431,21 @@ def _innovation_plan(ctx, plan_dir, brief, planner, protocol, supervisor_root, e
     write_json_atomic(plan_dir / "recommendation.json", recommendation)
     write_json_atomic(plan_dir / "research_plan.v1.json", plan)
     _write_hypotheses_markdown(plan_dir / "hypotheses.md", result["hypotheses"], recommendation)
-    _write_innovation_markdown(plan_dir / "innovation.md", read_json(plan_dir / "innovation_discovery.json"))
-    manifest, audit_dir = _selected_audit_paths(ctx.run_dir, recommendation["recommended_hypothesis_id"])
+    workflow = read_json(plan_dir / "innovation_discovery.json")
+    _write_innovation_markdown(plan_dir / "innovation.md", workflow)
+    selected_id = recommendation["recommended_hypothesis_id"]
+    manifest, audit_dir = _selected_audit_paths(ctx.run_dir, selected_id)
+    source_path = plan_dir / "dataset_sources.json"
+    if source_path.is_file():
+        sources = read_json(source_path)
+        source = sources.setdefault(selected_id, {})
+        selection = workflow["selection"]
+        dataset = read_json(ctx.run_dir / manifest).get("dataset", {})
+        source.update(selected_source_id=selection["dataset_source_id"], selection_reason=selection["reason"],
+                      frozen_source={key: dataset.get(key) for key in (
+                          "canonical_dataset_id", "provider_dataset_id", "provider_version", "source_url",
+                          "source_sha256", "normalized_sha256", "license_status")})
+        write_json_atomic(source_path, sources)
     return GateResult(
         checks=[Check("INNOVATION-DISCOVERY", True, detail="创新筛查与所选数据审核完成"),
                 Check("RESEARCH-PLAN", True, detail="首选和可用候补已登记"),
@@ -464,11 +477,6 @@ def _discover_innovation_sources(ctx, hypothesis, evidence, synthesis):
         snapshot = ctx.path("inputs", "dataset")
         available = bool(declared and snapshot.is_file() and declared.get("format") == dataset["format"])
         reason = "用户数据快照缺失或格式不一致"
-    elif source.startswith("builtin:"):
-        from ..research.catalog import DATASET_LOADERS
-
-        available = source.removeprefix("builtin:") in DATASET_LOADERS
-        reason = "内置数据集未登记"
     elif source.startswith("local:"):
         raw = os.environ.get("SCIENTIST_RESOURCE_ROOT")
         base = Path(raw).expanduser().resolve() if raw else None

@@ -139,8 +139,8 @@ def _interview(data: Path | None = None, *, from_knowledge: Path | None = None) 
     origin = _knowledge_origin(from_knowledge) if from_knowledge else None
     if data is not None:
         data = data.expanduser().resolve()
-        if not data.is_file() or data.suffix.lower() not in {".csv", ".json", ".jsonl"}:
-            raise ContractError("请通过 --data 选择一个存在的 CSV、JSON 或 JSONL 文件")
+        if not data.is_file() or data.suffix.lower() not in {".csv", ".tsv", ".json", ".jsonl", ".arff", ".parquet"}:
+            raise ContractError("请通过 --data 选择一个存在的 CSV、TSV、JSON、JSONL、ARFF 或 Parquet 文件")
         if data.stat().st_size > task["constraints"].get("max_dataset_gb", 1) * 10**9:
             raise ContractError("选择的数据文件超过本次任务的数据容量限制")
     print("您好，欢迎使用 AI Scientist。")

@@ -16,7 +16,7 @@
       "additionalProperties": false,
       "required": ["format", "sha256"],
       "properties": {
-        "format": {"enum": ["csv", "json", "jsonl"]},
+        "format": {"enum": ["csv", "tsv", "json", "jsonl", "arff", "parquet"]},
         "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
       }
     },

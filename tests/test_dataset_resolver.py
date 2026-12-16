@@ -1,6 +1,5 @@
 
 """沿真实 Resolver 与原 PLAN 缓存验收身份、许可和来源锁。"""
-from pathlib import Path
 from types import SimpleNamespace
 import time
 from urllib.error import HTTPError
@@ -24,7 +23,7 @@ def hypothesis(ref, *, target="Diagnosis", identifier="H1"):
 
 
 def official(url, deadline):
-    """允许通过身份查到多个县份版本，返回独立文件和目标语义。"""
+    """允许通过身份查到多个版本，返回独立文件和目标语义。"""
     if url.endswith("/api/datasets/list"):
         return {"data": [{"id": 15, "name": "Breast Cancer Wisconsin (Original)"},
                          {"id": 17, "name": "Breast Cancer Wisconsin (Diagnostic)"}]}
@@ -88,3 +87,26 @@ def test_exact_identity_allows_verified_builtin_offline(tmp_path, monkeypatch):
     assert second[0] == result[0]
     assert saved["H1"] == trace["H1"]
     assert set(read_json(tmp_path / "plan/dataset_sources.json")) == {"H1", "H2"}
+
+
+def test_explicit_url_unknown_license_is_retained_but_known_restriction_blocks():
+    """用户亲自提供 URL 时未知许可可继续，官方已知限制仍阻断。"""
+    explicit = "https://zenodo.org/records/811/files/data.csv"
+
+    def metadata(license_name):
+        def get(url, deadline):
+            return {"id": 811, "metadata": {"title": "Sensor table", "license": {"id": license_name}},
+                    "files": [{"key": "data.csv", "links": {"self": explicit}}]}
+        return get
+
+    idea = hypothesis("zenodo:811", target="target")
+    unknown = find(idea, f"指定文件 {explicit}", metadata=metadata(None))
+    candidate, = unknown["candidates"]
+    assert unknown["selected_source_id"] == candidate["source_id"]
+    assert candidate["warnings"] == ["LICENSE_UNVERIFIED"]
+    restricted = find(idea, f"指定文件 {explicit}", metadata=metadata("cc-by-nc-4.0"))
+    assert restricted["selected_source_id"] is None
+    assert restricted["candidates"][0]["selection_status"] == "LICENSE_RESTRICTED"
+    automatic = find(idea, "必须使用 Zenodo:811", metadata=metadata(None))
+    assert automatic["selected_source_id"] is None
+    assert automatic["candidates"][0]["access_status"] == "AVAILABLE"

@@ -94,7 +94,7 @@ $env:SCIENTIST_WORKER_IMAGE = "你的本地训练镜像名或 ID"
 python -m scientist_core demo pretrained
 ~~~
 
-内置数据由加载器按登记 ID 准备，如 `builtin:sklearn.digits`。公开数据可以在访谈背景中提供数据集名称或受支持平台的 HTTPS 文件直链，并注明目标列。Planner 在推荐前利用相关文献和 Hugging Face Hub 查找并探测候选文件。选中后，DA Worker 审计本次冻结的数据，Supervisor 核验审计产物，Planner 判断数据能否支撑预实验。每位成员也可以通过同一个命令选取各自的本地 CSV、JSON 或 JSONL 文件。
+内置数据由加载器按登记 ID 准备，如 `builtin:sklearn.digits`。公开数据可以提供标准 ID、名称或文件直链。系统查询独立数据目录及 UCI、OpenML、Hugging Face、Zenodo，按身份、许可和文件格式筛选。DA Worker 审核冻结的字段和文件，Supervisor 核验审核产物后进入 Pilot。数据格式、离线复用及真实网络验收见[数据集发现与下载](docs/11-dataset-discovery.md)。
 
 ```powershell
 python -m scientist_core study --data "D:\我的数据\samples.csv"

@@ -65,6 +65,20 @@ def _catalog_mentions(clause: str, catalog: list[dict]) -> set[str]:
     return {identity for length, identity in matches if length == longest}
 
 
+def _url_identity(url: str) -> str | None:
+    """从已知官方路径提取数据身份，避免把文件名当作发布号。"""
+    parsed = urlsplit(url)
+    for provider, pattern, host in (
+        ("uci", r"/(?:dataset|static/public)/(\d+)(?:/|$)", "archive.ics.uci.edu"),
+        ("openml", r"/(?:d|dataset)/(\d+)(?:/|$)", "openml.org"),
+        ("zenodo", r"/(?:api/)?records/(\d+)(?:/|$)", "zenodo.org"),
+        ("hf", r"/datasets/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:/|$)", "huggingface.co"),
+    ):
+        if parsed.hostname in {host, f"www.{host}"} and (match := re.match(pattern, parsed.path)):
+            return f"{provider}:{match[1]}"
+    return None
+
+
 def dataset_request(hypothesis: dict, task: dict) -> dict:
     """从任务原文和数据草案抽取身份、来源锁和可报告的优先项。"""
     dataset = hypothesis["generated_plan"]["dataset"]
@@ -72,8 +86,9 @@ def dataset_request(hypothesis: dict, task: dict) -> dict:
     requested = str(dataset["ref"]).strip()
     text = "\n".join(str(task.get(key) or "") for key in ("question", "background"))
     urls = list(dict.fromkeys(url.rstrip(").,]") for url in _URL.findall(text)))
-    source_urls = [url for url in urls if PurePosixPath(urlsplit(url).path).suffix.lower().lstrip(".")
-                   in FORMATS | {"zip", "pq", "ndjson"} or "/resolve/" in urlsplit(url).path]
+    source_urls = [url for url in urls if _file_format(url) in FORMATS | {"zip"}
+                   or "/resolve/" in urlsplit(url).path
+                   or url == dataset["source"] and _url_identity(url) is None]
     hard, preferred = set(), set()
     aliases = {row["dataset_id"]: row["canonical_id"] for row in catalog}
     for clause in re.split(r"[\n。；;!?]", text):
@@ -82,16 +97,7 @@ def dataset_request(hypothesis: dict, task: dict) -> dict:
             provider = re.match(r"[a-z]+", match[0], re.I)[0].lower()
             identifier = re.search(r"\d+", match[0])[0]
             ids.add(f"{provider}:{identifier}")
-        for url in _URL.findall(clause):
-            parsed = urlsplit(url.rstrip(").,]"))
-            for provider, pattern, host in (
-                ("uci", r"/(?:dataset|static/public)/(\d+)", "archive.ics.uci.edu"),
-                ("openml", r"/(?:d|dataset)/(\d+)", "openml.org"),
-                ("zenodo", r"/records/(\d+)", "zenodo.org"),
-                ("hf", r"/datasets/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)", "huggingface.co"),
-            ):
-                if parsed.hostname in {host, f"www.{host}"} and (match := re.match(pattern, parsed.path)):
-                    ids.add(f"{provider}:{match[1]}")
+        ids.update(identity for url in _URL.findall(clause) if (identity := _url_identity(url.rstrip(").,]"))))
         mentions = ids or _catalog_mentions(clause, catalog)
         if _PREFERENCE.search(clause):
             preferred.update(mentions)
@@ -99,9 +105,9 @@ def dataset_request(hypothesis: dict, task: dict) -> dict:
             hard.update(mentions)
     hard = {aliases.get(ref, ref) for ref in hard}
     preferred = {aliases.get(ref, ref) for ref in preferred}
-    version_match = re.search(r"(?:版本|\b(?:version|revision)\b)\s*[:=]?\s*([vV]?\d+(?:[.\-]\d+)*|[a-fA-F0-9]{40})", text, re.I)
+    version_match = re.search(r"(?:版本|\b(?:version|revision)\b)\s*[:=]?\s*([a-fA-F0-9]{40}|[vV]?\d+(?:[.\-]\d+)*)", text, re.I)
     file_match = re.search(r"(?:归档成员|文件名|\b(?:member|file)\b)\s*[:=]?\s*[\"']?([\w./-]+\.(?:csv|tsv|jsonl?|arff|parquet))", text, re.I)
-    target_match = re.search(r"(?:目标列|\btarget\s+column\b)\s*[:：=]\s*[\"'`]?([\w .-]+?)(?=[\"'`，。；;\n]|$)", text, re.I)
+    target_match = re.search(r"(?:目标列|\btarget\s+column\b)\s*(?:[:：=]|为|是|\bis\b)\s*[\"'`]?([\w .-]+?)(?=[\"'`，。；;\n]|$)", text, re.I)
     digest = _DIGEST.search(text)
     source = dataset["source"]
     matching_urls = [url for url in source_urls if url == source]
@@ -114,8 +120,8 @@ def dataset_request(hypothesis: dict, task: dict) -> dict:
         "requested_ref": requested, "requested_source": source if not source.startswith("https://") else lock_url,
         "identities": sorted(hard), "preferences": sorted(preferred - hard),
         "url": lock_url, "url_ambiguous": len(source_urls) > 1 and not matching_urls,
-        "revision": version_match[1].lstrip("vV") if version_match else (dataset.get("revision") if lock_url else None),
-        "sha256": digest[0].lower() if digest else (dataset.get("sha256") if lock_url else None),
+        "revision": version_match[1].lstrip("vV") if version_match else (dataset.get("revision") if metadata_plan else None),
+        "sha256": digest[0].lower() if digest else (dataset.get("sha256") if metadata_plan else None),
         "file_name": file_match[1] if file_match else None,
         "target": target_match[1].strip() if target_match else None,
         "task_type": hypothesis["generated_plan"]["task_type"], "format": dataset["format"],
@@ -250,6 +256,9 @@ def resolve_sources(hypothesis: dict, evidence: list[dict], task: dict, *, deadl
     query = request["requested_ref"]
     if len(request["identities"]) == 1:
         query = request["identities"][0]
+    elif len(request["preferences"]) == 1 and not names:
+        query = request["preferences"][0]
+        names = set(request["preferences"])
     rows, providers = [], {}
     if request["url"]:
         locked_url = request["url"]
@@ -257,11 +266,25 @@ def resolve_sources(hypothesis: dict, evidence: list[dict], task: dict, *, deadl
                             file_type=_file_format(locked_url) if _file_format(locked_url) in FORMATS else dataset["format"],
                             license=dataset.get("license") if dataset.get("source_metadata") else None,
                             revision=request["revision"], sha256=request["sha256"])
-        if len(request["identities"]) == 1:
-            direct["canonical_dataset_id"] = request["identities"][0]
+        official_id = _url_identity(locked_url)
+        if official_id and direct["url"] and not request["offline"] and not dataset.get("source_metadata"):
+            providers = search_providers(official_id, deadline, get_metadata)
+            registered = [row for record in providers.values() for row in record["candidates"]]
+            verified = next((row for row in registered if row.get("url") == locked_url), None)
+            if verified:
+                direct.update(verified)
+                if request["sha256"] and not direct.get("sha256"):
+                    direct["sha256"] = request["sha256"]
+            elif any(row["license_status"] == "LICENSE_RESTRICTED" for row in registered):
+                direct["license_status"] = "LICENSE_RESTRICTED"
+        if official_id and direct["provider"] == "explicit":
+            direct["canonical_dataset_id"] = official_id
         if not direct["url"]:
             direct.update(url=None, download_url=None, access_status="REJECTED_UNSAFE_URL")
-        rows.append(_evaluate(direct, request, deadline, byte_limit, probe, explicit=True))
+        identities = set(request["identities"])
+        matches = not identities or direct["canonical_dataset_id"] in identities or official_id in identities
+        rows.append(_evaluate(direct, request, deadline, byte_limit, probe,
+                              explicit=True, identity_match=matches and len(identities) <= 1))
     elif source.startswith(("local:", "input:")):
         row = _candidate("local", dataset["ref"], dataset["ref"], url=source, file_type=dataset["format"])
         rows.append(_evaluate(row, request, deadline, byte_limit, probe, explicit=True))
