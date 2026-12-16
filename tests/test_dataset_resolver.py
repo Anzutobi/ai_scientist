@@ -113,8 +113,8 @@ def test_explicit_url_unknown_license_is_retained_but_known_restriction_blocks()
     assert automatic["candidates"][0]["access_status"] == "AVAILABLE"
 
 
-def test_ambiguous_constraint_reason_includes_parser_failure_detail():
-    """约束歧义导致数据源失败时，原因须带状态、歧义规则和模型解析失败。"""
+def test_ambiguous_constraint_continues_with_warning_and_parser_detail():
+    """约束歧义不再直接终止；数据源可确认时继续并保留原因。"""
     question = "必须使用 UCI ID 17。"
     task = {"question": question}
     snapshot = {
@@ -125,18 +125,44 @@ def test_ambiguous_constraint_reason_includes_parser_failure_detail():
         "parser_error": "ValueError: 模型漏掉复杂数据约束中的明确 ID",
         "offline": False, "no_paid_apis": False,
     }
-    result = resolve_sources(hypothesis("uci:17"), [], task, deadline=time.monotonic() + 30,
-                             byte_limit=1000, get_metadata=official, probe=probe,
+    idea = hypothesis("sklearn.breast_cancer", target="target")
+    idea["generated_plan"]["dataset"]["source"] = "builtin:sklearn.breast_cancer"
+    result = resolve_sources(idea, [], task, deadline=time.monotonic() + 30,
+                             byte_limit=1000,
+                             get_metadata=lambda *_: (_ for _ in ()).throw(AssertionError("不得访问网络")),
+                             probe=lambda *_: (_ for _ in ()).throw(AssertionError("不得探测外部文件")),
                              constraints_snapshot=snapshot)
-    assert result["candidates"] == []
-    assert result["reason"].startswith("AMBIGUOUS：")
-    assert "无法可靠确定数据约束的作用域" in result["reason"]
-    assert "DETERMINISTIC_FALLBACK" in result["reason"]
-    assert "模型漏掉复杂数据约束中的明确 ID" in result["reason"]
+    assert result["request"]["constraint_status"] == "AMBIGUOUS"
+    assert result["selected_source_id"]
+    assert "CONSTRAINT_AMBIGUOUS" in result["warnings"][0]
+    assert "模型漏掉复杂数据约束中的明确 ID" in result["warnings"][0]
+    assert any(row["status"] == "AVAILABLE" and row.get("warnings") for row in result["candidates"])
 
 
-def test_source_failure_keeps_ambiguity_and_parser_detail(tmp_path):
-    """PLAN 候选的数据源失败原因不能退化回只有 AMBIGUOUS。"""
+def test_explicit_identity_overrides_planner_source_under_ambiguity():
+    """用户明确指定数据集时，即使存在歧义也强制沿用其身份。"""
+    question = "必须使用 UCI ID 17。"
+    task = {"question": question}
+    snapshot = {
+        "version": 1, "task_sha256": task_dataset_digest(task),
+        "rules": [{"kind": "require_identity", "value": "uci:17", "evidence": question},
+                  {"kind": "ambiguity", "value": "无法可靠确定数据约束的作用域", "evidence": question}],
+        "parser": "DETERMINISTIC_FALLBACK", "offline": False, "no_paid_apis": False,
+    }
+    idea = hypothesis("sklearn.iris", target="target")
+    idea["generated_plan"]["dataset"]["source"] = "builtin:sklearn.iris"
+    result = resolve_sources(idea, [], task, deadline=time.monotonic() + 30, byte_limit=1000,
+                             get_metadata=lambda *_: (_ for _ in ()).throw(AssertionError("不得访问网络")),
+                             probe=lambda *_: (_ for _ in ()).throw(AssertionError("不得探测外部文件")),
+                             constraints_snapshot=snapshot)
+    assert result["request"]["identities"] == ["uci:17"]
+    assert result["request"]["constraint_status"] == "AMBIGUOUS"
+    selected = next(row for row in result["candidates"] if row["source_id"] == result["selected_source_id"])
+    assert selected["canonical_dataset_id"] == "uci:17"
+
+
+def test_source_warning_keeps_ambiguity_and_parser_detail(tmp_path):
+    """歧义放行后，来源核验仍应保存歧义和解析失败警告。"""
     ctx = SimpleNamespace(
         path=lambda name: tmp_path / name,
         state={"created_at": now_iso()},
@@ -147,7 +173,6 @@ def test_source_failure_keeps_ambiguity_and_parser_detail(tmp_path):
         },
     )
     result, _ = _verify_public_sources(ctx, [hypothesis("uci:15")], [], {})
-    reason = result[0]["feasibility"]["reason"]
-    assert "未找到可选数据源 · AMBIGUOUS" in reason
-    assert "作用域不明确" in reason
-    assert "未提供模型约束解析器" in reason
+    metadata = result[0]["generated_plan"]["dataset"]["source_metadata"]
+    warnings = metadata.get("warnings", [])
+    assert any("作用域不明确" in warning and "未提供模型约束解析器" in warning for warning in warnings)

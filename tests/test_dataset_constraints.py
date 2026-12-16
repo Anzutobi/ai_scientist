@@ -53,7 +53,28 @@ def test_invalid_or_ungrounded_model_uses_simple_fallback(reply):
     request = dataset_request(hypothesis("uci:15"), task, snapshot)
     assert snapshot["parser"] == "DETERMINISTIC_FALLBACK"
     assert snapshot["parser_error"]
+    assert snapshot["parser_attempts"] == 3
     assert request["identities"] == ["uci:17"]
+
+
+def test_model_constraint_error_is_fed_back_and_repaired():
+    """模型规则未通过校验时，带具体错误做一次定向修复后接受。"""
+    task = {"question": "必须使用 UCI ID 17"}
+    calls = []
+    replies = iter((
+        {"rules": [{"kind": "require_identity", "value": "uci:18", "evidence": task["question"]}]},
+        {"rules": [{"kind": "require_identity", "value": "uci:17", "evidence": task["question"]}]},
+    ))
+
+    def chat(messages):
+        calls.append([dict(message) for message in messages])
+        return next(replies)
+
+    snapshot = parse_dataset_constraints(task, chat)
+    assert snapshot["parser"] == "LLM_GROUNDED"
+    assert snapshot["parser_attempts"] == 2
+    assert len(calls) == 2
+    assert "数据约束引用无法核实" in calls[1][-1]["content"]
 
 
 def test_complex_scope_records_model_failure_and_ambiguity():
@@ -63,6 +84,19 @@ def test_complex_scope_records_model_failure_and_ambiguity():
     assert snapshot["parser"] == "DETERMINISTIC_FALLBACK"
     assert "模型未解释" in snapshot["parser_error"]
     assert any(rule["kind"] == "ambiguity" for rule in snapshot["rules"])
+
+
+def test_user_confirmation_clears_ambiguity_and_locks_source():
+    """用户确认后清掉阻断歧义，并把确认的数据源写入请求。"""
+    task = {"question": "必须使用 UCI ID 17；如果无法访问，则改用其他数据集。"}
+    snapshot = parse_dataset_constraints(task, lambda _: {"rules": []})
+    snapshot["user_confirmation"] = {
+        "source": "builtin:sklearn.breast_cancer", "ref": "sklearn.breast_cancer",
+    }
+    request = dataset_request(hypothesis("uci:15"), task, snapshot)
+    assert request["constraint_status"] is None
+    assert request["source_lock"] == "builtin:sklearn.breast_cancer"
+    assert request["requested_ref"] == "sklearn.breast_cancer"
 
 
 def test_user_source_and_planner_draft_are_independent():

@@ -66,14 +66,27 @@ def dataset_request(hypothesis: dict, task: dict, snapshot: dict | None = None) 
         if kind == "require_identity":
             identity_groups.setdefault(rule["evidence"], set()).add(value)
     hard = set.intersection(*identity_groups.values()) if identity_groups else set()
+    original_hard = set(hard)
+    excluded = values.get("exclude_identity", set())
+    confirmation = snapshot.get("user_confirmation") or {}
+    confirmed_source = confirmation.get("source") if isinstance(confirmation, dict) else None
+    confirmed_identity = confirmation.get("identity") if isinstance(confirmation, dict) else None
+    confirmed = bool(confirmed_source or confirmed_identity)
+    sources = values.get("source", set())
+    if confirmed_source:
+        sources = {confirmed_source}
+    confirmation_conflict = False
+    if confirmed_identity:
+        confirmation_conflict = bool((hard and confirmed_identity not in hard)
+                                     or confirmed_identity in excluded)
+        hard = {confirmed_identity}
     ambiguous_group = any(len(group) > 1 and len(re.findall(
         r"\b(?:uci|openml|zenodo|hf)\b", evidence, re.I)) > 1 and
         not re.search(r"或|\bor\b", evidence, re.I) for evidence, group in identity_groups.items())
-    excluded = values.get("exclude_identity", set())
-    sources = values.get("source", set())
     singles = ("revision", "sha256", "file", "target", "format", "license", "alternative")
     conflicting = (any(len(values.get(key, ())) > 1 for key in singles)
-                   or len(sources) > 1 or (identity_groups and not hard - excluded)
+                    or len(sources) > 1 or (identity_groups and not original_hard - excluded)
+                    or confirmation_conflict
                    or bool(values.get("require_provider", set()) and
                            not values["require_provider"] - values.get("exclude_provider", set())))
     source = next(iter(sources)) if len(sources) == 1 else None
@@ -85,9 +98,12 @@ def dataset_request(hypothesis: dict, task: dict, snapshot: dict | None = None) 
         declared = task["dataset_input"]
         conflicting |= fmt not in {None, declared["format"]} or sha256 not in {None, declared["sha256"]}
     return {
-        "requested_ref": str(dataset["ref"]).strip(), "requested_source": dataset["source"],
+        "requested_ref": (str(confirmation.get("ref") or dataset["ref"]).strip()
+                          if confirmed else str(dataset["ref"]).strip()),
+        "requested_source": dataset["source"],
         "identities": sorted(hard - excluded), "excluded_identities": sorted(excluded),
-        "identity_provenance": "USER_EXPLICIT_IDENTITY" if hard else None,
+        "identity_provenance": ("USER_CONFIRMED_IDENTITY" if confirmed_identity
+                                else "USER_EXPLICIT_IDENTITY" if hard else None),
         "preferences": sorted(values.get("prefer_identity", set()) - excluded - hard),
         "required_providers": sorted(values.get("require_provider", set())),
         "preferred_providers": sorted(values.get("prefer_provider", set()) - values.get("exclude_provider", set())),
@@ -103,7 +119,8 @@ def dataset_request(hypothesis: dict, task: dict, snapshot: dict | None = None) 
         "domains": sorted(values.get("domain", ())), "modalities": sorted(values.get("modality", ())),
         "queries": sorted(values.get("query", ())),
         "constraint_status": ("CONSTRAINT_CONFLICT" if conflicting else
-                              "AMBIGUOUS" if ambiguous_group or values.get("ambiguity") else None),
+                              "AMBIGUOUS" if not confirmed and (ambiguous_group or values.get("ambiguity"))
+                              else None),
         "task_type": config["task_type"], "format": dataset["format"], "features": dataset.get("features", []),
         "planned_target": dataset.get("target"), "offline": snapshot["offline"],
         "no_paid_apis": snapshot["no_paid_apis"], "dataset_input": bool(task.get("dataset_input")),
@@ -310,11 +327,14 @@ def resolve_sources(hypothesis: dict, evidence: list[dict], task: dict, *, deadl
     dataset = hypothesis["generated_plan"]["dataset"]
     snapshot = constraints_snapshot or parse_dataset_constraints(task)
     request = dataset_request(hypothesis, task, snapshot)
-    if request["constraint_status"]:
+    ambiguity_detail = None
+    if request["constraint_status"] == "CONSTRAINT_CONFLICT":
         detail = constraint_problem_detail(snapshot, request["constraint_status"])
         return {"request": request, "request_sha256": dataset_digest(request), "providers": {},
                 "candidates": [], "selected_source_id": None,
                 "reason": f"{request['constraint_status']}：{detail}" if detail else request["constraint_status"]}
+    if request["constraint_status"] == "AMBIGUOUS":
+        ambiguity_detail = constraint_problem_detail(snapshot, "AMBIGUOUS")
     source = request["source_lock"] or dataset["source"]
     catalog = dataset_catalog()
     named = find_datasets(request["requested_ref"])
@@ -476,14 +496,26 @@ def resolve_sources(hypothesis: dict, evidence: list[dict], task: dict, *, deadl
     for key in ("url", "requested_source", "source_lock"):
         if isinstance(recorded[key], str) and recorded[key].startswith("https://"):
             recorded[key] = _safe_label(recorded[key])
-    return {"request": recorded, "request_sha256": dataset_digest(request), "providers": providers,
-            "candidates": rows, "selected_source_id": usable[0]["source_id"] if usable else None,
-            "reason": "已匹配数据身份、来源边界和当前格式" if usable else
-                      "；".join(dict.fromkeys([*(row.get("selection_status", row["status"]) for row in rows),
-                                              *(record["status"] for record in providers.values()
-                                                if record["status"] not in {"FOUND", "NOT_REQUESTED", "NOT_FOUND",
-                                                                            "DISABLED_BY_POLICY", "NOT_CONFIGURED"})]))
-                      or "NOT_FOUND"}
+    warning = f"CONSTRAINT_AMBIGUOUS：{ambiguity_detail}" if ambiguity_detail else None
+    if warning:
+        for row in rows:
+            warnings = row.setdefault("warnings", [])
+            if warning not in warnings:
+                warnings.append(warning)
+    reason = ("已匹配数据身份、来源边界和当前格式" if usable else
+              "；".join(dict.fromkeys([*(row.get("selection_status", row["status"]) for row in rows),
+                                      *(record["status"] for record in providers.values()
+                                        if record["status"] not in {"FOUND", "NOT_REQUESTED", "NOT_FOUND",
+                                                                    "DISABLED_BY_POLICY", "NOT_CONFIGURED"})]))
+              or "NOT_FOUND")
+    if warning and not usable:
+        reason = f"{reason}；{warning}"
+    result = {"request": recorded, "request_sha256": dataset_digest(request), "providers": providers,
+              "candidates": rows, "selected_source_id": usable[0]["source_id"] if usable else None,
+              "reason": reason}
+    if warning:
+        result["warnings"] = [warning]
+    return result
 
 
 def freeze_dataset_source(hypothesis: dict, selected: dict) -> None:

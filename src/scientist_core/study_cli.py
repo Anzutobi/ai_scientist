@@ -15,6 +15,7 @@ import yaml
 from . import orchestrator
 from .contracts.loader import ContractError, read_json, read_yaml, sha256_file, validate_jsonl, write_json_atomic
 from .research.budget import active_wall_seconds, effective_task
+from .research.dataset_clarification import answer_from_text, apply_dataset_answer, load_clarification
 from .research.intent import EXPERIMENTAL, KNOWLEDGE, MODE_PATH, load_research_mode
 from .research.knowledge import MARKDOWN_PATH, REPORT_PATH, load_knowledge_report
 from .research.layout import overview_path
@@ -42,7 +43,8 @@ OUTCOMES = {
 def start(existing: Path | None = None, *, data: Path | None = None,
           from_knowledge: Path | None = None, decision: str | None = None,
           additional_wall_minutes: float = 0, additional_cost_usd: float = 0,
-          additional_experiment_cells: int = 0, protocol_answers: Path | None = None) -> int:
+          additional_experiment_cells: int = 0, protocol_answers: Path | None = None,
+          dataset_answer: Path | None = None) -> int:
     """新建任务，或使用同一入口恢复和查看已有研究。"""
     run_dir = None
     try:
@@ -60,6 +62,8 @@ def start(existing: Path | None = None, *, data: Path | None = None,
             raise ContractError("--decision 只能与 --resume 一起使用")
         if protocol_answers and not existing:
             raise ContractError("--protocol-answers 只能用于恢复待人工复核的研究")
+        if dataset_answer and not existing:
+            raise ContractError("--dataset-answer 只能用于恢复待确认数据源的研究")
         if from_knowledge:
             from_knowledge = from_knowledge.expanduser().resolve()
         run_dir = existing.expanduser().resolve() if existing else _interview(data, from_knowledge=from_knowledge)
@@ -71,6 +75,15 @@ def start(existing: Path | None = None, *, data: Path | None = None,
             state = orchestrator.load_state(run_dir)
             if state.get("workflow") != "research":
                 raise orchestrator.OrchestratorError("请选择由研究入口创建的运行文件夹")
+            clarification = load_clarification(run_dir)
+            if (state.get("status") == "WAITING_HUMAN" and clarification
+                    and clarification.get("status") == "PENDING"):
+                if dataset_answer is not None:
+                    apply_dataset_answer(run_dir, read_json(dataset_answer))
+                elif not _dataset_clarification_dialog(run_dir):
+                    return _summarize(run_dir, state)
+            elif dataset_answer is not None:
+                raise ContractError("当前研究没有等待确认的数据源歧义")
             tree_path = run_dir / "research" / "tree.json"
             if tree_path.is_file() and read_json(tree_path).get("status") == "SUPERVISION_BLOCKED":
                 if decision != "supervision-reviewed":
@@ -408,10 +421,55 @@ def _edit_protocol_form(run_dir: Path) -> bool | None:
         return False
 
 
+def _dataset_clarification_dialog(run_dir: Path) -> bool:
+    """在终端确认数据约束歧义，并保存确认结果。"""
+    clarification = load_clarification(run_dir)
+    if not clarification or clarification.get("status") != "PENDING":
+        return True
+    print("\n数据源确认 · " + clarification["question"])
+    if clarification.get("reason"):
+        print("原因：" + str(clarification["reason"]))
+    recommended = clarification.get("recommended")
+    if recommended:
+        print("推荐数据源  " + str(recommended.get("label") or recommended.get("ref") or recommended.get("source")))
+        if recommended.get("source"):
+            print("来源        " + str(recommended["source"]))
+    if not sys.stdin.isatty():
+        print("当前不是交互终端，请通过 --dataset-answer 提交 JSON 确认文件。")
+        return False
+    hint = ("确认使用推荐数据源请输入 y；输入其他数据集名称/ID/URL；输入 n 放弃确定数据源；/pause 保存退出"
+            if recommended else "请输入明确的数据集名称、UCI/OpenML ID 或 URL；输入 n 放弃确定数据源；/pause 保存退出")
+    try:
+        while True:
+            value = input(hint + "\n> ").strip()
+            if value == "/pause":
+                raise EOFError
+            try:
+                answer = answer_from_text(value, recommended)
+                result = apply_dataset_answer(run_dir, answer)
+            except ContractError as exc:
+                print(str(exc))
+                continue
+            print("数据源确认已保存："
+                  + ("使用推荐或指定数据源。" if result.get("status") == "CONFIRMED"
+                     else "不使用确定数据源，恢复后按知识综合处理。"))
+            return True
+    except (EOFError, KeyboardInterrupt):
+        print("\n数据源确认已保留为待确认状态。")
+        return False
+
+
 def _checkpoint_dialog(run_dir: Path, state: dict) -> dict:
     """交互运行跨越多次预算或协议暂停，每次继续都从原检查点推进。"""
     while state.get("status") == "WAITING_HUMAN":
         state = _budget_dialog(run_dir, state)
+        clarification = load_clarification(run_dir)
+        if clarification and clarification.get("status") == "PENDING":
+            if not _dataset_clarification_dialog(run_dir):
+                break
+            orchestrator.resume(run_dir)
+            state = orchestrator.run(run_dir, research=True, on_event=_progress)
+            continue
         path = run_dir / "research/tree.json"
         if (state.get("status") != "WAITING_HUMAN" or not path.is_file()
                 or not read_json(path).get("pending_protocol_review") or not _protocol_form_dialog(run_dir)):
@@ -464,8 +522,13 @@ def _summarize(run_dir: Path, state: dict) -> int:
             if check["id"] == "RESEARCH-MODEL-BUDGET":
                 print(f"模型设置文件  {PROJECT / '.env'}")
                 print(f"配置示例      {PROJECT / '.env.example'}")
+        clarification = load_clarification(run_dir)
         pending = tree.get("pending_decision")
-        if pending:
+        if clarification and clarification.get("status") == "PENDING":
+            print("等待数据源确认。")
+            print(f'交互终端恢复  python -m scientist_core study --resume "{run_dir}"')
+            print(f'非交互提交  python -m scientist_core study --resume "{run_dir}" --dataset-answer answers.json')
+        elif pending:
             print(f"等待研究路线决定  {pending['proposed_action']} · {pending['reason']}")
             if pending["proposed_action"] in {"SWITCH_HYPOTHESIS", "SPAWN_HYPOTHESIS"}:
                 print(f'批准推荐路线  python -m scientist_core study --resume "{run_dir}" --decision approve')

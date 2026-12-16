@@ -11,6 +11,8 @@ from .budget import BudgetError
 from .dataset_catalog import DATASETS, dataset_name_key
 from .dataset_formats import TABLE_FORMATS
 
+DATASET_CONSTRAINT_REPAIRS = 2
+
 URL_PATTERN = re.compile(r"""https?://[^\s<>"'，。；！）]+""", re.I)
 _PROVIDER_ID = re.compile(r"\b(uci|openml|zenodo)\s*(?:dataset\s*|record\s*)?(?:id\s*)?[:#]?\s*(\d+)\b", re.I)
 _HUB_ID = re.compile(r"\b(?:hf|hugging\s*face)\s*:\s*([\w.-]+/[\w.-]+)", re.I)
@@ -177,6 +179,23 @@ def _check_model(rules: list[dict], origins: list[str]) -> None:
             raise ValueError(f"数据约束引用无法核实 {kind}={value}")
 
 
+def _validate_model_constraints(model: list[dict], origins: list[str], text: str,
+                                fallback_rules: list[dict], complex_text: bool) -> None:
+    """校验模型规则，并把可定位的校验错误返回给调用方做模型修复。"""
+    _check_model(model, origins)
+    model_entities = {(row["kind"], row["value"]) for row in model}
+    reported_ids = {row["value"] for row in [*fallback_rules, *model] if row["kind"].endswith("_identity")}
+    if (complex_text and not {f"{provider.lower()}:{int(number)}" for provider, number in
+                            _PROVIDER_ID.findall(text)} <= reported_ids
+            and not any(row["kind"] == "ambiguity" for row in model)):
+        raise ValueError("模型漏掉复杂数据约束中的明确 ID")
+    if any(row["kind"] == "exclude_identity" and ("exclude_identity", row["value"]) not in model_entities
+           for row in fallback_rules):
+        raise ValueError("模型漏掉明确排除的身份")
+    if complex_text and not model:
+        raise ValueError("模型未解释数据约束中的复杂作用域")
+
+
 def parse_dataset_constraints(task: dict, chat=None) -> dict:
     """由 PLAN 调用共享模型，把用户原文约束及证据写成冻结快照。"""
     origins = [str(task.get(key) or "") for key in ("question", "background")]
@@ -184,41 +203,57 @@ def parse_dataset_constraints(task: dict, chat=None) -> dict:
     rules, complex_text = _fallback(text) if _CONTEXT.search(text) or _identity_mentions(text) else ([], False)
     mode = "DETERMINISTIC"
     parser_error = None
+    parser_attempts = 0
     if chat is not None and _CONTEXT.search(text):
-        try:
-            reply = chat([
-                {"role": "system", "content": (
-                    "从用户的原始任务提取数据约束。返回 JSON 对象 {rules: [...]}. 每项含 kind,value,evidence。"
-                    "evidence 必须是 question 或 background 的连续原文，覆盖否定词、偏好和条件。"
-                    "只提取用户明确表达的要求，不推断数据是否存在或许可有效，不输出不存在于原文的标识。"
-                    "kind 可用 require_identity/exclude_identity/prefer_identity，使用规范 ID 如 uci:17。"
-                    "也可用 require_provider/prefer_provider/exclude_provider（uci,openml,huggingface,zenodo,sklearn），"
-                    "source（明确数据链接或本地引用）、revision、file、sha256、target、format、license、domain、modality、"
-                    "alternative（inaccessible 或 unsuitable）、alternative_domain、alternative_modality、alternative_license、"
-                    "query、offline、no_paid_apis、ambiguity。query、领域和模态使用原文片段。开放许可用 open。"
-                    "优先/条件尝试用 prefer_identity。存在无法确定作用域的要求请用 ambiguity。"
-                    "文献、背景链接或示例不构成数据约束。没有约束时返回空列表。")},
-                {"role": "user", "content": json.dumps(dict(zip(("question", "background"), origins)), ensure_ascii=False)},
-            ])
-            model = reply["rules"]
-            _check_model(model, origins)
-            model_entities = {(row["kind"], row["value"]) for row in model}
-            reported_ids = {row["value"] for row in [*rules, *model] if row["kind"].endswith("_identity")}
-            if (complex_text and not {f"{provider.lower()}:{int(number)}" for provider, number in
-                                    _PROVIDER_ID.findall(text)} <= reported_ids
-                    and not any(row["kind"] == "ambiguity" for row in model)):
-                raise ValueError("模型漏掉复杂数据约束中的明确 ID")
-            if any(row["kind"] == "exclude_identity" and ("exclude_identity", row["value"]) not in model_entities
-                   for row in rules):
-                raise ValueError("模型漏掉明确排除的身份")
-            # 条件范围内的偏好由模型表达，独立的明确锚点仍然保留。
-            rules = [*rules, *model]
-            if complex_text and not model:
-                raise ValueError("模型未解释数据约束中的复杂作用域")
-            mode = "LLM_GROUNDED"
-        except (BudgetError, KeyError, TypeError, ValueError) as exc:
+        base_prompt = (
+            "从用户的原始任务提取数据约束。返回 JSON 对象 {rules: [...]}. 每项含 kind,value,evidence。"
+            "evidence 必须是 question 或 background 的连续原文，覆盖否定词、偏好和条件。"
+            "只提取用户明确表达的要求，不推断数据是否存在或许可有效，不输出不存在于原文的标识。"
+            "kind 可用 require_identity/exclude_identity/prefer_identity，使用规范 ID 如 uci:17。"
+            "也可用 require_provider/prefer_provider/exclude_provider（uci,openml,huggingface,zenodo,sklearn），"
+            "source（明确数据链接或本地引用）、revision、file、sha256、target、format、license、domain、modality、"
+            "alternative（inaccessible 或 unsuitable）、alternative_domain、alternative_modality、alternative_license、"
+            "query、offline、no_paid_apis、ambiguity。query、领域和模态使用原文片段。开放许可用 open。"
+            "优先/条件尝试用 prefer_identity。存在无法确定作用域的要求请用 ambiguity。"
+            "文献、背景链接或示例不构成数据约束。没有约束时返回空列表。"
+        )
+        messages = [
+            {"role": "system", "content": base_prompt},
+            {"role": "user", "content": json.dumps(dict(zip(("question", "background"), origins)), ensure_ascii=False)},
+        ]
+        for attempt in range(DATASET_CONSTRAINT_REPAIRS + 1):
+            parser_attempts += 1
+            reply = None
+            try:
+                reply = chat(messages)
+                model = reply["rules"]
+                _validate_model_constraints(model, origins, text, rules, complex_text)
+            except (BudgetError, KeyError, TypeError, ValueError) as exc:
+                parser_error = f"{type(exc).__name__}: {exc}"[:500]
+                if isinstance(exc, BudgetError) or attempt >= DATASET_CONSTRAINT_REPAIRS:
+                    break
+                if reply is not None:
+                    messages.append({"role": "assistant",
+                                     "content": json.dumps(reply, ensure_ascii=False, default=str)})
+                messages.append({"role": "user", "content": json.dumps({
+                    "validation_error": parser_error,
+                    "instruction": (
+                        "请修正上述数据约束校验错误：保留原文中明确的 ID、排除项和复杂作用域，"
+                        "所有 evidence 必须是 question 或 background 的连续原文。"
+                        "只返回完整 JSON 对象 {rules: [...]}。"
+                    ),
+                }, ensure_ascii=False)})
+                continue
+            else:
+                # 条件范围内的偏好由模型表达，独立的明确锚点仍然保留。
+                rules = [*rules, *model]
+                mode = "LLM_GROUNDED"
+                parser_error = None
+                break
+        else:
             mode = "DETERMINISTIC_FALLBACK"
-            parser_error = f"{type(exc).__name__}: {exc}"[:500]
+        if mode != "LLM_GROUNDED":
+            mode = "DETERMINISTIC_FALLBACK"
     if complex_text and mode != "LLM_GROUNDED":
         quote = next((part for part in origins if _CONTEXT.search(part)), text)
         rules.append({"kind": "ambiguity", "value": "无法可靠确定数据约束的作用域", "evidence": quote[:1500]})
@@ -236,6 +271,7 @@ def parse_dataset_constraints(task: dict, chat=None) -> dict:
     rules = [dict(items) for items in dict.fromkeys(tuple(rule.items()) for rule in rules)]
     validate_artifact("dataset_constraints", rules)
     return {"version": 1, "task_sha256": task_dataset_digest(task), "rules": rules, "parser": mode,
+            "parser_attempts": parser_attempts,
             "offline": bool(constraints.get("offline") or any(
                 row["kind"] == "offline" and row["value"] == "true" for row in rules)),
             "no_paid_apis": constraints.get("no_paid_apis") is not False or any(
