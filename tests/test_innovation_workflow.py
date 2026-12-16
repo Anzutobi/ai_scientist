@@ -202,6 +202,20 @@ class InnovationWorkflowTests(unittest.TestCase):
         return InnovationDiscoveryWorkflow(self.root, self.state, self.task, self.brief, planner, NoveltySearch(),
                                            self.evidence, [], self.synthesis)
 
+    def test_source_fallback_reason_lists_candidate_failure_details(self):
+        """数据源回退原因须保留候选编号、约束状态和具体解析失败。"""
+        reason = InnovationDiscoveryWorkflow._source_failure_reason([
+            {"idea_id": "H1", "hypothesis": {"feasibility": {
+                "reason": "未找到可选数据源 · AMBIGUOUS：作用域不明确"}}},
+            {"idea_id": "H2", "hypothesis": {"feasibility": {
+                "reason": "未找到可选数据源 · AMBIGUOUS：作用域不明确"}},
+             "dataset_sources": [{"status": "UNAVAILABLE", "reason": "PROBE_FAILED"}]},
+        ])
+        self.assertIn("可行创意均没有可访问且符合预算的数据源", reason)
+        self.assertIn("H1/H2", reason)
+        self.assertIn("作用域不明确", reason)
+        self.assertIn("H2：PROBE_FAILED", reason)
+
     def test_feasible_idea_waits_for_budget_then_continues_data_discovery(self):
         """预算超出时保留可行性审查，追加额度后继续原有创意。"""
         planner = ScriptedPlanner()

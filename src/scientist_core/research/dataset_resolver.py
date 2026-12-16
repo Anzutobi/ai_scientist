@@ -272,14 +272,49 @@ def _rank(row: dict, request: dict) -> tuple:
     )
 
 
+def constraint_problem_detail(snapshot: dict, status: str) -> str:
+    """把约束状态还原为可读原因，避免数据源失败只留下状态码。"""
+    rules = snapshot.get("rules") or []
+    parts = []
+    if status == "AMBIGUOUS":
+        ambiguous = [rule for rule in rules if rule.get("kind") == "ambiguity"]
+        if ambiguous:
+            for rule in ambiguous:
+                evidence = " ".join(str(rule.get("evidence") or "").split())
+                if len(evidence) > 120:
+                    evidence = evidence[:117] + "..."
+                parts.append(f"作用域不明确：{rule.get('value', '')}（原文片段：{evidence}）")
+        else:
+            scope = [f"{rule.get('kind')}={rule.get('value')}" for rule in rules
+                     if str(rule.get("kind", "")).endswith("_identity")]
+            parts.append("多个数据约束作用域无法确定" + ("：" + "；".join(scope[:6]) if scope else ""))
+    elif status == "CONSTRAINT_CONFLICT":
+        grouped = {}
+        for rule in rules:
+            grouped.setdefault(str(rule.get("kind")), []).append(str(rule.get("value")))
+        conflicts = "；".join(f"{kind}={'、'.join(dict.fromkeys(values))}"
+                              for kind, values in grouped.items())
+        parts.append("数据约束冲突" + ("：" + conflicts if conflicts else ""))
+    else:
+        parts.append(status)
+    if snapshot.get("parser"):
+        parts.append(f"约束解析：{snapshot['parser']}")
+    if snapshot.get("parser_error"):
+        parts.append(f"模型解析失败：{str(snapshot['parser_error'])[:400]}")
+    return "；".join(parts)[:1200]
+
+
 def resolve_sources(hypothesis: dict, evidence: list[dict], task: dict, *, deadline: float, byte_limit: int,
                     get_metadata, probe, constraints_snapshot: dict | None = None) -> dict:
     """在冻结前按优先级汇总本机目录、官方平台、直链和文献线索。"""
     dataset = hypothesis["generated_plan"]["dataset"]
-    request = dataset_request(hypothesis, task, constraints_snapshot)
+    snapshot = constraints_snapshot or parse_dataset_constraints(task)
+    request = dataset_request(hypothesis, task, snapshot)
     if request["constraint_status"]:
+        detail = constraint_problem_detail(snapshot, request["constraint_status"])
         return {"request": request, "request_sha256": dataset_digest(request), "providers": {},
-                "candidates": [], "selected_source_id": None, "reason": request["constraint_status"]}
+                "candidates": [], "selected_source_id": None,
+                "reason": f"{request['constraint_status']}：{detail}" if detail else request["constraint_status"]}
     source = request["source_lock"] or dataset["source"]
     catalog = dataset_catalog()
     named = find_datasets(request["requested_ref"])

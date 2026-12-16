@@ -183,6 +183,7 @@ def parse_dataset_constraints(task: dict, chat=None) -> dict:
     text = "\n".join(origins)
     rules, complex_text = _fallback(text) if _CONTEXT.search(text) or _identity_mentions(text) else ([], False)
     mode = "DETERMINISTIC"
+    parser_error = None
     if chat is not None and _CONTEXT.search(text):
         try:
             reply = chat([
@@ -215,11 +216,17 @@ def parse_dataset_constraints(task: dict, chat=None) -> dict:
             if complex_text and not model:
                 raise ValueError("模型未解释数据约束中的复杂作用域")
             mode = "LLM_GROUNDED"
-        except (BudgetError, KeyError, TypeError, ValueError):
+        except (BudgetError, KeyError, TypeError, ValueError) as exc:
             mode = "DETERMINISTIC_FALLBACK"
+            parser_error = f"{type(exc).__name__}: {exc}"[:500]
     if complex_text and mode != "LLM_GROUNDED":
         quote = next((part for part in origins if _CONTEXT.search(part)), text)
         rules.append({"kind": "ambiguity", "value": "无法可靠确定数据约束的作用域", "evidence": quote[:1500]})
+        if parser_error is None:
+            parser_error = (
+                "未提供模型约束解析器，复杂数据约束作用域只能保守标记"
+                if chat is None else "模型解析未消除复杂数据约束的作用域歧义"
+            )
     constraints = task.get("constraints", {})
     for row in constraints.get("dataset", []):
         kind, value = row["kind"], row["value"]
@@ -232,4 +239,5 @@ def parse_dataset_constraints(task: dict, chat=None) -> dict:
             "offline": bool(constraints.get("offline") or any(
                 row["kind"] == "offline" and row["value"] == "true" for row in rules)),
             "no_paid_apis": constraints.get("no_paid_apis") is not False or any(
-                row["kind"] == "no_paid_apis" and row["value"] == "true" for row in rules)}
+                row["kind"] == "no_paid_apis" and row["value"] == "true" for row in rules),
+            **({"parser_error": parser_error} if parser_error else {})}

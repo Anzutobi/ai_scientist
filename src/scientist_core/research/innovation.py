@@ -148,7 +148,7 @@ class InnovationDiscoveryWorkflow:
 
             available = [idea for idea in ranked if idea["status"] == "DATA_READY"]
             if not available and not self.workflow.get("selection"):
-                return self._fallback("可行创意均没有可访问且符合预算的数据源")
+                return self._fallback(self._source_failure_reason(ranked))
             self._select_idea(available)
         if self.workflow["phase"] == "NEEDS_HUMAN":
             return {"status": "NEEDS_HUMAN", "reason": self.workflow["needs_human_reason"]}
@@ -413,6 +413,30 @@ class InnovationDiscoveryWorkflow:
         self.workflow["fallback_reason"] = reason
         self._save()
         return {"status": "KNOWLEDGE_FALLBACK", "reason": reason}
+
+    @staticmethod
+    def _source_failure_reason(ideas: list[dict]) -> str:
+        """汇总候选未取得可用数据源的原因，供失败门禁和知识回退说明。"""
+        grouped: dict[str, list[str]] = {}
+        for idea in ideas:
+            identifier = str(idea.get("idea_id") or "候选")
+            reasons: list[str] = []
+            feasibility = (idea.get("hypothesis") or {}).get("feasibility") or {}
+            reason = feasibility.get("reason")
+            if isinstance(reason, str) and reason.strip():
+                reasons.append(reason.strip())
+            for candidate in idea.get("dataset_sources") or []:
+                if not isinstance(candidate, dict) or candidate.get("status") == "AVAILABLE":
+                    continue
+                reason = candidate.get("reason")
+                if isinstance(reason, str) and reason.strip() and reason.strip() not in reasons:
+                    reasons.append(reason.strip())
+            if not reasons:
+                reasons.append("未记录具体原因")
+            for reason in reasons:
+                grouped.setdefault(reason, []).append(identifier)
+        detail = "；".join(f"{'/'.join(ids)}：{reason}" for reason, ids in grouped.items())
+        return "可行创意均没有可访问且符合预算的数据源" + (f" · {detail}" if detail else "")
 
     def _save(self) -> None:
         """先验证并原子保存完整 Idea 状态，供 PLAN 恢复时复用。"""

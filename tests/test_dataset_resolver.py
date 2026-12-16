@@ -5,6 +5,7 @@ import time
 from urllib.error import HTTPError
 
 from scientist_core.contracts.loader import now_iso, read_json
+from scientist_core.research.dataset_constraints import task_dataset_digest
 from scientist_core.research.dataset_resolver import builtin_equivalence, resolve_sources
 from scientist_core.research.resources import GENERATED
 from scientist_core.stages.research_plan import _verify_public_sources
@@ -110,3 +111,43 @@ def test_explicit_url_unknown_license_is_retained_but_known_restriction_blocks()
     automatic = find(idea, "必须使用 Zenodo:811", metadata=metadata(None))
     assert automatic["selected_source_id"] is None
     assert automatic["candidates"][0]["access_status"] == "AVAILABLE"
+
+
+def test_ambiguous_constraint_reason_includes_parser_failure_detail():
+    """约束歧义导致数据源失败时，原因须带状态、歧义规则和模型解析失败。"""
+    question = "必须使用 UCI ID 17。"
+    task = {"question": question}
+    snapshot = {
+        "version": 1, "task_sha256": task_dataset_digest(task),
+        "rules": [{"kind": "ambiguity", "value": "无法可靠确定数据约束的作用域",
+                   "evidence": question}],
+        "parser": "DETERMINISTIC_FALLBACK",
+        "parser_error": "ValueError: 模型漏掉复杂数据约束中的明确 ID",
+        "offline": False, "no_paid_apis": False,
+    }
+    result = resolve_sources(hypothesis("uci:17"), [], task, deadline=time.monotonic() + 30,
+                             byte_limit=1000, get_metadata=official, probe=probe,
+                             constraints_snapshot=snapshot)
+    assert result["candidates"] == []
+    assert result["reason"].startswith("AMBIGUOUS：")
+    assert "无法可靠确定数据约束的作用域" in result["reason"]
+    assert "DETERMINISTIC_FALLBACK" in result["reason"]
+    assert "模型漏掉复杂数据约束中的明确 ID" in result["reason"]
+
+
+def test_source_failure_keeps_ambiguity_and_parser_detail(tmp_path):
+    """PLAN 候选的数据源失败原因不能退化回只有 AMBIGUOUS。"""
+    ctx = SimpleNamespace(
+        path=lambda name: tmp_path / name,
+        state={"created_at": now_iso()},
+        task={
+            "question": "必须使用 UCI ID 17；如果无法访问，则改用其他数据集。",
+            "budget": {"max_wall_minutes": 2},
+            "constraints": {"offline": True},
+        },
+    )
+    result, _ = _verify_public_sources(ctx, [hypothesis("uci:15")], [], {})
+    reason = result[0]["feasibility"]["reason"]
+    assert "未找到可选数据源 · AMBIGUOUS" in reason
+    assert "作用域不明确" in reason
+    assert "未提供模型约束解析器" in reason

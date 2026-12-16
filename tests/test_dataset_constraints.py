@@ -52,7 +52,17 @@ def test_invalid_or_ungrounded_model_uses_simple_fallback(reply):
     snapshot = parse_dataset_constraints(task, lambda _: reply)
     request = dataset_request(hypothesis("uci:15"), task, snapshot)
     assert snapshot["parser"] == "DETERMINISTIC_FALLBACK"
+    assert snapshot["parser_error"]
     assert request["identities"] == ["uci:17"]
+
+
+def test_complex_scope_records_model_failure_and_ambiguity():
+    """复杂作用域降级时保留模型失败原因和歧义规则，供门禁解释。"""
+    question = "必须使用 UCI ID 17；如果无法访问，则改用其他数据集。"
+    snapshot = parse_dataset_constraints({"question": question}, lambda _: {"rules": []})
+    assert snapshot["parser"] == "DETERMINISTIC_FALLBACK"
+    assert "模型未解释" in snapshot["parser_error"]
+    assert any(rule["kind"] == "ambiguity" for rule in snapshot["rules"])
 
 
 def test_user_source_and_planner_draft_are_independent():
