@@ -16,7 +16,7 @@ _BREAST_ALIASES = ("Breast Cancer Wisconsin", "Wisconsin Breast Cancer")
 def _entry(dataset_id: str, name: str, task_type: str, *, aliases=(), canonical_id: str | None = None,
            source_page: str | None = None, upstream_target: str | None = None, doi: str | None = None,
            license_name: str | None = None, rows: int | None = None, feature_count: int | None = None,
-           id_columns=(), domains=()) -> dict:
+           id_columns=(), domains=(), upstream_target_classes=None) -> dict:
     """登记可验证的数据集身份和上游数据引用。"""
     provider, _, provider_id = dataset_id.partition(":")
     is_builtin = dataset_id.startswith("sklearn.")
@@ -29,7 +29,8 @@ def _entry(dataset_id: str, name: str, task_type: str, *, aliases=(), canonical_
         "license_status": "VERIFIED" if license_name else "LICENSE_UNVERIFIED",
         "rows": rows, "feature_count": feature_count,
         "target_name": "target" if is_builtin else upstream_target, "upstream_target": upstream_target,
-        "id_columns": list(id_columns), "builtin_source": f"builtin:{dataset_id}" if is_builtin else None,
+        "id_columns": list(id_columns), "upstream_target_classes": upstream_target_classes,
+        "builtin_source": f"builtin:{dataset_id}" if is_builtin else None,
     }
 
 
@@ -39,7 +40,8 @@ DATASETS = (
     _entry("sklearn.breast_cancer", "Breast Cancer Wisconsin (Diagnostic)", "classification",
            aliases=(*_BREAST_ALIASES, "Wisconsin Breast Cancer Diagnostic", "WDBC"), canonical_id="uci:17",
            source_page=_UCI_ROOT + "17/breast+cancer+wisconsin+diagnostic",
-           upstream_target="Diagnosis", doi="10.24432/C5DW2B", license_name="CC BY 4.0", domains=("medical",)),
+           upstream_target="Diagnosis", doi="10.24432/C5DW2B", license_name="CC BY 4.0", domains=("medical",),
+           upstream_target_classes={"M": "malignant", "B": "benign"}),
     _entry("sklearn.digits", "Optical Recognition of Handwritten Digits", "classification",
            aliases=("Digits", "Handwritten Digits"), domains=("image",)),
     _entry("sklearn.diabetes", "Diabetes Progression", "regression",
@@ -48,7 +50,8 @@ DATASETS = (
            aliases=(*_BREAST_ALIASES, "Wisconsin Breast Cancer Original"),
            source_page=_UCI_ROOT + "15/breast+cancer+wisconsin+original",
            upstream_target="Class", doi="10.24432/C5HP4Z", license_name="CC BY 4.0",
-           rows=699, feature_count=9, id_columns=("Sample_code_number",), domains=("medical",)),
+           rows=699, feature_count=9, id_columns=("Sample_code_number",), domains=("medical",),
+           upstream_target_classes={"2": "benign", "4": "malignant"}),
 )
 
 

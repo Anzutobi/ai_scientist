@@ -16,28 +16,39 @@ _FORMATS = {"csv", "json", "jsonl"}
 _HOSTS = {
     "huggingface.co", "raw.githubusercontent.com", "media.githubusercontent.com",
     "zenodo.org", "osf.io", "files.osf.io", "archive.ics.uci.edu",
+    "openml.org", "www.openml.org", "data.openml.org",
 }
 _STORAGE_HOSTS = {
     "cdn-lfs.huggingface.co", "cdn-lfs-us-1.huggingface.co", "cdn-lfs-eu-1.huggingface.co",
     "cdn-lfs.hf.co", "cdn-lfs-us-1.hf.co", "cdn-lfs-eu-1.hf.co", "cas-bridge.xethub.hf.co",
+}
+_API_QUERIES = {
+    ("archive.ics.uci.edu", "/api/dataset"): {"id"},
+    ("zenodo.org", "/api/records"): {"q", "size"},
+    ("api.search.brave.com", "/res/v1/web/search"): {"q", "count"},
 }
 _HF_REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _HF_REVISION = re.compile(r"[0-9a-f]{40}")
 _URL = re.compile(r"""https://[^\s<>"'，。；）]+""")
 
 
-def validate_public_dataset_url(url: str, *, redirect: bool = False) -> None:
+def validate_public_dataset_url(url: str, *, redirect: bool = False, metadata: bool = False) -> None:
     """在来源录入及每次联网前限制协议、端口和平台域名。"""
     if any(ord(char) <= 32 or ord(char) == 127 for char in url) or "\\" in url:
         raise ValueError("公开数据集 URL 含无效字符")
     address = urlsplit(url)
     hosts = _HOSTS | _STORAGE_HOSTS if redirect else _HOSTS
+    if metadata and address.path == "/res/v1/web/search":
+        hosts = hosts | {"api.search.brave.com"}
     if (address.scheme != "https" or address.hostname not in hosts or address.username is not None
             or address.password is not None or address.port not in (None, 443) or address.fragment):
         raise ValueError("公开数据集需要来自受支持平台的匿名 HTTPS 文件链接")
     if not redirect:
         options = {("download", "true"), ("download", "1"), ("action", "download")}
-        if address.hostname == "huggingface.co" and address.path == "/api/datasets":
+        if metadata and (allowed := _API_QUERIES.get((address.hostname, address.path))):
+            valid = all(key in allowed and len(value) <= 240
+                        for key, value in parse_qsl(address.query, keep_blank_values=True))
+        elif address.hostname == "huggingface.co" and address.path == "/api/datasets":
             valid = all(key in {"search", "limit"} for key, _ in parse_qsl(address.query, keep_blank_values=True))
         elif address.hostname == "huggingface.co" and address.path.startswith("/api/datasets/"):
             valid = all(item == ("blobs", "true") for item in parse_qsl(address.query, keep_blank_values=True))
@@ -47,9 +58,9 @@ def validate_public_dataset_url(url: str, *, redirect: bool = False) -> None:
             raise ValueError("公开数据地址不接受鉴权或其他自定义查询参数")
 
 
-def _check_endpoint(url: str, *, redirect: bool = False) -> None:
+def _check_endpoint(url: str, *, redirect: bool = False, metadata: bool = False) -> None:
     """连接前拒绝解析到非公网的下载端点。"""
-    validate_public_dataset_url(url, redirect=redirect)
+    validate_public_dataset_url(url, redirect=redirect, metadata=metadata)
     addresses = socket.getaddrinfo(urlsplit(url).hostname, 443, type=socket.SOCK_STREAM)
     if not addresses or any(not ipaddress.ip_address(row[4][0]).is_global for row in addresses):
         raise ValueError("公开数据集端点未解析到公网")
@@ -67,6 +78,8 @@ class _DatasetRedirect(HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         """在发出跳转请求前复查端点，探测请求仍使用 HEAD。"""
+        if req.has_header("X-subscription-token"):
+            raise ValueError("保护外部搜索的请求凭据")
         _check_endpoint(newurl, redirect=True)
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
@@ -78,17 +91,20 @@ class _DatasetRedirect(HTTPRedirectHandler):
         return request
 
 
-def open_public_dataset(url: str, deadline: float, *, method: str = "GET"):
+def open_public_dataset(url: str, deadline: float, *, method: str = "GET",
+                        metadata: bool = False, headers: dict | None = None):
     """打开匿名数据请求，禁用隐式代理和内容压缩。"""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("公开数据源检查或下载超时")
-    _check_endpoint(url)
+    _check_endpoint(url, metadata=metadata)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("公开数据源解析超过时限")
     request = Request(url, method=method,
                       headers={"User-Agent": "AI-Scientist/1.0", "Accept-Encoding": "identity"})
+    for key, value in (headers or {}).items():
+        request.add_unredirected_header(key, value)
     return build_opener(ProxyHandler({}), _DatasetRedirect(deadline)).open(request, timeout=min(remaining, 5))
 
 
@@ -142,17 +158,22 @@ def discover_sources(hypothesis: dict, evidence: list[dict], synthesis: dict, *,
     return sources
 
 
-def _metadata(path: str, deadline: float):
-    """读取有容量上限的 Hugging Face Hub API 元数据。"""
+def get_dataset_metadata(url: str, deadline: float, *, headers: dict | None = None):
+    """以限定时限和容量读取官方 Provider 的结构化 API 响应。"""
     data = bytearray()
-    with open_public_dataset("https://huggingface.co" + path, deadline) as response:
+    with open_public_dataset(url, deadline, metadata=True, headers=headers) as response:
         while chunk := response.read1(64 * 1024):
             data.extend(chunk)
             if time.monotonic() >= deadline:
-                raise TimeoutError("Hub 元数据超过发现时限")
+                raise TimeoutError("数据集元数据超过发现时限")
             if len(data) > 2_000_000:
-                raise ValueError("Hub 数据集元数据超过容量限制")
+                raise ValueError("数据集元数据超过容量限制")
     return json.loads(data)
+
+
+def _metadata(path: str, deadline: float):
+    """供旧 Hub 发现调用，委托共享元数据入口。"""
+    return get_dataset_metadata("https://huggingface.co" + path, deadline)
 
 
 def _hub_sources(dataset: dict, references: list[dict], synthesis: dict, deadline: float):
