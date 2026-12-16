@@ -12,8 +12,10 @@ from .protocol_management import digest, field_value, identify_issue
 
 @contextmanager
 def review_form_session(root: Path):
-    """一个运行目录只允许一个终端编辑表单，进程退出时由系统释放文件锁。"""
-    with (root / "research/human_review.lock").open("a+b") as handle:
+    """互斥保存表单和推进研究树，进程退出时由系统释放文件锁。"""
+    folder = root / "research"
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / "human_review.lock").open("a+b") as handle:
         try:
             if os.name == "nt":
                 import msvcrt
@@ -23,7 +25,7 @@ def review_form_session(root: Path):
                 import fcntl
                 fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
-            raise ContractError("另一个终端正在编辑此研究的人工复核表单") from exc
+            raise ContractError("另一个终端或进程正在处理此研究的检查点") from exc
         yield
 
 
@@ -51,6 +53,7 @@ def build_review_form(root: Path, tree: dict) -> dict:
     """按待复核候选和问题生成表单，兼容未登记人工输入字段的历史检查点。"""
     pending = tree["pending_protocol_review"]
     candidates = []
+    answers = {}
     for hypothesis in tree["hypotheses"]:
         identifier = hypothesis["hypothesis_id"]
         if identifier not in pending["hypothesis_ids"]:
@@ -62,6 +65,12 @@ def build_review_form(root: Path, tree: dict) -> dict:
             "field": "protocol", "reason": review["reason"], "action": "说明希望怎样修订本候选协议",
         }]
         questions = []
+        clarifications = review.get("clarifications", {})
+        prior_answers = review.get("human_submission", {}).get("answers", {})
+        if clarifications:
+            answers[identifier] = {"decision": "continue", "fields": {
+                key: value for key, value in prior_answers.items() if key not in clarifications
+            }}
         for finding in findings:
             item = identify_issue(finding)
             human = item.get("human_input") or {}
@@ -73,6 +82,11 @@ def build_review_form(root: Path, tree: dict) -> dict:
             required = (human.get("required", not technical) or not recommendation or
                         field.split(".", 1)[0] in {"primary_metric", "primary_endpoint", "primary_claim",
                                                     "research_question", "amendment", "constraints", "budget"})
+            if clarification := clarifications.get(item["issue_id"]):
+                prior = prior_answers[item["issue_id"]]["value"]
+                item = {**item, "reason": f"{clarification}（原答复：{prior}）"}
+                human = {"question": "请补充上述缺少的决定"}
+                required, recommendation = True, None
             questions.append({
                 "issue_id": item["issue_id"], "field": item["field"],
                 "reason": item["reason"], "question": human.get("question") or item["action"],
@@ -87,7 +101,7 @@ def build_review_form(root: Path, tree: dict) -> dict:
                            "review_path": review.get("path"), "draft_sha256": record.get("draft_sha256"),
                            "reason": review["reason"], "questions": questions})
     return {"form_id": digest({"research_id": tree["research_id"], "candidates": candidates}),
-            "candidates": candidates, "answers": {}}
+            "candidates": candidates, "answers": answers}
 
 
 def load_review_form(root: Path) -> tuple[dict, dict]:
@@ -160,9 +174,16 @@ def submit_review_form(root: Path) -> dict:
             hypothesis["status"] = review["return_status"]
             review["resume_requested"] = True
             review.pop("human_review", None)
+            review.pop("human_revision", None)
+            review.pop("failure_category", None)
             review.pop("human_priority_recorded", None)
+            hypothesis.pop("failure_reason", None)
+            source = review_record(root, hypothesis)
+            prior = source.get("context", {}).get("human_review", {}).get("submission", {})
+            plan = prior.get("confirmation_plan")
             review["human_submission"] = {
                 "form_id": form["form_id"], "candidate": rows[identifier], "answers": answer["fields"],
+                **({"confirmation_plan": plan} if plan and plan == source["draft"].get("confirmation_plan") else {}),
             }
     tree["events"].append({"at": now_iso(), "event": "USER_PROTOCOL_REVIEW_SUBMITTED",
                            "id": tree["research_id"], "form": form, "previous_attempts": previous_attempts})
@@ -190,6 +211,7 @@ def record_confirmation_plan(root: Path, identifier: str, plan: dict, clarificat
     submission["confirmation_plan"] = plan
     submission["clarification"] = clarification
     review.pop("human_review", None)
+    review.pop("human_revision", None)
     review.pop("human_priority_recorded", None)
     tree["events"].append({"at": now_iso(), "event": "USER_CONFIRMATION_PLAN_RECORDED", "id": identifier,
                            "plan": plan, "clarification": clarification})

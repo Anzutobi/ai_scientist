@@ -330,6 +330,12 @@ def _apply_protocol_answers(run_dir: Path, path: Path) -> None:
         expected = {row["hypothesis_id"] for row in form["candidates"]}
         if not isinstance(answers, dict) or set(answers) != expected:
             raise ContractError("复核答复必须覆盖表单中的全部候选：" + "、".join(sorted(expected)))
+        # 澄清表单已保留其他答案，文件提交也可只补交缺少的字段。
+        for identifier, answer in answers.items():
+            prior = form["answers"].get(identifier, {})
+            if (isinstance(answer, dict) and answer.get("decision") == "continue"
+                    and isinstance(answer.get("fields", {}), dict)):
+                answer["fields"] = {**prior.get("fields", {}), **answer.get("fields", {})}
         form["answers"] = answers
         validate_review_answers(form)
         save_review_form(run_dir, tree)

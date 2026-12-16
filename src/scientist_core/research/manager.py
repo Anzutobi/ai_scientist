@@ -12,22 +12,22 @@ from ..analysis.error_analysis import ErrorAnalysisService
 from ..analysis.failure_triage import classify_failure
 from ..analysis.research_result_adapter import ResearchResultError
 from ..analysis.service import DataAnalysisComponentError, DataAnalysisError
-from ..contracts.loader import (ContractError, now_iso, read_json, sha256_file, validate_artifact,
+from ..contracts.loader import (ContractError, load_schema, now_iso, read_json, sha256_file, validate_artifact,
                                 write_json_atomic, write_jsonl_atomic)
 from ..supervisor.analysis_artifact_gate import read_approved_analysis
 from .budget import BudgetError, BudgetExhausted, CallRetryExhausted, remaining_seconds
 from .catalog import experiment_entry
 from .claim_evidence import evaluate_tree, write_snapshot
 from .claims import (CLAIM_MODE_LEGACY, CLAIM_MODE_NOT_APPLICABLE, CLAIM_MODE_REQUIRED,
-                     ensure_frozen_registry,
+                     compile_scientific_claims, ensure_frozen_registry,
                      extend_registry, registry_coverage, registry_entry,
                      load_research_plan_contract, resolve_research_plan_contract,
                      validate_hypothesis_claim_contract)
 from .execution import ExecutionError, SupervisorAdapter
 from .experiment_procedure import experiment_arms, indicator_control_problem
 from .generated_worker import preflight_interventions
-from .human_review import review_record
-from .human_constraints import apply_explicit_assignments, explicit_assignments, validate_assignment_contracts
+from .human_review import review_form_session, review_record
+from .human_constraints import matches_update
 from .dossier import apply_dossier_decision, write_experiment_dossier
 from .dataset_audit import load_innovation_dataset_audit, prepare_innovation_dataset
 from .data_intervention import experiment_pairs
@@ -37,6 +37,7 @@ from .innovation import _substantive_revision_fields, screen_innovation_novelty
 from .intent import INNOVATION, load_research_mode
 from .layout import experiment_directory, hypothesis_directory
 from .literature_refs import benchmark_rows
+from .metric_definition import validate_metric_discovery
 from .metric_registry import endpoint_problem
 from .metric_workflow import (MetricUnavailable, approved_definitions, lifecycle_metrics,
                               require_confirmation_metrics, required_observations)
@@ -60,11 +61,8 @@ MAX_PROTOCOL_ROUNDS = 16
 
 def _hypothesis_for_planner(hypothesis: dict, *, status: str | None = None) -> dict:
     """给 Planner 传入符合 Hypothesis Schema 的业务数据副本，不暴露 Manager 状态。"""
-    payload = copy.deepcopy(hypothesis)
-    for field in ("node_type", "parent_id", "status", "evaluation_review", "protocol_review",
-                  "failure_reason", "data_fit", "protocol_revision_attempts", "protocol_change_history",
-                  "required_cells", "required_seconds", "resource_return_status"):
-        payload.pop(field, None)
+    fields = load_schema("hypothesis")["properties"].keys() - {"status"}
+    payload = copy.deepcopy({field: value for field, value in hypothesis.items() if field in fields})
     if status is not None:
         payload["status"] = status
     validate_artifact("hypothesis", payload, source="Manager Planner input")
@@ -241,6 +239,11 @@ class ExperimentManager:
 
     def run(self) -> dict:
         """恢复或初始化研究树，按预算推进，直到形成可行性结论。"""
+        with review_form_session(self.root):
+            return self._run_locked()
+
+    def _run_locked(self) -> dict:
+        """在表单和 Manager 共用的锁内读取并更新运行检查点。"""
         plan = read_json(self.root / "plan" / "research_plan.v1.json")
         validate_artifact("research_plan", plan)
         tree = read_json(self.path) if self.path.exists() else self._initialize(plan)
@@ -371,14 +374,12 @@ class ExperimentManager:
                 kind = "CONFIRMATION" if hypothesis["status"] == "PROMISING" else "PILOT"
                 try:
                     node = self._reserve(tree, hypothesis, kind, previous)
-                except (ContractError, PlannerError) as exc:
+                except (ContractError, PlannerError, CallRetryExhausted) as exc:
                     if not (hypothesis.get("protocol_review") or {}).get("human_submission"):
                         raise
-                    hypothesis.update(status="FAILED_CONDITIONS", failure_reason=f"人工修订后的候选协议失败 · {exc}")
-                    tree["current_hypothesis_id"] = None
-                    self._save(tree, "USER_PROTOCOL_REVIEW_FAILED", hypothesis["hypothesis_id"],
-                               details={"reason": str(exc)})
-                    continue
+                    tree.update(status="COMPONENT_PAUSED", termination_reason=f"人工协议复审暂时失败 · {exc}")
+                    self._save(tree, "USER_PROTOCOL_REVIEW_PAUSED", hypothesis["hypothesis_id"])
+                    break
                 if node is None:
                     if tree["status"] in TERMINAL | PAUSED | {"WAITING_HUMAN"}:
                         break
@@ -386,55 +387,26 @@ class ExperimentManager:
             self._execute(tree, hypothesis, node)
 
     def _interpret_pending_human_reviews(self, tree: dict) -> None:
-        """所有已提交的人工意见先由 Reviewer 规范化，之后沿原候选队列重新评估。"""
+        """将已提交的人工补丁和修订草案作为同一个恢复检查点保存。"""
         candidates = []
         for hypothesis in tree["hypotheses"]:
             review = hypothesis.get("protocol_review") or {}
-            if (hypothesis.get("status") == "FAILED_CONDITIONS"
-                    and (review.get("human_submission") or {}).get("candidate")
-                    and str(hypothesis.get("failure_reason", "")).startswith("人工意见规范化失败")):
-                hypothesis.update(status=review.get("return_status", "QUEUED"))
-                hypothesis.pop("failure_reason", None)
-                review.pop("human_review", None)
-                review.pop("human_priority_recorded", None)
-            if hypothesis["status"] not in {"QUEUED", "ACTIVE", "PROMISING"}:
-                continue
             submission = review.get("human_submission")
-            invalid_normalization = False
-            if submission and review.get("human_review"):
-                try:
-                    validate_assignment_contracts(
-                        explicit_assignments(review["human_review"].get("decisions", [])))
-                except ValueError:
-                    invalid_normalization = True
-            if submission and (not review.get("human_review") or invalid_normalization):
-                try:
-                    record = review_record(self.root, hypothesis)
-                    if record.get("draft_sha256") != submission["candidate"].get("draft_sha256"):
-                        raise ContractError("人工意见绑定的草案已变化")
-                    review["human_review"] = self.protocol.interpret_human_review(
-                        submission, _hypothesis_for_planner(hypothesis), record)
-                    # 研究者明确指定的字面值跨版本生效；后续修订不能悄悄改回去。
-                    constraints = review["human_review"].get("field_constraints") or []
-                    if constraints:
-                        hypothesis["human_field_constraints"] = constraints
-                except (ContractError, CallRetryExhausted) as exc:
-                    hypothesis.update(status="FAILED_CONDITIONS", failure_reason=f"人工意见规范化失败 · {exc}")
-                    if tree.get("current_hypothesis_id") == hypothesis["hypothesis_id"]:
-                        tree["current_hypothesis_id"] = None
-                    self._save(tree, "USER_PROTOCOL_REVIEW_FAILED", hypothesis["hypothesis_id"],
-                               details={"reason": str(exc)})
-                    continue
-                self._save(tree, "USER_PROTOCOL_REVIEW_INTERPRETED", hypothesis["hypothesis_id"],
-                           details={"human_review": review["human_review"]})
-            if submission and not review.get("human_priority_recorded"):
+            if not submission or hypothesis["status"] not in {"QUEUED", "ACTIVE", "PROMISING"}:
+                continue
+            if not review.get("human_revision"):
+                self._stage_human_revision(tree, hypothesis, review, submission)
+                if tree["status"] in PAUSED:
+                    return
+            if review.get("human_revision") and not review.get("human_priority_recorded"):
                 candidates.append(hypothesis)
         if candidates:
             try:
                 choice = self.protocol.prioritize_human_reviews([
                     {"hypothesis_id": h["hypothesis_id"], "claim": h["claim"], "feasibility": h["feasibility"],
                      "expected_cost": h["expected_cost"], "performance_value": h["performance_value"],
-                     "discovery_value": h["discovery_value"], "human_review": h["protocol_review"]["human_review"]}
+                     "discovery_value": h["discovery_value"],
+                     "human_review": h["protocol_review"]["human_revision"]["patch"]["explanation"]}
                     for h in candidates
                 ], self.budget["max_experiment_cells"] - tree["budget"]["cells_used"])
             except (ContractError, CallRetryExhausted) as exc:
@@ -447,6 +419,154 @@ class ExperimentManager:
             for index, h in zip(positions_in_tree, sorted(candidates, key=lambda h: positions[h["hypothesis_id"]])):
                 tree["hypotheses"][index] = h
             self._save(tree, "USER_PROTOCOL_REVIEW_PRIORITIZED", tree["research_id"], details=choice)
+
+    def _stage_human_revision(self, tree: dict, hypothesis: dict, review: dict, submission: dict) -> None:
+        """校验表单与权威对象，再提交可恢复的人工修订草案。"""
+        identifier = hypothesis["hypothesis_id"]
+        if sum(event["id"] == identifier and (
+            event["event"] == "USER_PROTOCOL_REVISION_STAGED" or
+            (event["event"] == "USER_PROTOCOL_REVIEW_FAILED" and event.get("category") == "clarification")
+        ) for event in tree["events"]) >= MAX_PROTOCOL_ROUNDS:
+            self._reject_human_revision(tree, hypothesis, review, "revision_limit", "已达到人工协议修订轮次上限")
+            return
+        try:
+            record = review_record(self.root, hypothesis)
+            candidate = submission["candidate"]
+            if (not record or candidate.get("review_path") != review.get("path")
+                    or record["draft_sha256"] != candidate.get("draft_sha256")
+                    or record["kind"] != candidate.get("kind")
+                    or candidate.get("hypothesis_id") != identifier):
+                raise ContractError("人工表单缺少可核验的原始草案，或所绑定的版本已变化")
+        except ContractError as exc:
+            self._reject_human_revision(tree, hypothesis, review, "draft_binding", str(exc))
+            return
+        original = _hypothesis_for_planner(hypothesis)
+        try:
+            patch, revised, draft = self.protocol.interpret_human_review(submission, original, record)
+            if patch["unsupported"]:
+                details = "；".join(f"{item.get('path', item['issue_id'])} · {item['reason']}"
+                                   for item in patch["unsupported"])
+                self._reject_human_revision(tree, hypothesis, review, "schema", details)
+                return
+            if patch["unresolved"]:
+                unclear = {item["issue_id"]: item["reason"] for item in patch["unresolved"]}
+                self._reject_human_revision(tree, hypothesis, review, "clarification", "；".join(unclear.values()),
+                                            clarifications=unclear)
+                return
+            changes = {key: value for key, value in revised.items() if original.get(key) != value}
+            if self.claim_registry and (
+                revised.get("claim_aggregation") != original.get("claim_aggregation")
+                or compile_scientific_claims(revised) != compile_scientific_claims(original)
+            ):
+                raise ContractError("修改会改变冻结 Claim Registry 中的科学主张或测量契约")
+            observed = any(node.get("result_visibility") or node.get("assessment")
+                           for node in tree["nodes"] if node.get("hypothesis_id") == identifier)
+            if changes and observed:
+                raise ContractError("结果可见后无法改写本研究的权威假设或评价定义，请在独立研究中审核")
+            validate_metric_discovery(revised)
+        except ContractError as exc:
+            self._reject_human_revision(tree, hypothesis, review, "schema", str(exc))
+            return
+        except CallRetryExhausted as exc:
+            tree.update(status="COMPONENT_PAUSED", termination_reason=f"人工补丁生成暂时失败 · {exc}")
+            self._save(tree, "USER_PROTOCOL_REVIEW_PAUSED", identifier)
+            return
+
+        if self._entry(revised) is None:
+            self._reject_human_revision(tree, hypothesis, review, "platform_capability", "平台没有可执行的候选实验资源")
+            return
+        if "generated_plan" in changes and revised["candidate_experiment_id"] != GENERATED:
+            self._reject_human_revision(tree, hypothesis, review, "platform_capability",
+                                        "/generated_plan · 当前登记执行器使用固定的数据及评价配置")
+            return
+        experiment_draft = draft if record["kind"] == "experiment" else review.get("experiment_checkpoint")
+        if experiment_draft is not None:
+            try:
+                if submission.get("confirmation_plan") and experiment_draft.get("confirmation_plan") != submission["confirmation_plan"]:
+                    raise ContractError("确认实验草案未精确落实研究者登记的确认计划")
+                experiment_draft = self._sync_human_experiment(experiment_draft, revised, changes)
+            except (ContractError, KeyError) as exc:
+                self._reject_human_revision(tree, hypothesis, review, "platform_capability", str(exc))
+                return
+        changed_paths = [
+            {"target": group["target"], "path": update["path"]}
+            for group in patch["patches"] for update in group["updates"]
+            if not matches_update(original if group["target"] == "hypothesis" else record["draft"], update)
+        ]
+        review.pop("human_review", None)  # 旧检查点在当前草案上重新翻译，不执行旧约束。
+        review.pop("clarifications", None)
+        review["human_revision"] = {
+            "kind": record["kind"], "before_draft_sha256": record["draft_sha256"],
+            "patch": patch, "changed_paths": changed_paths,
+            "experiment_draft": experiment_draft,
+            "experiment_draft_sha256": digest(experiment_draft) if experiment_draft is not None else None,
+            "previous_hypothesis_fields": {key: original[key] for key in changes if key in original},
+            "added_hypothesis_fields": sorted(changes.keys() - original.keys()),
+            "previous_evaluation_review": hypothesis.get("evaluation_review"),
+        }
+        hypothesis.update(changes)
+        if changes or record["kind"] == "evaluation":
+            hypothesis.pop("evaluation_review", None)
+        self._save(tree, "USER_PROTOCOL_REVISION_STAGED", identifier,
+                   details={"before_draft_sha256": record["draft_sha256"], "changed_paths": changed_paths})
+
+    def _sync_human_experiment(self, draft: dict, hypothesis: dict, changes: dict) -> dict:
+        """只同步受权威对象变化影响的引用和评价字段，保留已审实验步骤。"""
+        spec = {key: value for key, value in draft.items() if key != "protocol_binding"}
+        if "generated_plan" in changes:
+            spec["generated_plan"] = hypothesis["generated_plan"]
+            entry = self._entry(hypothesis)
+            for key in ("dataset_ref", "dataset_name", "split_ref", "evaluator_ref", "task_type"):
+                spec[key] = entry[key]
+        if changes.keys() & {"generated_plan", "primary_endpoint", "secondary_endpoints", "metric_candidates"}:
+            endpoint = hypothesis.get("primary_endpoint")
+            if endpoint:
+                spec.update(primary_endpoint=endpoint, primary_metric=endpoint["metric"])
+            if "secondary_endpoints" in hypothesis:
+                spec["secondary_metrics"] = list(hypothesis["secondary_endpoints"])
+            metrics = [spec["primary_metric"], *spec["secondary_metrics"]]
+            entry = self._entry(hypothesis)
+            if unavailable := set(metrics) - set(entry["metric_directions"]):
+                raise ContractError(f"评价器不支持现有实验使用的指标 · {', '.join(sorted(unavailable))}")
+            spec["metric_directions"] = {name: entry["metric_directions"][name] for name in metrics}
+            if 1 + len(draft["secondary_metrics"]) != len(metrics):
+                spec["resource_budget"] = {**spec["resource_budget"], "max_evaluator_calls": len(metrics)}
+        validate_artifact("experiment", spec, source="人工修订后的实验草案")
+        return spec
+
+    @staticmethod
+    def _human_revision_context(hypothesis: dict) -> dict | None:
+        """只把复审所需的人工记录发送给 Reviewer，草案通过原参数传入。"""
+        review = hypothesis.get("protocol_review") or {}
+        revision = review.get("human_revision")
+        if revision:
+            return {"submission": review["human_submission"], **{
+                key: revision[key] for key in ("kind", "patch", "before_draft_sha256", "changed_paths")
+            }, "experiment_review_path": review.get("experiment_review_path")}
+        return None
+
+    def _reject_human_revision(self, tree: dict, hypothesis: dict, review: dict,
+                               category: str, reason: str, *, clarifications: dict | None = None) -> None:
+        """失败时恢复原权威对象，保留提交以便明确澄清或排查。"""
+        revision = review.pop("human_revision", None)
+        if revision:
+            hypothesis.update(revision["previous_hypothesis_fields"])
+            for key in revision["added_hypothesis_fields"]:
+                hypothesis.pop(key, None)
+            if revision["previous_evaluation_review"]:
+                hypothesis["evaluation_review"] = revision["previous_evaluation_review"]
+            else:
+                hypothesis.pop("evaluation_review", None)
+        review.update(reason=reason, needs_manual_resolution=bool(clarifications), failure_category=category)
+        if clarifications:
+            review["clarifications"] = clarifications
+        else:
+            review.pop("clarifications", None)
+        hypothesis.update(status="BLOCKED_PROTOCOL", failure_reason=reason)
+        if tree["current_hypothesis_id"] == hypothesis["hypothesis_id"]:
+            tree["current_hypothesis_id"] = None
+        self._save(tree, "USER_PROTOCOL_REVIEW_FAILED", hypothesis["hypothesis_id"],
+                   details={"category": category, "reason": reason})
 
     def _ensure_innovation_audit(self, tree: dict, hypothesis: dict) -> dict | None:
         """为每个创新候选建立独立的来源审计检查点，失败时把队列交给下一候选。"""
@@ -468,12 +588,21 @@ class ExperimentManager:
             self._save(tree, "PAUSED_COMPONENT", hypothesis["hypothesis_id"])
             return None
         except (CallRetryExhausted, DataAnalysisError, OSError, ValueError) as error:
-            self._mark_protocol_blocked(tree, hypothesis, {"verdict": "NEEDS_REVISION", "reason": str(error)})
+            review = hypothesis.get("protocol_review") or {}
+            if review.get("human_revision"):
+                self._reject_human_revision(tree, hypothesis, review, "protocol_rule", str(error))
+            else:
+                self._mark_protocol_blocked(tree, hypothesis, {"verdict": "NEEDS_REVISION", "reason": str(error)})
             return None
         assessment = bundle["audit"]["feasibility"]
         if bundle["audit"].get("research_data_fit"):
             hypothesis["data_fit"] = bundle["audit"]["research_data_fit"]
         if assessment["verdict"] != "SUITABLE":
+            review = hypothesis.get("protocol_review") or {}
+            if review.get("human_revision"):
+                self._reject_human_revision(tree, hypothesis, review, "protocol_rule",
+                                            "数据不适用 · " + assessment["reason"])
+                return None
             hypothesis.update(status="UNVIABLE", failure_reason="数据不适用 · " + assessment["reason"])
             tree["current_hypothesis_id"] = None
             self._save(tree, "DATA_NOT_SUITABLE", hypothesis["hypothesis_id"])
@@ -683,15 +812,9 @@ class ExperimentManager:
         claim_entry = self._required_claim_entry(hypothesis, "协议预留")
         audit_statistics = None
         review = hypothesis.get("protocol_review") or {}
-        human = review.get("human_review")
-        if (human and kind == "PILOT" and not review.get("human_evaluation_checked")
-                and not any(n.get("result_visibility") or n.get("assessment") for n in tree["nodes"]
-                            if n.get("hypothesis_id") == hypothesis["hypothesis_id"])
-                and any(d.get("target_field", d["field"]).removeprefix("draft.").split(".", 1)[0] in
-                        {"primary_metric", "primary_endpoint", "secondary_metrics", "metrics", "metric_candidates", "generated_plan"}
-                        for d in human["decisions"])):
-            hypothesis.pop("evaluation_review", None)
-            review["reopen_evaluation"] = True
+        human_review = self._human_revision_context(hypothesis)
+        revision = review.get("human_revision") or {}
+        revised_draft = revision.get("experiment_draft")
         if (kind == "PILOT" and self.protocol and not hypothesis.get("evaluation_review")
                 and (load_research_mode(self.root) or {}).get("mode") == INNOVATION):
             audit_statistics = self._ensure_innovation_audit(tree, hypothesis)
@@ -700,8 +823,6 @@ class ExperimentManager:
         if (self.protocol and not hypothesis.get("evaluation_review")
                 and not self._review_evaluation(tree, hypothesis, audit_statistics=audit_statistics)):
             return None
-        if human:
-            review["human_evaluation_checked"] = True
         limits = tree["budget"]
         remaining_cells = self.budget.get("max_experiment_cells", 24) - limits["cells_used"]
         minimum_cells = 6 if kind == "CONFIRMATION" else 2
@@ -718,7 +839,8 @@ class ExperimentManager:
             tree.update(status="BUDGET_PAUSED", termination_reason="实验单元预算不足以预留下一阶段")
             self._save(tree, "PAUSED_BUDGET", hypothesis["hypothesis_id"])
             return None
-        experiment_id = f"EXP{len(tree['nodes']):03d}-{hypothesis['hypothesis_id']}"
+        experiment_id = (revised_draft["experiment_id"] if revised_draft is not None
+                         else f"EXP{len(tree['nodes']):03d}-{hypothesis['hypothesis_id']}")
         available = {**self.budget, "remaining_experiment_cells": remaining_cells,
                      "remaining_wall_seconds": int(remaining_seconds(self.state, self.task))}
         brief = ResearchBrief(self.brief.research_question, self.brief.domain,
@@ -728,7 +850,7 @@ class ExperimentManager:
         raw_request = (previous and (previous.get("amendment_request")
                                      or (previous.get("assessment") or {}).get("protocol_change_request")))
         request = None
-        if self.protocol and raw_request:
+        if self.protocol and raw_request and revised_draft is None:
             try:
                 if raw_request.get("request_count"):
                     request = normalize_change_request(
@@ -766,8 +888,8 @@ class ExperimentManager:
         if entry is None:
             raise PlannerError("当前假设的实验任务已不在登记表中")
         evidence = self._benchmark_evidence(hypothesis)
-        feedback = self._resume_experiment_feedback(hypothesis, kind) if self.protocol and not request else None
-        human_review = (hypothesis.get("protocol_review") or {}).get("human_review")
+        feedback = (self._resume_experiment_feedback(hypothesis, kind)
+                    if self.protocol and not request and revised_draft is None else None)
         review_previous = previous
         mode = load_research_mode(self.root)
         dataset_audit = None
@@ -779,9 +901,11 @@ class ExperimentManager:
                     self.root, hypothesis, require_suitable=True, preflight_root=preflight_root,
                 )
             except (DataAnalysisError, OSError, ValueError) as error:
-                self._mark_protocol_blocked(tree, hypothesis, {
-                    "verdict": "NEEDS_REVISION", "reason": f"Pilot 数据审核仍未通过 · {error}",
-                })
+                reason = f"Pilot 数据审核仍未通过 · {error}"
+                if human_review:
+                    self._reject_human_revision(tree, hypothesis, review, "protocol_rule", reason)
+                else:
+                    self._mark_protocol_blocked(tree, hypothesis, {"verdict": "NEEDS_REVISION", "reason": reason})
                 return None
             if hasattr(self.supervisor, "preflight_resources"):
                 self.supervisor.preflight_resources = preflight_root
@@ -798,28 +922,35 @@ class ExperimentManager:
             user_spec_path = self.root / "plan" / "user_experiment_spec.json"
             if user_spec_path.is_file():
                 options["user_experiment_spec"] = read_json(user_spec_path)
-            if self.protocol and (feedback or request or human_review):
+            if self.protocol and (feedback or request):
                 options["revision_responses"] = revision_responses
                 options["protocol_feedback"] = feedback or ({
                     "change_request": request,
                     **({"worker_request": request} if request["requested_by"] == "worker" else {}),
                 } if request else {})
-                if human_review:
-                    options["protocol_feedback"] = {**options["protocol_feedback"], "human_review": human_review}
             try:
-                spec = self.planner.design_pilot(brief, _hypothesis_for_planner(hypothesis),
-                                                 tree["research_id"], [entry], experiment_id,
-                                                 kind, previous and previous.get("spec"), **options)
-                # 草案不能继承上一轮的批准凭证。当前凭证只由本轮审核生成。
-                spec = {key: value for key, value in spec.items() if key != "protocol_binding"}
-                if "statistical_plan" not in spec:
-                    prior_plan = previous["spec"].get("statistical_plan") if previous else None
-                    spec["statistical_plan"] = prior_plan or default_statistical_plan(spec)
-                if feedback and feedback.get("simplification"):
-                    base = {key: value for key, value in feedback["draft"].items() if key != "protocol_binding"}
-                    spec = {**base, "experimental_procedure": spec.get("experimental_procedure")}
-                    validate_artifact("experiment", spec, source="简化后的 Pilot 协议")
+                if revised_draft is not None:
+                    if (revised_draft["experiment_kind"] != kind
+                            or digest(revised_draft) != revision["experiment_draft_sha256"]):
+                        raise ContractError("待复审的实验草案摘要或阶段与检查点不一致")
+                    spec = copy.deepcopy(revised_draft)
+                else:
+                    spec = self.planner.design_pilot(brief, _hypothesis_for_planner(hypothesis),
+                                                     tree["research_id"], [entry], experiment_id,
+                                                     kind, previous and previous.get("spec"), **options)
+                    # 草案不能继承上一轮的批准凭证。当前凭证只由本轮审核生成。
+                    spec = {key: value for key, value in spec.items() if key != "protocol_binding"}
+                    if "statistical_plan" not in spec:
+                        prior_plan = previous["spec"].get("statistical_plan") if previous else None
+                        spec["statistical_plan"] = prior_plan or default_statistical_plan(spec)
+                    if feedback and feedback.get("simplification"):
+                        base = {key: value for key, value in feedback["draft"].items() if key != "protocol_binding"}
+                        spec = {**base, "experimental_procedure": spec.get("experimental_procedure")}
+                        validate_artifact("experiment", spec, source="简化后的 Pilot 协议")
             except (PlannerError, ContractError) as exc:
+                if revised_draft is not None:
+                    self._reject_human_revision(tree, hypothesis, review, "protocol_rule", str(exc))
+                    return None
                 if not self.protocol:
                     raise
                 if feedback and feedback.get("simplification"):
@@ -848,9 +979,6 @@ class ExperimentManager:
                     })
                     return None
                 continue
-            spec = self._apply_human_constraints(tree, hypothesis, spec)
-            if spec is None:
-                return None
             if lifecycle_metrics(spec):
                 try:
                     required_observations(spec)
@@ -862,6 +990,9 @@ class ExperimentManager:
                         spec["metric_bindings"] = pilot_bindings
                         require_confirmation_metrics(spec, pilot_bindings)
                 except (ContractError, OSError, ValueError) as exc:
+                    if revised_draft is not None:
+                        self._reject_human_revision(tree, hypothesis, review, "platform_capability", str(exc))
+                        return None
                     self._mark_protocol_blocked(tree, hypothesis, {
                         "verdict": "NEEDS_REVISION", "reason": str(exc), "needs_manual_resolution": True,
                     })
@@ -922,6 +1053,16 @@ class ExperimentManager:
             if feedback["verdict"] == "APPROVED":
                 spec["protocol_binding"] = self.protocol.bind(self.protocol.charter(), evaluation, feedback)
                 break
+            if revised_draft is not None:
+                capability = next((item for item in feedback["issues"] if item["category"] == "platform_capability"), None)
+                if feedback["rule_issues"] or capability:
+                    problem = capability or feedback["rule_issues"][0]
+                    self._reject_human_revision(tree, hypothesis, review,
+                                                "platform_capability" if capability else "protocol_rule",
+                                                f"{problem['field']} · {problem['reason']}")
+                else:
+                    self._mark_protocol_blocked(tree, hypothesis, {**feedback, "needs_manual_resolution": True})
+                return None
             if feedback["verdict"] == "HUMAN_REVIEW_REQUIRED":
                 self._mark_protocol_blocked(tree, hypothesis, {
                     **feedback, "needs_manual_resolution": bool(options.get("protocol_feedback", {}).get("simplification")),
@@ -1019,10 +1160,8 @@ class ExperimentManager:
         relative = review.get("path")
         if not review.get("resume_requested"):
             return None
-        human = review.get("human_review")
         if not relative:
-            return {"reason": review["reason"], "issues": review.get("issues", []),
-                    "human_review": human} if human else None
+            return None
         folder = hypothesis_directory(self.root, hypothesis["hypothesis_id"]) / "protocols"
         path = (self.root / relative).resolve()
         if path.parent != folder.resolve() or not path.name.startswith("experiment-v") or path.suffix != ".json":
@@ -1033,8 +1172,7 @@ class ExperimentManager:
             return None
         if digest(record["draft"]) != record.get("draft_sha256"):
             raise ContractError("待复核协议草案的摘要不匹配")
-        return {**record, "reason": review["reason"], "issues": review.get("issues") or record["issues"],
-                **({"human_review": human} if human else {})}
+        return {**record, "reason": review["reason"], "issues": review.get("issues") or record["issues"]}
 
     def _review_evaluation(self, tree: dict, hypothesis: dict, request: dict | None = None, *,
                            audit_statistics: dict | None = None) -> bool:
@@ -1047,15 +1185,8 @@ class ExperimentManager:
             return False
         evidence = self._benchmark_evidence(hypothesis)
         reply = None
-        human_review = (hypothesis.get("protocol_review") or {}).get("human_review")
-        if human_review and (human_review["submission"]["candidate"]["kind"] == "evaluation"
-                             or hypothesis["protocol_review"].get("reopen_evaluation")):
-            review = hypothesis["protocol_review"]
-            request = {**review_record(self.root, hypothesis), "issues": review.get("issues", []),
-                       "human_review": human_review}
-            request["allow_primary_endpoint_revision"] = not any(
-                node.get("result_visibility") or node.get("assessment") for node in tree["nodes"]
-                if node.get("hypothesis_id") == hypothesis["hypothesis_id"])
+        checkpoint = hypothesis.get("protocol_review") or {}
+        human_review = self._human_revision_context(hypothesis)
         if request and hypothesis["candidate_experiment_id"] == GENERATED:
             original = _hypothesis_for_planner(hypothesis)
             try:
@@ -1075,14 +1206,13 @@ class ExperimentManager:
                 return False
         review = self.protocol.evaluation(hypothesis, entry, evidence, self.supervisor.evaluators,
                                           previous_reply=reply, audit_statistics=audit_statistics, human_review=human_review)
-        while review["verdict"] == "NEEDS_REVISION" and hypothesis["candidate_experiment_id"] == GENERATED:
+        while (not human_review and review["verdict"] == "NEEDS_REVISION"
+               and hypothesis["candidate_experiment_id"] == GENERATED):
             feedback = self._revision_feedback(tree, hypothesis, review)
             if feedback is None:
                 review = {**review, "needs_manual_resolution": True}
                 break
             original = _hypothesis_for_planner(hypothesis)
-            if human_review:
-                feedback = {**feedback, "human_review": human_review}
             try:
                 revised = self.planner.revise_evaluation(original, feedback, self.brief)
             except (PlannerError, ContractError, ValueError) as exc:
@@ -1105,6 +1235,18 @@ class ExperimentManager:
             hypothesis["evaluation_review"] = {"path": review["path"], "sha256": digest(review)}
             self._save(tree, "EVALUATION_APPROVED", hypothesis["hypothesis_id"])
             return True
+        if human_review:
+            capability = next((item for item in review["issues"] if item["category"] == "platform_capability"), None)
+            if review["rule_issues"] or capability:
+                problem = capability or review["rule_issues"][0]
+                self._reject_human_revision(tree, hypothesis, checkpoint,
+                                            "platform_capability" if capability else "protocol_rule",
+                                            f"{problem['field']} · {problem['reason']}")
+                return False
+            if draft := checkpoint["human_revision"]["experiment_draft"]:
+                review = {**review, "experiment_checkpoint": draft,
+                          "experiment_review_path": checkpoint.get("experiment_review_path") or review["path"]}
+            review = {**review, "needs_manual_resolution": True}
         self._mark_protocol_blocked(tree, hypothesis, review)
         return False
 
@@ -1112,6 +1254,8 @@ class ExperimentManager:
     def _requires_protocol_review(hypothesis: dict) -> bool:
         """生成下一份人工复核名单时，也识别旧检查点中退修已耗尽的评价协议。"""
         review = hypothesis.get("protocol_review") or {}
+        if review.get("failure_category") and not review.get("clarifications"):
+            return False
         if review.get("needs_manual_resolution"):
             return True
         path = review.get("path")
@@ -1134,8 +1278,8 @@ class ExperimentManager:
             "attempts_by_issue": attempts_by_issue,
             "exhausted_issue_ids": [key for key, count in attempts_by_issue.items() if count >= MAX_PROTOCOL_REVISIONS],
             "last_review_version": review.get("version"),
-            **({"previous_human_review": hypothesis["protocol_review"]["human_review"]}
-               if (hypothesis.get("protocol_review") or {}).get("human_review") else {}),
+            **({key: review[key] for key in ("experiment_checkpoint", "experiment_review_path")}
+               if review.get("experiment_checkpoint") else {}),
         })
         tree["current_hypothesis_id"] = None
         self._save(tree, "PROTOCOL_BLOCKED", hypothesis["hypothesis_id"])
@@ -1198,30 +1342,6 @@ class ExperimentManager:
         scope = f"{kind}:{stage}" if kind == "experiment" and stage else kind
         issues = (identify_issue(item) for item in review.get("issues", []))
         return {f"{scope}:{item['issue_id']}": item for item in issues}
-
-    def _apply_human_constraints(self, tree: dict, hypothesis: dict, spec: dict) -> dict | None:
-        """把研究者明确指定的字段值作为跨版本约束重新落到本轮草案上。
-
-        Reviewer 只在提交当轮返回 field_constraints；后续修订或"结果可见后改口径"
-        的确认步骤会重新生成草案，这里保证人工值不会被悄悄改回。返回 None 表示
-        该约束无法落实，已标记为需要人工复核。
-        """
-        constraints = hypothesis.get("human_field_constraints") or []
-        if not constraints:
-            return spec
-        try:
-            validate_assignment_contracts(constraints)
-            patched = apply_explicit_assignments(spec, constraints)
-        except ContractError as exc:
-            self._mark_protocol_blocked(tree, hypothesis, {
-                "verdict": "HUMAN_REVIEW_REQUIRED",
-                "reason": f"研究者指定的协议字段无法落实 · {exc}",
-            })
-            return None
-        if patched != spec:
-            self._save(tree, "HUMAN_CONSTRAINTS_APPLIED", hypothesis["hypothesis_id"],
-                       details={"paths": [item["path"] for item in constraints]})
-        return patched
 
     def _revision_claim_dispute(self, tree: dict, hypothesis: dict, review: dict,
                                 spec: dict, replies: list[dict]) -> dict | None:
@@ -1332,6 +1452,7 @@ class ExperimentManager:
             if isinstance(value, dict)
         }
         for hypothesis in tree["hypotheses"]:
+            hypothesis.pop("human_field_constraints", None)
             legacy = hypothesis.pop("protocol_revision_attempts", {})
             if legacy:
                 current = self.protocol_revision_state.setdefault(hypothesis["hypothesis_id"], {})
@@ -1454,8 +1575,8 @@ class ExperimentManager:
             raise PlannerError("随机种子必须唯一且为无符号 32 位整数", "seeds")
         confirmation_plan = spec.get("confirmation_plan")
         if confirmation_plan:
-            review = (hypothesis.get("protocol_review") or {}).get("human_review") or {}
-            authorized = review.get("submission", {}).get("confirmation_plan")
+            submission = (hypothesis.get("protocol_review") or {}).get("human_submission") or {}
+            authorized = submission.get("confirmation_plan")
             definition = spec.get("generated_plan", {}).get("metrics", {}).get(spec["primary_metric"], {})
             if (not confirmation or confirmation_plan != authorized or spec.get("task_type") != "classification"
                     or definition.get("recipe") != "class_recall"

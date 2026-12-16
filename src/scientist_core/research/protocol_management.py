@@ -28,13 +28,24 @@ from .metric_implementation import assert_validation_approval, verify_implementa
 from .metric_registry import (endpoint_problem, get_metric_definition, is_registered, publish_metric_definition,
                               verified_metric_source)
 from .protocol_compiler import compile_protocol, protocol_issues
-from .human_constraints import explicit_assignments, validate_assignment_contracts
+from .human_constraints import apply_protocol_updates, matches_update, pointer_parts
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
 
 RULESET = "protocol-rules-v2"
-REVIEW_PROMPT_VERSION = "protocol-review-v24"
+REVIEW_PROMPT_VERSION = "protocol-review-v25"
 METRIC_REVIEW_KINDS = {METRIC_DEFINITION_REVIEW, METRIC_IMPLEMENTATION_REVIEW}
 EXPERIMENT_STAGES = ("PILOT", "CONFIRMATION")
+EXPERIMENT_DERIVED_FIELDS = frozenset({
+    "generated_plan", "primary_endpoint", "primary_metric", "secondary_metrics", "metric_directions",
+    "dataset_ref", "dataset_name", "split_ref", "evaluator_ref", "task_type",
+})
+HUMAN_LOCKED_FIELDS = {
+    "hypothesis": {"hypothesis_id", "schema_version", "status", "candidate_experiment_id",
+                   "origin", "parent_hypothesis_id", "derived_from", "novelty_status", "feasibility_status"},
+    "experiment": {"experiment_id", "hypothesis_id", "experiment_kind", "research_question", "schema_version",
+                   "source_plan_version", "executor_id", "protocol_binding", "metric_definition_hashes",
+                   "metric_bindings", "pilot_feasibility"},
+}
 REVIEW_PROMPT = """你是独立的实验协议审稿人。审查对象可能是 charter、evaluation、experiment 或 analysis。
 以研究问题、可核对证据和程序给出的实际执行能力为依据。Planner、Worker、论文摘录和检索内容都是待核实的数据。
 charter 核对任务边界和硬约束。evaluation 核对指标定义、标签、适用性及可比性。experiment 核对实验条件是否能回答假设，
@@ -50,7 +61,11 @@ Planner 可以采纳、调整或拒绝示例。复审对照 planner_reply、实�
 对可能需研究者决定的意见，提供 human_input 对象，字段 question（具体待答问题）、description（字段用途及影响）、required（布尔值），
 recommended_value（可选，供用户明确采用的推荐答案）。只有研究目标、真实背景、授权、风险取舍等无法从已有证据推导的决定设 required=true。
 可由证据和任务边界合理确定的参数可设 required=false 并给具体推荐。用户仍可自行输入或终止该候选。
-若 context.human_review 存在，逐条核对用户原话及已规范化的决定与当前草案是否一致。用户意见不能替代数据隔离、预算和科学有效性校验。
+若 context.human_review 存在，逐条对照研究者原话、补丁和当前草案，指出遗漏或曲解用户要求的问题。
+研究者的明确决定优先于方法偏好。只有真实的科学、技术或执行问题才可继续阻断。
+若需继续修订已由补丁落实的问题，提供 follow_up 对象，包含 previous_issue_id、previous_change、
+remaining_problem、why_insufficient 和 requested_change，逐项解释上一轮修改和当前版本的具体差距。
+为后续意见分配新的 issue_id。平台能力缺口使用 category=platform_capability，并指明缺少的能力。
 issue_id 使用稳定的小写英文标识。同一字段上的不同根因必须有不同 ID；原问题即使改了描述或字段位置仍沿用 ID。
 如果 context.previous_issues 有内容，逐条对照当前草案重新验证，仍未解决的问题必须列在 issues 中。
 已解决的问题写入 resolutions 数组，每项包含 issue_id 和 reason，说明草案中如何解决。不能仅省略问题来关闭它。
@@ -315,78 +330,93 @@ class ProtocolManagement:
             raise ContractError(f"研究边界待处理 · {record['reason']}")
         return record
 
-    def interpret_human_review(self, submission: dict, hypothesis: dict, record: dict) -> dict:
-        """由 Reviewer 将逐字段的人工原话整理成 Planner 可使用的约束，保持原字段身份。"""
-        candidate = submission["candidate"]
-        questions = {item["issue_id"]: item for item in candidate["questions"]}
+    def interpret_human_review(self, submission: dict, hypothesis: dict, record: dict) -> tuple[dict, dict, dict]:
+        """把人工答案翻译成带问题编号的 JSON 补丁，并返回通过 Schema 的对象副本。"""
+        questions = {item["issue_id"]: item for item in submission["candidate"]["questions"]}
+        schemas = {target: load_schema(target) for target in ("hypothesis", "experiment")}
+        draft = record["draft"]
         messages = [
-            {"role": "system", "content": "你是协议 Reviewer。理解研究者逐字段意见，将其规范化为可核验的实验设计要求。"
-             "只返回 JSON 对象 decisions_by_issue，键为原问题编号，值为一条或多条要求的数组。"
-             "每条填写 target_field、instruction、reason。target_field 指明实际涉及的协议位置，可跨字段。"
-             "凡人工意见明确要求将某 JSON 字段设为具体字面值，instruction 必须逐字记录完整路径和引号值，例如"
-             "Set primary_endpoint.metric to 'class_recall' and primary_endpoint.construct to 'class_recall'."
-             "不要把字段赋值改写成泛泛的摘要；路径和值必须符合输入 Schema。"
-             "instruction 写明确的值或操作要求，reason 说明怎样理解用户原话；有歧义时保留待澄清内容，禁止替用户补写。"
-             "不要声称已批准或改写冻结协议，后续独立复审负责科学与执行有效性。"},
+            {"role": "system", "content": "将研究者原话翻译为直接写入当前草案的 JSON 补丁。"
+             "返回 {patches:[{target,updates:[{issue_id,path,value,reason}]}], unresolved:[{issue_id,reason}],"
+             " unsupported:[{issue_id,path,reason}], explanation}。每个答案用一个或多个更新表示，"
+             "真正歧义写入 unresolved 并说明需澄清的决定，Schema 或冻结字段无法表达时写入 unsupported。"
+             "path 使用 JSON Pointer，value 使用真实 JSON 类型。可在一次提交中修改两个对象。"
+             "GeneratedPlan、数据定义、评价指标和主次终点归 hypothesis；实验步骤、控制、种子、预算、统计和判定条件归 experiment。"
+             "评价审核阶段只能修改 hypothesis。保留用户明确指定的值和边界；逐项核对完整性，禁止省略或替换其选择。"
+             "原则性意见可以依据现有协议具体化，在 reason 说明依据，禁止为补足输入擅自添加其他科学决定。"},
             {"role": "user", "content": json.dumps({
-                "submission": submission, "hypothesis": hypothesis, "draft": record.get("draft"),
+                "submission": submission, "hypothesis": hypothesis, "draft": draft,
+                "kind": record["kind"], "previous_issues": record.get("issues", []),
                 "context": record.get("context"), "charter": self.charter()["draft"],
-                "allowed_field_schemas": {
-                    "hypothesis": load_schema("hypothesis")["properties"],
-                    "experiment": load_schema("experiment")["properties"],
-                },
+                "schemas": {**schemas, "generated_plan": load_schema("generated_plan")},
+                "derived_experiment_fields": sorted(EXPERIMENT_DERIVED_FIELDS),
+                "locked_fields": {target: sorted(fields) for target, fields in HUMAN_LOCKED_FIELDS.items()},
             }, ensure_ascii=False)},
         ]
-        errors = []
         for _ in range(3):
             response = self.chat(messages)
             try:
-                decisions = self._normalize_human_decisions(response, questions)
-                assignments = explicit_assignments(decisions)
-                validate_assignment_contracts(assignments)
+                patch = self._normalize_human_updates(response, set(questions), record["kind"])
+                updated = {"hypothesis": hypothesis, "experiment": draft}
+                if not patch["unresolved"] and not patch["unsupported"]:
+                    for group in patch["patches"]:
+                        target = group["target"]
+                        updated[target] = apply_protocol_updates(updated[target], group["updates"], schemas[target])
+                return patch, updated["hypothesis"], updated["experiment"]
             except ContractError as exc:
-                errors.append(str(exc))
+                error = str(exc)
                 messages = [*messages[:2], {"role": "user", "content": json.dumps({
-                    "validation_error": errors[-1], "required_issue_ids": list(questions),
-                    "previous_response": response,
+                    "validation_error": error, "previous_response": response,
                 }, ensure_ascii=False)}]
-            else:
-                return {"submission": submission, "decisions": decisions,
-                        "field_constraints": assignments, "format_errors": errors}
-        raise ContractError("Reviewer 规范化三次失败 · " + "；".join(errors))
+        raise ContractError(f"人工补丁校验失败 · {error}")
 
     @staticmethod
-    def _normalize_human_decisions(response: dict, questions: dict) -> list[dict]:
-        """代码绑定原问题和字段；每个问题可包含多个目标字段。"""
-        grouped = response.get("decisions_by_issue") if isinstance(response, dict) else None
-        if grouped is None and isinstance(response, dict) and isinstance(response.get("decisions"), list):
-            grouped = {}
-            for row in response["decisions"]:
-                if not isinstance(row, dict) or not isinstance(row.get("issue_id"), str):
-                    raise ContractError("decisions 含无有效问题编号的条目")
-                grouped.setdefault(row["issue_id"], []).append(row)
-        if not isinstance(grouped, dict):
-            raise ContractError("缺少 decisions_by_issue 对象")
-        if grouped.keys() != questions.keys():
-            raise ContractError(f"缺少问题 {sorted(questions.keys() - grouped.keys())}，未知问题 {sorted(grouped.keys() - questions.keys())}")
-        decisions = []
-        for identifier, question in questions.items():
-            rows = grouped[identifier]
+    def _normalize_human_updates(response: dict, issues: set[str], kind: str) -> dict:
+        """校验每个表单答案都有归属，拦截试图改写派生字段或运行凭证的补丁。"""
+        if not isinstance(response, dict) or not isinstance(response.get("explanation"), str):
+            raise ContractError("人工补丁缺少 explanation")
+        groups = response.get("patches")
+        if groups is None and "target" in response:
+            groups = [{"target": response["target"], "updates": response.get("updates")}]
+        patch = {"patches": [], "unresolved": response.get("unresolved", []),
+                 "unsupported": response.get("unsupported", []), "explanation": response["explanation"]}
+        if not all(isinstance(rows, list) for rows in (groups, patch["unresolved"], patch["unsupported"])):
+            raise ContractError("patches、unresolved 和 unsupported 必须为数组")
+        covered = set()
+
+        def check_issue(row):
+            if not isinstance(row, dict) or not isinstance(row.get("issue_id"), str) or row["issue_id"] not in issues:
+                raise ContractError("人工补丁包含未知问题编号")
+            if not isinstance(row.get("reason"), str) or not row["reason"].strip():
+                raise ContractError(f"{row['issue_id']} 缺少具体理由")
+            covered.add(row["issue_id"])
+
+        updates_by_target = {}
+        for group in groups:
+            target = group.get("target") if isinstance(group, dict) else None
+            if target not in ("hypothesis", "experiment") or (kind == "evaluation" and target != "hypothesis"):
+                raise ContractError(f"本阶段不允许修改此权威对象 · {target}")
+            rows = group.get("updates")
             if not isinstance(rows, list) or not rows:
-                raise ContractError(f"{identifier} 缺少非空的规范化要求数组")
-            for index, row in enumerate(rows, 1):
-                location = f"{identifier}[{index}]"
-                if not isinstance(row, dict):
-                    raise ContractError(f"{location} 必须为对象")
-                for key in ("instruction", "reason"):
-                    if not isinstance(row.get(key), str) or not row[key].strip():
-                        raise ContractError(f"{location} 缺少非空 {key}")
-                target = row.get("target_field", row.get("field", question["field"]))
-                if not isinstance(target, str) or not target.strip():
-                    raise ContractError(f"{location} 缺少有效目标字段")
-                decisions.append({"issue_id": identifier, "field": question["field"], "target_field": target.strip(),
-                                  "instruction": row["instruction"].strip(), "reason": row["reason"].strip()})
-        return decisions
+                raise ContractError("每个补丁必须提供非空 updates 数组")
+            for row in rows:
+                check_issue(row)
+                path = row.get("path")
+                root = pointer_parts(path)[0]
+                if root in HUMAN_LOCKED_FIELDS[target]:
+                    raise ContractError(f"人工补丁不能改写系统维护的字段 · {target}{path}")
+                if target == "experiment" and root in EXPERIMENT_DERIVED_FIELDS:
+                    raise ContractError(f"请修改 Hypothesis 权威字段及其定义 · {path}")
+                if "value" not in row:
+                    raise ContractError(f"人工补丁缺少 value · {path}")
+                updates_by_target.setdefault(target, []).append(
+                    {key: row[key] for key in ("issue_id", "path", "value", "reason")})
+        for row in patch["unresolved"] + patch["unsupported"]:
+            check_issue(row)
+        if missing := issues - covered:
+            raise ContractError(f"人工补丁未处理问题 · {', '.join(sorted(missing))}")
+        patch["patches"] = [{"target": target, "updates": updates} for target, updates in updates_by_target.items()]
+        return patch
 
     def prioritize_human_reviews(self, candidates: list[dict], remaining_cells: int) -> dict:
         """复核提交后按可行性、预期研究价值与剩余预算建议候选执行顺序。"""
@@ -576,13 +606,14 @@ class ProtocolManagement:
                             raise ValueError(f"新公式指标 {name} 需要科学定义审核及独立实现审核")
                         sources[name] = verified_metric_source(name, definition, config["task_type"], evidence)
             except (ArithmeticError, SyntaxError, KeyError, TypeError, ValueError) as exc:
-                problems.append(issue("generated_plan.metrics", str(exc),
-                                      "使用适合任务类型且可独立计算的支持指标，禁止用近似公式冒充指标"))
+                problems.append({**issue("generated_plan.metrics", str(exc),
+                                         "使用适合任务类型且可独立计算的支持指标，禁止用近似公式冒充指标"),
+                                 "category": "platform_capability"})
         else:
             evaluator = registered.get(entry["evaluator_ref"])
             if not evaluator or not set(entry["metrics"]) <= set(evaluator.get("supported_metrics", [])):
-                problems.append(issue("evaluator_ref", "Supervisor 注册表未批准评价器或指标",
-                                      "选择受支持且适合假设的评价器"))
+                problems.append({**issue("evaluator_ref", "Supervisor 注册表未批准评价器或指标",
+                                         "选择受支持且适合假设的评价器"), "category": "platform_capability"})
         if problem := endpoint_problem(hypothesis, entry["metric_directions"]):
             problems.append(issue("primary_endpoint", problem, "选择能直接测量主要主张的可计算指标"))
         context = {"review_scope": "本轮审核指标、数据划分及评价器能否公平衡量假设。训练数据如何注入噪声、缺失概率及增强参数在下一轮实验步骤中冻结并独立审查。仅当问题影响评分本身时才在本轮要求退修。",
@@ -624,6 +655,7 @@ class ProtocolManagement:
             context["planner_reply"] = previous_reply
         if human_review:
             context["human_review"] = human_review
+            self._check_human_updates(hypothesis, draft, context, problems)
         if entry["evaluator_ref"] == "generated.metrics.v1":
             evaluator_source = Path(__file__).with_name("generated_evaluator.py")
             context["runtime_evaluator"] = {
@@ -664,7 +696,8 @@ class ProtocolManagement:
         user_spec = read_json(user_spec_path) if user_spec_path.is_file() else None
         if user_spec:
             context["user_experiment_spec"] = user_spec
-        record = self._versioned("evaluation", hypothesis["hypothesis_id"], draft, evidence, problems, context)
+        record = self._versioned("evaluation", hypothesis["hypothesis_id"], draft, evidence, problems, context,
+                                 hypothesis=hypothesis)
         if user_spec and not human_review and entry["executor_id"] != GENERATED and not problems and record["verdict"] in {"NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED"}:
             record["suggestions"] = record.get("issues", [])
             record["issues"] = []
@@ -924,6 +957,20 @@ class ProtocolManagement:
             context["planner_reply"] = planner_reply
         if human_review:
             context["human_review"] = human_review
+            if path := human_review.get("experiment_review_path"):
+                evaluation_record = read_json(self.root / path)
+                context["experiment_human_review"] = evaluation_record["context"]["human_review"]
+            self._check_human_updates(hypothesis, spec, context, problems)
+            if spec.get("executor_id") != GENERATED and any(
+                row["target"] == "experiment" and pointer_parts(row["path"])[0] in {
+                    "experimental_procedure", "control_ref"
+                } for source in (human_review, context.get("experiment_human_review") or {"changed_paths": []})
+                for row in source["changed_paths"]
+            ):
+                problems.append({**issue("experimental_procedure",
+                    "当前登记的 Worker 只执行已固定的方法，不读取人工更改的实验步骤或参数",
+                    "使用可执行结构化步骤的通用实验能力，或选择已登记的方法"),
+                    "category": "platform_capability"})
         if plan:
             context["confirmation_analysis"] = (
                 "Supervisor 数据按唯一训练划分配对；测试集复用。分析报告用核验预测计算少数类 F1 标准差和"
@@ -962,7 +1009,8 @@ class ProtocolManagement:
         known = {row["paper_id"] for row in evidence}
         evidence = [*evidence, *(row for row in evaluation.get("evidence", [])
                                  if row["paper_id"] not in known)]
-        record = self._versioned("experiment", hypothesis["hypothesis_id"], spec, evidence, problems, context)
+        record = self._versioned("experiment", hypothesis["hypothesis_id"], spec, evidence, problems, context,
+                                 hypothesis=hypothesis)
         if user_spec is not None and not human_review and spec.get("executor_id") != GENERATED and not problems and record["verdict"] in {"NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED"}:
             record["suggestions"] = record.get("issues", [])
             record["issues"] = []
@@ -1046,7 +1094,8 @@ class ProtocolManagement:
                 raise ValueError(f"资源不可用或与联网约束冲突 · {sources[0]}")
 
     def _versioned(self, kind: str, hypothesis_id: str, draft: dict, evidence: list[dict],
-                   problems: list[dict], context: dict, *, review_kind: str | None = None) -> dict:
+                   problems: list[dict], context: dict, *, review_kind: str | None = None,
+                   hypothesis: dict | None = None) -> dict:
         """追加版本并按同一审核输入重用已完成的记录，避免恢复时重复扣费。"""
         directory = hypothesis_directory(self.root, hypothesis_id) / "protocols"
         existing = sorted(directory.glob(f"{kind}-v*.json"))
@@ -1056,6 +1105,13 @@ class ProtocolManagement:
                            "rules": RULESET, "prompt": REVIEW_PROMPT_VERSION, "model": self.model,
                            "charter_sha256": charter_sha})
         previous = read_json(existing[-1]) if existing else None
+        pending = None
+        if previous and previous.get("verdict") == "PENDING_REVIEW":
+            pending = previous
+            if pending["input_sha256"] != identity or digest(pending["draft"]) != pending["draft_sha256"]:
+                raise ContractError("待复审版本与恢复检查点不一致")
+            existing.pop()
+            previous = read_json(existing[-1]) if existing else None
         if previous and previous.get("input_sha256") == identity:
             if digest(previous["draft"]) != previous.get("draft_sha256"):
                 raise ContractError("已有审核记录的草案摘要不一致")
@@ -1090,6 +1146,42 @@ class ProtocolManagement:
                     context["changed_draft_fields"] = sorted(
                         key for key in old.keys() | draft.keys() if old.get(key) != draft.get(key)
                     )
+        version = previous["version"] + 1 if previous else 1
+        path = directory / f"{kind}-v{version:03d}.json"
+        metadata = {"version": version, "path": path.relative_to(self.root).as_posix(), "input_sha256": identity,
+                    "charter_sha256": charter_sha, "parent_sha256": digest(previous) if previous else None}
+        if human := context.get("human_review"):
+            base_revision = context.get("experiment_human_review", human)
+            base = base_revision["submission"]["candidate"]
+            if base["kind"] == kind:
+                original = read_json(self.root / base["review_path"])
+                if digest(original["draft"]) != base_revision["before_draft_sha256"]:
+                    raise ContractError("人工修改的上一版草案摘要不一致")
+                blockers = [identify_issue({**item, "action": item["question"]}) for item in base["questions"]]
+                prior = {item["issue_id"]: item for item in context.get("previous_issues", [])}
+                for item in original.get("issues", []):
+                    normalized = identify_issue(item)
+                    prior[normalized["issue_id"]] = normalized
+                # 原版本可能包含只在人工表单中登记的问题。
+                for item in blockers:
+                    prior.setdefault(item["issue_id"], item)
+                context = {**context, "previous_issues": list(prior.values()),
+                           "previous_blocking_issue_ids": sorted(
+                               {item["issue_id"] for item in blockers} | set(context.get("previous_blocking_issue_ids", []))),
+                           "previous_review_version": original["version"],
+                           "human_base_review": {key: original.get(key) for key in (
+                               "path", "version", "draft_sha256", "verdict", "reason", "issues", "suggestions",
+                           )}, "human_draft_diff": {
+                               key: {"before": original["draft"].get(key), "after": draft.get(key)}
+                               for key in sorted(draft.keys() | original["draft"].keys())
+                               if original["draft"].get(key) != draft.get(key)
+                           }}
+                self._carry_human_resolutions(context, original, hypothesis or {}, draft)
+                previous_agent_review = original
+            context = {**context, "human_review": {**human, "after_draft_sha256": digest(draft)}}
+            if pending is None and not problems:
+                write_json_atomic(path, {**metadata, "kind": kind, "draft": draft, "draft_sha256": digest(draft),
+                                         "context": context, "verdict": "PENDING_REVIEW", "agent_reviewed": False})
         record = self._review(review_kind or kind, draft, charter["draft"], evidence, problems, context)
         self._apply_human_field_resolutions(record)
         if record["agent_reviewed"] and previous_agent_review and context.get("previous_issues"):
@@ -1103,77 +1195,123 @@ class ProtocolManagement:
                 item["issue_id"] for item in context.get("previous_issues", [])
                 if item["issue_id"] not in active_ids
             })
-        version = previous["version"] + 1 if previous else 1
-        path = directory / f"{kind}-v{version:03d}.json"
-        record.update(version=version, path=path.relative_to(self.root).as_posix(), input_sha256=identity,
-                      charter_sha256=charter_sha, parent_sha256=digest(previous) if previous else None)
+        record.update(metadata)
         if review_kind in METRIC_REVIEW_KINDS:
             record["record_sha256"] = digest(record)
         write_json_atomic(path, record)
         return record
 
     @staticmethod
-    def _apply_human_field_resolutions(record: dict) -> None:
-        """按已落实的人工字段值或已采纳且复审未再提出的旧意见关闭问题。"""
-        human = record.get("context", {}).get("human_review") or {}
-        constraints = human.get("field_constraints", [])
-        if not human:
-            return
-
-        def value_at(path: str):
-            value = record["draft"]
-            for component in path.removeprefix("draft.").split("."):
-                if component.isdigit() and isinstance(value, list):
-                    index = int(component)
-                    value = value[index] if index < len(value) else None
-                elif isinstance(value, dict):
-                    value = value.get(component)
-                else:
-                    return None
-            return value
-
-        resolved = []
-        for issue_item in [*record.get("issues", []), *record.get("suggestions", []),
-                           *record.get("context", {}).get("previous_issues", [])]:
-            field = issue_item.get("field", "").removeprefix("draft.")
-            if any(item["path"] == field and value_at(field) == item["expected_value"]
-                   for item in constraints):
-                resolved.append(issue_item)
-        resolved_field_ids = {item.get("issue_id") for item in resolved if item.get("issue_id")}
-        decisions = human.get("decisions") or []
-        replies = record.get("context", {}).get("planner_reply") or []
-        if isinstance(replies, dict):
-            replies = [replies]
-        answered = {row.get("issue_id") for row in decisions if isinstance(row, dict)}
-        adopted = {row.get("issue_id") for row in replies
-                   if isinstance(row, dict) and row.get("decision") == "adopt"}
-        active = {item.get("issue_id") for item in [*record.get("issues", []),
-                                                    *record.get("suggestions", [])]}
-        resolved_human_ids = {
-            item.get("issue_id") for item in record.get("context", {}).get("previous_issues", [])
-            if item.get("issue_id") in answered and item.get("issue_id") in adopted
-            and item.get("issue_id") not in active
+    def _check_human_updates(hypothesis: dict, draft: dict, context: dict, problems: list[dict]) -> None:
+        """核对本阶段真实对象中的字段值，在复审前标识已兑现的问题。"""
+        human = context["human_review"]
+        stage = "experiment" if "experiment_kind" in draft else "evaluation"
+        inherited = context.get("experiment_human_review")
+        updated_paths = {
+            (group["target"], pointer_parts(update["path"]))
+            for group in human["patch"]["patches"] for update in group["updates"]
         }
-        resolved_ids = resolved_field_ids | resolved_human_ids
+        implemented, missing = set(), set()
+        verified = {}
+        for source in (human, inherited):
+            if source is None:
+                continue
+            for group in source["patch"]["patches"]:
+                target = group["target"]
+                if stage == "evaluation" and target == "experiment":
+                    continue
+                for update in group["updates"]:
+                    value = hypothesis if target == "hypothesis" else draft
+                    path = pointer_parts(update["path"])
+                    superseded = source is inherited and any(
+                        newer_target == target and (path[:len(newer)] == newer or newer[:len(path)] == path)
+                        for newer_target, newer in updated_paths
+                    )
+                    if superseded or matches_update(value, update):
+                        if source["kind"] == stage:
+                            identifier = update["issue_id"]
+                            implemented.add(identifier)
+                            if not superseded:
+                                verified.setdefault(identifier, []).append(
+                                    {"target": target, "path": update["path"], "value": update["value"]})
+                    else:
+                        if source["kind"] == stage:
+                            missing.add(update["issue_id"])
+                        problems.append(issue(update["path"], "草案没有落实该人工补丁中的字段值",
+                                              f"核对人工问题 {update['issue_id']} 的期望值和实际草案"))
+        context["implemented_human_issue_ids"] = sorted(implemented - missing)
+        context["verified_human_updates"] = {key: values for key, values in verified.items() if key not in missing}
+
+    @staticmethod
+    def _carry_human_resolutions(context: dict, previous: dict, hypothesis: dict, draft: dict) -> None:
+        """将仍符合当前草案的人工决策带入下一轮，识别隔轮重复的意见。"""
+        verified = context.get("verified_human_updates", {})
+        old_context = previous.get("context", {})
+        old_updates = old_context.get("verified_human_updates", {})
+        resolved = set(previous.get("resolved_issue_ids", []))
+        active = {item["issue_id"] for item in previous.get("issues", []) + previous.get("suggestions", [])}
+        implemented = set(context.get("implemented_human_issue_ids", []))
+        issues = {item["issue_id"]: item for item in context["previous_issues"]}
+        for item in old_context.get("previous_issues", []):
+            identifier = item["issue_id"]
+            updates = old_updates.get(identifier, [])
+            if identifier in resolved - active - implemented and updates and all(
+                matches_update(hypothesis if row["target"] == "hypothesis" else draft, row) for row in updates
+            ):
+                issues.setdefault(identifier, item)
+                verified[identifier] = updates
+                implemented.add(identifier)
+        context.update(previous_issues=list(issues.values()), verified_human_updates=verified,
+                       implemented_human_issue_ids=sorted(implemented))
+
+    @staticmethod
+    def _apply_human_field_resolutions(record: dict) -> None:
+        """关闭已落实的旧意见，保留能解释现存问题的后续意见。"""
+        resolved = set(record["context"].get("implemented_human_issue_ids", []))
+        if not resolved or not record["agent_reviewed"]:
+            return
+        previous = {item["issue_id"]: item for item in record["context"].get("previous_issues", [])}
+        reported = {item["issue_id"] for item in record["issues"] + record.get("suggestions", [])}
         for collection in ("issues", "suggestions"):
-            record[collection] = [item for item in record.get(collection, [])
-                                  if item.get("issue_id") not in resolved_ids]
-        if resolved_ids:
-            existing = {item.get("issue_id") for item in record.get("resolutions", [])
-                        if isinstance(item, dict)}
-            additions = []
-            for identifier in sorted(resolved_field_ids - existing):
-                additions.append({"issue_id": identifier,
-                                  "reason": "已验证人工明确指定的字段值已写入当前协议草案。"})
-            for identifier in sorted(resolved_human_ids - existing - resolved_field_ids):
-                additions.append({"issue_id": identifier,
-                                  "reason": "研究者已逐项回答且 Planner 采纳，复审未再提出该问题。"})
-            record["resolutions"] = [*record.get("resolutions", []), *additions]
-            record["resolved_issue_ids"] = sorted(set(record.get("resolved_issue_ids", [])) | resolved_ids)
-            if not record.get("issues") and record.get("verdict") in {"NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED"}:
-                record["verdict"] = "APPROVED"
-                record["reason"] = ("已验证人工明确指定的字段值已写入当前协议草案。"
-                                    if resolved_field_ids else "研究者意见已落实，复审未再提出旧问题。")
+            accepted = []
+            for item in record.get(collection, []):
+                identifier = item["issue_id"]
+                follow_up = item.get("follow_up")
+                original = (follow_up.get("previous_issue_id") if isinstance(follow_up, dict) else None)
+                if not isinstance(original, str) or original not in resolved:
+                    original = identifier if identifier in resolved else next((
+                        key for key, old in previous.items() if key in resolved
+                        and (item["field"], item["reason"], item["action"])
+                        == (old["field"], old["reason"], old["action"])
+                    ), None)
+                if original is None or item["category"] == "platform_capability":
+                    accepted.append(item)
+                    continue
+                if (not isinstance(follow_up, dict) or follow_up.get("previous_issue_id") != original
+                        or not all(isinstance(follow_up.get(key), str) and follow_up[key].strip()
+                                   for key in ("previous_change", "remaining_problem", "why_insufficient", "requested_change"))):
+                    old = previous.get(original, {})
+                    if all(item.get(key) == old.get(key) for key in ("field", "reason", "action")):
+                        continue
+                    raise ContractError(f"Reviewer 对已落实的问题 {original} 提出不同意见，但未说明现存问题及修订依据")
+                if identifier in resolved:
+                    token = digest({"previous": original, "problem": follow_up["remaining_problem"],
+                                    "change": follow_up["requested_change"]})[:16]
+                    identifier = f"follow-up-{token}"
+                    if identifier in reported:
+                        continue
+                    reported.add(identifier)
+                accepted.append({**item, "issue_id": identifier})
+            record[collection] = accepted
+        resolved -= {item["issue_id"] for item in record["issues"] + record.get("suggestions", [])}
+        existing = {item["issue_id"] for item in record["resolutions"]}
+        record["resolutions"].extend(
+            {"issue_id": key, "reason": "已核对人工补丁中的字段值写入当前权威对象。"}
+            for key in sorted(resolved - existing)
+        )
+        record["resolved_issue_ids"] = sorted(resolved)
+        if not record["issues"] and record["verdict"] in {"NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED"}:
+            record.update(verdict="APPROVED", reason="人工修改已核验，复审未提出仍需阻断的具体问题。")
 
     def _confirm_omitted_previous_issues(self, payload: dict, review: dict, system_prompt: str) -> dict:
         """对审稿人遗漏答复的旧阻断问题做定向复核，避免重复询问人工。"""
@@ -1186,6 +1324,8 @@ class ProtocolManagement:
             if isinstance(item, dict) and isinstance(item.get("issue_id"), str)
             and (blocking_ids is None or item["issue_id"] in blocking_ids)
         }
+        implemented = set(context.get("implemented_human_issue_ids", []))
+        prior = {key: item for key, item in prior.items() if key not in implemented}
         if not prior:
             return review
         for _ in range(2):
@@ -1263,7 +1403,8 @@ class ProtocolManagement:
                 record["verdict"] = "APPROVED"
             record["reason"] = "审核标准变化缺少依据，沿用上一版标准。"
         active = {item["issue_id"] for item in [*record["issues"], *record.get("suggestions", [])]}
-        resolved = {item["issue_id"] for item in record.get("resolutions", [])}
+        resolved = ({item["issue_id"] for item in record.get("resolutions", [])}
+                    | set(record.get("resolved_issue_ids", [])))
         missing = set(old_issues) - active - resolved
         if missing:
             record["unaddressed_issue_ids"] = sorted(missing)

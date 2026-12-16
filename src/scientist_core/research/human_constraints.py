@@ -1,123 +1,122 @@
-"""把人工复核中清晰的字段赋值转成可验证的协议约束。"""
+"""人工协议补丁的定位、更新和 Schema 校验。"""
 from __future__ import annotations
 
-import copy
+from copy import deepcopy
+import json
 import re
-from typing import Any
 
 from jsonschema import Draft7Validator
 
 from ..contracts.loader import ContractError, load_schema
 
 
-ASSIGNMENT = re.compile(
-    r"(?P<path>[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s+(?:to|=)\s*"
-    r"(?P<quote>['\"])(?P<value>.*?)(?P=quote)", re.IGNORECASE,
-)
-ASSIGNABLE_ROOTS = {
-    "baseline_ref", "control_ref", "controls", "dataset_ref", "experimental_procedure",
-    "generated_plan", "metric_candidates", "method_ref", "min_effect", "primary_endpoint",
-    "primary_metric", "promotion_conditions", "resource_budget", "secondary_endpoints",
-    "secondary_metrics", "seeds", "split_ref", "statistical_plan", "stop_conditions",
-}
+def pointer_parts(path: str) -> tuple[str, ...]:
+    """解析非根 JSON Pointer，拒绝无效转义。"""
+    if not isinstance(path, str) or not path.startswith("/") or re.search(r"~(?![01])", path):
+        raise ContractError(f"无效的 JSON Pointer · {path!r}")
+    return tuple(part.replace("~1", "/").replace("~0", "~") for part in path[1:].split("/"))
 
 
-def explicit_assignments(decisions: list[dict]) -> list[dict]:
-    """提取审阅意见中带引号的 JSON 字段赋值，不猜测含糊的自然语言。"""
-    assignments = []
-    for decision in decisions:
-        for match in ASSIGNMENT.finditer(decision.get("instruction", "")):
-            path = match["path"]
-            if path.split(".", 1)[0] not in ASSIGNABLE_ROOTS:
-                continue
-            expected = match["value"]
-            assignments.append({"path": path, "expected_value": expected,
-                                "issue_id": decision.get("issue_id")})
-    return assignments
+def _key(container, part: str):
+    """仅允许定位已有的数组元素，禁止追加或自动补齐。"""
+    if isinstance(container, list) and re.fullmatch(r"0|[1-9][0-9]*", part):
+        if len(part) <= len(str(len(container))) and int(part) < len(container):
+            return int(part)
+    elif isinstance(container, dict):
+        return part
+    raise ContractError(f"路径无法定位字段或数组位置 · {part!r}")
 
 
-def validate_assignment_contracts(assignments: list[dict]) -> None:
-    """拒绝未定义的字段赋值及与 JSON Schema 枚举不一致的值。"""
-    for assignment in assignments:
-        schema = _schema_at_path(assignment["path"])
-        if schema is None:
-            raise ContractError(f"人工意见指定了不受支持的字段路径 · {assignment['path']}")
-        value = _coerce(assignment["expected_value"], schema)
-        errors = list(Draft7Validator(schema).iter_errors(value))
-        if errors:
-            raise ContractError(f"人工意见的字段值不符合 Schema · {assignment['path']} · {errors[0].message}")
+def matches_update(value: dict, update: dict) -> bool:
+    """复核时核对字段实际值，区分缺失、null、数字和布尔值。"""
+    try:
+        for part in pointer_parts(update["path"]):
+            value = value[_key(value, part)]
+    except (KeyError, ContractError):
+        return False
+    return _json(value) == _json(update["value"])
 
 
-def apply_explicit_assignments(value: dict, assignments: list[dict]) -> dict:
-    """在 Planner 修订结果中落实通过契约校验的精确字段值。"""
-    result = copy.deepcopy(value)
-    for assignment in assignments:
-        path = assignment["path"].split(".")
-        if path[0] == "primary_metric" and "generated_plan" in result:
-            resolved = _coerce(assignment["expected_value"], _schema_at_path(assignment["path"]))
-            if "primary_metric" in result:
-                result["primary_metric"] = resolved
-            result.setdefault("primary_endpoint", {})["metric"] = resolved
+def _json(value) -> str:
+    """比较和校验 JSON 值，拒绝非有限数字。"""
+    try:
+        return json.dumps(value, sort_keys=True, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ContractError(f"无效 JSON 值 · {exc}") from exc
+
+
+def _child_schema(schema: dict | bool, parent, key, root: dict) -> tuple[dict | bool, bool]:
+    """找出显式声明的子字段，支持仓库 Schema 使用的本地引用。"""
+    while isinstance(schema, dict) and "$ref" in schema:
+        reference = schema["$ref"]
+        if not reference.startswith("#/"):
+            raise ContractError(f"不支持的字段 Schema 引用 · {reference}")
+        schema = root
+        for part in pointer_parts(reference[1:]):
+            schema = schema[part]
+    if isinstance(schema, dict) and "if" in schema:
+        branch = "then" if _validator_at(root, schema["if"]).is_valid(parent) else "else"
+        selected = schema.get(branch, {})
+        schema = {**schema, **selected, "properties": {
+            **selected.get("properties", {}), **schema.get("properties", {}),
+        }}
+    if isinstance(key, int):
+        items = schema.get("items", True) if isinstance(schema, dict) else schema
+        if isinstance(items, list):
+            items = items[key] if key < len(items) else schema.get("additionalItems", True)
+        return items, False
+    if isinstance(schema, dict) and key in schema.get("properties", {}):
+        return schema["properties"][key], True
+    if isinstance(schema, dict):
+        for pattern, child in schema.get("patternProperties", {}).items():
+            if re.search(pattern, key):
+                return child, False
+        return schema.get("additionalProperties", "properties" not in schema), False
+    return schema, False
+
+
+def _validator_at(root: dict, field: dict | bool) -> Draft7Validator:
+    """定位子 Schema 时保留其本地引用的根文档。"""
+    return Draft7Validator({**root, "$ref": "#/__updated_field", "__updated_field": field})
+
+
+def apply_protocol_updates(target_object: dict, updates: list[dict], target_schema: dict) -> dict:
+    """以整批为单位更新协议副本，字段合规后再校验完整协议。"""
+    result = deepcopy(target_object)
+    paths = {}
+    validator = Draft7Validator(target_schema)
+    for update in updates:
+        path = update["path"]
+        parts = pointer_parts(path)
+        value = update["value"]
+        encoded = _json(value)
+        if parts in paths and paths[parts] == encoded:
             continue
-        parent = result
-        for index, part in enumerate(path[:-1]):
-            if part.isdigit() and isinstance(parent, list):
-                parent = parent[int(part)]
-            elif isinstance(parent, dict):
-                current = parent.get(part)
-                if current is None:
-                    current = [] if path[index + 1].isdigit() else {}
-                    parent[part] = current
-                parent = current
+        if any(parts[:len(other)] == other or other[:len(parts)] == parts for other in paths):
+            raise ContractError(f"补丁存在同路径或父子路径冲突 · {path}")
+        paths[parts] = encoded
+        parent, schema, root = result, target_schema, target_schema
+        for index, part in enumerate(parts):
+            key = _key(parent, part)
+            schema, declared = _child_schema(schema, parent, key, root)
+            if parts[0] == "generated_plan" and index == 0 and "generated_plan" in target_schema.get("properties", {}):
+                root = schema = load_schema("generated_plan")
+            leaf = index == len(parts) - 1
+            if schema is False or (isinstance(parent, dict) and key not in parent and not (leaf and declared)):
+                raise ContractError(f"Schema 或当前草案没有可修改的字段 · {path}")
+            if leaf:
+                # 在根 Schema 内校验一并处理本地引用和完整字段类型。
+                field_validator = _validator_at(root, schema)
+                if errors := list(field_validator.iter_errors(value)):
+                    raise ContractError(f"Schema 不接受 {path} · {errors[0].message}")
+                parent[key] = deepcopy(value)
             else:
-                raise ContractError(f"人工意见字段路径与修订结构不匹配 · {assignment['path']}")
-        schema = _schema_at_path(assignment["path"])
-        field_value = _coerce(assignment["expected_value"], schema)
-        if path[-1].isdigit() and isinstance(parent, list):
-            index = int(path[-1])
-            while len(parent) <= index:
-                parent.append(None)
-            parent[index] = field_value
-        elif isinstance(parent, dict):
-            parent[path[-1]] = field_value
-        else:
-            raise ContractError(f"人工意见字段路径与修订结构不匹配 · {assignment['path']}")
+                parent = parent[key]
+    if errors := list(validator.iter_errors(result)):
+        error = errors[0]
+        raise ContractError(f"完整协议 Schema 不接受 {error.json_path} · {error.message}")
+    if "generated_plan" in result and "generated_plan" in target_schema.get("properties", {}):
+        if errors := list(Draft7Validator(load_schema("generated_plan")).iter_errors(result["generated_plan"])):
+            error = errors[0]
+            raise ContractError(f"GeneratedPlan Schema 不接受 {error.json_path} · {error.message}")
     return result
-
-
-def _schema_at_path(path: str) -> dict | None:
-    parts = path.split(".")
-    if parts[0] == "generated_plan":
-        parts = parts[1:]
-        schema = load_schema("generated_plan")
-    else:
-        roots = (load_schema("hypothesis")["properties"], load_schema("experiment")["properties"])
-        schema = next((properties.get(parts[0]) for properties in roots if parts[0] in properties), None)
-        parts = parts[1:]
-    if schema is None:
-        return None
-    for part in parts:
-        if schema.get("type") == "array" and part.isdigit():
-            schema = schema.get("items")
-            if not isinstance(schema, dict):
-                return None
-            continue
-        properties = schema.get("properties", {})
-        schema = properties.get(part) or schema.get("additionalProperties")
-        if not isinstance(schema, dict):
-            return None
-    return schema
-
-
-def _coerce(value: str, schema: dict | None) -> Any:
-    """将常见 JSON 字面量还原成目标字段要求的类型。"""
-    if schema and schema.get("type") == "integer" and re.fullmatch(r"-?\d+", value):
-        return int(value)
-    if schema and schema.get("type") == "number":
-        try:
-            return float(value)
-        except ValueError:
-            return value
-    if schema and schema.get("type") == "boolean" and value.casefold() in {"true", "false"}:
-        return value.casefold() == "true"
-    return value

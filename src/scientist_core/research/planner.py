@@ -21,8 +21,6 @@ from .generated_evaluator import DIRECTIONS, supported_recipes, validate_metrics
 from .metric_definition import validate_metric_discovery
 from .metric_registry import (METRIC_CONSTRUCTS, approved_metric_definitions, endpoint_problem,
                               expand_registered_metrics, registered_metrics)
-from .human_constraints import (apply_explicit_assignments, explicit_assignments,
-                                validate_assignment_contracts)
 from .models import ResearchBrief
 from .resources import (GENERATED, GENERATED_CAPABILITY, generated_entry, validate_dataset_source,
                         validate_local_sources)
@@ -1288,9 +1286,6 @@ class ResearchPlanner:
         procedure_issues = (protocol_feedback or {}).get("issues", [])
         if procedure_issues:
             retry_instruction += "\n" + REVISION_REPLY
-        if (protocol_feedback or {}).get("human_review"):
-            retry_instruction += ("\n落实 human_review 中研究者的原话和 Reviewer 规范化决定。若无法在冻结边界内实现，"
-                                  "在 revision_responses 说明具体冲突，不能擅自替换用户选择。")
         procedure_only = (kind == "PILOT" and isinstance(draft, dict) and bool(procedure_issues)
                           and all(issue["field"].removeprefix("draft.").startswith("experimental_procedure")
                                   for issue in procedure_issues))
@@ -1413,11 +1408,6 @@ class ResearchPlanner:
         payload.update(schema_version=1, hypothesis_id=hypothesis["hypothesis_id"],
                        source_plan_version="RP_v1", experiment_id=experiment_id,
                        experiment_kind=kind, research_question=brief.research_question)
-        human_review = (protocol_feedback or {}).get("human_review") or {}
-        assignments = human_review.get("field_constraints") or explicit_assignments(
-            human_review.get("decisions", []))
-        validate_assignment_contracts(assignments)
-        payload = apply_explicit_assignments(payload, assignments)
         payload.pop("protocol_binding", None)
         validate_artifact("experiment", payload, source="Planner PilotSpec")
         if kind == "PILOT" and payload.get("experimental_procedure"):
@@ -1432,16 +1422,13 @@ class ResearchPlanner:
         """在保持假设内容不变的前提下，根据审核意见修订分支评价候选。"""
         fields = {"metrics", "generated_plan", "dataset_candidates", "metric_candidates", "review_reply",
                   "metric_definition_proposals"}
-        if feedback.get("allow_primary_endpoint_revision") and feedback.get("human_review"):
-            fields.add("primary_endpoint")
         revised = self._ask(
             "根据独立协议审核所列问题仅修订评价方案。保持假设、方法、任务类型、数据及已审核资源不变；不得更换数据集来迎合评分要求。"
             "沿用已有登记引用。新指标只修订 metric_definition_proposals，不在 Planner 生成实现或测试。"
             "按科学定义审核意见采用可核对原文，不能用代理指标修正主张。不能修正时返回空 JSON 对象。"
             "指标修改只返回 metrics 对象，包含全部保留的指标和定义，metric_candidates 若有则为指标名称的字符串数组。无需重写数据来源。"
             "也可用 review_reply 回应审查理由，解释哪些要求由后续实验协议落实，或为何当前设计符合题目，由审稿人重新裁决。"
-            "若有 human_review，遵照其中人工原话及规范化决定，明确回应不能实现的部分。"
-            "对 decisions 里明确写出的字段赋值，必须在修订对象中落实对应值；不能以 review_reply 代替字段修改。" + REVISION_REPLY,
+            + REVISION_REPLY,
             {"hypothesis": hypothesis, "review": feedback, "research_question": brief.research_question,
              "background": brief.background, "limits": dict(brief.hard_constraints),
              "allowed_revision_fields": sorted(fields),
@@ -1462,14 +1449,6 @@ class ResearchPlanner:
             revised["generated_plan"] = {**hypothesis["generated_plan"], "metrics": metrics}
             revised.setdefault("metric_candidates", list(metrics))
         candidate = {**hypothesis, **revised}
-        if human_review := feedback.get("human_review"):
-            assignments = human_review.get("field_constraints") or explicit_assignments(
-                human_review.get("decisions", []))
-            validate_assignment_contracts(assignments)
-            candidate = apply_explicit_assignments(candidate, assignments)
-            revised.update({key: candidate[key] for key in ("primary_endpoint", "secondary_endpoints",
-                                                            "metric_candidates", "generated_plan")
-                            if key in candidate})
         validate_artifact("hypothesis", candidate, source="评价修订")
         validate_metric_discovery(candidate)
         config = expand_registered_metrics(candidate["generated_plan"])

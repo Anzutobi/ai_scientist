@@ -14,7 +14,7 @@ python -m scientist_core study
 
 研究预算按最长运行时间和 API 费用执行，模型调用次数保留在预算账本中供复核。训练单元数仍可在 `configs/feasibility_task.yaml` 中调整。
 
-候选协议需要人工复核时，交互终端会列出待审候选。输入 `c` 填写该候选的意见，或输入 `x` 结束该候选。必填字段请亲自输入；标有“回车采用推荐”的字段可以采用显示的建议。输入 `/pause` 暂存退出。全部填完后输入 `y` 提交，或输入候选编号重填。在交互终端运行 `python -m scientist_core study --resume "运行目录"` 可以继续填写。无交互终端（批处理或评测脚本）时，可把与复核表单同构的答复写成 JSON，用 `--protocol-answers` 提交：`python -m scientist_core study --resume "运行目录" --protocol-answers answers.json`。草稿和提交记录保存在 `research/tree.json`，`总览.md` 供查看。Reviewer 解读意见并按可行性和研究价值排序，Planner 修订草案，通过审核后才进入实验。此流程也适用于已暂停的旧研究目录。
+候选协议需要人工复核时，交互终端会列出待审候选。输入 `c` 填写该候选的意见，或输入 `x` 结束该候选。必填字段请亲自输入；标有“回车采用推荐”的字段可以采用显示的建议。输入 `/pause` 暂存退出。全部填完后输入 `y` 提交，或输入候选编号重填。在交互终端运行 `python -m scientist_core study --resume "运行目录"` 可以继续填写。无交互终端（批处理或评测脚本）时，可把与复核表单同构的答复写成 JSON，用 `--protocol-answers` 提交：`python -m scientist_core study --resume "运行目录" --protocol-answers answers.json`。草稿和提交记录保存在 `research/tree.json`，`总览.md` 供查看。Reviewer 把人工意见转换成结构化补丁，Manager 校验后直接更新表单绑定的草案。每轮复审都使用最新版本，具体的新问题可以继续提交人工决定。各轮草案、补丁和审核结果保存在候选的 `protocols/` 目录，协议批准后才进入实验。恢复时沿用已保存的修改；旧表单需有可核验的草案版本。
 
 新建研究时默认允许 900 分钟、10 美元和 48 个实验单元，可在访谈中调小时间与费用。预计下一步超过余额时，交互终端显示所缺的时间、费用与单元数。输入 `y` 按显示的增量恢复，输入 `n` 终止；回车或无交互终端会保留检查点。每次需要再增加预算时会重新确认。
 

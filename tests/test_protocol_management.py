@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from scientist_core.capabilities.search import Paper, SearchError, SearchReport
-from scientist_core.contracts.loader import ContractError, now_iso, read_json, write_json_atomic
+from scientist_core.contracts.loader import ContractError, load_schema, now_iso, read_json, write_json_atomic
 from scientist_core.research.budget import CallRetryExhausted
 from scientist_core.research.generated_worker import train
 from scientist_core.research.manager import ExperimentManager
@@ -537,163 +537,396 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(result["verdict"], "NEEDS_REVISION")
         self.assertNotIn("human_input", result["issues"][0])
 
-    def test_human_answer_can_target_multiple_fields_after_format_retry(self):
-        """一个问题的人工答复可同时约束指标和实验步骤，重试保留程序绑定的原字段。"""
-        requests = []
+    @staticmethod
+    def _human_answer(target, updates):
+        """模拟将表单意见转换成 JSON Pointer 补丁的模型响应。"""
+        return {"target": target, "updates": [
+            {"issue_id": identifier, "path": path, "value": value, "reason": "研究者明确指定"}
+            for identifier, path, value in updates
+        ], "unresolved": [], "explanation": "按表单修改。"}
+
+    def _submit_human_answers(self, fields):
+        """通过和 CLI 相同的表单入口提交意见，停止其余候选。"""
+        from scientist_core.research.human_review import load_review_form, save_review_form, submit_review_form
+
+        tree, form = load_review_form(self.root)
+        for candidate in form["candidates"]:
+            identifier = candidate["hypothesis_id"]
+            if identifier != "H1":
+                form["answers"][identifier] = {"decision": "stop"}
+            else:
+                form["answers"][identifier] = {"decision": "continue", "fields": {
+                    key: {"source": "user", "value": value} for key, value in fields.items()
+                }}
+        save_review_form(self.root, tree)
+        return submit_review_form(self.root)
+
+    def test_patch_validates_nested_arrays_types_and_conflicts_atomically(self):
+        """在真实 Experiment Schema 中验证条件分支、本地引用及任意 JSON 参数。"""
+        from scientist_core.research.human_constraints import apply_protocol_updates
+
+        draft = experiment("PILOT", [42])
+        draft["experimental_procedure"] = self._parameterized_procedure()
+        parameters = "/experimental_procedure/candidate/steps/0/parameters"
+        updates = [
+            {"path": parameters + "/a~1b~0c/0", "value": 0.25},
+            {"path": parameters + "/folds", "value": 3},
+            {"path": parameters + "/optional", "value": None},
+            {"path": "/controls/paired_seed", "value": False},
+            {"path": "/stop_conditions", "value": ["Use the approved budget."]},
+        ]
+        schema = load_schema("experiment")
+        patched = apply_protocol_updates(draft, updates, schema)
+        self.assertIs(patched["controls"]["paired_seed"], False)
+        self.assertEqual(patched["stop_conditions"], ["Use the approved budget."])
+        self.assertEqual(patched["experimental_procedure"]["candidate"]["steps"][0]["parameters"],
+                         {"a/b~c": [0.25], "folds": 3, "optional": None})
+        expected = digest(draft)
+        for invalid in (
+            [{"path": "/seeds/1", "value": 8}],
+            [{"path": "/seeds/01", "value": 8}],
+            [{"path": "/seeds/0", "value": True}],
+            [{"path": "/stop_conditions", "value": []}],
+            [{"path": "/dataset_defintion", "value": {}}],
+            [{"path": parameters + "/new_field", "value": False}],
+            [{"path": parameters + "/a~2b", "value": 1}],
+            [{"path": parameters, "value": "wrong type"}],
+            [updates[0], {**updates[0], "value": 2}],
+            [updates[0], {"path": parameters, "value": {}}],
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ContractError):
+                apply_protocol_updates(draft, [updates[3], *invalid], schema)
+            self.assertEqual(digest(draft), expected)
+
+    @staticmethod
+    def _parameterized_procedure():
+        """提供可编译的训练和预测步骤，参数用于验证人工补丁。"""
+        result = {}
+        for arm, method in (("baseline", "knn.raw"), ("candidate", "knn.standardized")):
+            result[arm] = {"description": method, "steps": [
+                {"operation": "fit_estimator", "input": ["training_fold"], "output": "model",
+                 "method": method, "parameters": {"a/b~c": [1.0], "folds": 5, "optional": True}},
+                {"operation": "predict", "input": ["model", "evaluation_fold"], "output": "predictions",
+                 "method": "predict"},
+            ]}
+        return result
+
+    def _generated_first_candidate(self):
+        """为 H1 登记可接受可执行实验步骤的通用 Python 后端。"""
+        candidate = self.plan["hypotheses"][0]
+        candidate.update(candidate_experiment_id=GENERATED, generated_plan={
+            "task_type": "classification",
+            "dataset": {"ref": "sklearn.iris", "source": "builtin:sklearn.iris",
+                        "format": "csv", "target": "target"},
+            "metrics": {"accuracy": {"recipe": "accuracy", "direction": "maximize"},
+                        "macro_f1": {"recipe": "macro_f1", "direction": "maximize"}},
+        })
+        write_json_atomic(self.root / "plan/research_plan.v1.json", self.plan)
+        return candidate
+
+    def test_two_human_rounds_resume_on_versioned_draft_and_bind_final_hash(self):
+        """真实表单和 Manager 两轮复审，覆盖复审前后各一次进程中断。"""
+        budget = {"issue_id": "tuning-budget", "field": "experimental_procedure.candidate.steps.0.parameters",
+                  "reason": "调参预算不明确", "action": "明确网格及内部交叉验证"}
+        statistics = {"issue_id": "statistics", "field": "statistical_plan",
+                      "reason": "统计方案不充分", "action": "选择显著性水平"}
+        tuning = {"tau_grid": [1.0], "C_grid": [0.01, 0.1, 1.0, 10.0],
+                  "tuning_config_count": 4, "inner_cv": {"folds": 3, "shuffle": False}}
+        parameters = "/experimental_procedure/candidate/steps/0/parameters"
+        self._generated_first_candidate()
+        translations, reviews = [], []
+
         def reviewer(messages):
-            body = json.loads(messages[-1]["content"])
-            if body.get("protocol_review_kind") == "charter":
+            data = json.loads(messages[-1]["content"])
+            if "candidates" in data:
+                return {"order": ["H1"], "reason": "优先已经审核的候选"}
+            if "submission" in data:
+                translations.append(data)
+                ids = data["submission"]["answers"].keys()
+                if "tuning-budget" in ids:
+                    execution = self._human_answer("experiment", [
+                        ("tuning-budget", parameters, tuning),
+                        ("statistics", "/statistical_plan/alpha", 0.025),
+                    ])
+                    design = self._human_answer("hypothesis", [
+                        ("tuning-budget", "/generated_plan/dataset/max_rows", 150),
+                    ])
+                    return {"patches": [execution, design], "explanation": "配对调参与数据上限。"}
+                return self._human_answer("experiment", [(next(iter(ids)), "/statistical_plan/test", "sign_test")])
+            draft, context = data["draft"], data["context"]
+            if data["protocol_review_kind"] != "experiment" or draft.get("experiment_kind") != "PILOT":
                 return APPROVE
-            requests.append(body)
-            if len(requests) == 1:
-                return {"decisions_by_issue": {}}
-            return {"decisions_by_issue": {"comparison": [
-                {"target_field": "primary_metric", "instruction": "沿用少数类 Recall", "reason": "用户优先沿用"},
-                {"target_field": "experimental_procedure", "instruction": "使用同结构对照", "reason": "隔离加权效应"},
-            ]}}
-        protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
-        submission = {"candidate": {"questions": [{"issue_id": "comparison", "field": "controls"}]}, "answers": {}}
-        result = protocol.interpret_human_review(submission, self.plan["hypotheses"][0], {})
-        self.assertIn("comparison", requests[1]["validation_error"])
-        self.assertEqual([item["field"] for item in result["decisions"]], ["controls", "controls"])
-        self.assertEqual([item["target_field"] for item in result["decisions"]],
-                         ["primary_metric", "experimental_procedure"])
+            self.assertNotIn("resolution_request", data)
+            if "human_review" not in context:
+                return {**APPROVE, "verdict": "HUMAN_REVIEW_REQUIRED", "issues": [budget, statistics]}
+            reviews.append(data)
+            self.assertEqual(draft["experimental_procedure"]["candidate"]["steps"][0]["parameters"], tuning)
+            self.assertEqual(draft["statistical_plan"]["alpha"], 0.025)
+            self.assertEqual(draft["generated_plan"]["dataset"]["max_rows"], 150)
+            self.assertEqual(context["approved_evaluation"]["generated_plan"], draft["generated_plan"])
+            self.assertIn("human_draft_diff", context)
+            if draft["statistical_plan"]["test"] == "sign_test":
+                return {**APPROVE, "verdict": "NEEDS_REVISION", "issues": [budget]}
+            if len(reviews) == 1:
+                raise RuntimeError("simulated crash before Reviewer reply")
+            return {**APPROVE, "verdict": "HUMAN_REVIEW_REQUIRED", "issues": [
+                budget, {**statistics, "reason": "仅有一个配对设计适用当前比较条件", "action": "请选择符号检验",
+                         "follow_up": {"previous_issue_id": "statistics", "previous_change": "alpha 调整至 0.025",
+                                       "remaining_problem": "配对差分的分布假设仍欠支持",
+                                       "why_insufficient": "显著性水平不决定检验的分布假设",
+                                       "requested_change": "采用配对符号检验"}},
+            ]}
 
-    def test_human_field_assignment_is_preserved_and_schema_checked(self):
-        """Reviewer 的字段赋值保留确切值，拒绝不存在的终点构念枚举。"""
-        from scientist_core.research.human_constraints import explicit_assignments
+        class ProcedurePlanner(FakePlanner):
+            def design_pilot(self, *args, **kwargs):
+                """正常生成第一份协议，确认实验沿用已审步骤。"""
+                draft = super().design_pilot(*args, **kwargs)
+                previous = args[6]
+                if draft["hypothesis_id"] == "H1":
+                    selected = args[1]
+                    entry = generated_entry(selected)
+                    draft.update({key: entry[key] for key in
+                                  ("executor_id", "dataset_ref", "split_ref", "task_type",
+                                   "baseline_ref", "evaluator_ref", "metric_directions")})
+                    draft["generated_plan"] = selected["generated_plan"]
+                if previous:
+                    for key in ("experimental_procedure", "statistical_plan"):
+                        draft[key] = previous[key]
+                else:
+                    draft["experimental_procedure"] = ProtocolTests._parameterized_procedure()
+                return draft
 
-        responses = iter([
-            {"decisions_by_issue": {"endpoint": [{
-                "target_field": "primary_endpoint",
-                "instruction": "Set primary_endpoint.metric to 'class_recall' and primary_endpoint.construct to 'class_recall'.",
-                "reason": "依照研究者意见直接使用少数类召回率。",
-            }]}},
-            {"decisions_by_issue": {"endpoint": [{
-                "target_field": "primary_endpoint",
-                "instruction": "Set primary_endpoint.construct to 'minority_class_recall'.",
-                "reason": "构念按审稿建议填写。",
-            }]}},
-            {"decisions_by_issue": {"endpoint": [{
-                "target_field": "primary_endpoint",
-                "instruction": "Set primary_endpoint.construct to 'class_recall'.",
-                "reason": "构念值已更正为合法枚举。",
-            }]}},
-        ])
-        calls = []
+        planner = ProcedurePlanner()
+        manager = self.manager(planner, reviewer)
+        tree = manager.run()
+        self.assertEqual(tree["status"], "WAITING_HUMAN")
+        self._submit_human_answers({"tuning-budget": "tau=[1.0], C=[0.01, 0.1, 1.0, 10.0]；内部三折，不打乱；最多使用 150 条数据",
+                                    "statistics": "alpha=0.025"})
+        with self.assertRaisesRegex(RuntimeError, "crash before Reviewer"):
+            self.manager(planner, reviewer).run()
+        folder = self.root / "H1/protocols"
+        pending = read_json(folder / "experiment-v002.json")
+        self.assertEqual(pending["verdict"], "PENDING_REVIEW")
+        self.assertEqual(len(translations), 1)
+        self.assertEqual(len(self.supervisor.runs), 0)
+
+        tree = self.manager(planner, reviewer).run()
+        self.assertEqual(tree["status"], "WAITING_HUMAN")
+        second = read_json(folder / "experiment-v002.json")
+        self.assertEqual(second["draft_sha256"], pending["draft_sha256"])
+        self.assertEqual(set(second["resolved_issue_ids"]), {"tuning-budget", "statistics"})
+        follow_up, = second["issues"]
+        self.assertNotEqual(follow_up["issue_id"], statistics["issue_id"])
+        self.assertEqual(follow_up["follow_up"]["previous_issue_id"], statistics["issue_id"])
+        self.assertEqual(planner.designs, 2)
+        submission = self._submit_human_answers({follow_up["issue_id"]: "使用配对符号检验"})
+        candidate = submission["hypotheses"][0]["protocol_review"]["human_submission"]["candidate"]
+        self.assertEqual(candidate["draft_sha256"], second["draft_sha256"])
+
+        manager = self.manager(planner, reviewer)
+        with patch.object(manager.protocol, "bind", side_effect=RuntimeError("crash after Reviewer")):
+            with self.assertRaisesRegex(RuntimeError, "crash after Reviewer"):
+                manager.run()
+        final = read_json(folder / "experiment-v003.json")
+        self.assertEqual(final["verdict"], "APPROVED")
+        self.assertIn("tuning-budget", final["resolved_issue_ids"])
+        review_count = len(reviews)
+        result = self.manager(planner, reviewer).run()
+        self.assertEqual(len(translations), 2)
+        self.assertEqual(len(reviews), review_count)
+        self.assertTrue(self.supervisor.runs)
+        spec = next(node["spec"] for node in result["nodes"] if node.get("spec"))
+        self.assertEqual(planner.designs, 3)
+        self.assertEqual(spec["protocol_binding"]["draft_sha256"], final["draft_sha256"])
+        self.assertEqual(final["parent_sha256"], digest(second))
+        self.assertEqual(final["context"]["human_review"]["before_draft_sha256"], second["draft_sha256"])
+        self.assertEqual(final["context"]["human_review"]["after_draft_sha256"], digest(final["draft"]))
+        authority = result["hypotheses"][0]
+        self.assertNotIn("human_field_constraints", authority)
+        self.assertEqual(authority["generated_plan"], spec["generated_plan"])
+        self.assertEqual(authority["generated_plan"]["metrics"], self.plan["hypotheses"][0]["generated_plan"]["metrics"])
+        self.assertEqual(spec["statistical_plan"]["test"], "sign_test")
+        self.assertEqual(spec["statistical_plan"]["alpha"], 0.025)
+        self.assertEqual(spec["experimental_procedure"]["candidate"]["steps"][0]["parameters"], tuning)
+
+    def test_human_draft_keeps_its_experiment_id_after_other_candidate_reserves(self):
+        """候选等待人工期间其他分支可占用节点编号，恢复时使用已审实验标识。"""
+        from scientist_core.research.execution import ExecutionError
+
+        finding = {"issue_id": "budget", "field": "resource_budget.max_wall_seconds",
+                   "reason": "预算待确认", "action": "确定秒数"}
 
         def reviewer(messages):
-            calls.append(messages)
-            if json.loads(messages[-1]["content"]).get("protocol_review_kind") == "charter":
-                return APPROVE
-            return next(responses)
+            data = json.loads(messages[-1]["content"])
+            if "submission" in data:
+                return self._human_answer("experiment", [("budget", "/resource_budget/max_wall_seconds", 60)])
+            if "candidates" in data:
+                return {"order": ["H1"], "reason": "唯一待审候选"}
+            if (data["protocol_review_kind"] == "experiment" and data["draft"]["hypothesis_id"] == "H1"
+                    and data["draft"]["experiment_kind"] == "PILOT" and "human_review" not in data["context"]):
+                return {**APPROVE, "verdict": "HUMAN_REVIEW_REQUIRED", "issues": [finding]}
+            return APPROVE
 
-        protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
-        submission = {"candidate": {"questions": [{"issue_id": "endpoint", "field": "primary_endpoint"}]},
-                      "answers": {"endpoint": {"value": "class_recall", "source": "user"}}}
-        valid = protocol.interpret_human_review(submission, self.plan["hypotheses"][0], {})
-        self.assertEqual(valid["field_constraints"], [
-            {"path": "primary_endpoint.metric", "expected_value": "class_recall", "issue_id": "endpoint"},
-            {"path": "primary_endpoint.construct", "expected_value": "class_recall", "issue_id": "endpoint"},
-        ])
+        execute = self.supervisor.execute
 
-        corrected = protocol.interpret_human_review(submission, self.plan["hypotheses"][0], {})
-        self.assertEqual(corrected["field_constraints"][0]["expected_value"], "class_recall")
-        self.assertIn("Schema", corrected["format_errors"][0])
-        self.assertEqual(explicit_assignments([{"instruction": "operation to 'split_audit' then compare audit_subset."}]), [])
+        def run_branch(research_id, spec, directory, pilot_directory=None):
+            if spec["hypothesis_id"] == "H2":
+                raise ExecutionError("FAILED_CONDITIONS", "其他候选已预留，但资源不可用")
+            return execute(research_id, spec, directory, pilot_directory)
 
-    def test_human_field_value_resolves_only_matching_review_issues(self):
-        """只有草案字段实际等于已校验人工值时才关闭对应阻断项。"""
-        issue = {"issue_id": "primary_metric_misalignment", "field": "primary_metric",
-                 "severity": "blocking", "blocking_scope": ["PILOT"],
-                 "reason": "主指标没有衡量研究目标。"}
-        record = {
-            "draft": {"primary_metric": "class_recall"},
-            "context": {"human_review": {"field_constraints": [
-                {"path": "primary_metric", "expected_value": "class_recall"},
-            ]}, "previous_issues": [issue]},
-            "issues": [issue], "suggestions": [], "verdict": "NEEDS_REVISION",
-        }
+        planner = FakePlanner()
+        with patch.object(self.supervisor, "execute", side_effect=run_branch):
+            tree = self.manager(planner, reviewer).run()
+            self.assertEqual(tree["status"], "WAITING_HUMAN")
+            self.assertTrue(any(node.get("spec", {}).get("hypothesis_id") == "H2" for node in tree["nodes"]))
+            self._submit_human_answers({"budget": "60 秒"})
+            tree = self.manager(planner, reviewer).run()
+        pilot = next(node for node in tree["nodes"] if node.get("spec", {}).get("hypothesis_id") == "H1")
+        self.assertEqual(pilot["node_id"], pilot["spec"]["experiment_id"])
+        self.assertTrue(pilot["run_id"].endswith(f"-{pilot['node_id']}-R01"))
 
-        ProtocolManagement._apply_human_field_resolutions(record)
+    def test_evaluation_patch_resumes_and_is_final_before_first_experiment_design(self):
+        """评价阶段直接改 Hypothesis，临时调用失败后从已提交表单恢复。"""
+        self._generated_first_candidate()
+        rounds, translations = [], []
+        finding = {"issue_id": "data-limit", "field": "generated_plan.dataset.max_rows",
+                   "reason": "需要明确数据上限", "action": "登记本次数据上限"}
 
-        self.assertEqual(record["verdict"], "APPROVED")
-        self.assertEqual(record["issues"], [])
-        self.assertEqual(record["resolutions"][0]["issue_id"], issue["issue_id"])
-
-        record = {"draft": {"primary_metric": "macro_f1"},
-                  "context": {"human_review": {"field_constraints": [
-                      {"path": "primary_metric", "expected_value": "class_recall"},
-                  ]}}, "issues": [issue], "suggestions": [], "verdict": "NEEDS_REVISION"}
-        ProtocolManagement._apply_human_field_resolutions(record)
-        self.assertEqual(record["issues"], [issue])
-
-    def test_failed_normalization_does_not_block_next_candidate(self):
-        """三次规范化失败仅关闭当前候选，仍解释和排序其余候选。"""
-        failures = []
         def reviewer(messages):
-            body = json.loads(messages[1]["content"])
-            if body.get("protocol_review_kind") == "charter":
-                return APPROVE
-            if "candidates" in body:
-                return {"order": ["H2"], "reason": "H2 可继续"}
-            if body["hypothesis"]["hypothesis_id"] == "H1":
-                failures.append(body)
-                return {"decisions_by_issue": {}}
-            return {"decisions_by_issue": {"x": [{"instruction": "保持划分", "reason": "沿用原设置"}]}}
+            data = json.loads(messages[-1]["content"])
+            if "candidates" in data:
+                return {"order": ["H1"], "reason": "优先明确上限的候选"}
+            if "submission" in data:
+                translations.append(data)
+                if len(translations) == 1:
+                    raise CallRetryExhausted("simulated temporary model outage")
+                return self._human_answer("hypothesis", [
+                    ("data-limit", "/generated_plan/dataset/max_rows", 120),
+                ])
+            if data["protocol_review_kind"] == "evaluation":
+                rounds.append(data)
+                if "human_review" not in data["context"]:
+                    return {**APPROVE, "verdict": "HUMAN_REVIEW_REQUIRED",
+                            "issues": [finding]}
+                self.assertEqual(data["draft"]["generated_plan"]["dataset"]["max_rows"], 120)
+            return APPROVE
+
+        class FirstExperimentPlanner(FakePlanner):
+            def design_pilot(self, *args, **kwargs):
+                """在生成阶段确认收到的评价定义已通过人工修订。"""
+                selected = args[1]
+                if selected["generated_plan"]["dataset"]["max_rows"] != 120:
+                    raise AssertionError("Planner received stale GeneratedPlan")
+                raise RuntimeError("first experiment generation after evaluation approval")
+
+        planner = FirstExperimentPlanner()
+        self.assertEqual(self.manager(planner, reviewer).run()["status"], "WAITING_HUMAN")
+        self._submit_human_answers({"data-limit": "最多 120 条"})
+        paused = self.manager(planner, reviewer).run()
+        self.assertEqual(paused["status"], "COMPONENT_PAUSED")
+        self.assertNotIn("max_rows", paused["hypotheses"][0]["generated_plan"]["dataset"])
+        with self.assertRaisesRegex(RuntimeError, "after evaluation approval"):
+            self.manager(planner, reviewer).run()
+        tree = read_json(self.root / "research/tree.json")
+        self.assertEqual(tree["hypotheses"][0]["generated_plan"]["dataset"]["max_rows"], 120)
+        self.assertEqual(len(translations), 2)
+        self.assertEqual(len(rounds), 3)  # 两条候选的首审和 H1 的独立复审
+        final = read_json(self.root / tree["hypotheses"][0]["evaluation_review"]["path"])
+        self.assertEqual(final["resolved_issue_ids"], ["data-limit"])
+
+    def test_clarification_reuses_unambiguous_answers_then_reports_platform_gap(self):
+        """真正歧义仅重问该字段，固定 Worker 无法执行的补丁不得通过。"""
+        from scientist_core.research.human_review import load_review_form
+
+        findings = [
+            {"issue_id": "parameter", "field": "experimental_procedure.candidate", "reason": "设置待定",
+             "action": "选择网格"},
+            {"issue_id": "budget", "field": "resource_budget.max_wall_seconds", "reason": "预算待定",
+             "action": "设定秒数"},
+        ]
+        translations = []
+        procedure = self._parameterized_procedure()["candidate"]
+
+        def reviewer(messages):
+            data = json.loads(messages[-1]["content"])
+            if "candidates" in data:
+                return {"order": ["H1"], "reason": "优先明确的候选"}
+            if "submission" in data:
+                translations.append(data)
+                budget = self._human_answer("experiment", [("budget", "/resource_budget/max_wall_seconds", 60)])
+                if len(translations) == 1:
+                    budget["unresolved"] = [{"issue_id": "parameter", "reason": "需要具体网格"}]
+                else:
+                    self.assertEqual(data["submission"]["answers"]["budget"]["value"], "60 秒")
+                    budget["updates"].append({"issue_id": "parameter", "path": "/experimental_procedure/candidate",
+                                              "value": procedure, "reason": "指定候选步骤"})
+                return budget
+            if data["protocol_review_kind"] == "experiment":
+                return {**APPROVE, "verdict": "HUMAN_REVIEW_REQUIRED", "issues": findings}
+            return APPROVE
+
+        class StudyPlanner(FakePlanner):
+            def design_pilot(self, *args, **kwargs):
+                """为固定 Worker 提供可比较的描述性步骤草案。"""
+                draft = super().design_pilot(*args, **kwargs)
+                draft["experimental_procedure"] = self.steps
+                return draft
+
+        planner = StudyPlanner()
+        planner.steps = self._parameterized_procedure()
+        planner.steps["candidate"]["steps"][0]["parameters"] = {"folds": 2}
+        self.assertEqual(self.manager(planner, reviewer).run()["status"], "WAITING_HUMAN")
+        self._submit_human_answers({"parameter": "用原来那种", "budget": "60 秒"})
+        self.assertEqual(self.manager(planner, reviewer).run()["status"], "WAITING_HUMAN")
+        _, clarification = load_review_form(self.root)
+        self.assertEqual(set(clarification["answers"]["H1"]["fields"]), {"budget"})
+        self.assertIn("需要具体网格", clarification["candidates"][0]["questions"][0]["reason"])
+        self._submit_human_answers({"parameter": "使用五折网格", "budget": "60 秒"})
+        failed = self.manager(planner, reviewer).run()
+        self.assertEqual(failed["status"], "PROTOCOL_BLOCKED")
+        self.assertEqual(failed["hypotheses"][0]["protocol_review"]["failure_category"], "platform_capability")
+        self.assertEqual(failed["budget"]["cells_used"], 0)
+        self.assertFalse(any(node.get("spec") for node in failed["nodes"]))
+
+    def test_invalid_schema_and_stale_form_block_before_reservation(self):
+        """补丁格式有限次修复，旧表单摘要不一致时拒绝解释或运行。"""
+        finding = {"issue_id": "seed", "field": "seeds", "reason": "种子未确认", "action": "指定种子"}
+        translations = []
+
+        def reviewer(messages):
+            data = json.loads(messages[1]["content"])
+            if "submission" in data:
+                translations.append(data)
+                return self._human_answer("experiment", [("seed", "/seeds/0", "wrong type")])
+            if data["protocol_review_kind"] == "experiment":
+                return {**APPROVE, "verdict": "HUMAN_REVIEW_REQUIRED", "issues": [finding]}
+            return APPROVE
+
         manager = self.manager(FakePlanner(), reviewer)
-        tree = manager._initialize(self.plan)
-        for h in tree["hypotheses"]:
-            h["protocol_review"] = {"human_submission": {"candidate": {
-                "questions": [{"issue_id": "x", "field": "controls"}]}, "answers": {}}}
-        manager._interpret_pending_human_reviews(tree)
-        self.assertEqual(len(failures), 3)
-        self.assertEqual(tree["hypotheses"][0]["status"], "FAILED_CONDITIONS")
-        self.assertIn("三次失败", tree["hypotheses"][0]["failure_reason"])
-        self.assertEqual(tree["events"][-1]["order"], ["H2"])
+        self.assertEqual(manager.run()["status"], "WAITING_HUMAN")
+        submitted = self._submit_human_answers({"seed": "17"})
+        original = submitted["hypotheses"][0]["protocol_review"]["human_submission"]["candidate"]
+        tree = self.manager(FakePlanner(), reviewer).run()
+        self.assertEqual(len(translations), 3)
+        self.assertEqual(tree["hypotheses"][0]["protocol_review"]["failure_category"], "schema")
+        self.assertIn("/seeds/0", tree["hypotheses"][0]["failure_reason"])
+        self.assertEqual(digest(read_json(self.root / original["review_path"])["draft"]), original["draft_sha256"])
+        self.assertEqual(tree["budget"]["cells_used"], 0)
 
-    def test_human_submission_recovers_after_retryable_normalization_failure(self):
-        """已保存的人工输入在规范化瞬时失败后可重新提交 Reviewer。"""
-        def reviewer(messages):
-            request = json.loads(messages[-1]["content"])
-            if request.get("protocol_review_kind") == "charter":
-                return APPROVE
-            return {"decisions_by_issue": {"control": [{
-                "instruction": "保持配对比较", "reason": "保留已登记的对照要求",
-            }]}}
+        original["draft_sha256"] = "0" * 64
+        write_json_atomic(manager.path, submitted)
+        stale = self.manager(FakePlanner(), reviewer).run()
+        self.assertEqual(len(translations), 3)
+        self.assertEqual(stale["hypotheses"][0]["protocol_review"]["failure_category"], "draft_binding")
+        self.assertEqual(stale["budget"]["cells_used"], 0)
 
-        manager = self.manager(FakePlanner(), reviewer)
-        tree = manager._initialize(self.plan)
-        candidate = tree["hypotheses"][0]
-        candidate.update(status="FAILED_CONDITIONS", failure_reason="人工意见规范化失败 · transient parse error",
-                         protocol_review={"return_status": "QUEUED", "human_submission": {
-                             "candidate": {"kind": "experiment", "questions": [
-                                 {"issue_id": "control", "field": "controls"}]},
-                             "answers": {"control": {"value": "保持配对比较", "source": "user"}},
-                         }})
-        manager._interpret_pending_human_reviews(tree)
-        self.assertEqual(candidate["status"], "QUEUED")
-        self.assertNotIn("failure_reason", candidate)
-        self.assertIsNotNone(candidate["protocol_review"].get("human_review"))
-
-    def test_terminal_field_review_pause_resume_stop_and_interpret(self):
+    def test_terminal_field_review_pause_resume_and_stop(self):
         """同批表单逐字段续填，终止的候选不进入解释、排序或实验。"""
         from contextlib import redirect_stdout
         from io import StringIO
         from scientist_core.study_cli import _protocol_form_dialog
         from scientist_core.research.human_review import load_review_form, validate_review_answers
-        def reviewer(messages):
-            data = json.loads(messages[-1]["content"])
-            if "submission" in data:
-                sub = data["submission"]
-                return {"decisions": [{"issue_id": q["issue_id"], "field": q["field"],
-                                       "instruction": sub["answers"][q["issue_id"]]["value"], "reason": "依据人工意见"}
-                                      for q in sub["candidate"]["questions"]]}
-            if "candidates" in data:
-                self.assertEqual([c["hypothesis_id"] for c in data["candidates"]], ["H1"])
-                return {"order": ["H1"], "reason": "研究者保留该候选"}
-            return APPROVE
-        manager = self.manager(FakePlanner(), reviewer)
+        manager = self.manager(FakePlanner(), lambda _: APPROVE)
         tree = manager._initialize(self.plan)
         for h in tree["hypotheses"]:
             h.update(status="BLOCKED_PROTOCOL", protocol_review={"return_status": "QUEUED",
@@ -719,13 +952,7 @@ class ProtocolTests(unittest.TestCase):
         first, stopped = resumed["hypotheses"]
         self.assertEqual(stopped["status"], "USER_TERMINATED")
         self.assertEqual(first["protocol_review"]["human_submission"]["answers"]["fold"]["source"], "recommended")
-        manager._interpret_pending_human_reviews(resumed)
-        human = first["protocol_review"]["human_review"]
-        self.assertEqual([d["instruction"] for d in human["decisions"]], ["以召回率为主", "5 折"])
-        self.assertEqual(resumed["events"][-1]["order"], ["H1"])
-        self.assertEqual(manager._resume_experiment_feedback(first, "PILOT")["human_review"], human)
-        record = manager.protocol.experiment(experiment("PILOT", [42]), first, {}, [], [], None, [], human_review=human)
-        self.assertEqual(record["context"]["human_review"], human)
+        self.assertEqual(first["protocol_review"]["human_submission"]["answers"]["metric"]["value"], "以召回率为主")
         self.assertNotIn("human_submission", stopped["protocol_review"])
 
     def test_legacy_exhausted_evaluation_waits_for_its_own_review(self):
@@ -969,25 +1196,16 @@ class ProtocolTests(unittest.TestCase):
         # 拒绝但实际改动了相关字段时交给审稿判断，不触发人工升级。
         self.assertIsNone(manager._revision_claim_dispute(tree, candidate, review, changed_spec, refusal))
 
-    def test_human_field_constraints_survive_later_revisions(self):
-        """研究者指定的字段值在后续草案中仍被落实，并留下可追溯事件。"""
-        manager = self.manager(FakePlanner(), lambda _: APPROVE)
-        tree = manager._initialize(self.plan)
-        candidate = tree["hypotheses"][0]
-        candidate["human_field_constraints"] = [{
-            "path": "statistical_plan.test", "expected_value": "wilcoxon_signed_rank", "issue_id": "stat"}]
-        spec = {"statistical_plan": {"test": "descriptive_only", "alpha": 0.05}}
-        patched = manager._apply_human_constraints(tree, candidate, spec)
-        self.assertEqual(patched["statistical_plan"]["test"], "wilcoxon_signed_rank")
-        self.assertEqual(tree["events"][-1]["event"], "HUMAN_CONSTRAINTS_APPLIED")
-        count = len(tree["events"])
-        again = manager._apply_human_constraints(tree, candidate, patched)
-        self.assertEqual(again["statistical_plan"]["test"], "wilcoxon_signed_rank")
-        self.assertEqual(len(tree["events"]), count, "已满足的约束不应重复记录")
-        candidate["human_field_constraints"] = [{
-            "path": "unknown_field", "expected_value": "x", "issue_id": "bad"}]
-        self.assertIsNone(manager._apply_human_constraints(tree, candidate, spec))
-        self.assertEqual(candidate["status"], "BLOCKED_PROTOCOL")
+    def test_legacy_internal_state_is_filtered_from_planner_input(self):
+        """旧版保存的内部字段不会进入严格的 Hypothesis Schema。"""
+        from scientist_core.research.manager import _hypothesis_for_planner
+
+        original = self.plan["hypotheses"][0]
+        candidate = {**original, "status": "BLOCKED_PROTOCOL", "protocol_review": {"human_submission": {}},
+                     "human_field_constraints": [{"path": "primary_endpoint"}], "resource_return_status": "QUEUED"}
+        for key in ("status", "protocol_review", "human_field_constraints", "resource_return_status"):
+            self.assertNotIn(key, _hypothesis_for_planner(candidate))
+        self.assertEqual(_hypothesis_for_planner(candidate)["scientific_claims"], original["scientific_claims"])
 
     def test_reviewer_rechecks_previous_issue_on_revised_draft(self):
         """新草案交由独立审稿复核，解决后的问题保留在审查履历中。"""
@@ -1102,38 +1320,20 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(second["verdict"], "APPROVED")
         self.assertIn("training-only", second["resolved_issue_ids"])
 
-    def test_adopted_human_answer_closes_issue_even_if_reviewer_omits_resolution(self):
-        """人工已逐项回答、Planner 已采纳且复审未再提出时，旧问题不再复活。"""
-        finding = {"issue_id": "budget", "field": "stop_conditions", "reason": "预算口径冲突",
-                   "action": "改用每单元与总次数分开的表述", "severity": "blocking",
-                   "blocking_scope": ["PILOT"], "category": "protocol"}
-        responses = iter([
-            {**APPROVE, "verdict": "NEEDS_REVISION", "issues": [finding]},
-            APPROVE,
-            APPROVE,
-        ])
-
-        def reviewer(messages):
-            request = json.loads(messages[-1]["content"])
-            return APPROVE if request["protocol_review_kind"] == "charter" else next(responses)
-
-        protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
+    def test_unapplied_human_value_is_a_rule_issue_even_if_reviewer_would_approve(self):
+        """补丁记录与实物不一致时，必须定位字段并阻止批准。"""
+        protocol = ProtocolManagement(self.root, self.state, self.task, lambda _: APPROVE, "review-fixture")
         hypothesis = self.plan["hypotheses"][0]
-        first = protocol.experiment({"experiment_kind": "PILOT", "stop_conditions": ["旧表述"]},
-                                    hypothesis, {}, [], [], None, [])
-        self.assertEqual(first["verdict"], "NEEDS_REVISION")
-        human = {
-            "decisions": [{"issue_id": "budget", "field": "stop_conditions", "target_field": "stop_conditions",
-                           "instruction": "每训练单元 5 次、合计 10 次", "reason": "研究者确认"}],
-            "field_constraints": [],
-            "submission": {"candidate": {"kind": "experiment"}, "answers": {}},
-        }
-        reply = [{"issue_id": "budget", "decision": "adopt", "reason": "已按研究者意见修改"}]
-        second = protocol.experiment({"experiment_kind": "PILOT", "stop_conditions": ["新表述"]},
-                                     hypothesis, {}, [], [], None, [], planner_reply=reply,
-                                     human_review=human)
-        self.assertEqual(second["verdict"], "APPROVED")
-        self.assertIn("budget", second["resolved_issue_ids"])
+        patch = self._human_answer("experiment", [("budget", "/stop_conditions/0", "Approved limit.")])
+        normalized = protocol._normalize_human_updates(patch, {"budget"}, "experiment")
+        problems = []
+        context = {"human_review": {"kind": "experiment", "patch": normalized}}
+        draft = experiment("PILOT", [42])
+        protocol._check_human_updates(hypothesis, draft, context, problems)
+        review = protocol._review("experiment", draft, {}, [], problems, context)
+        self.assertEqual(review["verdict"], "NEEDS_REVISION")
+        self.assertEqual(context["implemented_human_issue_ids"], [])
+        self.assertEqual(review["issues"][0]["field"], "/stop_conditions/0")
 
     def test_corrected_rule_issue_is_rechecked_by_code(self):
         """已修复的确定性问题留在历史中，避免审稿人沿用旧草案的错误。"""
