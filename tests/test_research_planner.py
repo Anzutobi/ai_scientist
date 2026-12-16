@@ -13,7 +13,9 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from scientist_core.contracts.loader import ContractError, validate_artifact
 from scientist_core.research.models import ResearchBrief
-from scientist_core.research.planner import PlannerError, ResearchPlanner, _normalize_import_packages
+from scientist_core.research.planner import (
+    PlannerError, ResearchPlanner, _include_reporting_metrics, _normalize_import_packages,
+)
 
 
 def hypothesis(identifier: str = "H1") -> dict:
@@ -707,6 +709,97 @@ class PlannerTests(unittest.TestCase):
         second_repair = json.loads(requests[2][1]["content"])
         self.assertIn("prediction_set_coverage", second_repair["format_feedback"])
         self.assertEqual(second_repair["invalid_hypotheses"], wrong_construct["hypotheses"])
+
+    def test_reporting_metric_error_names_candidate_and_missing_label(self):
+        """少数类指标缺少正类编码时，错误须定位到候选、缺失指标和 positive_label。"""
+        plan = {"task_type": "classification", "metrics": {}}
+        with self.assertRaises(PlannerError) as caught:
+            _include_reporting_metrics(
+                plan,
+                "至少报告 Accuracy、Macro-F1、Balanced Accuracy，并分析少数类 Precision、Recall。",
+                hypothesis_id="H4",
+            )
+        message = str(caught.exception)
+        self.assertIn("H4", message)
+        self.assertIn("class_precision", message)
+        self.assertIn("class_recall", message)
+        self.assertIn("positive_label", message)
+
+    def test_reporting_metric_repair_targets_only_invalid_candidate(self):
+        """一个候选漏报少数类正类编码时，定向退修该候选且不丢弃其它合格候选。"""
+        from tests.test_innovation_workflow import innovative_hypothesis
+
+        def candidate(identifier: str, *, class_label: bool) -> dict:
+            item = innovative_hypothesis(identifier)
+            item["primary_endpoint"] = {
+                "construct": "classification_performance", "metric": "accuracy",
+                "direction": "maximize", "measurement": "Fraction of correct predictions.",
+            }
+            if class_label:
+                item["generated_plan"]["metrics"]["minority_recall"] = {
+                    "recipe": "class_recall", "direction": "maximize", "positive_label": 0,
+                }
+                item["metric_candidates"] = ["accuracy", "minority_recall"]
+            return item
+
+        valid = [candidate(f"H{n}", class_label=True) for n in range(1, 4)]
+        invalid = candidate("H4", class_label=False)
+        repaired = candidate("H4", class_label=True)
+        responses = iter((
+            {"hypotheses": [*valid, invalid]},
+            {"hypotheses": [*valid, repaired]},
+        ))
+        requests = []
+
+        def chat(messages):
+            """首轮返回 H4 缺失少数类编码，修复轮返回完整候选。"""
+            requests.append(messages)
+            return next(responses)
+
+        brief = ResearchBrief(
+            "至少报告 Accuracy、Macro-F1、Balanced Accuracy，并分析少数类 Precision、Recall 和重复划分下的波动。",
+            "machine-learning", {"max_wall_minutes": 20}, {},
+        )
+        planner = ResearchPlanner(chat)
+        result = planner.generate_hypotheses(
+            brief, {}, [{"evidence_id": "EV_001"}, {"evidence_id": "EV_002"}], [],
+            innovative=True,
+            innovation_frame={"research_question": "Can minority class recognition remain stable?"},
+        )
+
+        self.assertEqual([item["hypothesis_id"] for item in result], ["H1", "H2", "H3", "H4"])
+        self.assertEqual(planner.calls, 2)
+        repair_context = json.loads(requests[1][-1]["content"])
+        self.assertIn("H4", repair_context["format_feedback"])
+        self.assertIn("class_precision", repair_context["format_feedback"])
+        self.assertIn("class_recall", repair_context["format_feedback"])
+        self.assertIn("positive_label", repair_context["format_feedback"])
+
+    def test_invalid_candidate_does_not_discard_valid_batch(self):
+        """单个候选持续失败时，保留达到数量下限的合格候选，不拖垮整个 PLAN。"""
+        evidence = [{"evidence_id": "EV_001"}, {"evidence_id": "EV_002"}]
+        valid = [forecasting_hypothesis(f"H{n}", recipe="mae", construct="regression_error")
+                 for n in range(1, 4)]
+        invalid = forecasting_hypothesis("H4", recipe="mae", construct="regression_error")
+        invalid["related_evidence_ids"] = ["MISSING"]
+        requests = []
+
+        def chat(messages):
+            """每轮都返回同一组候选，其中 H4 的引用持续无效。"""
+            requests.append(messages)
+            return {"hypotheses": [*valid, invalid]}
+
+        planner = ResearchPlanner(chat)
+        result = planner.generate_hypotheses(
+            self.brief(), {}, evidence, [], innovative=True,
+            innovation_frame={"research_question": "Can short-horizon forecasts remain stable?"},
+        )
+
+        self.assertEqual([item["hypothesis_id"] for item in result], ["H1", "H2", "H3"])
+        self.assertEqual(planner.calls, 3)
+        repair_context = json.loads(requests[1][-1]["content"])
+        self.assertIn("H4", repair_context["format_feedback"])
+        self.assertIn("MISSING", repair_context["format_feedback"])
 
     def test_innovation_leakage_repair_names_the_boundary_and_retains_diagnostics(self):
         """伪标签泄漏退修须说明训练折边界，耗尽重试时保留失败证据。"""

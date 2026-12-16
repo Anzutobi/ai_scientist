@@ -470,50 +470,41 @@ class ResearchPlanner:
                 )
             if attempt:
                 system_prompt += (
-                    "上一轮候选未通过校验。严格按输入 format_feedback 修正，并参考 invalid_hypotheses 中的原始候选，"
-                    "保留 hypothesis_id 及有效的研究内容后返回完整 JSON。不得通过删除预测、伪造指标或改变用户研究边界来绕过校验。"
+                    "上一轮部分候选未通过校验。严格按输入 format_feedback 指出的候选和字段修复，"
+                    "参考 invalid_hypotheses 中的原始候选，保留 hypothesis_id 及其它有效内容；"
+                    "已通过的候选保持原样，不要改动其研究内容。仍须返回完整候选 JSON；"
+                    "不得通过删除预测、伪造指标或改变用户研究边界来绕过校验。"
                 )
             system_prompt += skill_text
             payload = self._ask(system_prompt, context)
+            raw_hypotheses = payload.get("hypotheses")
             try:
-                hypotheses = self._validate_hypotheses(
-                    payload.get("hypotheses"), valid_ids, brief, minimum=1 if direct_experiment else 3,
+                if direct_experiment and (not isinstance(raw_hypotheses, list) or len(raw_hypotheses) != 1):
+                    raise ContractError("DIRECT_EXPERIMENT 必须只生成一个用户指定假设")
+                hypotheses, failures = self._validate_hypotheses(
+                    raw_hypotheses, valid_ids, brief, minimum=1 if direct_experiment else 3,
                     require_claims=require_claims,
                 )
-                if direct_experiment and len(hypotheses) != 1:
-                    raise ContractError("DIRECT_EXPERIMENT 必须只生成一个用户指定假设")
-                if generated_direct and hypotheses[0]["candidate_experiment_id"] != GENERATED:
-                    raise ContractError("通用直接对照实验必须保留全部指定指标")
-                if direct_experiment and direct_spec and not generated_direct:
-                    hypothesis = hypotheses[0]
-                    hypothesis["dataset_candidates"] = [direct_spec["dataset_ref"]]
-                    hypothesis["baseline_candidates"] = [direct_spec["baseline_method_ref"]]
-                    hypothesis["method_candidates"] = [direct_spec["candidate_method_ref"]]
-                    hypothesis["metric_candidates"] = [direct_spec["primary_metric"],
-                                                         *direct_spec["secondary_metrics"]]
-                    hypothesis["candidate_experiment_id"] = direct_spec["executor_id"]
-                if innovative and any(item["candidate_experiment_id"] != GENERATED for item in hypotheses):
-                    raise ContractError("创新 Idea 必须使用经过 Supervisor 隔离的数据审核执行器")
-                if innovative:
-                    for item in hypotheses:
-                        item.setdefault("research_question", (innovation_frame or {}).get(
-                            "research_question", brief.research_question,
+                valid = []
+                for position, item in enumerate(hypotheses, start=1):
+                    try:
+                        valid.append(self._finalize_candidate(
+                            item, valid_ids, brief, innovative=innovative,
+                            innovation_frame=innovation_frame, direct_experiment=direct_experiment,
+                            direct_spec=direct_spec, generated_direct=generated_direct,
                         ))
-                        item.setdefault("target_phenomenon", item["claim"])
-                        item.setdefault("primary_claim", item["claim"])
-                        if not item.get("primary_endpoint"):
-                            item.update(self._complete_endpoint(item, valid_ids, brief))
-                        if not item.get("related_evidence_ids"):
-                            raise ContractError("创新 Idea 必须引用支持其研究问题或机制的文献证据")
-                return hypotheses
+                    except (ContractError, PlannerError, KeyError, TypeError, ValueError) as exc:
+                        failures.append(self._validation_failure(position, item, exc))
             except (ContractError, PlannerError, KeyError, TypeError, ValueError) as exc:
                 validation_error = str(exc)
                 validation_history.append({
                     "attempt": attempt + 1,
                     "error": validation_error[:1000],
                     "field_path": getattr(exc, "field_path", None),
-                    "candidate_ids": [item.get("hypothesis_id") for item in payload.get("hypotheses", [])
-                                      if isinstance(item, dict) and item.get("hypothesis_id")],
+                    "candidate_ids": [
+                        item.get("hypothesis_id") for item in raw_hypotheses
+                        if isinstance(item, dict) and item.get("hypothesis_id")
+                    ] if isinstance(raw_hypotheses, list) else [],
                 })
                 if "数据泄漏" in validation_error:
                     context["format_feedback"] = (
@@ -544,14 +535,31 @@ class ResearchPlanner:
                     )
                 else:
                     context["format_feedback"] = validation_error[:1500]
-                invalid_hypotheses = payload.get("hypotheses")
-                if isinstance(invalid_hypotheses, list):
-                    context["invalid_hypotheses"] = _compact(invalid_hypotheses, 1500)
+                if isinstance(raw_hypotheses, list):
+                    context["invalid_hypotheses"] = _compact(raw_hypotheses, 1500)
                 if attempt >= HYPOTHESIS_VALIDATION_REPAIRS:
                     diagnostics = {"validation_history": validation_history,
                                    "last_candidates": context.get("invalid_hypotheses", [])}
                     raise PlannerError(f"候选假设未通过结构校验 · {exc}",
                                        diagnostics=diagnostics) from exc
+                continue
+            if failures:
+                self._record_failures(context, failures, raw_hypotheses,
+                                      validation_history, attempt,
+                                      direct_experiment=direct_experiment)
+                minimum_count = 1 if direct_experiment else 3
+                if attempt >= HYPOTHESIS_VALIDATION_REPAIRS:
+                    if len(valid) >= minimum_count:
+                        return valid
+                    diagnostics = {"validation_history": validation_history,
+                                   "last_candidates": context.get("invalid_hypotheses", [])}
+                    raise PlannerError(
+                        f"候选假设未通过结构校验 · 有效候选 {len(valid)} 个，至少需要 {minimum_count} 个；"
+                        f"{self._failure_summary(failures)}",
+                        diagnostics=diagnostics,
+                    )
+                continue
+            return valid
         raise PlannerError("未生成候选假设")
 
     def _complete_endpoint(self, idea: dict, valid_ids: set, brief: ResearchBrief) -> dict:
@@ -767,19 +775,132 @@ class ResearchPlanner:
 
     @staticmethod
     def _validate_hypotheses(hypotheses, valid_ids: set, brief: ResearchBrief, *, minimum: int = 3,
-                             require_claims: bool = False) -> List[Dict[str, Any]]:
-        """验证候选的结构、资源声明与引文归属。"""
+                             require_claims: bool = False) -> tuple[list[dict], list[dict]]:
+        """验证候选的结构、资源声明与引文归属，返回通过项与逐候选失败原因。"""
         if not isinstance(hypotheses, list) or not minimum <= len(hypotheses) <= 5:
             raise ContractError("新研究需要 3–5 个候选假设")
-        normalized = []
-        for item in hypotheses:
+        normalized, failures = [], []
+        for position, item in enumerate(hypotheses, start=1):
             hypothesis = dict(item) if isinstance(item, dict) else item
             if isinstance(hypothesis, dict) and isinstance(hypothesis.get("expected_cost"), dict):
                 cost = hypothesis["expected_cost"]
                 hypothesis["expected_cost"] = {key: cost[key] for key in ("wall_minutes", "api_cost_usd") if key in cost}
-            normalized.append(ResearchPlanner._validate_hypothesis(
-                hypothesis, valid_ids, brief, require_claims))
-        return normalized
+            try:
+                normalized.append(ResearchPlanner._validate_hypothesis(
+                    hypothesis, valid_ids, brief, require_claims))
+            except (ContractError, PlannerError, KeyError, TypeError, ValueError) as exc:
+                failures.append(ResearchPlanner._validation_failure(position, item, exc))
+        return normalized, failures
+
+    @staticmethod
+    def _validation_failure(position: int, item: Any, exc: Exception) -> dict:
+        """把单候选校验异常整理为可在退修反馈和诊断中定位的记录。"""
+        identifier = item.get("hypothesis_id") if isinstance(item, dict) else None
+        return {
+            "index": position,
+            "hypothesis_id": identifier if isinstance(identifier, str) and identifier.strip() else None,
+            "error": str(exc)[:1000],
+            "field_path": getattr(exc, "field_path", None),
+        }
+
+    @staticmethod
+    def _repair_guidance(error: str, field_path: str | None) -> str:
+        """按确定性错误类型给出候选级退修要求，保留已明确的科学边界。"""
+        if "数据泄漏" in error:
+            return (error + " 候选机制把评估折或测试折样本用于模型拟合、筛选、伪标签或阈值选择。"
+                    "只保留科学机制，将数据来源改为当前训练折内划出的无标签或带噪声子集；"
+                    "所有评估折样本仅用于独立评分。该限制来自任务的冻结数据边界，不能通过更换术语绕过。")
+        if "'checks'" in error or (field_path or "").endswith(".checks"):
+            return (error + " 自定义逐样本均值公式在 metrics 对应定义中必须填写 checks 数组，"
+                    "至少包含两组不同的 expected，并使每组预测、目标及公式可独立复算；不能只在文章中描述样例。")
+        if "'audit_labeled_fraction' is a required property" in error:
+            return (error + " 伪标签准确率、覆盖率或自定义审计配方需要在 generated_plan 根级登记 "
+                    "audit_labeled_fraction，用于从每个训练折冻结审计无标签池；比例必须在 0 和 1 之间。"
+                    "评估折与测试集保持隔离，不得混入审计池。")
+        if field_path:
+            return (error + f" 请修订该候选的字段 {field_path}，保持其余有效内容与用户边界；"
+                    "无法在该候选内修复时，用合规的替代候选替换。")
+        return error[:1500]
+
+    @staticmethod
+    def _candidate_repair_feedback(failures: list[dict], direct_experiment: bool) -> str:
+        """把多个候选的校验失败整理为逐候选退修指令。"""
+        lines = []
+        for failure in failures:
+            label = failure.get("hypothesis_id") or f"第{failure.get('index', '?')}个候选"
+            guidance = ResearchPlanner._repair_guidance(
+                failure.get("error", ""), failure.get("field_path"))
+            lines.append(f"- {label}：{guidance}")
+        count = "唯一的候选假设" if direct_experiment else "完整的 3–5 个候选假设"
+        return ("以下候选未通过校验，请按候选逐条修复：\n" + "\n".join(lines)
+                + f"\n已通过校验的候选请原样保留，不要改动其研究内容；修复后仍须返回{count} JSON。")
+
+    @staticmethod
+    def _failure_summary(failures: list[dict]) -> str:
+        """生成带候选标识的失败摘要，供诊断和历史记录使用。"""
+        return "；".join(
+            f"{failure.get('hypothesis_id') or '第' + str(failure.get('index', '?')) + '个候选'}: "
+            f"{failure.get('error', '')}"
+            for failure in failures
+        )[:1000]
+
+    @staticmethod
+    def _record_failures(context: dict, failures: list[dict], raw_hypotheses: Any,
+                         validation_history: list[dict], attempt: int, *,
+                         direct_experiment: bool) -> None:
+        """记录候选级失败，并生成下一次调用使用的定向退修反馈。"""
+        context["format_feedback"] = ResearchPlanner._candidate_repair_feedback(
+            failures, direct_experiment)
+        paths = {failure.get("field_path") for failure in failures if failure.get("field_path")}
+        if len(paths) == 1:
+            context["validation_field_path"] = next(iter(paths))
+        else:
+            context.pop("validation_field_path", None)
+        if isinstance(raw_hypotheses, list):
+            context["invalid_hypotheses"] = _compact(raw_hypotheses, 1500)
+        validation_history.append({
+            "attempt": attempt + 1,
+            "error": ResearchPlanner._failure_summary(failures),
+            "field_path": next(iter(paths)) if len(paths) == 1 else None,
+            "candidate_ids": [
+                item.get("hypothesis_id") for item in raw_hypotheses
+                if isinstance(item, dict) and item.get("hypothesis_id")
+            ] if isinstance(raw_hypotheses, list) else [],
+            "candidate_errors": [
+                {"hypothesis_id": failure.get("hypothesis_id"),
+                 "field_path": failure.get("field_path"),
+                 "error": failure.get("error")}
+                for failure in failures
+            ],
+        })
+
+    def _finalize_candidate(self, item: dict, valid_ids: set, brief: ResearchBrief, *,
+                            innovative: bool, innovation_frame: Mapping[str, Any] | None,
+                            direct_experiment: bool, direct_spec: Mapping[str, Any] | None,
+                            generated_direct: bool) -> dict:
+        """对通过结构校验的候选执行执行器约束与终点补全，失败按候选退修。"""
+        if direct_experiment:
+            if generated_direct:
+                if item["candidate_experiment_id"] != GENERATED:
+                    raise ContractError("通用直接对照实验必须保留全部指定指标")
+            elif direct_spec:
+                item["dataset_candidates"] = [direct_spec["dataset_ref"]]
+                item["baseline_candidates"] = [direct_spec["baseline_method_ref"]]
+                item["method_candidates"] = [direct_spec["candidate_method_ref"]]
+                item["metric_candidates"] = [direct_spec["primary_metric"], *direct_spec["secondary_metrics"]]
+                item["candidate_experiment_id"] = direct_spec["executor_id"]
+        if innovative:
+            if item["candidate_experiment_id"] != GENERATED:
+                raise ContractError("创新 Idea 必须使用经过 Supervisor 隔离的数据审核执行器")
+            item.setdefault("research_question", (innovation_frame or {}).get(
+                "research_question", brief.research_question))
+            item.setdefault("target_phenomenon", item["claim"])
+            item.setdefault("primary_claim", item["claim"])
+            if not item.get("primary_endpoint"):
+                item.update(self._complete_endpoint(item, valid_ids, brief))
+            if not item.get("related_evidence_ids"):
+                raise ContractError("创新 Idea 必须引用支持其研究问题或机制的文献证据")
+        return item
 
     @staticmethod
     def _validate_hypothesis(hypothesis: dict, valid_ids: set, brief: ResearchBrief,
@@ -799,7 +920,8 @@ class ResearchPlanner:
             config = normalize_interventions(expand_registered_metrics({
                 **hypothesis["generated_plan"], **task_interventions(brief.research_question),
             }))
-            _include_reporting_metrics(config, brief.research_question)
+            _include_reporting_metrics(config, brief.research_question,
+                                       hypothesis_id=hypothesis.get("hypothesis_id"))
             hypothesis["generated_plan"] = config
             packages = config.get("packages", [])
             if not isinstance(packages, list) or any(
@@ -1511,7 +1633,8 @@ class ResearchPlanner:
         _normalize_builtin_metric_recipes(candidate)
         validate_metric_discovery(candidate)
         config = expand_registered_metrics(candidate["generated_plan"])
-        _include_reporting_metrics(config, brief.research_question)
+        _include_reporting_metrics(config, brief.research_question,
+                                   hypothesis_id=candidate.get("hypothesis_id"))
         original_config = hypothesis["generated_plan"]
         if ({key: value for key, value in config.items() if key != "metrics"}
                 != {key: value for key, value in original_config.items() if key != "metrics"}
@@ -1945,8 +2068,9 @@ def _missing_indicator_control(hypothesis: Mapping[str, Any]) -> str:
     return baselines[1]
 
 
-def _include_reporting_metrics(config: dict, question: str) -> None:
-    """在候选与评价修订中补入明确要求报告的分类指标，沿用已声明的类别编码。"""
+def _include_reporting_metrics(config: dict, question: str, *,
+                               hypothesis_id: str | None = None) -> None:
+    """补入任务要求的分类指标；少数类指标缺少正类编码时指明候选与字段。"""
     if config["task_type"] != "classification":
         return
     definitions = config["metrics"]
@@ -1954,9 +2078,12 @@ def _include_reporting_metrics(config: dict, question: str) -> None:
     class_metrics = {"class_precision", "class_recall"}
     labels = {definition.get("positive_label") for definition in definitions.values()
               if definition["recipe"] in class_metrics and type(definition.get("positive_label")) is int}
+    declared_labels = [definition.get("positive_label") for definition in definitions.values()
+                       if definition["recipe"] in class_metrics]
     # 分开独立指令，但保留同一指标清单中的逗号和顿号。
     clauses = re.split(r"[。；;.!?\n]|[,，]\s*(?=(?:但|并|且)?(?:不|请|报告|分析)|"
                        r"(?:but\s+)?(?:do not|don't|no need to|report)\b)", question.casefold())
+    requested: list[str] = []
     for clause in clauses:
         request = re.search(r"(?:至少报告|必须报告|请报告|报告|并分析|请分析|\breport\b)\s*[:：]?\s*(.*)", clause)
         if not request or re.search(r"不(?:必|用|要|需要)?(?:报告|分析)|(?:do not|don't|no need to)\s+report", clause):
@@ -1969,18 +2096,37 @@ def _include_reporting_metrics(config: dict, question: str) -> None:
                                  request[1][:match.start()], re.I):
                     continue
                 name = "class_" + name
-            if name in recipes:
-                continue
-            if name in definitions:
-                raise PlannerError(f"任务要求的指标 {name} 与现有同名配方冲突", "generated_plan.metrics")
-            definition = {"recipe": name, "direction": DIRECTIONS[name]}
-            if name in class_metrics:
-                if len(labels) != 1:
-                    raise PlannerError(f"请为任务要求的少数类指标 {name} 登记 positive_label，供数据审计核对",
-                                       "generated_plan.metrics")
-                definition["positive_label"] = next(iter(labels))
-            definitions[name] = definition
-            recipes.add(name)
+            if name not in requested:
+                requested.append(name)
+    prefix = f"候选 {hypothesis_id} 的" if hypothesis_id else ""
+    missing: list[str] = []
+    for name in requested:
+        if name in recipes:
+            continue
+        if name in definitions:
+            raise PlannerError(f"{prefix}任务要求的指标 {name} 与现有同名配方冲突", "generated_plan.metrics")
+        missing.append(name)
+    missing_class = [name for name in missing if name in class_metrics]
+    if missing_class and len(labels) != 1:
+        if not declared_labels:
+            detail = "当前未声明 positive_label"
+        elif not labels:
+            detail = "当前 positive_label 不是整数编码"
+        else:
+            detail = "当前少数类指标的 positive_label 不一致：" + "、".join(
+                str(label) for label in sorted(labels))
+        raise PlannerError(
+            f"{prefix}任务要求的少数类指标 {'、'.join(missing_class)} 缺少 positive_label（正类编码）；{detail}。"
+            "请在 generated_plan.metrics 中为该候选至少登记一条 class_precision 或 class_recall 定义，"
+            "并用整数 positive_label 声明少数类编码，供数据审计核对。",
+            "generated_plan.metrics",
+        )
+    for name in missing:
+        definition = {"recipe": name, "direction": DIRECTIONS[name]}
+        if name in class_metrics:
+            definition["positive_label"] = next(iter(labels))
+        definitions[name] = definition
+        recipes.add(name)
 
 
 def _normalize_endpoints(hypothesis: dict, registered: list[str], primary: str) -> dict:
