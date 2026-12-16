@@ -96,17 +96,20 @@ def build_method_source(method_ref: str) -> str:
     return f"model = {expression}"
 
 
-def load_dataset(dataset_ref: str):
-    """从 sklearn 自带数据加载器读取特征和目标，不从网络下载数据。"""
-    from sklearn.datasets import load_breast_cancer, load_diabetes, load_digits, load_iris, load_wine
+def load_dataset_bundle(dataset_ref: str):
+    """加载登记的 sklearn 数据及其原始字段、类别和说明。"""
+    from sklearn import datasets
 
-    loaders = {function.__name__: function for function in
-               (load_iris, load_wine, load_breast_cancer, load_digits, load_diabetes)}
     loader_name = DATASET_LOADERS.get(dataset_ref)
-    loader = loaders.get(loader_name)
-    if loader is None:
+    if loader_name is None:
         raise ValueError(f"Dataset is not registered: {dataset_ref}")
-    return loader(return_X_y=True)
+    return getattr(datasets, loader_name)()
+
+
+def load_dataset(dataset_ref: str):
+    """向现有执行器返回 sklearn 自带的特征矩阵和目标。"""
+    bundle = load_dataset_bundle(dataset_ref)
+    return bundle.data, bundle.target
 
 
 def _dataset(executor_id: str, dataset_ref: str, name: str, task_type: str,

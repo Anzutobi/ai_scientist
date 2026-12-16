@@ -15,6 +15,7 @@ from ..contracts.loader import ContractError, load_schema, read_json, validate_a
 from .budget import BudgetError
 from .claims import compile_scientific_claims, validate_claim, validate_hypothesis_claim_contract
 from .data_intervention import normalize_interventions, task_interventions
+from .dataset_catalog import dataset_catalog
 from .experiment_procedure import bind_imputation_inputs
 from .generated_evaluator import DIRECTIONS, supported_recipes, validate_metrics
 from .metric_definition import validate_metric_discovery
@@ -86,7 +87,10 @@ feasibility、performance_value、discovery_value 各含 0–1 的 score 和理�
 candidate_experiment_id 可以使用登记目录、python.generated.v1 或 unsupported。related_evidence_ids 只能引用输入证据 ID。
 登记 sklearn 后端用于受控表格分类或回归。需要自定义实现或聚类时使用 python.generated.v1，
 提供 generated_plan；packages 填 Python 导入名，例如 scikit-learn 的导入名为 sklearn。baseline_candidates 和 method_candidates 使用独立于执行后端的科学方法标识。
-若提供了 task_dataset_input，可执行实验必须使用它。研究问题或背景若明确点名数据集、Hub 仓库、文件链接或目标列，该来源与字段要求是硬约束，禁止替换成名称相似的内置数据。只有用户未指定具体来源时才可自行选择公开文件或内置数据。
+若提供了 task_dataset_input，可执行实验必须使用它。dataset_catalog 描述数据身份、别名与本机表示，experiment_catalog 描述执行器和方法。
+使用已登记的本机表示时按 dataset_catalog 中的 dataset_id 和 builtin_source 填写。数据尚待解析时，以确认过的名称或 ID 作为 ref，source 填 discover:public。
+保留用户指定的硬约束，包括精确数据身份、文件、仓库、目标列和版本。“优先”“尽量”是偏好，保留原偏好供解析器排序。
+具体下载地址、版本、SHA-256 和许可证须来自已有登记、用户输入或可核对证据。仅知道名称时使用待解析来源。
 例如 sklearn.digits 的 dataset 可写 {"ref":"sklearn.digits","source":"builtin:sklearn.digits","format":"csv","target":"target"}，并且 dataset_candidates 必须包含完全相同的 "sklearn.digits"。baseline_candidates[0] 与 method_candidates 中至少一项必须是不同方法标识，二者都须是 worker 已知能力中可实现的不同机制，不可重复填写同一方法。
 如果已有证据不足，明确把缺项写入 novelty_gap 和 confounders，不要把未知内容写成事实。可复用已有登记公式，新提出的公式只提交科学定义。
 只返回 JSON 对象，格式为 {"hypotheses": [...]}。
@@ -352,6 +356,7 @@ class ResearchPlanner:
             "literature_synthesis": dict(synthesis),
             "abstract_evidence": _compact([row for row in evidence_rows if row.get("evidence_id")][:12], 470),
             "paper_enrichment": _compact([row for row in evidence_rows if row.get("paper_id")][:6], 560),
+            "dataset_catalog": [] if brief.dataset_format else dataset_catalog(),
             "experiment_catalog": [] if brief.dataset_format else list(experiment_catalog),
             "direct_experiment_spec": dict(direct_spec) if direct_spec else None,
             "innovation_research_frame": dict(innovation_frame) if innovation_frame else None,

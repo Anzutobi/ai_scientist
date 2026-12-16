@@ -826,7 +826,15 @@ class PlannerTests(unittest.TestCase):
             candidate.update(primary_claim="The candidate improves classification accuracy.",
                              primary_endpoint={"construct": "classification_performance", "metric": "accuracy",
                                                "direction": "maximize", "measurement": "Fraction of correct predictions."})
-        ideas = ResearchPlanner(lambda _: payload).generate_innovative_ideas(
+        def respond(messages):
+            """在创新入口核对数据目录与实验能力目录。"""
+            context = json.loads(messages[-1]["content"])
+            self.assertEqual(context["experiment_catalog"], [])
+            self.assertIn("sklearn.breast_cancer", {row["dataset_id"] for row in context["dataset_catalog"]})
+            self.assertTrue(all("executor_id" not in row for row in context["dataset_catalog"]))
+            return payload
+
+        ideas = ResearchPlanner(respond).generate_innovative_ideas(
             self.brief(), {"summary": "Evidence summary."},
             [{"evidence_id": "EV_001"}, {"evidence_id": "EV_002"}],
             innovation_frame=frame,
