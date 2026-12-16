@@ -14,7 +14,7 @@ from .dataset_constraints import dataset_digest, parse_dataset_constraints, task
 from .dataset_catalog import dataset_catalog, dataset_name_key, find_datasets
 from .dataset_formats import format_supported
 from .dataset_pages import page_candidates
-from .dataset_providers import FORMATS, _candidate, _file_format, match_evidence, search_providers
+from .dataset_providers import FORMATS, _candidate, _file_format, license_key, match_evidence, search_providers
 
 _URL = re.compile(r"""https://[^\s<>"'，。；）]+""")
 _PROVIDER_ID = re.compile(r"\b(?:uci\s*(?:dataset\s*)?(?:id\s*)?[:#]?\s*\d+|(?:openml|zenodo)\s*[:#]\s*\d+)", re.I)
@@ -161,7 +161,7 @@ def _alternative_allowed(row: dict, request: dict) -> bool:
         if not required <= declared:
             return False
     return (not request["alternative_license"] or row["license_status"] == "VERIFIED"
-            and all(name == "open" or dataset_name_key(name) == dataset_name_key(row.get("license", ""))
+            and all(name == "open" or license_key(name) == license_key(row.get("license"))
                     for name in request["alternative_license"]))
 
 
@@ -226,7 +226,9 @@ def _evaluate(row: dict, request: dict, deadline: float, byte_limit: int, probe,
         reason = "AMBIGUOUS"
     elif request["revision"] and row.get("version") != request["revision"]:
         reason = "SOURCE_LOCK_MISMATCH"
-    elif request["sha256"] and row.get("sha256") != request["sha256"]:
+    elif request["sha256"] and row.get("sha256") not in (None, request["sha256"]):
+        reason = "CHECKSUM_MISMATCH"
+    elif request["sha256"] and not explicit and row.get("sha256") is None:
         reason = "SOURCE_LOCK_MISMATCH"
     elif row.get("task_types") and request["task_type"] not in row["task_types"]:
         reason = "TASK_TYPE_MISMATCH"
@@ -241,6 +243,9 @@ def _evaluate(row: dict, request: dict, deadline: float, byte_limit: int, probe,
         reason = row["format_status"]
     elif row["license_status"] == "LICENSE_RESTRICTED":
         reason = "LICENSE_RESTRICTED"
+    elif request["license_requirement"] and (row["license_status"] != "VERIFIED" or
+            request["license_requirement"] != "open" and license_key(request["license_requirement"]) != license_key(row.get("license"))):
+        reason = "LICENSE_REQUIREMENT_UNMET"
     elif request["offline"] and row["url"].startswith("https://"):
         reason = "OFFLINE"
     elif row["url"].startswith(("builtin:", "local:", "input:")):
@@ -250,7 +255,7 @@ def _evaluate(row: dict, request: dict, deadline: float, byte_limit: int, probe,
         row.update(checked)
         row["access_status"] = checked.get("access_status", checked["status"])
     if reason is None and row.get("license_status") == "LICENSE_UNVERIFIED":
-        if explicit or row.get("preferred_builtin"):
+        if row["provenance"] in {"USER_EXPLICIT_URL", "USER_LOCAL_FILE"} and explicit:
             row.setdefault("warnings", []).append("LICENSE_UNVERIFIED")
         else:
             reason = "LICENSE_UNVERIFIED"

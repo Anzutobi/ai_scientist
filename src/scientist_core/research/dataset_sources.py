@@ -1,16 +1,22 @@
 """发现和探测受支持的开放数据文件，提供下载前的来源边界。"""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from http.client import HTTPException
+import os
 import ipaddress
 import hashlib
 import json
 import re
 import socket
+import ssl
 import time
 from urllib.error import HTTPError
-from urllib.parse import parse_qsl, urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.parse import parse_qsl, urljoin, urlsplit
+
+from urllib3.connection import HTTPSConnection
+from urllib3.exceptions import HTTPError as TransportError, TimeoutError as TransportTimeout
+from urllib3.util import parse_url
 
 DISCOVER = "discover:public"
 _HOSTS = {
@@ -43,7 +49,7 @@ def validate_public_dataset_url(url: str, *, redirect: bool = False, metadata: b
     if (address.scheme != "https" or address.hostname not in hosts or address.username is not None
             or address.password is not None or address.port not in (None, 443) or address.fragment):
         raise ValueError("公开数据集需要来自受支持平台的匿名 HTTPS 文件链接")
-    if not redirect:
+    if not redirect or address.hostname not in _STORAGE_HOSTS:
         options = {("download", "true"), ("download", "1"), ("action", "download")}
         if metadata and (allowed := _API_QUERIES.get((address.hostname, address.path))):
             valid = all(key in allowed and len(value) <= 240
@@ -58,58 +64,111 @@ def validate_public_dataset_url(url: str, *, redirect: bool = False, metadata: b
             raise ValueError("公开数据地址不接受鉴权或其他自定义查询参数")
 
 
-def _check_endpoint(url: str, *, redirect: bool = False, metadata: bool = False, allowed_host=None) -> None:
-    """连接前拒绝解析到非公网的下载端点。"""
+def _check_endpoint(url: str, *, redirect=False, metadata=False, allowed_host=None) -> list[str]:
+    """获得实际连接使用的公网 IP，拒绝混合公网与非公网的 DNS 结果。"""
     validate_public_dataset_url(url, redirect=redirect, metadata=metadata, allowed_host=allowed_host)
-    addresses = socket.getaddrinfo(urlsplit(url).hostname, 443, type=socket.SOCK_STREAM)
-    if not addresses or any(not ipaddress.ip_address(row[4][0]).is_global for row in addresses):
+    addresses = {ipaddress.ip_address(row[4][0])
+                 for row in socket.getaddrinfo(urlsplit(url).hostname, 443, type=socket.SOCK_STREAM)}
+    if not addresses or any(not (ip.ipv4_mapped or ip).is_global if ip.version == 6 else not ip.is_global
+                            for ip in addresses) or any(ip.is_multicast or ip.is_reserved for ip in addresses):
         raise ValueError("公开数据集端点未解析到公网")
+    return [str(ip) for ip in sorted(addresses, key=lambda ip: (ip.version, int(ip)))]
 
 
-class _DatasetRedirect(HTTPRedirectHandler):
-    """仅允许有限次数的公开平台及其存储域跳转。"""
+def _proxy():
+    """读取部署者显式配置的匿名 CONNECT 代理。"""
+    url = os.environ.get("SCIENTIST_DATASET_PROXY", "").strip()
+    if not url:
+        return None
+    parsed = urlsplit(url)
+    if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None
+            or parsed.password is not None or parsed.path not in {"", "/"} or parsed.query or parsed.fragment):
+        raise ValueError("数据集代理必须使用匿名 HTTP(S) 地址")
+    return parse_url(url)
 
-    max_redirections = 4
-    max_repeats = 1
 
-    def __init__(self, deadline: float, allowed_host=None) -> None:
-        """让重定向共享当前下载或探测时限。"""
-        self.deadline = deadline
-        self.allowed_host = allowed_host
+def _redirect_allowed(origin: str, target: str) -> bool:
+    """只允许同主机与登记的平台存储关系。"""
+    if origin == target:
+        return True
+    families = ({"openml.org", "www.openml.org", "data.openml.org"},
+                {"huggingface.co", *_STORAGE_HOSTS},
+                {"raw.githubusercontent.com", "media.githubusercontent.com"}, {"osf.io", "files.osf.io"})
+    return any(origin in family and target in family for family in families)
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        """在发出跳转请求前复查端点，探测请求仍使用 HEAD。"""
-        if req.has_header("X-subscription-token"):
-            raise ValueError("保护外部搜索的请求凭据")
-        _check_endpoint(newurl, redirect=True, allowed_host=self.allowed_host)
-        remaining = self.deadline - time.monotonic()
+
+def _connect_dataset(address, ips, proxy, deadline, method, headers):
+    """连接已校验 IP，保留目标域名的 TLS 身份及 Host。"""
+    path = address.path or "/"
+    if address.query:
+        path += "?" + address.query
+    last_error = None
+    for ip in ips:
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError("公开数据源跳转超过时限")
-        req.timeout = min(remaining, 5)
-        request = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if request is not None:
-            if req.get_method() == "HEAD":
-                request.method = "HEAD"
-            if req.has_header("Range"):
-                request.add_unredirected_header("Range", req.get_header("Range"))
-        return request
+            raise TimeoutError("公开数据请求超过时限")
+        host = address.hostname
+        conn = HTTPSConnection(proxy.host if proxy else ip,
+                               (proxy.port or (443 if proxy.scheme == "https" else 80)) if proxy else 443,
+                               timeout=min(remaining, 5), proxy=proxy, cert_reqs=ssl.CERT_REQUIRED,
+                               ssl_context=ssl.create_default_context(), server_hostname=host, assert_hostname=host)
+        if proxy:
+            conn.set_tunnel(ip, 443, scheme=proxy.scheme)
+        try:
+            conn.request(method, path, headers={**headers, "Host": address.netloc},
+                         preload_content=False, decode_content=False, enforce_content_length=True)
+            return conn, conn.getresponse()
+        except (OSError, HTTPException, TransportError) as exc:
+            conn.close()
+            last_error = exc
+    if isinstance(last_error, (TimeoutError, TransportTimeout)):
+        raise TimeoutError("公开数据端点连接或读取超时") from last_error
+    raise OSError("公开数据端点连接失败") from last_error
 
 
+@contextmanager
 def open_public_dataset(url: str, deadline: float, *, method: str = "GET",
                         metadata: bool = False, headers: dict | None = None, allowed_host=None):
-    """打开匿名数据请求，禁用隐式代理和内容压缩。"""
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError("公开数据源检查或下载超时")
-    _check_endpoint(url, metadata=metadata, allowed_host=allowed_host)
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError("公开数据源解析超过时限")
-    request = Request(url, method=method,
-                      headers={"User-Agent": "AI-Scientist/1.0", "Accept-Encoding": "identity"})
-    for key, value in (headers or {}).items():
-        request.add_unredirected_header(key, value)
-    return build_opener(ProxyHandler({}), _DatasetRedirect(deadline, allowed_host)).open(request, timeout=min(remaining, 5))
+    """按同一安全策略处理探测、下载、代理和每次重定向。"""
+    original = urlsplit(url).hostname
+    proxy = _proxy()
+    request_headers = {"User-Agent": "AI-Scientist/1.0", "Accept-Encoding": "identity", "Connection": "close"}
+    for name, value in (headers or {}).items():
+        if name.casefold() == "range" and value == "bytes=0-0":
+            request_headers[name] = value
+        elif name.casefold() == "x-subscription-token" and metadata and original == "api.search.brave.com":
+            request_headers[name] = value
+    seen = set()
+    for attempt in range(5):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("公开数据源检查或下载超时")
+        if url in seen:
+            raise ValueError("数据 URL 重定向重复")
+        seen.add(url)
+        ips = _check_endpoint(url, redirect=bool(attempt), metadata=metadata, allowed_host=allowed_host)
+        address = urlsplit(url)
+        if not _redirect_allowed(original, address.hostname):
+            raise ValueError("数据 URL 跳转目标缺少来源关系")
+        conn, response = _connect_dataset(address, ips, proxy, deadline, method, request_headers)
+        try:
+            if response.status in {301, 302, 303, 307, 308}:
+                location = response.headers.get("Location")
+                if not location or original == "api.search.brave.com":
+                    raise ValueError("数据 URL 含不允许的跳转")
+                url = urljoin(url, location)
+                continue
+            if response.status >= 400:
+                raise HTTPError(url, response.status, response.reason, response.headers, None)
+            yield response
+            return
+        except TransportTimeout as exc:
+            raise TimeoutError("公开数据端点读取超时") from exc
+        except TransportError as exc:
+            raise OSError("公开数据端点读取中断") from exc
+        finally:
+            response.close()
+            conn.close()
+    raise ValueError("数据 URL 重定向次数超限")
 
 
 def dataset_size(headers, byte_limit: int, *, archive: bool = False) -> int | None:
@@ -117,15 +176,18 @@ def dataset_size(headers, byte_limit: int, *, archive: bool = False) -> int | No
     invalid = {"text/html", "application/xhtml+xml", "application/gzip", "application/x-gzip", "application/x-tar"}
     if not archive:
         invalid.add("application/zip")
-    if (headers.get_content_type() in invalid
+    content_type = headers.get("Content-Type", "").split(";", 1)[0].strip().casefold()
+    if (content_type in invalid | {"application/pdf"}
             or headers.get("Content-Encoding", "identity").lower() != "identity"):
-        raise ValueError("数据源返回网页、压缩包或不支持的内容编码")
+        raise ValueError("UNSUPPORTED_CONTENT_TYPE · 数据源返回网页、归档或不支持的内容编码")
     raw_size = headers.get("Content-Length")
     if raw_size is None:
         return None
     size = int(raw_size)
+    if size == 0:
+        raise ValueError("DOWNLOAD_FAILED · 公开数据集为空")
     if not 0 < size <= byte_limit:
-        raise ValueError("公开数据集为空或超过文件容量额度")
+        raise ValueError("SIZE_LIMIT · 公开数据集超过文件容量额度")
     return size
 
 
@@ -203,6 +265,8 @@ def _probe(candidate: dict, file_type: str, byte_limit: int, deadline: float) ->
                     result["access_status"] = "REJECTED_UNSAFE_URL"
                 elif "容量" in str(exc):
                     result["access_status"] = "SIZE_LIMIT"
+                elif "UNSUPPORTED_CONTENT_TYPE" in str(exc):
+                    result["access_status"] = "UNSUPPORTED_CONTENT_TYPE"
         result["reason"] = ("需要授权或禁止匿名访问" if code in {401, 403} else
                             f"HTTP {code}" if code else str(exc)[:180] if isinstance(exc, ValueError)
                             else "公开数据源暂不可访问")

@@ -70,7 +70,8 @@ def page_candidates(page: str, query: str, provenance: str, deadline: float, *, 
     try:
         host = urlsplit(page).hostname
         with open_public_dataset(page, deadline, allowed_host=host) as response:
-            if response.headers.get_content_type() not in {"text/html", "application/xhtml+xml"}:
+            content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().casefold()
+            if content_type not in {"text/html", "application/xhtml+xml"}:
                 return [_candidate("web", page, name, landing_page=page, provenance=provenance)]
             body = bytearray()
             while chunk := response.read1(16 * 1024):

@@ -24,6 +24,7 @@ from ..contracts.loader import load_task, now_iso, read_json, sha256_file, valid
 from .backends import GENERATED, ExecutionBackend
 from .catalog import DATASET_LOADERS, load_dataset_bundle
 from .dataset_formats import extract_zip, inspect_dataset, records
+from .dataset_providers import license_status
 from .dataset_sources import DISCOVER, dataset_size, open_public_dataset, validate_public_dataset_url
 
 GENERATED_CAPABILITY = {
@@ -313,7 +314,7 @@ def _prepare_file(resource: dict, destination: Path, root: Path | None, limit: i
         except (BadZipFile, csv.Error, HTTPException, OSError, ValueError, NotImplementedError) as exc:
             if isinstance(exc, TimeoutError) and time.monotonic() >= deadline:
                 raise
-            error = (f"HTTP {exc.code}" if isinstance(exc, HTTPError) else "网络连接失败"
+            error = (f"DOWNLOAD_FAILED · HTTP {exc.code}" if isinstance(exc, HTTPError) else "DOWNLOAD_FAILED · 网络连接失败"
                      if isinstance(exc, URLError) else str(exc))
             errors.append(error)
             continue
@@ -341,6 +342,15 @@ def _dataset_manifest(resource: dict, source: str, facts: dict, raw_hash: str, d
         metadata.setdefault("license_status", row["license_status"])
         metadata.setdefault("license", row["license"])
     license_state = metadata.get("license_status", "LICENSE_UNVERIFIED")
+    if license_status(resource.get("license") or metadata.get("license")) == "LICENSE_RESTRICTED":
+        license_state = "LICENSE_RESTRICTED"
+    provenance = metadata.get("provenance")
+    if provenance and license_state == "VERIFIED" and (not metadata.get("license_evidence")
+            or license_status(resource.get("license") or metadata.get("license")) != "VERIFIED"):
+        license_state = "LICENSE_UNVERIFIED"
+    if provenance and license_state == "LICENSE_UNVERIFIED" and provenance not in {
+            "USER_EXPLICIT_URL", "USER_LOCAL_FILE", "LEGACY_FROZEN"}:
+        raise ValueError("LICENSE_UNVERIFIED · 自动来源需要可核验的许可证")
     warnings = set(metadata.get("warnings", []))
     if license_state == "LICENSE_UNVERIFIED":
         warnings.add(license_state)
@@ -348,7 +358,8 @@ def _dataset_manifest(resource: dict, source: str, facts: dict, raw_hash: str, d
         raise ValueError("LICENSE_RESTRICTED · 数据使用许可不符合实验要求")
     schema = _dataset_columns(resource, facts["column_names"], metadata.get("fields", []))
     return {
-        **metadata, **facts, **schema, "requested_ref": metadata.get("requested_ref", resource["ref"]),
+        **metadata, **facts, **schema, "provenance": provenance or "LEGACY_FROZEN",
+        "requested_ref": metadata.get("requested_ref", resource["ref"]),
         "canonical_dataset_id": metadata.get("canonical_dataset_id"),
         "source_url": source, "provider_version": resource.get("revision"),
         "license": resource.get("license") or metadata.get("license"), "license_status": license_state,

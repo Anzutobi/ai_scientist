@@ -11,6 +11,7 @@ pypdf>=5,<7
 datasets>=3.2,<6
 huggingface-hub>=0.28,<3
 requests>=2.32,<3
+urllib3>=2.2,<3
 rich>=13.9,<16
 python-dotenv>=1.0,<2
 openai>=1.60,<3

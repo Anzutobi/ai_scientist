@@ -41,17 +41,26 @@ def _file_format(location: str | None) -> str | None:
     return {"pq": "parquet", "ndjson": "jsonl"}.get(suffix, suffix or None)
 
 
+def license_key(name: str | None) -> str:
+    """对齐常见许可证标识与官方许可证 URI。"""
+    if not isinstance(name, str):
+        return ""
+    value = name.strip().casefold()
+    cc = re.fullmatch(r"https?://creativecommons\.org/(?:licenses/([a-z-]+)|publicdomain/(zero))/(\d\.\d)/?", value)
+    if cc:
+        return f"cc-{cc[1]}-{cc[3]}" if cc[1] else f"cc0-{cc[3]}"
+    return re.sub(r"[\s_]+", "-", value)
+
+
 def license_status(name: str | None) -> str:
-    """仅允许可识别的开放许可证自动使用，其他条款保留待确认。"""
-    key = "-".join(dataset_name_key(name)) if isinstance(name, str) else ""
-    tokens = set(key.split("-"))
-    if ("restricted" in tokens or "proprietary" in tokens or "nc" in tokens or "nd" in tokens
-            or ("non" in tokens and {"commercial", "derivatives"} & tokens)):
+    """按精确的标准标识识别开放或明确受限的许可。"""
+    key = license_key(name)
+    if (key in {"restricted", "proprietary", "all-rights-reserved", "non-commercial", "noncommercial", "research-only"}
+            or re.fullmatch(r"cc-by-(?:nc(?:-sa|-nd)?|nd)(?:-[1-4]\.\d)?", key)):
         return "LICENSE_RESTRICTED"
-    if (key in {"public", "domain-public", "cc0", "0-1-cc0", "pddl", "mit", "bsd", "apache",
-                "0-2-apache", "bsd-clause-3", "3-bsd-clause", "bsd-clause-2", "2-bsd-clause"}
-            or ({"cc", "by"} <= tokens and tokens <= {"cc", "by", "sa", "4", "3", "2", "1", "0"})
-            or tokens == {"odc", "by"}):
+    if (key in {"public-domain", "cc0", "cc0-1.0", "pddl-1.0", "pddl", "mit", "bsd-2-clause",
+                "bsd-3-clause", "apache-2.0", "odc-by-1.0", "odc-by", "odbl-1.0"}
+            or re.fullmatch(r"cc-by(?:-sa)?-(?:1\.0|2\.[05]|3\.0|4\.0)", key)):
         return "VERIFIED"
     return "LICENSE_UNVERIFIED"
 
@@ -68,13 +77,17 @@ def _candidate(provider: str, identifier: str, name: str, **info) -> dict:
             url = None
     version = info.get("revision") or info.get("version")
     file_type = info.get("file_type") or _file_format(url)
+    evidence = info.get("license_evidence") or (info.get("landing_page") if provider in {"uci", "zenodo", "openml", "huggingface", "sklearn"} else None)
+    license_state = license_status(info.get("license"))
+    if license_state == "VERIFIED" and not evidence:
+        license_state = "LICENSE_UNVERIFIED"
     identity = [provider, identifier, version, url, info.get("container_member")]
     source_id = hashlib.sha256(repr(identity).encode()).hexdigest()[:16]
     return {
         **info, "source_id": source_id, "canonical_dataset_id": canonical, "provider": provider,
         "provider_dataset_id": identifier, "name": name, "url": url, "download_url": url,
         "format": file_type, "file_type": file_type, "version": version,
-        "license_status": license_status(info.get("license")),
+        "license_status": license_state, "license_evidence": evidence,
         "access_status": info.get("access_status", "METADATA_ONLY"), "status": "METADATA_ONLY",
         "format_status": "SUPPORTED" if file_type in FORMATS else "UNSUPPORTED_FORMAT",
         "identity_status": "UNRESOLVED", "warnings": info.get("warnings", []),
@@ -151,7 +164,7 @@ def _uci(query: str, deadline: float, get) -> list[dict]:
         member = row.get("container_member")
         container = "zip" if _file_format(url) == "zip" else None
         results.append(_candidate(
-            "uci", str(identifier), row["name"], url=url, landing_page=row.get("repository_url"),
+            "uci", str(identifier), row["name"], url=url, landing_page=row.get("repository_url") or f"{UCI}/dataset/{identifier}",
             file_type=_file_format(member) if container else _file_format(url),
             container_format=container, container_member=member,
             doi=row.get("dataset_doi"), license=row.get("license") or known.get("license"),
