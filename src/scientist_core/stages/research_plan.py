@@ -18,7 +18,8 @@ from ..analysis.service import DataAnalysisError
 from ..research.budget import BudgetError, ResearchChat, remaining_seconds
 from ..research.catalog import CATALOG
 from ..research.claims import CLAIM_MODE_REQUIRED, validate_hypothesis_claim_contract
-from ..research.dataset_sources import DISCOVER, discover_sources
+from ..research.dataset_constraints import parse_dataset_constraints, task_dataset_digest
+from ..research.dataset_sources import discover_sources
 from ..research.dataset_resolver import dataset_digest, dataset_request, freeze_dataset_source
 from ..research.dataset_audit import load_innovation_dataset_audit, prepare_innovation_dataset
 from ..research.execution import ExecutionError, SupervisorAdapter
@@ -159,6 +160,8 @@ class ResearchPlanStage:
                 if caveat not in synthesis["unknowns"]:
                     synthesis["unknowns"].append(caveat)
                     write_json_atomic(plan_dir / "literature_synthesis.json", synthesis)
+            if ctx.state.get("workflow") == "research" and not (plan_dir / "research_plan.v1.json").is_file():
+                _dataset_constraints_snapshot(ctx, chat)
             if decision["mode"] == INNOVATION:
                 if not (evidence or enrichments):
                     return _innovation_knowledge_fallback(
@@ -236,32 +239,44 @@ class ResearchPlanStage:
             return GateResult(checks=[Check("RESEARCH-PLAN", False, detail=str(exc))])
 
 
+def _dataset_constraints_snapshot(ctx, chat=None):
+    """在 Planner 提出数据候选前冻结用户约束，供恢复和派生分支复核。"""
+    path = ctx.path("plan") / "dataset_constraints.json"
+    if path.is_file():
+        snapshot = read_json(path)
+        if snapshot["task_sha256"] != task_dataset_digest(ctx.task):
+            raise ValueError("CONSTRAINT_CONFLICT · 用户数据约束快照与任务不一致")
+        return snapshot
+    snapshot = parse_dataset_constraints(ctx.task, chat)
+    write_json_atomic(path, snapshot)
+    return snapshot
+
+
 def _verify_public_sources(ctx, hypotheses, evidence, synthesis):
     """推荐前冻结已探测的公开文件，未获得可用来源的分支保留为不可执行候选。"""
     plan_dir = ctx.path("plan")
     path = plan_dir / "dataset_sources.json"
-    if not path.exists() and (plan_dir / "research_plan.v1.json").exists():
+    if (plan_dir / "research_plan.v1.json").exists():
         # 已规划的旧任务继续使用原有实验快照。
-        return read_json(plan_dir / "research_plan.v1.json")["hypotheses"], {}
+        return read_json(plan_dir / "research_plan.v1.json")["hypotheses"], read_json(path) if path.exists() else {}
     saved = read_json(path) if path.exists() else {}
+    snapshot = _dataset_constraints_snapshot(ctx)
     constraints = ctx.task.get("constraints", {})
     byte_limit = int(constraints.get("max_dataset_gb", 1) * 10**9)
     deadline = time.monotonic() + min(25, remaining_seconds(dict(ctx.state), ctx.task))
     resolved = []
     for hypothesis in hypotheses:
         config = hypothesis.get("generated_plan", {})
-        dataset = config.get("dataset", {})
-        if (hypothesis["candidate_experiment_id"] != GENERATED
-                or dataset["source"].startswith(("local:", "input:"))):
+        if hypothesis["candidate_experiment_id"] != GENERATED:
             resolved.append(hypothesis)
             continue
         key = hypothesis["hypothesis_id"]
-        request = dataset_request(hypothesis, ctx.task)
+        request = dataset_request(hypothesis, ctx.task, snapshot)
         record = saved.get(key)
         # 旧版来源记录无请求摘要，保留其已探测来源供旧研究恢复。
         if record is None or record.get("request_sha256", dataset_digest(request)) != dataset_digest(request):
             record = discover_sources(hypothesis, evidence, synthesis, deadline=deadline, byte_limit=byte_limit,
-                                      task=ctx.task, include_resolution=True)
+                                      task=ctx.task, include_resolution=True, constraints_snapshot=snapshot)
             if isinstance(record, list):
                 record = {"candidates": record}
             saved[key] = record
@@ -465,7 +480,7 @@ def _discover_innovation_sources(ctx, hypothesis, evidence, synthesis):
     """探测前排 Idea 的公开文件或可用本地快照，暂不下载任何数据。"""
     dataset = hypothesis["generated_plan"]["dataset"]
     source = dataset["source"]
-    if source.startswith(("https://", DISCOVER, "builtin:")):
+    if not source.startswith(("local:", "input:")):
         resolved, saved = _verify_public_sources(ctx, [hypothesis], evidence, synthesis)
         candidates = saved.get(hypothesis["hypothesis_id"], {}).get("candidates", [])
         return resolved[0], candidates
@@ -486,6 +501,9 @@ def _discover_innovation_sources(ctx, hypothesis, evidence, synthesis):
     else:
         available = False
         reason = "该 Idea 使用的实验数据来源尚未实现"
+    if available:
+        resolved, saved = _verify_public_sources(ctx, [hypothesis], evidence, synthesis)
+        return resolved[0], saved.get(hypothesis["hypothesis_id"], {}).get("candidates", [])
     candidate = {"url": source, "file_type": dataset["format"],
                  "status": "AVAILABLE" if available else "UNAVAILABLE", **({} if available else {"reason": reason})}
     saved_path = ctx.path("plan", "dataset_sources.json")

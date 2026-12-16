@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from copy import deepcopy
-import hashlib
 import json
 from pathlib import PurePosixPath
 import re
@@ -11,6 +10,7 @@ import time
 from urllib.parse import urlsplit, urlunsplit
 
 from .catalog import load_dataset_bundle
+from .dataset_constraints import dataset_digest, parse_dataset_constraints, task_dataset_digest
 from .dataset_catalog import dataset_catalog, dataset_name_key, find_datasets
 from .dataset_formats import format_supported
 from .dataset_providers import FORMATS, _candidate, _file_format, search_providers
@@ -32,11 +32,6 @@ _WDBC = {
 }
 
 
-def dataset_digest(value: object) -> str:
-    """冻结检索请求、版本或本机表示的稳定摘要。"""
-    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-
-
 def builtin_equivalence(ref: str) -> dict | None:
     """以实际数据和字段指纹确认本机 Diagnostic 与官方发布等价。"""
     if ref != "sklearn.breast_cancer":
@@ -53,18 +48,6 @@ def builtin_equivalence(ref: str) -> dict | None:
     return {**deepcopy(_WDBC), "field_mapping": {**field_map, "Diagnosis": "target"}}
 
 
-def _catalog_mentions(clause: str, catalog: list[dict]) -> set[str]:
-    """识别文本中已登记的名称。优先使用更具体的匹配。"""
-    matches = []
-    for row in catalog:
-        for alias in (row["dataset_id"], row["name"], *row["aliases"]):
-            body = re.escape(alias).replace(r"\ ", r"[ _-]+")
-            if re.search(r"(?<![A-Za-z0-9])" + body + r"(?![A-Za-z0-9])", clause, re.I):
-                matches.append((len(alias), row["canonical_id"]))
-    longest = max((length for length, _ in matches), default=0)
-    return {identity for length, identity in matches if length == longest}
-
-
 def _url_identity(url: str) -> str | None:
     """从已知官方路径提取数据身份，避免把文件名当作发布号。"""
     parsed = urlsplit(url)
@@ -79,55 +62,57 @@ def _url_identity(url: str) -> str | None:
     return None
 
 
-def dataset_request(hypothesis: dict, task: dict) -> dict:
-    """从任务原文和数据草案抽取身份、来源锁和可报告的优先项。"""
-    dataset = hypothesis["generated_plan"]["dataset"]
-    catalog = dataset_catalog()
-    requested = str(dataset["ref"]).strip()
-    text = "\n".join(str(task.get(key) or "") for key in ("question", "background"))
-    urls = list(dict.fromkeys(url.rstrip(").,]") for url in _URL.findall(text)))
-    source_urls = [url for url in urls if _file_format(url) in FORMATS | {"zip"}
-                   or "/resolve/" in urlsplit(url).path
-                   or url == dataset["source"] and _url_identity(url) is None]
-    hard, preferred = set(), set()
-    aliases = {row["dataset_id"]: row["canonical_id"] for row in catalog}
-    for clause in re.split(r"[\n。；;!?]", text):
-        ids = set()
-        for match in _PROVIDER_ID.finditer(clause):
-            provider = re.match(r"[a-z]+", match[0], re.I)[0].lower()
-            identifier = re.search(r"\d+", match[0])[0]
-            ids.add(f"{provider}:{identifier}")
-        ids.update(identity for url in _URL.findall(clause) if (identity := _url_identity(url.rstrip(").,]"))))
-        mentions = ids or _catalog_mentions(clause, catalog)
-        if _PREFERENCE.search(clause):
-            preferred.update(mentions)
-        elif ids or _REQUIRED.search(clause) or any(ref in clause for ref in aliases):
-            hard.update(mentions)
-    hard = {aliases.get(ref, ref) for ref in hard}
-    preferred = {aliases.get(ref, ref) for ref in preferred}
-    version_match = re.search(r"(?:版本|\b(?:version|revision)\b)\s*[:=]?\s*([a-fA-F0-9]{40}|[vV]?\d+(?:[.\-]\d+)*)", text, re.I)
-    file_match = re.search(r"(?:归档成员|文件名|\b(?:member|file)\b)\s*[:=]?\s*[\"']?([\w./-]+\.(?:csv|tsv|jsonl?|arff|parquet))", text, re.I)
-    target_match = re.search(r"(?:目标列|\btarget\s+column\b)\s*(?:[:：=]|为|是|\bis\b)\s*[\"'`]?([\w .-]+?)(?=[\"'`，。；;\n]|$)", text, re.I)
-    digest = _DIGEST.search(text)
-    source = dataset["source"]
-    matching_urls = [url for url in source_urls if url == source]
-    lock_url = matching_urls[0] if matching_urls else source_urls[0] if len(source_urls) == 1 else None
-    metadata_plan = dataset.get("source_metadata")
-    # 确认已经通过解析器冻结的计划只可使用同一文件。
-    if metadata_plan and source.startswith("https://"):
-        lock_url = source
+def dataset_request(hypothesis: dict, task: dict, snapshot: dict | None = None) -> dict:
+    """组合冻结的原始约束与 Planner 的候选检索提示。"""
+    config = hypothesis["generated_plan"]
+    dataset = config["dataset"]
+    snapshot = snapshot or parse_dataset_constraints(task)
+    if snapshot["task_sha256"] != task_dataset_digest(task):
+        raise ValueError("CONSTRAINT_CONFLICT · 用户约束快照和冻结任务不一致")
+    values = {}
+    identity_groups = {}
+    for rule in snapshot["rules"]:
+        kind, value = rule["kind"], rule["value"]
+        values.setdefault(kind, set()).add(value)
+        if kind == "require_identity":
+            identity_groups.setdefault(rule["evidence"], set()).add(value)
+    hard = set.intersection(*identity_groups.values()) if identity_groups else set()
+    excluded = values.get("exclude_identity", set())
+    sources = values.get("source", set())
+    singles = ("revision", "sha256", "file", "target", "format", "license", "alternative")
+    conflicting = (any(len(values.get(key, ())) > 1 for key in singles)
+                   or len(sources) > 1 or (identity_groups and not hard - excluded)
+                   or bool(values.get("require_provider", set()) and
+                           not values["require_provider"] - values.get("exclude_provider", set())))
+    source = next(iter(sources)) if len(sources) == 1 else None
+    fmt = next(iter(values.get("format", ())), None)
+    file_name = next(iter(values.get("file", ())), None)
+    revision = next(iter(values.get("revision", ())), None)
+    sha256 = next(iter(values.get("sha256", ())), None)
+    if task.get("dataset_input"):
+        declared = task["dataset_input"]
+        conflicting |= fmt not in {None, declared["format"]} or sha256 not in {None, declared["sha256"]}
     return {
-        "requested_ref": requested, "requested_source": source if not source.startswith("https://") else lock_url,
-        "identities": sorted(hard), "preferences": sorted(preferred - hard),
-        "url": lock_url, "url_ambiguous": len(source_urls) > 1 and not matching_urls,
-        "revision": version_match[1].lstrip("vV") if version_match else (dataset.get("revision") if metadata_plan else None),
-        "sha256": digest[0].lower() if digest else (dataset.get("sha256") if metadata_plan else None),
-        "file_name": file_match[1] if file_match else None,
-        "target": target_match[1].strip() if target_match else None,
-        "task_type": hypothesis["generated_plan"]["task_type"], "format": dataset["format"],
-        "features": dataset.get("features", []), "planned_target": dataset.get("target"),
-        "offline": bool(task.get("constraints", {}).get("offline")),
-        "dataset_input": bool(task.get("dataset_input")),
+        "requested_ref": str(dataset["ref"]).strip(), "requested_source": dataset["source"],
+        "identities": sorted(hard - excluded), "excluded_identities": sorted(excluded),
+        "preferences": sorted(values.get("prefer_identity", set()) - excluded - hard),
+        "required_providers": sorted(values.get("require_provider", set())),
+        "excluded_providers": sorted(values.get("exclude_provider", set())),
+        "source_lock": source, "url": source if source and source.startswith(("https://", "http://")) else None,
+        "url_ambiguous": len(sources) > 1, "revision": revision, "sha256": sha256, "file_name": file_name,
+        "target": next(iter(values.get("target", ())), None), "required_format": fmt,
+        "license_requirement": next(iter(values.get("license", ())), None),
+        "alternative": next(iter(values.get("alternative", ())), None),
+        "alternative_domains": sorted(values.get("alternative_domain", ())),
+        "alternative_modalities": sorted(values.get("alternative_modality", ())),
+        "alternative_license": sorted(values.get("alternative_license", ())),
+        "domains": sorted(values.get("domain", ())), "modalities": sorted(values.get("modality", ())),
+        "queries": sorted(values.get("query", ())),
+        "constraint_status": "CONSTRAINT_CONFLICT" if conflicting else "AMBIGUOUS" if values.get("ambiguity") else None,
+        "task_type": config["task_type"], "format": dataset["format"], "features": dataset.get("features", []),
+        "planned_target": dataset.get("target"), "offline": snapshot["offline"],
+        "no_paid_apis": snapshot["no_paid_apis"], "dataset_input": bool(task.get("dataset_input")),
+        "constraints_sha256": dataset_digest(snapshot),
     }
 
 
@@ -192,7 +177,12 @@ def _evaluate(row: dict, request: dict, deadline: float, byte_limit: int, probe,
     requested_target = request["target"] or request["planned_target"]
     if requested_target and requested_target.casefold() == "diagnosis" and row.get("equivalence"):
         requested_target = "target"
-    if not identity_match:
+    if row.get("canonical_dataset_id") in request["excluded_identities"]:
+        reason = "IDENTITY_EXCLUDED"
+    elif (row["provider"] in request["excluded_providers"] or
+          request["required_providers"] and row["provider"] not in request["required_providers"]):
+        reason = "PROVIDER_MISMATCH"
+    elif not identity_match:
         reason = "IDENTITY_MISMATCH"
     elif request["url_ambiguous"] or (row.get("container_format") == "zip" and not row.get("container_member")):
         reason = "AMBIGUOUS"
@@ -210,6 +200,8 @@ def _evaluate(row: dict, request: dict, deadline: float, byte_limit: int, probe,
         reason = "SOURCE_LOCK_MISMATCH"
     elif row.get("task_types") and request["task_type"] not in row["task_types"]:
         reason = "TASK_TYPE_MISMATCH"
+    elif request["required_format"] and request["required_format"] != row.get("file_type"):
+        reason = "FORMAT_MISMATCH"
     elif row["format_status"] != "SUPPORTED":
         reason = row["format_status"]
     elif not row.get("url"):
@@ -245,11 +237,14 @@ def _rank(row: dict, request: dict) -> tuple:
 
 
 def resolve_sources(hypothesis: dict, evidence: list[dict], task: dict, *, deadline: float, byte_limit: int,
-                    get_metadata, probe) -> dict:
+                    get_metadata, probe, constraints_snapshot: dict | None = None) -> dict:
     """在冻结前按优先级汇总本机目录、官方平台、直链和文献线索。"""
     dataset = hypothesis["generated_plan"]["dataset"]
-    request = dataset_request(hypothesis, task)
-    source = dataset["source"]
+    request = dataset_request(hypothesis, task, constraints_snapshot)
+    if request["constraint_status"]:
+        return {"request": request, "request_sha256": dataset_digest(request), "providers": {},
+                "candidates": [], "selected_source_id": None, "reason": request["constraint_status"]}
+    source = request["source_lock"] or dataset["source"]
     catalog = dataset_catalog()
     named = find_datasets(request["requested_ref"])
     names = {row["canonical_id"] for row in named}
@@ -284,10 +279,11 @@ def resolve_sources(hypothesis: dict, evidence: list[dict], task: dict, *, deadl
         identities = set(request["identities"])
         matches = not identities or direct["canonical_dataset_id"] in identities or official_id in identities
         rows.append(_evaluate(direct, request, deadline, byte_limit, probe,
-                              explicit=True, identity_match=matches and len(identities) <= 1))
+                              explicit=True, identity_match=matches))
     elif source.startswith(("local:", "input:")):
         row = _candidate("local", dataset["ref"], dataset["ref"], url=source, file_type=dataset["format"])
-        rows.append(_evaluate(row, request, deadline, byte_limit, probe, explicit=True))
+        rows.append(_evaluate(row, request, deadline, byte_limit, probe,
+                              explicit=request["source_lock"] == source, identity_match=not request["identities"]))
     else:
         for builtin in catalog:
             candidate = _builtin_candidate(builtin, request, source)
@@ -357,7 +353,7 @@ def resolve_sources(hypothesis: dict, evidence: list[dict], task: dict, *, deadl
             row.update(status="UNAVAILABLE", selection_status="AMBIGUOUS")
         usable = []
     recorded = {**request}
-    for key in ("url", "requested_source"):
+    for key in ("url", "requested_source", "source_lock"):
         if isinstance(recorded[key], str) and recorded[key].startswith("https://"):
             recorded[key] = _safe_label(recorded[key])
     return {"request": recorded, "request_sha256": dataset_digest(request), "providers": providers,

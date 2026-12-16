@@ -126,12 +126,13 @@ def dataset_size(headers, byte_limit: int, *, archive: bool = False) -> int | No
 
 
 def discover_sources(hypothesis: dict, evidence: list[dict], synthesis: dict, *, deadline: float,
-                     byte_limit: int, task: dict | None = None, include_resolution: bool = False):
+                     byte_limit: int, task: dict | None = None, include_resolution: bool = False,
+                     constraints_snapshot: dict | None = None):
     """通过统一解析器提供候选列表，保留旧调用入口。"""
     from .dataset_resolver import resolve_sources
 
     result = resolve_sources(hypothesis, evidence, task or {}, deadline=deadline, byte_limit=byte_limit,
-                             get_metadata=get_dataset_metadata, probe=_probe)
+                             get_metadata=get_dataset_metadata, probe=_probe, constraints_snapshot=constraints_snapshot)
     return result if include_resolution else result["candidates"]
 
 

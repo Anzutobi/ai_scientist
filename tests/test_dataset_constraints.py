@@ -1,0 +1,67 @@
+"""检查用户约束如何在 Planner 提议前被解析和冻结。"""
+import pytest
+
+from scientist_core.research.dataset_constraints import parse_dataset_constraints
+from scientist_core.research.dataset_resolver import dataset_request
+from tests.test_dataset_resolver import hypothesis
+
+
+@pytest.mark.parametrize("question", [
+    "必须使用 UCI ID 17，不能使用 UCI ID 15。",
+    "不要使用 UCI ID 15，只能使用 UCI ID 17。",
+    "Do not use UCI ID 15; use only UCI ID 17.",
+])
+def test_hard_and_excluded_have_separate_scope(question):
+    request = dataset_request(hypothesis("uci:15"), {"question": question})
+    assert request["identities"] == ["uci:17"]
+    assert request["excluded_identities"] == ["uci:15"]
+    assert request["constraint_status"] is None
+
+
+def test_conditional_alternative_verified_against_original():
+    primary = "必须优先尝试 UCI ID 17"
+    alternative = "如果无法访问，再选择其他开放数据集"
+    task = {"question": f"{primary}，{alternative}。"}
+    quote = task["question"]
+    snapshot = parse_dataset_constraints(task, lambda _: {"rules": [
+        {"kind": "prefer_identity", "value": "uci:17", "evidence": primary},
+        {"kind": "alternative", "value": "inaccessible", "evidence": quote},
+        {"kind": "alternative_license", "value": "open", "evidence": alternative},
+    ]})
+    request = dataset_request(hypothesis("uci:15"), task, snapshot)
+    assert request["identities"] == []
+    assert request["preferences"] == ["uci:17"]
+    assert request["alternative"] == "inaccessible"
+    assert request["constraint_status"] is None
+    assert dataset_request(hypothesis("uci:15"), task)["constraint_status"] == "AMBIGUOUS"
+
+
+def test_conflicting_anchors_cannot_be_overwritten():
+    task = {"question": "必须使用 UCI ID 17。不要使用 UCI ID 17。"}
+    request = dataset_request(hypothesis("uci:15"), task)
+    assert request["constraint_status"] == "CONSTRAINT_CONFLICT"
+
+
+@pytest.mark.parametrize("reply", [
+    {"rules": [{"kind": "require_identity", "value": "uci:18", "evidence": "必须使用 UCI ID 17"}]},
+    {"rules": [{"kind": "prefer_identity", "value": "uci:17", "evidence": "invented text"}]},
+    {},
+])
+def test_invalid_or_ungrounded_model_uses_simple_fallback(reply):
+    task = {"question": "必须使用 UCI ID 17"}
+    snapshot = parse_dataset_constraints(task, lambda _: reply)
+    request = dataset_request(hypothesis("uci:15"), task, snapshot)
+    assert snapshot["parser"] == "DETERMINISTIC_FALLBACK"
+    assert request["identities"] == ["uci:17"]
+
+
+def test_user_source_and_planner_draft_are_independent():
+    idea = hypothesis("uci:17")
+    idea["generated_plan"]["dataset"]["source"] = "https://planner.example/train.csv"
+    task = {"background": "使用 https://publisher.example/data.csv；revision 2；文件名 data.csv；SHA256 " + "a" * 64}
+    actual = dataset_request(idea, task)
+    assert actual["url"] == "https://publisher.example/data.csv"
+    assert actual["revision"] == "2"
+    assert actual["file_name"] == "data.csv"
+    assert actual["sha256"] == "a" * 64
+    assert dataset_request(idea, {})["url"] is None

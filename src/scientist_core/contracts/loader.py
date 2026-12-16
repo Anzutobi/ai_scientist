@@ -25,6 +25,7 @@ import yaml
 SCHEMA_ENV = "SCIENTIST_SCHEMAS"
 SCHEMA_FILES = {
     "task": "task.schema.json",
+    "dataset_constraints": "dataset_constraints.schema.json",
     "evidence": "evidence.schema.json",
     "plan": "plan.schema.json",
     "run": "run.schema.json",

@@ -2106,7 +2106,9 @@ class ExperimentManager:
                     or feasibility["expected_cost"]["api_cost_usd"] > self._remaining_api_usd()
                     or self.budget.get("max_experiment_cells", 24) - tree["budget"]["cells_used"] < 2):
                 return "衍生假设预计时间、费用或 Pilot 实验单元超出当前剩余预算"
+            snapshot_path = self.root / "plan" / "dataset_constraints.json"
             sources = discover_sources(derived, evidence, plan["literature_synthesis"],
+                                       constraints_snapshot=read_json(snapshot_path) if snapshot_path.is_file() else None,
                                        deadline=time.monotonic() + min(25, remaining_seconds(self.state, self.task)),
                                        task=self.task, byte_limit=int(float(self.brief.hard_constraints.get("max_dataset_gb", 1))
                                                       * 10**9))
