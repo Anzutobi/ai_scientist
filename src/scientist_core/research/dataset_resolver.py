@@ -11,42 +11,30 @@ from urllib.parse import urlsplit, urlunsplit
 
 from .catalog import load_dataset_bundle
 from .dataset_constraints import dataset_digest, parse_dataset_constraints, task_dataset_digest, text_urls
-from .dataset_catalog import dataset_catalog, dataset_name_key, find_datasets
-from .dataset_formats import format_supported
+from .dataset_catalog import EQUIVALENCE_CONFIGS, dataset_catalog, dataset_name_key, find_datasets
+from .dataset_equivalence import verify_equivalence
+from .dataset_formats import format_supported, records
 from .dataset_pages import page_candidates
 from .dataset_providers import FORMATS, _candidate, _file_format, license_key, match_evidence, search_providers
 
-_URL = re.compile(r"""https://[^\s<>"'，。；）]+""")
-_PROVIDER_ID = re.compile(r"\b(?:uci\s*(?:dataset\s*)?(?:id\s*)?[:#]?\s*\d+|(?:openml|zenodo)\s*[:#]\s*\d+)", re.I)
-_PREFERENCE = re.compile(r"优先|尽量|例如|比如|prefer|for example|such as", re.I)
-_REQUIRED = re.compile(r"必须|只能|仅使用|明确使用|使用|指定|\b(?:must|only|use|required)\b", re.I)
-_DIGEST = re.compile(r"\b[0-9a-fA-F]{64}\b")
-
-# 对照 UCI 官方 CSV 的 569 行逐行核对过 30 个浮点字段和标签。
-_WDBC = {
-    "canonical_dataset_id": "uci:17",
-    "upstream_url": "https://archive.ics.uci.edu/static/public/17/data.csv",
-    "upstream_sha256": "3487b754ff02c93cdc8a18afafe223961d9cfbfdb932e57483e52581042767d7",
-    "representation_sha256": "f7ee5060cbc855823cddf2ca49957863f76f1e5ee7fdc63220aa83b9074009e7",
-    "omitted_columns": ["ID"],
-    "label_mapping": {"M": 0, "B": 1},
-}
-
-
 def builtin_equivalence(ref: str) -> dict | None:
-    """以实际数据和字段指纹确认本机 Diagnostic 与官方发布等价。"""
-    if ref != "sklearn.breast_cancer":
+    """通过 Catalog 声明和实际数据验证可本地加载的等价表示。"""
+    config = EQUIVALENCE_CONFIGS.get(ref)
+    if not config:
         return None
-    bundle = load_dataset_bundle(ref)
-    names = list(bundle.feature_names)
-    checksum = dataset_digest({"fields": names, "features": bundle.data.tolist(),
-                               "target": bundle.target.tolist(), "labels": list(bundle.target_names)})
-    if checksum != _WDBC["representation_sha256"]:
-        return None
-    variables = ["radius", "texture", "perimeter", "area", "smoothness", "compactness",
-                 "concavity", "concave_points", "symmetry", "fractal_dimension"]
-    field_map = dict(zip((f"{name}{group}" for group in (1, 2, 3) for name in variables), names, strict=True))
-    return {**deepcopy(_WDBC), "field_mapping": {**field_map, "Diagnosis": "target"}}
+    local = load_dataset_bundle(ref)
+    names = [*local.feature_names, "target"]
+    artifact = config["upstream_fixture"]
+    identities = {"canonical_dataset_id": config["canonical_dataset_id"]}
+    classes = {str(index): str(label) for index, label in enumerate(local.target_names)}
+    result = verify_equivalence(
+        config, {**identities, **config["upstream"]}, {**identities, **config["representation"], "target_classes": classes},
+        records(artifact, {"format": "csv"}),
+        (dict(zip(names, [*row, label], strict=True)) for row, label in
+         zip(local.data.tolist(), local.target.tolist(), strict=True)),
+        upstream_file=artifact,
+    )
+    return result
 
 
 def _url_identity(url: str) -> str | None:
@@ -171,7 +159,7 @@ def _builtin_candidate(row: dict, request: dict, source: str) -> dict | None:
         return None
     exact_builtin = source == row["builtin_source"]
     equivalence = builtin_equivalence(row["dataset_id"]) if row["canonical_id"] != row["dataset_id"] else None
-    if row["canonical_id"] != row["dataset_id"] and not equivalence and not exact_builtin:
+    if row["canonical_id"] != row["dataset_id"] and (not equivalence or equivalence["verification_status"] != "VERIFIED"):
         return None
     implementation = _candidate(
         "sklearn", row["dataset_id"], row["name"], url=row["builtin_source"], file_type="csv",
@@ -205,8 +193,9 @@ def _evaluate(row: dict, request: dict, deadline: float, byte_limit: int, probe,
     fields = row.get("fields", [])
     targets = {field["name"].casefold() for field in fields if field["role"] == "target"}
     requested_target = request["target"] or request["planned_target"]
-    if requested_target and requested_target.casefold() == "diagnosis" and row.get("equivalence"):
-        requested_target = "target"
+    if requested_target and row.get("equivalence"):
+        mapping = row["equivalence"].get("field_mapping", {})
+        requested_target = mapping.get(requested_target, requested_target)
     if row.get("canonical_dataset_id") in request["excluded_identities"]:
         reason = "IDENTITY_EXCLUDED"
     elif (row["provider"] in request["excluded_providers"] or

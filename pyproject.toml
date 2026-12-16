@@ -13,6 +13,7 @@ dependencies = [
   "jsonschema>=4.0",
   "openai>=1.60,<3",
   "python-dotenv>=1.0",
+  "urllib3>=2.2,<3",
   "numpy>=2.0,<3",
   "pandas>=2.2,<3",
 ]
@@ -43,3 +44,4 @@ da_worker = [
   "web/*.md",
 ]
 "scientist_core.supervisor" = ["evaluators.yaml", "evaluators/*.py"]
+"scientist_core.research" = ["data/*.csv", "data/*.md"]

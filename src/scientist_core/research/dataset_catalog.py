@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from functools import lru_cache
+from pathlib import Path
 import re
 import unicodedata
 
@@ -35,7 +36,8 @@ def _entry(dataset_id: str, name: str, task_type: str, *, aliases=(), canonical_
 
 
 DATASETS = (
-    _entry("sklearn.iris", "Iris", "classification", aliases=("Iris flowers",), domains=("botany",)),
+    _entry("sklearn.iris", "Iris", "classification", aliases=("Iris flowers",), domains=("botany",),
+           source_page=_UCI_ROOT + "53/iris", license_name="CC BY 4.0"),
     _entry("sklearn.wine", "Wine Recognition", "classification", aliases=("Wine",), domains=("chemistry",),
            source_page=_UCI_ROOT + "109/wine", license_name="CC BY 4.0"),
     _entry("sklearn.breast_cancer", "Breast Cancer Wisconsin (Diagnostic)", "classification",
@@ -59,6 +61,39 @@ DATASETS = (
            rows=699, feature_count=9, id_columns=("Sample_code_number",), domains=("medical",),
            upstream_target_classes={"2": "benign", "4": "malignant"}),
 )
+
+
+# 权威 CSV 按原始字节保存，供离线校验用。字段列表与目标编码出自两个数据发布方。
+_WDBC_FIELDS = ("radius", "texture", "perimeter", "area", "smoothness", "compactness",
+                "concavity", "concave_points", "symmetry", "fractal_dimension")
+EQUIVALENCE_CONFIGS = {
+    "sklearn.breast_cancer": {
+        "config_version": "wdbc-uci-sklearn-v1",
+        "canonical_dataset_id": "uci:17",
+        "upstream": {"provider": "uci", "provider_dataset_id": "17", "version": "uci-17-pinned-3487b754",
+                     "source": "https://archive.ics.uci.edu/static/public/17/data.csv"},
+        "upstream_fixture": Path(__file__).with_name("data") / "uci-17.csv",
+        "representation": {"provider": "sklearn", "provider_dataset_id": "sklearn.breast_cancer",
+                           "version": "sklearn-wdbc-ordered"},
+        "source_artifact_sha256": "3487b754ff02c93cdc8a18afafe223961d9cfbfdb932e57483e52581042767d7",
+        "field_mapping": {
+            **{f"{name}{group}": prefix + name.replace("_", " ")
+               for group, prefix in enumerate(("mean ", "", "worst "), 1) for name in _WDBC_FIELDS},
+            "Diagnosis": "target",
+        },
+        "target_column": "Diagnosis",
+        "label_mapping": {"M": 0, "B": 1},
+        "target_classes": {"0": "malignant", "1": "benign"},
+        "omitted_columns": ["ID"],
+        "alignment": {
+            "method": "ordered",
+            "evidence": "scikit-learn documents a copy of the UCI Diagnostic release, and declaration pins the official CSV order.",
+        },
+        "transformation_description": "删除 UCI ID，按原样本顺序重命名特征，M 映射到 0，B 映射到 1。",
+    },
+}
+for _field in _WDBC_FIELDS:
+    EQUIVALENCE_CONFIGS["sklearn.breast_cancer"]["field_mapping"][f"{_field}2"] = _field.replace("_", " ") + " error"
 
 
 @lru_cache(maxsize=len(DATASETS))
