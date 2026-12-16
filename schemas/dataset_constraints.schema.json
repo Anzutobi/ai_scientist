@@ -1,0 +1,54 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.local/ai_scientist/dataset_constraints.schema.json",
+  "title": "Dataset Constraint Rules",
+  "type": "array",
+  "maxItems": 64,
+  "items": {
+    "type": "object",
+    "required": [
+      "kind",
+      "value",
+      "evidence"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "kind": {
+        "enum": [
+          "require_identity",
+          "exclude_identity",
+          "prefer_identity",
+          "require_provider",
+          "exclude_provider",
+          "source",
+          "revision",
+          "file",
+          "sha256",
+          "target",
+          "format",
+          "license",
+          "domain",
+          "modality",
+          "alternative",
+          "alternative_domain",
+          "alternative_modality",
+          "alternative_license",
+          "query",
+          "offline",
+          "no_paid_apis",
+          "ambiguity"
+        ]
+      },
+      "value": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+      },
+      "evidence": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 1500
+      }
+    }
+  }
+}
