@@ -344,19 +344,51 @@ def _dataset_manifest(resource: dict, source: str, facts: dict, raw_hash: str, d
         warnings.add(license_state)
     if license_state == "LICENSE_RESTRICTED":
         raise ValueError("LICENSE_RESTRICTED · 数据使用许可不符合实验要求")
-    fields = metadata.get("fields", [])
+    schema = _dataset_columns(resource, facts["column_names"], metadata.get("fields", []))
     return {
-        **metadata, **facts, "requested_ref": metadata.get("requested_ref", resource["ref"]),
+        **metadata, **facts, **schema, "requested_ref": metadata.get("requested_ref", resource["ref"]),
         "canonical_dataset_id": metadata.get("canonical_dataset_id"),
         "source_url": source, "provider_version": resource.get("revision"),
         "license": resource.get("license") or metadata.get("license"), "license_status": license_state,
         "warnings": sorted(warnings), "format": resource["format"],
         "target_column": resource.get("target"),
-        "id_columns": [row["name"] for row in fields if row["role"] == "id"],
         "source_sha256": raw_hash, "normalized_sha256": digest, "source_bytes": count,
         "container_format": resource.get("container_format"), "container_member": resource.get("container_member"),
         "retrieved_at": now_iso(),
     }
+
+
+def _dataset_columns(dataset: dict, actual: list[str], declared: list[dict]) -> dict:
+    """核对实际字段和平台角色，给审核与执行提供同一组输入范围。"""
+    official = {row["name"]: row for row in declared}
+    target = dataset.get("target")
+    ids, features, fields, issues = [], [], [], []
+    missing = sorted(official.keys() - set(actual))
+    if missing:
+        issues.append("DATA_SCHEMA_INVALID · 官方字段缺失 " + "、".join(missing[:20]))
+    official_targets = {name for name, row in official.items() if row["role"] == "target"}
+    if target and (target not in actual or official_targets and target not in official_targets):
+        issues.append("DATA_SCHEMA_INVALID · 目标列与实际字段或官方定义冲突")
+    for name in actual:
+        field = official.get(name)
+        if field:
+            role = field["role"]
+        elif name == target:
+            role = "target"
+        else:
+            role = "id" if _identifier_column(name) else "feature"
+        fields.append({"name": name, **(field or {}), "role": role,
+                       "role_source": "OFFICIAL" if field else "INFERRED"})
+        if role == "id":
+            ids.append(name)
+        elif role in {"feature", "unknown"} and name != target:
+            features.append(name)
+    selected = dataset.get("features")
+    if selected and _resolve_columns(selected, actual) is None:
+        # 旧的内置 feature_N 计划仍可继续，具体转换在 load_rows 执行。
+        if not dataset["source"].startswith("builtin:") or not all(re.fullmatch(r"feature_\d+", name) for name in selected):
+            issues.append("DATA_SCHEMA_INVALID · 缺少协议指定的特征")
+    return {"fields": fields, "id_columns": ids, "feature_columns": features, "schema_issues": issues}
 
 
 def _write_builtin(ref: str, destination: Path, limit: int, deadline: float) -> int:
@@ -411,6 +443,15 @@ def load_rows(directory: Path, config: dict) -> tuple[list[dict], list | None, d
         names = [feature_names[int(name.split("_")[-1])] if int(name.split("_")[-1]) < len(feature_names)
                  else name for name in names]
     resolved_names = _resolve_columns(names, actual_names) if names else None
+    manifest_path = directory / "resources/manifest.json"
+    snapshot = read_json(manifest_path).get("dataset", {}) if manifest_path.is_file() else {}
+    schema = snapshot or _dataset_columns(dataset, actual_names, dataset.get("source_metadata", {}).get("fields", []))
+    if schema.get("schema_issues"):
+        raise ValueError("；".join(schema["schema_issues"]))
+    restricted = {row["name"] for row in schema.get("fields", [])
+                  if row["role"] in {"id", "metadata", "ignore", "target"}}
+    if resolved_names and restricted.intersection(resolved_names):
+        raise ValueError("DATA_SCHEMA_INVALID · 指定的输入包含 ID、目标或排除字段")
     if names and (target in names or resolved_names is None):
         raise ValueError("数据缺少指定特征列，或特征包含目标字段")
     if names is None:
@@ -419,7 +460,7 @@ def load_rows(directory: Path, config: dict) -> tuple[list[dict], list | None, d
     else:
         excluded = set()
     features = [{key: value for key, value in row.items()
-                 if key != target and key not in excluded and (not names or key in resolved_names)}
+                 if key != target and key not in excluded and key not in restricted and (not names or key in resolved_names)}
                 for row in rows]
     if any(not row for row in features):
         raise ValueError("数据记录缺少输入特征")

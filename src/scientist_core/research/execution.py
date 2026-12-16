@@ -288,7 +288,8 @@ class SupervisorAdapter:
         resource = next((item for item in manifest["files"] if item["path"] == "dataset"), None)
         if resource is None:
             raise ExecutionError("FAILED_POLICY", "正式数据集清单缺少 dataset 文件")
-        generator = DatasetAuditGenerator(spec["generated_plan"]["dataset"], spec["task_type"])
+        generator = DatasetAuditGenerator(spec["generated_plan"]["dataset"], spec["task_type"], manifest.get("dataset"))
+        resource = {**resource, **({"dataset": manifest["dataset"]} if manifest.get("dataset") else {})}
         task = AnalysisTaskSpec(
             task_id=f"dataset-audit-{directory.name}",
             research_id=research_id,

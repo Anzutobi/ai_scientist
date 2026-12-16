@@ -15,25 +15,56 @@ ROW_LIMIT = 10_000
 COLUMN_SUMMARY_LIMIT = 12
 
 
+def _arff_rows(handle):
+    """把常用 ARFF 类型转换为和训练入口相同的标量。"""
+    from scipy.io.arff import loadarff
+
+    values, _ = loadarff(handle)
+    for row in values:
+        decoded = {}
+        for name in values.dtype.names:
+            value = row[name].item()
+            if isinstance(value, bytes):
+                value = value.decode("utf-8")
+            decoded[name] = None if value == "?" or isinstance(value, float) and math.isnan(value) else value
+        yield decoded
+
+
+def _parquet_rows(path):
+    """分批读取审计所需的 Parquet 行。"""
+    from pyarrow.parquet import ParquetFile
+
+    for batch in ParquetFile(path).iter_batches(batch_size=2048):
+        yield from batch.to_pylist()
+
+
 @contextmanager
 def records(path, spec):
-    """按正式训练的输入格式读取对象记录，保留结构错误供审核发现。"""
+    """按训练使用的格式读取对象记录，保留结构错误供审核。"""
+    kind = spec["format"]
+    if kind == "parquet":
+        yield _parquet_rows(path)
+        return
     with path.open(encoding="utf-8-sig", newline="") as handle:
-        if spec["format"] == "csv":
-            reader = csv.DictReader(handle, delimiter=spec.get("delimiter", ","), strict=True)
-            fields = [name for name in (reader.fieldnames or []) if name and name.strip()]
-            reader.fieldnames = fields
-            if not fields or not all(fields) or len(set(fields)) != len(fields):
-                raise ValueError("CSV 表头为空或存在重复列")
-            yield ({name: value for name, value in row.items() if name in fields}
-                   for row in reader)
-        elif spec["format"] == "jsonl":
+        if kind in {"csv", "tsv"}:
+            reader = csv.reader(handle, delimiter="\t" if kind == "tsv" else spec.get("delimiter", ","), strict=True)
+            header = next(reader, [])
+            fields = {index: name for index, name in enumerate(header) if name.strip()}
+            if not fields or len(set(fields.values())) != len(fields):
+                raise ValueError("表头为空或存在重复列")
+            yield ({name: csv_scalar(row[index]) for index, name in fields.items()} if len(row) == len(header) else None
+                   for row in reader if row)
+        elif kind == "jsonl":
             yield (json.loads(line) for line in handle if line.strip())
-        else:
+        elif kind == "json":
             value = json.load(handle)
             if not isinstance(value, list):
                 raise ValueError("JSON 数据需要记录数组")
             yield value
+        elif kind == "arff":
+            yield _arff_rows(handle)
+        else:
+            raise ValueError("不支持的数据格式")
 
 
 def missing(value):
@@ -85,7 +116,13 @@ def audit(path, spec):
     target = spec.get("target")
     features = spec.get("features")
     task_type = spec["task_type"]
-    problems = set()
+    manifest = spec.get("dataset_manifest", {})
+    problems = set(manifest.get("schema_issues", []))
+    excluded = {row["name"] for row in manifest.get("fields", [])
+                if row["role"] in {"id", "ignore", "metadata", "target"}} | set(manifest.get("id_columns", []))
+    signatures = {}
+    constant_candidates = {}
+    parse_failed = False
     if not target and task_type != "clustering":
         problems.add("监督实验未指定目标列")
     if target and features and target in features:
@@ -109,8 +146,6 @@ def audit(path, spec):
                 if not isinstance(row, dict) or None in row:
                     problems.add("数据包含非对象记录或 CSV 列数错误")
                     continue
-                if spec["format"] == "csv":
-                    row = {name: csv_scalar(value) for name, value in row.items()}
                 canonical = json.dumps(row, ensure_ascii=False, sort_keys=True, allow_nan=False)
                 signature = hashlib.sha256(canonical.encode("utf-8")).digest()
                 duplicates += signature in seen_rows
@@ -124,11 +159,14 @@ def audit(path, spec):
                             problems.add("回归目标含非有限数值")
                 used = (resolve_columns(features, row.keys()) if features is not None else {
                     name for name, value in row.items()
-                    if name != target and not _identifier_column(name) and not missing(value)
+                    if name != target and name not in excluded and not _identifier_column(name) and not missing(value)
                 })
                 if not used or not used <= row.keys():
                     problems.add("数据缺少协议指定的输入特征")
                     used = set()
+                if unexpected := used.intersection(excluded):
+                    problems.add("协议的输入列包含 ID、目标或排除字段")
+                    used -= unexpected
                 checked_features.update(used)
                 if task_type == "clustering":
                     if first_features is None:
@@ -140,12 +178,17 @@ def audit(path, spec):
                         problems.add("聚类输入需要列一致的有限数值")
                 for name, value in row.items():
                     columns.add(name)
+                    serialized = json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False)
+                    signatures.setdefault(name, hashlib.sha256()).update((serialized + "\n").encode())
                     if not missing(value):
+                        first_value, same = constant_candidates.get(name, (serialized, True))
+                        constant_candidates[name] = first_value, same and serialized == first_value
                         counts[name] += 1
                         types.setdefault(name, set()).add(type(value).__name__)
                         if name in used and not missing(label) and type(value) is type(label) and value == label:
                             matching_targets[name] += 1
-    except (csv.Error, OSError, ValueError, RecursionError):
+    except (csv.Error, OSError, ValueError, RecursionError, ImportError, NotImplementedError):
+        parse_failed = True
         problems.add("数据文件无法按约定格式解析")
 
     if rows < 12:
@@ -163,6 +206,11 @@ def audit(path, spec):
                    if rows >= 12 and len(labels) > 1 and matching_targets[name] == rows)
     if leaks:
         problems.add("存在与目标列逐行相同的输入特征")
+    checksums = {}
+    for name in sorted(checked_features):
+        if counts[name] == rows:
+            checksums.setdefault(signatures[name].hexdigest(), []).append(name)
+    duplicate_columns = [group for group in checksums.values() if len(group) > 1]
     summarized = sorted(columns, key=lambda name: (name != target, counts[name], name))[:COLUMN_SUMMARY_LIMIT]
     return {
         "rows_checked": rows,
@@ -171,6 +219,14 @@ def audit(path, spec):
         "columns": [{"name": name[:100], "types": sorted(types.get(name, ())), "missing": rows - counts[name]}
                     for name in summarized],
         "duplicate_rows": duplicates,
+        "constant_columns": sorted(name for name, (_, same) in constant_candidates.items() if same),
+        "duplicate_columns": duplicate_columns,
+        "excluded_id_columns": sorted(name for name in excluded if name in columns and name != target),
+        "dataset_identity": {name: manifest[name] for name in ("canonical_dataset_id", "provider", "license_status")
+                             if name in manifest},
+        "data_status": "DATA_PARSE_FAILED" if parse_failed else
+                       "DATA_SCHEMA_INVALID" if manifest.get("schema_issues") else
+                       "UNSUITABLE" if problems else "SOURCE_AVAILABLE",
         "target_missing": missing_targets,
         "target_distinct": len(labels) if target else None,
         "class_counts_range": [min(labels.values()), max(labels.values())]

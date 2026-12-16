@@ -408,6 +408,13 @@ def _experiment(lines: list[str], directory: Path, report: Path, node: dict, hea
             link = Path(os.path.relpath(assets.parent, report.parent)).as_posix()
             lines.append(f"- 实验资源 · [数据和资产快照]({link}/manifest.json)")
             resource_manifest = _optional_json(assets)
+            if dataset := resource_manifest.get("dataset"):
+                identity = dataset.get("canonical_dataset_id") or dataset.get("requested_ref") or "未知"
+                lines.append(f"- 数据集 {identity} · 来源 {dataset.get('provider') or '显式文件'} · "
+                             f"版本 {dataset.get('provider_version') or '未声明'} · "
+                             f"许可证 {dataset.get('license') or '未知'}（{dataset['license_status']}）")
+                if dataset.get("warnings"):
+                    lines.append(f"- 数据来源提醒 · {'、'.join(dataset['warnings'])}")
             dataset_audit = resource_manifest.get("dataset_audit")
             if dataset_audit:
                 if dataset_audit.get("scope") == "research":

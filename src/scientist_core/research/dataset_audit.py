@@ -20,11 +20,20 @@ from ..supervisor.analysis_artifact_gate import read_approved_analysis
 class DatasetAuditGenerator:
     """驱动 DA Worker 运行一个登记的统计 Skill，并交付机器可读结果。"""
 
-    def __init__(self, dataset: dict, task_type: str) -> None:
+    def __init__(self, dataset: dict, task_type: str, manifest: dict | None = None) -> None:
         """从冻结实验配置选择统计所需的字段。"""
         self.arguments = {name: dataset[name] for name in ("format", "target", "features", "delimiter")
                           if name in dataset}
         self.arguments["task_type"] = task_type
+        if manifest:
+            keys = ("canonical_dataset_id", "provider", "provider_version", "license_status", "target_column",
+                    "id_columns", "feature_columns", "fields", "schema_issues", "target_classes",
+                    "normalized_sha256", "rows", "columns")
+            self.arguments["dataset_manifest"] = {key: manifest[key] for key in keys if key in manifest}
+            if (features := dataset.get("features")) and dataset["source"].startswith("builtin:"):
+                columns = manifest.get("feature_columns", [])
+                if all(re.fullmatch(r"feature_\d+", name) and int(name[8:]) < len(columns) for name in features):
+                    self.arguments["features"] = [columns[int(name[8:])] for name in features]
 
     def next_action(self, *, request, prepared, skills, history):
         """发出一次统计调用，随后只接受此次成功调用的 JSON。"""
@@ -103,7 +112,8 @@ def prepare_innovation_dataset(
     if resource is None:
         raise DataAnalysisError("创新数据快照缺少 dataset 资源")
 
-    generator = DatasetAuditGenerator(config["dataset"], config["task_type"])
+    generator = DatasetAuditGenerator(config["dataset"], config["task_type"], manifest.get("dataset"))
+    resource = {**resource, **({"dataset": manifest["dataset"]} if manifest.get("dataset") else {})}
     task_spec = AnalysisTaskSpec(
         task_id=f"dataset-audit-{hypothesis['hypothesis_id']}",
         research_id=state["run_id"], hypothesis_id=hypothesis["hypothesis_id"],
@@ -150,7 +160,8 @@ def prepare_innovation_dataset(
         record, receipt = result["record"], result["receipt"]
         stats = read_json(result["answer_path"])
 
-    quality = {"verdict": "FAILED" if stats.get("blockers") else "PASSED", "blockers": stats.get("blockers", [])}
+    quality = {"verdict": "FAILED" if stats.get("blockers") else "PASSED", "blockers": stats.get("blockers", []),
+               **({"data_status": stats["data_status"]} if stats.get("data_status") else {})}
     fit = research_data_fit(brief, hypothesis, stats, resource)
     if quality["blockers"]:
         assessment = {"verdict": "UNSUITABLE", "reason": "；".join(quality["blockers"])}
@@ -196,7 +207,8 @@ def load_innovation_dataset_audit(root: Path, hypothesis: dict, *, require_suita
         raise DataAnalysisError("数据质量审核未批准当前 Idea")
     verify_resources(root, manifest)
     stats = read_json(folder / "answer.md")
-    return {"audit": audit, "statistics": stats, "resource": dataset}
+    return {"audit": audit, "statistics": stats,
+            "resource": {**dataset, **({"dataset": manifest["dataset"]} if manifest.get("dataset") else {})}}
 
 
 def _audit_directory(root: Path, audit: dict) -> Path:
