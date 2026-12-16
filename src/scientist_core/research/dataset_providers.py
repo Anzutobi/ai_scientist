@@ -304,12 +304,12 @@ def _zenodo(query: str, deadline: float, get) -> list[dict]:
 class WebSearchProvider:
     """通过可选 Brave Search API 提供落地页线索，候选下载仍由 Resolver 核验。"""
 
-    def search(self, query: str, deadline: float, get) -> tuple[str, list[dict]]:
+    def search(self, query: str, deadline: float, get, *, suffix: str = " dataset") -> tuple[str, list[dict]]:
         """使用显式部署凭据查找公开索引。"""
         key = os.environ.get("SCIENTIST_DATASET_WEB_SEARCH_API_KEY", "").strip()
         if not key:
             return "NOT_CONFIGURED", []
-        url = "https://api.search.brave.com/res/v1/web/search?" + urlencode({"q": query + " dataset", "count": 4})
+        url = "https://api.search.brave.com/res/v1/web/search?" + urlencode({"q": query + suffix, "count": 4})
         payload = get(url, deadline, headers={"X-Subscription-Token": key})
         matches = []
         for index, row in enumerate(payload.get("web", {}).get("results", [])[:4], 1):

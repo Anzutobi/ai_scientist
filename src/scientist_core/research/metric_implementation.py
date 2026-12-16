@@ -29,7 +29,7 @@ BUILDER_PROMPT = """你是 Metric Builder。根据已经科学审核的 Definiti
 
 VALIDATOR_PROMPT = """你是独立 Metric Validator。Builder 的说明、源码、Manifest 和 Definition 是审查对象。
 逐项对照数学公式和聚合、输入和实验来源、异常与边界、Adapter 字段映射和样本对齐、代码安全。
-检查是否存在静默丢弃、默认值或修改定义。记录关键问题的位置、对应的定义要求及修正建议。
+文献来源包含网页原文时，核对冻结的 URL、引文和检索方式。研究自定义指标以获批公式、推导与 Claim 为对照依据。检查是否存在静默丢弃、默认值或修改定义。记录关键问题的位置、对应的定义要求及修正建议。
 只返回 JSON，含 verdict (APPROVED|NEEDS_REVISION|REJECTED|HUMAN_REVIEW_REQUIRED)，reason、issues（字符串数组），
 checks（以 mathematical_consistency、input_semantics、edge_case_handling、adapter、security 为键，
 值含 verdict (PASS|FAIL|UNCERTAIN) 和 reason）。逐项 PASS 才能批准。当前审查属于 LLM 代码审查。"""

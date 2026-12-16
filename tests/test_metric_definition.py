@@ -1,8 +1,11 @@
 """验证独立定义审核及其共享 Registry 边界。"""
+from io import BytesIO
 import json
+from urllib.error import HTTPError
 
 import pytest
 
+from scientist_core.contracts.loader import ContractError, now_iso, validate_artifact
 from scientist_core.research.metric_definition import METRIC_DEFINITION_REVIEW
 from scientist_core.research.metric_registry import get_metric_definition, registered_metrics
 from scientist_core.research.protocol_management import ProtocolManagement, digest
@@ -81,3 +84,68 @@ def test_definition_hard_gate(tmp_path, monkeypatch, definition_case, classifica
     assert record["verdict"] == expected
     assert calls == ["charter"]
     assert get_metric_definition("agreement", "1.0") is None
+
+
+def test_research_defined_requires_math_and_derivation(definition_case):
+    """原创定义必须有数学公式和推导，历史文献定义保持原契约。"""
+    _, proposal, _ = definition_case
+    original = {**proposal, "definition_origin": "research_defined",
+                "derivation": "将逐样本正确度按预声明的研究权重归一化。"}
+    original.pop("source_evidence")
+    validate_artifact("metric_definition_proposal", original)
+    for broken in ({k: v for k, v in original.items() if k != "derivation"},
+                   {**original, "source_evidence": proposal["source_evidence"]},
+                   {**original, "definition": {"type": "algorithmic", "variables": {},
+                                              "algorithm_description": "Return a constant."}}):
+        with pytest.raises(ContractError):
+            validate_artifact("metric_definition_proposal", broken)
+
+
+@pytest.mark.parametrize("available", [False, True])
+def test_literature_fallback_requires_downloaded_quote(tmp_path, monkeypatch, definition_case, available):
+    """搜索摘要不构成证据。下载正文时保存原句，并独立审核后发布。"""
+    monkeypatch.setenv("SCIENTIST_METRIC_REGISTRY", str(tmp_path / "registry"))
+    hypothesis, proposal, _ = definition_case
+    proposal["definition_origin"] = "literature_derived"
+    proposal.pop("source_evidence")
+    proposal["display_name"] = "Weighted label agreement"
+    url = "https://en.wikipedia.org/wiki/Agreement"
+    excerpt = "Weighted label agreement is the sum of normalized weights for pairs with equal labels."
+    def indexed(url_used, deadline):
+        assert "/w/api.php?" in url_used
+        return [proposal["display_name"], ["Agreement"], ["this search snippet cannot be evidence"], [url]]
+
+    class Response(BytesIO):
+        status = 200
+        headers = {"Content-Type": "text/html"}
+
+    def opened(url_used, deadline, **kwargs):
+        assert url_used == url
+        if not available:
+            raise HTTPError(url, 404, "Missing", {}, None)
+        return Response(f"<article><p>{excerpt}</p></article>".encode())
+
+    monkeypatch.setattr("scientist_core.capabilities.metric_source_search.get_dataset_metadata", indexed)
+    monkeypatch.setattr("scientist_core.capabilities.metric_source_search.open_public_dataset", opened)
+    calls = []
+
+    def chat(messages):
+        payload = json.loads(messages[-1]["content"])
+        calls.append(payload["protocol_review_kind"])
+        return {"verdict": "APPROVED", "reason": "长段公式与推导经独立核对", "issues": [], "evidence_refs": []}
+
+    task = {"question": "分类标签一致性", "constraints": {"no_paid_apis": True},
+            "budget": {"max_wall_minutes": 10, "max_cost_usd": 0}}
+    protocol = ProtocolManagement(tmp_path, {"created_at": now_iso()}, task, chat, "review-fixture")
+    monkeypatch.setattr(protocol, "_metric_source_candidates", lambda *args: [])
+    record = protocol.review_metric_definition(hypothesis, proposal, [], {"task_type": "classification", "dataset_ref": "test"})
+    assert record["verdict"] == ("APPROVED" if available else "NEEDS_EVIDENCE")
+    registered = get_metric_definition("agreement", "1.0")
+    if available:
+        source, = registered["snapshot"]["sources"]
+        assert source["source_url"] == url and source["quote"] == excerpt
+        assert source["retrieval_method"] == "WIKIMEDIA_OPEN_SEARCH_PAGE"
+        assert calls == ["charter", METRIC_DEFINITION_REVIEW]
+    else:
+        assert calls == ["charter"]
+        assert registered is None

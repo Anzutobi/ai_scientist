@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import time
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ from typing import Callable, Mapping
 
 from ..capabilities.deep_read import deep_read
 from ..capabilities.paper_enrichment import build_paper_evidence
+from ..capabilities.metric_source_search import search_metric_definition
 from ..capabilities.search import Paper, SearchError, search_all, search_crossref
 from ..capabilities.skills import skill_context_for
 from ..contracts.loader import (ContractError, load_schema, load_task, now_iso, read_json, sha256_file,
@@ -476,12 +478,48 @@ class ProtocolManagement:
         write_json_atomic(path, {"query": query, "search": search, "sources": sources})
         return sources
 
+    def _fallback_metric_definition_sources(self, hypothesis_id: str, proposal: dict, candidates: list[dict]) -> list[dict]:
+        """优先用可读取的论文原文，缺少定义时保存网页兜底证据。"""
+        papers = []
+        names = [proposal["display_name"], proposal["metric_id"], *proposal.get("aliases", [])]
+        terms = [set(re.findall(r"[^\W_]+", name.casefold())) for name in names]
+        for row in candidates:
+            for field in row.get("fields", {}).get("metrics", []):
+                if (field.get("evidence_level") == "FULLTEXT_QUOTED" and field.get("locator")
+                        and isinstance(field.get("quote"), str) and len(field["quote"].strip()) >= 12
+                        and str(row.get("source_url") or "").startswith("https://")):
+                    words = set(re.findall(r"[^\W_]+", f"{field.get('value', '')} {field['quote']}".casefold()))
+                    if not any(term and term <= words for term in terms):
+                        continue
+                    papers.append({"paper_id": row["paper_id"], "source_url": row["source_url"],
+                                   "quote": field["quote"], "locator": field["locator"],
+                                   "retrieval_method": "ACADEMIC_FULLTEXT_SEARCH"})
+        if papers:
+            return papers[:6]
+        if self.task.get("constraints", {}).get("offline"):
+            return []
+        path = (hypothesis_directory(self.root, hypothesis_id) / "protocols"
+                / f"metric-web-sources-{proposal['metric_id']}-{proposal['version']}.json")
+        if path.is_file():
+            record = read_json(path)
+            if record.get("proposal_sha256") == digest(proposal) and record["sources"]:
+                return record["sources"]
+        remaining = remaining_seconds(self.state, self.task)
+        if remaining < 2:
+            return []
+        sources = search_metric_definition(
+            proposal["display_name"], time.monotonic() + min(18, remaining / 3),
+            allow_paid=self.task.get("constraints", {}).get("no_paid_apis") is False,
+        )
+        write_json_atomic(path, {"proposal_sha256": digest(proposal), "retrieved_at": now_iso(), "sources": sources})
+        return sources
+
     def review_metric_definition(self, hypothesis: dict, proposal: dict, evidence: list[dict],
                                  entry: dict) -> dict:
         """在评价协议冻结前独立审核科学定义和 Pilot 的数据采集要求。"""
         needs = validate_metric_discovery(hypothesis)
         need = needs[proposal["related_metric_need_id"]]
-        sources, problems = [], []
+        sources, candidates, problems = [], [], []
         try:
             sources = verified_definition_sources(proposal, evidence)
         except ContractError as exc:
@@ -490,14 +528,16 @@ class ProtocolManagement:
             try:
                 sources = verified_definition_sources(proposal, evidence)
             except ContractError:
-                problems.append(issue("definition.sources", str(exc), "选择支持公式或算法定义的全文原句"))
+                sources = self._fallback_metric_definition_sources(hypothesis["hypothesis_id"], proposal, candidates)
+            if not sources:
+                problems.append(issue("definition.sources", str(exc), "选择支持公式或算法定义的可核对原文"))
         definition = definition_snapshot(proposal, sources)
         if entry["task_type"] not in definition["task_types"]:
             problems.append(issue("definition.task_types", "定义不适用于当前任务类型", "提交适用于当前任务的定义"))
         draft = {
             "hypothesis_id": hypothesis["hypothesis_id"], "definition": definition,
             "definition_sha256": digest(definition), "metric_need": need,
-            "source_evidence_refs": sorted({row["paper_id"] for row in sources}),
+            "source_evidence_refs": sorted({row["paper_id"] for row in sources if row.get("paper_id")}),
             "claims": [claim for claim in hypothesis.get("scientific_claims", [])
                        if claim["claim_id"] in need["related_claim_ids"]],
         }
@@ -1542,6 +1582,8 @@ class ProtocolManagement:
             reviewer += (
                 "\nMETRIC_DEFINITION_REVIEW 独立审核科学定义，无需实现代码。核对公式、变量、来源引文是否"
                 "实际支持定义、与 Claim 构念的一致性、任务前提、原始输入及采集可行性，以及聚合、方向、范围、单位和边界。"
+                "literature_derived 的网页来源是全文检索后的兜底，审核页面中的原句是否足以支持公式及边界。"
+                "research_defined 是本研究提出的度量，按公式、变量、推导和实验假说判断科学性，无需同一指标的外部出处。"
                 "定义通过只代表允许冻结科学定义和数据采集要求。证据不足用 NEEDS_EVIDENCE，"
                 "根本不适用且无法修订时用 REJECTED 并给出阻断理由。"
             )

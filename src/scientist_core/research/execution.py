@@ -296,12 +296,16 @@ class SupervisorAdapter:
     def _check_metric_revision_source(source: Path, spec: dict) -> None:
         """只允许从同一科学和训练协议下未评分的 Pilot 接续。"""
         old = read_json(source / "experiment_spec.json")
+        verify_binding(old)
         checkpoint = read_json(source / "metric_preparation.json")
+        request = checkpoint.get("request", {})
+        name = request.get("metric_id")
+        old_hashes, new_hashes = old.get("metric_definition_hashes", {}), spec.get("metric_definition_hashes", {})
+        changed = {key for key in old_hashes.keys() | new_hashes.keys() if old_hashes.get(key) != new_hashes.get(key)}
         ignored = {"experiment_id", "generated_plan", "protocol_binding", "metric_definition_hashes", "metric_bindings"}
         if (old["experiment_kind"] != "PILOT" or spec["experiment_kind"] != "PILOT"
-                or checkpoint["status"] != "NEEDS_DEFINITION_REVISION"
-                or checkpoint["request"]["definition_sha256"] not in old.get("metric_definition_hashes", {}).values()
-                or old.get("metric_definition_hashes") == spec.get("metric_definition_hashes")
+                or checkpoint["status"] != "NEEDS_DEFINITION_REVISION" or name not in old_hashes or name not in new_hashes
+                or request.get("definition_sha256") != old_hashes[name] or changed != {name}
                 or any((cell / "verified.json").exists() for cell in source.glob("cell-*"))
                 or any(old.get(key) != spec.get(key) for key in old.keys() | spec.keys() if key not in ignored)
                 or {key: value for key, value in old["generated_plan"].items() if key != "metrics"} !=
@@ -330,7 +334,10 @@ class SupervisorAdapter:
             if any(sha256_file(prior / name) != sha256_file(cell / name)
                    for name in ("split.json", "worker/training_data.json", "worker/experiment_spec.json")):
                 return False
-            training = read_json(prior / "worker/training.json")
+            training_path = prior / "worker/training.json"
+            if sha256_file(training_path) != checkpoint["training_records"][cell.name]:
+                raise ExecutionError("FAILED_POLICY", "原始训练记录发生改动")
+            training = read_json(training_path)
             arm = manifest["provenance"]["arm"]
             code_name = f"code/worker_{arm}.py"
             if training["resources_sha256"] != resource_hash:
@@ -446,7 +453,7 @@ class SupervisorAdapter:
                 if isinstance(exc, MetricDefinitionRevision):
                     checkpoint.update(request=exc.request, artifact_manifests={
                         cell.name: sha256_file(cell / MANIFEST_NAME) for cell in cells
-                    })
+                    }, training_records={cell.name: sha256_file(cell / "worker/training.json") for cell in cells})
                 write_json_atomic(directory / "metric_preparation.json", checkpoint)
                 raise
             write_json_atomic(directory / PILOT_BINDINGS_FILE, bindings)

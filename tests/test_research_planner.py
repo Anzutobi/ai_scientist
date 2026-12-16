@@ -169,6 +169,22 @@ class PlannerTests(unittest.TestCase):
             ResearchPlanner._validate_hypothesis(idea, {"EV_001", "EV_002"}, self.brief())
         self.assertEqual(caught.exception.field_path, "metric_definition_proposals")
 
+    def test_metric_need_blocks_automatic_builtin_recipe_replacement(self):
+        """同一指标的 Claim 已登记现有测量不足时，明确退回给 Planner。"""
+        idea = hypothesis()
+        idea["generated_plan"] = {"metrics": {"accuracy": {"recipe": "lifecycle"}}}
+        idea["metric_needs"] = [{
+            "need_id": "group_agreement", "related_claim_ids": ["C1"],
+            "construct": "classification_performance", "needed_measurement": "Worst-group agreement.",
+            "why_existing_insufficient": "Pooled accuracy hides shifts in the smallest group.",
+            "required_observations": ["group labels"], "required_data_acquisition": ["collect group labels"],
+            "priority": "PRIMARY", "status": "OPEN",
+        }]
+        with self.assertRaisesRegex(PlannerError, "独立 metric_id") as caught:
+            ResearchPlanner._validate_hypothesis(idea, {"EV_001", "EV_002"}, self.brief())
+        self.assertEqual(caught.exception.field_path, "generated_plan.metrics.accuracy")
+        self.assertEqual(idea["generated_plan"]["metrics"]["accuracy"]["recipe"], "lifecycle")
+
     def test_normalized_builtin_still_requires_compatible_direction_and_parameters(self):
         """纠正配方后继续执行当前验证规则。"""
         for name, direction, task_type, message in (

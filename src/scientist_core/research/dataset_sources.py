@@ -32,6 +32,7 @@ _API_QUERIES = {
     ("archive.ics.uci.edu", "/api/dataset"): {"id"},
     ("zenodo.org", "/api/records"): {"q", "size"},
     ("api.search.brave.com", "/res/v1/web/search"): {"q", "count"},
+    ("en.wikipedia.org", "/w/api.php"): {"action", "namespace", "search", "limit", "format", "redirects"},
 }
 
 
@@ -44,8 +45,8 @@ def validate_public_dataset_url(url: str, *, redirect: bool = False, metadata: b
     hosts = _HOSTS | _STORAGE_HOSTS if redirect else _HOSTS
     if allowed_host:
         hosts = hosts | {allowed_host}
-    if metadata and address.path == "/res/v1/web/search":
-        hosts = hosts | {"api.search.brave.com"}
+    if metadata and (address.hostname, address.path) in _API_QUERIES:
+        hosts = hosts | {address.hostname}
     if (address.scheme != "https" or address.hostname not in hosts or address.username is not None
             or address.password is not None or address.port not in (None, 443) or address.fragment):
         raise ValueError("公开数据集需要来自受支持平台的匿名 HTTPS 文件链接")

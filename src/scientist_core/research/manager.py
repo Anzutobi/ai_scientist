@@ -1522,7 +1522,7 @@ class ExperimentManager:
         if not path.is_file():
             return []
         refs = {source["paper_id"] for proposal in hypothesis.get("metric_definition_proposals", [])
-                for source in proposal["source_evidence"]}
+                for source in proposal.get("source_evidence", [])}
         return benchmark_rows(path, self.root / "literature" / "evidence.jsonl",
                               hypothesis["related_evidence_ids"], metric_refs=refs)
 
@@ -1622,7 +1622,9 @@ class ExperimentManager:
         branch_observed = any(row.get("hypothesis_id") == hypothesis_id and
                               (row.get("result_visibility") or row.get("result") or row.get("assessment"))
                               for row in tree["nodes"])
-        if self.protocol is None or node["spec"]["experiment_kind"] != "PILOT" or branch_observed:
+        directory = experiment_directory(self.root, self.state, node)
+        has_cell_scores = any((cell / "verified.json").is_file() for cell in directory.glob("cell-*"))
+        if self.protocol is None or node["spec"]["experiment_kind"] != "PILOT" or branch_observed or has_cell_scores:
             tree.update(status="COMPONENT_PAUSED", termination_reason="指标定义修订需要人工复核 · " + request["reason"])
             self._save(tree, "METRIC_DEFINITION_REVISION_PAUSED", node["run_id"])
             return

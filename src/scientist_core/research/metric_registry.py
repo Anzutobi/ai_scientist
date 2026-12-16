@@ -9,7 +9,7 @@ import re
 from tempfile import NamedTemporaryFile
 
 from ..contracts.loader import now_iso, read_json
-from .metric_definition import METRIC_DEFINITION_REVIEW
+from .metric_definition import METRIC_DEFINITION_REVIEW, definition_origin_supported
 from .generated_evaluator import AUDIT_METRICS, DIRECTIONS, PROBABILITY_METRICS, validate_metrics
 
 METRIC_CONSTRUCTS = {
@@ -280,7 +280,8 @@ def get_metric_definition(metric_id: str, version: str) -> dict | None:
     record = read_json(path)
     snapshot = record["snapshot"]
     review = record["definition_review"]
-    if (snapshot.get("metric_id") != metric_id or snapshot.get("version") != version
+    if (not definition_origin_supported(snapshot)
+            or snapshot.get("metric_id") != metric_id or snapshot.get("version") != version
             or record.get("definition_status") != "APPROVED"
             or _digest(snapshot) != record.get("definition_sha256")
             or _digest(review) != record.get("definition_review_sha256")
@@ -303,7 +304,7 @@ def publish_metric_definition(review: dict) -> dict:
     draft = review.get("draft") or {}
     definition = draft.get("definition")
     if (review.get("kind") != METRIC_DEFINITION_REVIEW or review.get("verdict") != "APPROVED"
-            or review.get("agent_reviewed") is not True or not definition or not definition.get("sources")
+            or review.get("agent_reviewed") is not True or not definition or not definition_origin_supported(definition)
             or review.get("record_sha256") != _digest({k: v for k, v in review.items() if k != "record_sha256"})
             or _digest(draft) != review.get("draft_sha256") or _digest(definition) != draft.get("definition_sha256")):
         raise ValueError("只接受可追溯的 APPROVED 指标定义审核")

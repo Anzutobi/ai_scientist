@@ -19,8 +19,7 @@
     "data_acquisition_requirements",
     "applicability",
     "edge_cases",
-    "limitations",
-    "source_evidence"
+    "limitations"
   ],
   "properties": {
     "related_metric_need_id": {
@@ -300,9 +299,74 @@
           }
         }
       },
-      "minItems": 1,
+      "minItems": 0,
       "maxItems": 8,
       "uniqueItems": true
+    },
+    "definition_origin": {
+      "enum": [
+        "literature_derived",
+        "research_defined"
+      ]
+    },
+    "derivation": {
+      "type": "string",
+      "minLength": 12,
+      "maxLength": 4000,
+      "pattern": "\\S"
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "not": {
+          "required": [
+            "definition_origin"
+          ]
+        }
+      },
+      "then": {
+        "required": [
+          "source_evidence"
+        ],
+        "properties": {
+          "source_evidence": {
+            "minItems": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "definition_origin"
+        ],
+        "properties": {
+          "definition_origin": {
+            "const": "research_defined"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "derivation"
+        ],
+        "properties": {
+          "source_evidence": {
+            "maxItems": 0
+          },
+          "definition": {
+            "required": [
+              "formula"
+            ],
+            "properties": {
+              "type": {
+                "const": "mathematical"
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
 }

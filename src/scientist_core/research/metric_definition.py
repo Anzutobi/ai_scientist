@@ -43,8 +43,13 @@ def validate_metric_discovery(hypothesis: dict) -> dict:
 
 def verified_definition_sources(proposal: dict, evidence: list[dict]) -> list[dict]:
     """按全文已核实的原句建立来源，并冻结 URL 和原文位置。"""
+    if proposal.get("definition_origin") == "research_defined":
+        return []
+    refs = proposal.get("source_evidence", [])
+    if not refs:
+        raise ContractError("文献指标缺少可核对的定义原文")
     sources = []
-    for reference in proposal["source_evidence"]:
+    for reference in refs:
         for row in evidence:
             if row.get("paper_id") != reference["paper_id"] or not row.get("source_url", "").startswith("https://"):
                 continue
@@ -58,6 +63,19 @@ def verified_definition_sources(proposal: dict, evidence: list[dict]) -> list[di
         else:
             raise ContractError(f"缺少 {reference['paper_id']} 的可核对指标定义原文")
     return sources
+
+
+def definition_origin_supported(definition: dict) -> bool:
+    """复核 Registry 中的来源模式，兼容带全文证据的历史定义。"""
+    origin = definition.get("definition_origin", "literature_derived")
+    sources = definition.get("sources")
+    if origin == "research_defined":
+        math_definition = definition.get("definition", {})
+        derivation = definition.get("derivation")
+        return (sources == [] and isinstance(derivation, str) and len(derivation.strip()) >= 12
+                and math_definition.get("type") == "mathematical"
+                and isinstance(math_definition.get("formula"), str) and bool(math_definition["formula"].strip()))
+    return origin == "literature_derived" and isinstance(sources, list) and bool(sources)
 
 
 def definition_snapshot(proposal: dict, sources: list[dict]) -> dict:

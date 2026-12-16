@@ -71,7 +71,9 @@ HYPOTHESIS_SYSTEM = """你是 Research Planner 的假设生成模式。提出 3�
 指标名是测量目标，recipe 是执行方式。builtin_metric_directions 中的指标即使首次使用，也须选同名内置配方，沿用登记方向和适用性。内置指标无需 definition_version、生命周期 construct、MetricNeed 或 Proposal。已有历史配方用 registered_metrics 中的登记引用。若内置指标无法衡量目标，请为所需测量另用 metric_id 并绑定 Claim。
 逐条检查 scientific_claims 要测的构念、观测量和可采集性。结合现有指标的科学定义判断是否适用，不得用名称相近的指标替代。
 若现有指标不合适，用 metric_needs 登记构念、所需观测和采集要求，关联已有 Claim，保留 metric_gaps 中仍然存在的缺口。
-如果有原文支持，用 metric_definition_proposals 提出独立的科学定义。标明边界情况和采集来源，不写计算代码或模型自报的校验数值。
+用 metric_definition_proposals 提交科学定义。引用已有指标时标记 definition_origin=literature_derived，有可核对的论文全文定义时填写 source_evidence。缺引文时可以提交当前公式和明确名称供审核阶段补查，不编造来源。
+由本研究提出的度量标记 definition_origin=research_defined，提交完整数学公式、变量说明、构念和 derivation 推导依据，留空 source_evidence。
+两类定义均标明边界情况和采集来源，不写计算代码或模型自报的校验数值。
 将采用的新指标写入 generated_plan.metrics，字段为 recipe=lifecycle、definition_version、construct、direction，
 并用同一 metric_id 关联 scientific_claims。可复用 approved_metric_definitions 中匹配构念的准确版本。
 文献只提到指标名称时，记录指标定义缺口，保留继续查证的线索。
@@ -1481,7 +1483,7 @@ class ResearchPlanner:
         revised = self._ask(
             "根据独立协议审核所列问题仅修订评价方案。保持假设、方法、任务类型、数据及已审核资源不变；不得更换数据集来迎合评分要求。"
             "沿用已有登记引用。新指标只修订 metric_definition_proposals，不在 Planner 生成实现或测试。"
-            "按科学定义审核意见采用可核对原文，不能用代理指标修正主张。不能修正时返回空 JSON 对象。"
+            "按科学定义审核意见补充可核对原文或完善研究自定义推导，不能用代理指标修正主张。不能修正时返回空 JSON 对象。"
             "指标修改只返回 metrics 对象，包含全部保留的指标和定义，metric_candidates 若有则为指标名称的字符串数组。无需重写数据来源。"
             "也可用 review_reply 回应审查理由，解释哪些要求由后续实验协议落实，或为何当前设计符合题目，由审稿人重新裁决。"
             + REVISION_REPLY,

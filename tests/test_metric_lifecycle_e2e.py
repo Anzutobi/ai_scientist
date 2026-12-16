@@ -34,9 +34,16 @@ def compute_metric(inputs):
 """
 
 
-@pytest.mark.parametrize("revision", [None, "reuse", "missing", "limit"])
+@pytest.mark.parametrize("revision", [None, "reuse", "missing", "limit", "research_defined"])
 def test_new_metric_resumes_pilot_and_freezes_confirmation(tmp_path, monkeypatch, revision):
     """训练一次，等待计算，再由同一批 Pilot 产物准备正式实验。"""
+    research_defined = revision == "research_defined"
+    metric = "study_weighted_agreement" if research_defined else METRIC
+    code = (
+        "def compute_metric(inputs):\n"
+        "    pairs = list(zip(inputs['true_labels'], inputs['predicted_labels'], strict=True))\n"
+        "    return sum((1 + a) * (a == b) for a, b in pairs) / sum(1 + a for a, b in pairs)\n"
+    ) if research_defined else MCC_CODE
     root = tmp_path
     monkeypatch.setenv("SCIENTIST_METRIC_REGISTRY", str(root / "registry"))
     inputs = root / "inputs"
@@ -47,15 +54,15 @@ def test_new_metric_resumes_pilot_and_freezes_confirmation(tmp_path, monkeypatch
     config = {
         "task_type": "classification",
         "dataset": {"ref": "test.csv", "source": "local:test.csv", "format": "csv", "target": "y"},
-        "metrics": {METRIC: {"recipe": "lifecycle", "definition_version": "1.0",
+        "metrics": {metric: {"recipe": "lifecycle", "definition_version": "1.0",
                              "construct": "classification_performance", "direction": "maximize"}},
     }
     plan = plan_fixture()
     candidate = plan["hypotheses"][0]
     candidate.update(
         candidate_experiment_id=GENERATED, generated_plan=config, dataset_candidates=["test.csv"],
-        baseline_candidates=["constant"], method_candidates=["parity"], metric_candidates=[METRIC],
-        scientific_claims=[{"claim_id": "C1", "metric": METRIC, "role": "primary", "direction": "maximize",
+        baseline_candidates=["constant"], method_candidates=["parity"], metric_candidates=[metric],
+        scientific_claims=[{"claim_id": "C1", "metric": metric, "role": "primary", "direction": "maximize",
                             "statement": "Parity rule achieves higher held-out MCC than a constant predictor.",
                             "required_stage": "CONFIRMATION", "minimum_effect": 0.1}],
         metric_needs=[{"need_id": "mcc_need", "related_claim_ids": ["C1"], "construct": "classification_performance",
@@ -63,7 +70,7 @@ def test_new_metric_resumes_pilot_and_freezes_confirmation(tmp_path, monkeypatch
                        "required_observations": ["标签对"], "required_data_acquisition": ["独立留出真值和预测"],
                        "priority": "PRIMARY", "status": "OPEN"}],
         metric_definition_proposals=[{
-            "related_metric_need_id": "mcc_need", "metric_id": METRIC, "version": "1.0", "display_name": "MCC",
+            "related_metric_need_id": "mcc_need", "metric_id": metric, "version": "1.0", "display_name": "MCC",
             "construct": "classification_performance", "task_types": ["classification"],
             "definition": {"type": "mathematical", "formula": quote, "variables": {"tp": "true positives"}},
             "direction": "maximize", "range": {"min": -1, "max": 1}, "unit": "dimensionless",
@@ -80,6 +87,19 @@ def test_new_metric_resumes_pilot_and_freezes_confirmation(tmp_path, monkeypatch
             "source_evidence": [{"paper_id": "PAPER_A", "quote": quote}],
         }],
     )
+    if research_defined:
+        proposal = candidate["metric_definition_proposals"][0]
+        proposal.update(definition_origin="research_defined", display_name="Study-weighted agreement",
+                        derivation="根据本研究的标签风险将阳性样本权重设为 2，最终按总权重归一化。")
+        proposal["definition"] = {"type": "mathematical",
+            "formula": "sum((1 + true) * (true == predicted)) / sum(1 + true)",
+            "variables": {"true": "0/1 真实标签", "predicted": "0/1 预测标签"}}
+        proposal["range"] = {"min": 0, "max": 1}
+        candidate["scientific_claims"][0]["statement"] = (
+            "Parity rule achieves higher held-out study-weighted agreement than a constant predictor."
+        )
+        proposal.pop("source_evidence")
+        revision = None
     plan["hypotheses"] = [ResearchPlanner._validate_hypothesis(candidate, {"PAPER_A", "PAPER_B"},
         ResearchBrief(plan["research_question"], "demo", {}, {}, "允许 local:test.csv"), require_claims=True)]
     write_json_atomic(root / "plan/research_plan.v1.json", plan)
@@ -94,6 +114,9 @@ def test_new_metric_resumes_pilot_and_freezes_confirmation(tmp_path, monkeypatch
     def review(messages):
         system, payload = messages[0]["content"], json.loads(messages[-1]["content"])
         if "Metric Validator" in system:
+            if research_defined:
+                assert payload["definition"]["definition_origin"] == "research_defined"
+                assert payload["definition"]["sources"] == []
             roles.append("VALIDATOR")
             return {"verdict": "APPROVED", "issues": [], "reason": "实现符合冻结的公式和输入。",
                     "checks": {key: {"verdict": "PASS", "reason": "已比对"} for key in REVIEW_DIMENSIONS}}
@@ -106,7 +129,7 @@ def test_new_metric_resumes_pilot_and_freezes_confirmation(tmp_path, monkeypatch
             payload = json.loads(messages[-1]["content"])
             if revision and isolated and payload["definition"]["version"] == "1.0":
                 return {"status": "NEEDS_DEFINITION_REVISION", "reason": "零分母处理不完整。"}
-            return {"status": "OK", "code": MCC_CODE}
+            return {"status": "OK", "code": code}
         arm = json.loads(messages[-1]["content"])["arm"]
         roles.append(arm)
         return {"source": "def predict(training_rows, evaluation_features, seed, assets):\n"
@@ -136,7 +159,7 @@ def test_new_metric_resumes_pilot_and_freezes_confirmation(tmp_path, monkeypatch
             spec = experiment(kind, [42] if kind == "PILOT" else [42, 43, 44])
             spec.update({key: entry[key] for key in ("executor_id", "dataset_ref", "task_type", "split_ref",
                                                     "baseline_ref", "evaluator_ref", "metric_directions")})
-            spec.update(experiment_id=identifier, method_ref="parity", primary_metric=METRIC, secondary_metrics=[],
+            spec.update(experiment_id=identifier, method_ref="parity", primary_metric=metric, secondary_metrics=[],
                         generated_plan=selected["generated_plan"], pilot_feasibility="verified_paired_execution",
                         experimental_procedure={arm: {"description": method, "steps": [
                             {"operation": "fit_estimator", "method": method,
@@ -151,10 +174,14 @@ def test_new_metric_resumes_pilot_and_freezes_confirmation(tmp_path, monkeypatch
 
     def isolated_score(definition, implementation, standard_inputs, deadline):
         """模拟系统隔离边界，检查真实适配输入并用确定性参考值完成测试。"""
-        assert implementation["code"] == MCC_CODE
+        assert implementation["code"] == code
         if not isolated:
             raise IsolationError("fixture: isolated worker unavailable")
-        return float(matthews_corrcoef(standard_inputs["true_labels"], standard_inputs["predicted_labels"]))
+        truth, predicted = standard_inputs["true_labels"], standard_inputs["predicted_labels"]
+        if research_defined:
+            return sum((1 + label) for label, prediction in zip(truth, predicted, strict=True)
+                       if label == prediction) / sum(1 + label for label in truth)
+        return float(matthews_corrcoef(truth, predicted))
 
     monkeypatch.setattr("scientist_core.research.metric_workflow.run_metric_implementation", isolated_score)
     monkeypatch.setattr("scientist_core.research.metric_workflow.metric_container", lambda deadline: object())
@@ -165,13 +192,13 @@ def test_new_metric_resumes_pilot_and_freezes_confirmation(tmp_path, monkeypatch
     supervisor = SupervisorAdapter(BUNDLED_SUPERVISOR, worker_chat=worker, offline=True, trusted_generated=True)
     manager = ExperimentManager(root, state, task, Planner(), supervisor, protocol=protocol)
 
-    assert executable_metric_bindings(METRIC, "1.0") == []
+    assert executable_metric_bindings(metric, "1.0") == []
     pending = manager.run()
     assert pending["status"] == "COMPONENT_PAUSED", pending["termination_reason"]
     pilot_node = pending["nodes"][-1]
     assert pilot_node["status"] == "METRIC_PREPARATION_PENDING"
     assert not pilot_node.get("result")
-    assert executable_metric_bindings(METRIC, "1.0") == []
+    assert executable_metric_bindings(metric, "1.0") == []
     pilot = root / "H1/runs" / pilot_node["run_id"]
     training_hash = sha256_file(pilot / "cell-01-candidate/worker/training.json")
     fake_confirmation = {**pilot_node["spec"], "experiment_kind": "CONFIRMATION"}
@@ -186,7 +213,7 @@ def test_new_metric_resumes_pilot_and_freezes_confirmation(tmp_path, monkeypatch
         assert completed["nodes"][-1]["metric_revision_request"]["version"] == "1.0"
         assert manager.run()["status"] == "COMPONENT_PAUSED"
         assert roles.count("definition_revision") == 3
-        assert executable_metric_bindings(METRIC, "1.0") == []
+        assert executable_metric_bindings(metric, "1.0") == []
         return
     assert completed["status"] == "FEASIBILITY_COMPLETE", completed["termination_reason"]
     runs = [node for node in completed["nodes"] if node.get("spec") and node["status"] == "VERIFIED"]
@@ -197,14 +224,14 @@ def test_new_metric_resumes_pilot_and_freezes_confirmation(tmp_path, monkeypatch
         reuse = read_json(revised / "metric_revision_inputs.json")
         assert reuse["source_run_id"] == original["run_id"]
         assert reuse["disposition"] == ("REUSED_OBSERVATIONS" if revision == "reuse" else "RETRAINED")
-        assert executable_metric_bindings(METRIC, "1.0") == []
+        assert executable_metric_bindings(metric, "1.0") == []
     assert [row["spec"]["experiment_kind"] for row in runs] == ["PILOT", "CONFIRMATION"]
     assert roles.count("baseline") == roles.count("candidate") == (2 if revision == "missing" else 1)
     assert sha256_file(pilot / "cell-01-candidate/worker/training.json") == training_hash
     ready = runs[0]["result"]["metric_bindings"]
     assert runs[1]["spec"]["metric_bindings"] == ready
-    assert runs[1]["result"]["metrics"][f"candidate_{METRIC}"] == 1.0
-    assert executable_metric_bindings(METRIC, "1.1" if revision else "1.0") == ready[METRIC]
+    assert runs[1]["result"]["metrics"][f"candidate_{metric}"] == 1.0
+    assert executable_metric_bindings(metric, "1.1" if revision else "1.0") == ready[metric]
     assert roles.index("METRIC_DEFINITION_REVIEW") < roles.index("BUILDER") < roles.index("VALIDATOR")
     assert roles.index("VALIDATOR") < roles.index("METRIC_IMPLEMENTATION_REVIEW")
     snapshot = read_json(root / "research/claim_evidence.json")
