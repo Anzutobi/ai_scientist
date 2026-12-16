@@ -131,6 +131,59 @@ class PlannerTests(unittest.TestCase):
         with self.assertRaisesRegex(PlannerError, "不兼容"):
             ResearchPlanner._validate_hypothesis(idea, {"EV_001", "EV_002"}, self.brief())
 
+    def test_builtin_lifecycle_typo_keeps_primary_and_guardrails(self):
+        """复现 WDBC 和 Wine 草案的内置指标误分类。"""
+        for dataset in ("sklearn.breast_cancer", "sklearn.wine"):
+            with self.subTest(dataset=dataset):
+                idea = hypothesis()
+                metrics = ["accuracy", "balanced_accuracy", "macro_f1"]
+                idea.update(candidate_experiment_id="python.generated.v1", metric_candidates=metrics,
+                            dataset_candidates=[dataset])
+                idea["primary_endpoint"] = {"construct": "classification_performance", "metric": "accuracy",
+                                            "direction": "maximize", "measurement": "Paired test accuracy."}
+                for index, name in enumerate(metrics[1:], 2):
+                    idea["scientific_claims"].append({
+                        "claim_id": f"C{index}", "metric": name, "direction": "maximize",
+                        "statement": f"Standardization preserves {name} across the held-out pairs.",
+                        "role": "guardrail", "required_stage": "CONFIRMATION", "minimum_effect": -0.02,
+                    })
+                idea["generated_plan"] = {"task_type": "classification",
+                    "dataset": {"ref": dataset, "source": f"builtin:{dataset}", "format": "csv", "target": "target"},
+                    "metrics": {name: {"recipe": "lifecycle", "definition_version": "1.0.0",
+                                       "construct": "classification_performance", "direction": "maximize"}
+                                for name in metrics}}
+                claims = idea["scientific_claims"].copy()
+                endpoint = idea["primary_endpoint"].copy()
+                result = ResearchPlanner._validate_hypothesis(idea, {"EV_001", "EV_002"}, self.brief(), True)
+                self.assertEqual(result["scientific_claims"], claims)
+                self.assertEqual(result["primary_endpoint"], endpoint)
+                self.assertEqual(result["metric_candidates"], metrics)
+                self.assertEqual(result["generated_plan"]["metrics"],
+                                 {name: {"recipe": name, "direction": "maximize"} for name in metrics})
+
+    def test_builtin_definition_conflict_requires_independent_metric_id(self):
+        """内置名称不能通过新 Proposal 重新占用。"""
+        idea = hypothesis()
+        idea["metric_definition_proposals"] = [{"metric_id": "accuracy"}]
+        with self.assertRaisesRegex(PlannerError, "独立 metric_id") as caught:
+            ResearchPlanner._validate_hypothesis(idea, {"EV_001", "EV_002"}, self.brief())
+        self.assertEqual(caught.exception.field_path, "metric_definition_proposals")
+
+    def test_normalized_builtin_still_requires_compatible_direction_and_parameters(self):
+        """纠正配方后继续执行当前验证规则。"""
+        for name, direction, task_type, message in (
+            ("accuracy", "minimize", "classification", "方向"),
+            ("accuracy", "maximize", "regression", "不兼容"),
+            ("class_recall", "maximize", "classification", "positive_label"),
+        ):
+            with self.subTest(name=name, task_type=task_type, direction=direction):
+                idea = forecasting_hypothesis("H1")
+                idea["generated_plan"]["task_type"] = task_type
+                idea["generated_plan"]["metrics"] = {name: {"recipe": "lifecycle",
+                    "definition_version": "1.0", "construct": "testing", "direction": direction}}
+                with self.assertRaisesRegex((PlannerError, ContractError), message):
+                    ResearchPlanner._validate_hypothesis(idea, {"EV_001", "EV_002"}, self.brief())
+
     def test_planner_rejects_string_packages_before_normalization(self):
         """字符串形式的 packages 必须在归一化前拒绝，不能逐字符变成模块名。"""
         idea = forecasting_hypothesis("H1")
@@ -1164,9 +1217,34 @@ class PlannerTests(unittest.TestCase):
         planner = ResearchPlanner(lambda messages: {**response, "pilot_evidence_ids":
             json.loads(messages[-1]["content"]).get("citation_feedback", {}).get("evaluation_ids", [])})
         self.assertEqual(planner.analyze_experiment(spec, record, {})["pilot_evidence_ids"], record["evaluation_ids"])
-        self.assertEqual(planner.calls, 2)
-        with self.assertRaisesRegex(PlannerError, "须引用"):
-            ResearchPlanner(lambda _: dict(response)).analyze_experiment(spec, record, {})
+        self.assertEqual(planner.calls, 1)
+        with self.assertRaisesRegex(PlannerError, "没有可核验"):
+            ResearchPlanner(lambda _: dict(response)).analyze_experiment(spec, {**record, "evaluation_ids": []}, {})
+
+    def test_assessment_scopes_pilot_and_confirmation_ids(self):
+        """阶段字段由当前运行绑定，历史 Pilot ID 不能成为 Confirmation 引用。"""
+        spec = {"experiment_id": "EXP001-H1", "hypothesis_id": "H1", "experiment_kind": "PILOT"}
+        ids = [f"cell-{index}/evaluation_001" for index in range(6)]
+        record = {"verification_status": "VERIFIED", "run_id": "2026-12-01-001-EXP001-H1-R01",
+                  "metrics": {}, "evaluation_ids": ids}
+        response = {"scientific_status": "INCONCLUSIVE", "recommended_action": "TERMINATE_INCONCLUSIVE",
+                    "supporting_evidence_ids": ids[:1], "contradicting_evidence_ids": ids[1:2],
+                    "limitations": [], "reasoning_summary": "Only the current experiment is assessed."}
+        for kind, pilot_ids in (("PILOT", []), ("CONFIRMATION", []), ("CONFIRMATION", ["pilot/old"])):
+            planner = ResearchPlanner(lambda _: {**response, "pilot_evidence_ids": pilot_ids})
+            result = planner.analyze_experiment({**spec, "experiment_kind": kind}, record, {})
+            self.assertNotIn("pilot_evidence_ids", result)
+            self.assertEqual(result["supporting_evidence_ids"], ids[:1])
+            self.assertEqual(result["contradicting_evidence_ids"], ids[1:2])
+            self.assertEqual(planner.calls, 1)
+        planner = ResearchPlanner(lambda _: {**response, "recommended_action": "RUN_CONFIRMATION"})
+        self.assertEqual(planner.analyze_experiment(spec, record, {})["pilot_evidence_ids"], ids)
+        self.assertEqual(planner.calls, 1)
+        for field in ("supporting_evidence_ids", "contradicting_evidence_ids"):
+            planner = ResearchPlanner(lambda _: {**response, field: ["pilot/old"], "pilot_evidence_ids": ["pilot/old"]})
+            with self.assertRaisesRegex(PlannerError, "不存在"):
+                planner.analyze_experiment({**spec, "experiment_kind": "CONFIRMATION"}, record, {})
+            self.assertEqual(planner.calls, 2)
 
     def test_assessment_normalizes_null_optional_protocol_change(self):
         """OpenAI-compatible null for an omitted optional change request is normalized away."""

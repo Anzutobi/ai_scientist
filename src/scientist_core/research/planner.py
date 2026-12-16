@@ -68,6 +68,7 @@ HYPOTHESIS_SYSTEM = """你是 Research Planner 的假设生成模式。提出 3�
 不能只是研究目标、方法名称或笼统现象。metric、direction、required_stage、role 与 decision_rule 必须共同表达同一主张：
 阈值型主张的 minimum_effect 是支持门槛，改善量不大于 0 才构成方向相反，介于 0 与门槛之间是证据不足；
 显著性型主张的 statistical_requirement 必须与实验 statistical_plan 的检验、方向和显著性水平一致。
+指标名是测量目标，recipe 是执行方式。builtin_metric_directions 中的指标即使首次使用，也须选同名内置配方，沿用登记方向和适用性。内置指标无需 definition_version、生命周期 construct、MetricNeed 或 Proposal。已有历史配方用 registered_metrics 中的登记引用。若内置指标无法衡量目标，请为所需测量另用 metric_id 并绑定 Claim。
 逐条检查 scientific_claims 要测的构念、观测量和可采集性。结合现有指标的科学定义判断是否适用，不得用名称相近的指标替代。
 若现有指标不合适，用 metric_needs 登记构念、所需观测和采集要求，关联已有 Claim，保留 metric_gaps 中仍然存在的缺口。
 如果有原文支持，用 metric_definition_proposals 提出独立的科学定义。标明边界情况和采集来源，不写计算代码或模型自报的校验数值。
@@ -191,6 +192,43 @@ class PlannerError(RuntimeError):
         self.field_path = field_path
         self.diagnostics = diagnostics or {}
         super().__init__(message)
+
+
+class BuiltinMetricConflict(PlannerError):
+    """为占用内置指标 ID 的草案提供指标专属修订反馈。"""
+
+
+def _normalize_builtin_metric_recipes(hypothesis: dict) -> None:
+    """在新草案校验前只纠正内置指标的执行配方。"""
+    for proposal in hypothesis.get("metric_definition_proposals", []):
+        name = proposal["metric_id"]
+        if name in DIRECTIONS:
+            raise BuiltinMetricConflict(
+                f"{name} 是平台内置指标，不能提交同名定义。请为确实需要的新测量选用独立 metric_id 并重新绑定对应 Claim。",
+                "metric_definition_proposals",
+            )
+    config = hypothesis.get("generated_plan")
+    if not isinstance(config, dict) or not isinstance(config.get("metrics"), dict):
+        return
+    needed_claims = {claim_id for need in hypothesis.get("metric_needs", [])
+                     for claim_id in need["related_claim_ids"]}
+    disputed = {claim["metric"] for claim in hypothesis.get("scientific_claims", [])
+                if claim["claim_id"] in needed_claims}
+    metrics = dict(config["metrics"])
+    for name, definition in metrics.items():
+        if name not in DIRECTIONS or not isinstance(definition, dict) or definition.get("recipe") != "lifecycle":
+            continue
+        if name in disputed:
+            raise BuiltinMetricConflict(
+                f"{name} 已有内置配方，复用时 recipe 应为 {name}，并去掉 definition_version 和 construct。"
+                "若指标需求说明该配方无法测量目标，请为新测量提交独立 metric_id，明确绑定对应 Claim 并保留主张与护栏角色。",
+                f"generated_plan.metrics.{name}",
+            )
+        native = {**definition, "recipe": name}
+        native.pop("definition_version", None)
+        native.pop("construct", None)
+        metrics[name] = native
+    hypothesis["generated_plan"] = {**config, "metrics": metrics}
 
 
 class ResearchPlanner:
@@ -330,6 +368,7 @@ class ResearchPlanner:
         context = {
             "generated_experiment_capability": GENERATED_CAPABILITY,
             "registered_metrics": registered_metrics(),
+            "builtin_metric_directions": DIRECTIONS,
             "metric_constructs": METRIC_CONSTRUCTS,
             "approved_metric_definitions": approved_metric_definitions(),
             "metric_need_schema": load_schema("metric_need"),
@@ -492,6 +531,9 @@ class ResearchPlanner:
                         " audit_labeled_fraction，用于从每个训练折冻结审计无标签池；比例必须在 0 和 1 之间。"
                         "评估折与测试集保持隔离，不得混入审计池。"
                     )
+                elif isinstance(exc, BuiltinMetricConflict):
+                    context["validation_field_path"] = exc.field_path
+                    context["format_feedback"] = str(exc)
                 elif getattr(exc, "field_path", None):
                     context["validation_field_path"] = exc.field_path
                     context["format_feedback"] = (
@@ -742,6 +784,7 @@ class ResearchPlanner:
                              require_claims: bool = False) -> dict:
         """核验单个创意或其修订版仍符合数据、实验与引文契约。"""
         validate_artifact("hypothesis", hypothesis, source="Planner hypothesis")
+        _normalize_builtin_metric_recipes(hypothesis)
         needs = validate_metric_discovery(hypothesis)
         executor = hypothesis["candidate_experiment_id"]
         if executor == GENERATED:
@@ -787,6 +830,8 @@ class ResearchPlanner:
                         f"指标 {name} 与任务类型或标签不兼容，可用配方为 {', '.join(sorted(allowed))}",
                         f"generated_plan.metrics.{name}.recipe",
                     )
+                if definition["recipe"] in DIRECTIONS and definition["direction"] != DIRECTIONS[definition["recipe"]]:
+                    raise PlannerError(f"指标 {name} 的方向与内置配方不符", f"generated_plan.metrics.{name}.direction")
             if hypothesis.get("scientific_claims"):
                 claim_ids = set()
                 measured = set(hypothesis.get("metric_candidates", [])) | set(config["metrics"])
@@ -1450,6 +1495,7 @@ class ResearchPlanner:
             revised.setdefault("metric_candidates", list(metrics))
         candidate = {**hypothesis, **revised}
         validate_artifact("hypothesis", candidate, source="评价修订")
+        _normalize_builtin_metric_recipes(candidate)
         validate_metric_discovery(candidate)
         config = expand_registered_metrics(candidate["generated_plan"])
         _include_reporting_metrics(config, brief.research_question)
@@ -1569,9 +1615,14 @@ class ResearchPlanner:
             evidence["condition_metrics"] = verified_result["condition_metrics"]
         domain = research_context.get("domain")
         brief = {"domain": domain} if isinstance(domain, str) and domain.strip() else None
-        purpose = "pilot_assessment" if experiment["experiment_kind"] == "PILOT" else "experiment_assessment"
+        is_pilot = experiment["experiment_kind"] == "PILOT"
+        purpose = "pilot_assessment" if is_pilot else "experiment_assessment"
         prompt = ASSESSMENT_SYSTEM + skill_context_for("EXP", brief, purpose=purpose)
-        if experiment["experiment_kind"] == "PILOT" and experiment.get("pilot_feasibility"):
+        if is_pilot:
+            prompt += "\n建议 RUN_CONFIRMATION 时，pilot_evidence_ids 只能引用本次 Pilot 的评价记录。"
+        else:
+            prompt += "\n省略 pilot_evidence_ids，只用 supporting_evidence_ids 和 contradicting_evidence_ids 引用本次确认实验。"
+        if is_pilot and experiment.get("pilot_feasibility"):
             prompt += (
                 "\npilot_feasibility 要求配对训练和评分经过核验。promotion_conditions 只用于确认实验，"
                 "Pilot 的效应量和显著性不作为拒绝确认的门槛。仍需检查实现、样本、对照和诊断证据。"
@@ -1588,14 +1639,25 @@ class ResearchPlanner:
             "research_context": dict(research_context),
             "user_experiment_spec": direct_spec,
         }
-        valid_ids = set(verified_result["evaluation_ids"])
+        current_ids = verified_result["evaluation_ids"]
+        valid_ids = set(current_ids)
         for attempt in range(2):
-            payload = self._ask(prompt, context)
+            payload = dict(self._ask(prompt, context))
+            promotes = payload.get("recommended_action") == "RUN_CONFIRMATION"
+            if not is_pilot:
+                payload.pop("pilot_evidence_ids", None)
+            elif promotes and not current_ids:
+                raise PlannerError("Pilot 没有可核验的 Evaluation IDs，不能启动 Confirmation")
+            elif payload.get("pilot_evidence_ids") is None or payload["pilot_evidence_ids"] == []:
+                if promotes:
+                    payload["pilot_evidence_ids"] = list(dict.fromkeys(current_ids))
+                else:
+                    payload.pop("pilot_evidence_ids", None)
             fields = ("supporting_evidence_ids", "contradicting_evidence_ids", "pilot_evidence_ids")
             cited = [ref for field in fields for ref in (payload.get(field) or [])]
             invalid = [ref for ref in cited if not isinstance(ref, str) or ref not in valid_ids]
-            confirmation_conflict = payload.get("recommended_action") == "RUN_CONFIRMATION" and (
-                experiment["experiment_kind"] != "PILOT"
+            confirmation_conflict = promotes and (
+                not is_pilot
                 or payload.get("scientific_status") not in {"INCONCLUSIVE", "PRELIMINARY_SUPPORT"}
                 or not payload.get("pilot_evidence_ids")
             )
