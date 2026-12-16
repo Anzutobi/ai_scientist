@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -29,8 +30,8 @@ from .data_intervention import experiment_pairs
 from .experiment_procedure import experiment_arms
 from .generated_worker import (DEFAULT_WORKER_REPAIRS, GeneratedWorkerError, WorkerRepairExhausted,
                                audit_evaluator_inputs, prepare_cells, train)
-from .metric_artifacts import MANIFEST_NAME, write_cell_metric_manifest
-from .metric_workflow import (PILOT_BINDINGS_FILE, RUNTIME_FILE, MetricUnavailable, approved_definitions,
+from .metric_artifacts import MANIFEST_NAME, read_metric_artifact_manifest, write_cell_metric_manifest
+from .metric_workflow import (PILOT_BINDINGS_FILE, RUNTIME_FILE, MetricDefinitionRevision, MetricUnavailable, approved_definitions,
                               lifecycle_metrics, prepare_metric_run, require_confirmation_metrics, required_observations)
 from .layout import filesystem_path
 from .planner import PlannerError
@@ -88,13 +89,13 @@ class SupervisorAdapter:
                            if row.get("status") == "APPROVED"}
 
     def execute(self, research_id: str, spec: dict, directory: Path,
-                pilot_directory: Path | None = None) -> dict:
+                pilot_directory: Path | None = None, *, metric_revision_directory: Path | None = None) -> dict:
         """运行配对训练，通过可信 Evaluator 和 ArtifactGate 交付结果。"""
         validate_artifact("experiment", spec)
         verify_binding(spec)
         backend = ExecutionBackend.for_executor(spec["executor_id"])
         if backend is ExecutionBackend.GENERATED_PYTHON:
-            return self._execute_generated(research_id, spec, directory.resolve(), pilot_directory)
+            return self._execute_generated(research_id, spec, directory.resolve(), pilot_directory, metric_revision_directory)
         entry = experiment_entry(spec["executor_id"])
         if entry and not spec.get("metric_directions"):
             metrics = {spec["primary_metric"], *spec["secondary_metrics"]}
@@ -203,7 +204,8 @@ class SupervisorAdapter:
             raise ExecutionError("FAILED_POLICY", "ErrorAnalysis artifacts were quarantined by Supervisor")
         return receipt
 
-    def _execute_generated(self, research_id: str, spec: dict, directory: Path, pilot: Path | None) -> dict:
+    def _execute_generated(self, research_id: str, spec: dict, directory: Path, pilot: Path | None,
+                           metric_revision: Path | None = None) -> dict:
         """冻结数据和评价定义，再运行 Worker 自行编写的训练实现。"""
         config = spec.get("generated_plan")
         validate_artifact("generated_plan", config)
@@ -228,6 +230,8 @@ class SupervisorAdapter:
         if dynamic and spec["experiment_kind"] == "CONFIRMATION" and pilot is None:
             raise MetricUnavailable("IMPLEMENTATION_PENDING", "正式实验需要经过核验的 Pilot 绑定")
         deadline = time.monotonic() + spec["resource_budget"]["max_wall_seconds"]
+        if metric_revision:
+            self._check_metric_revision_source(metric_revision, spec)
         if pilot:
             pilot_spec = read_json(pilot / "experiment_spec.json")
             keys = ("generated_plan", "task_type", "dataset_ref", "baseline_ref", "method_ref",
@@ -257,8 +261,8 @@ class SupervisorAdapter:
             container = (None if self.trusted_generated or execution_mode() == "local"
                          else WorkerContainer(deadline))
             manifest = prepare_resources(directory, spec, deadline=deadline, byte_limit=self.max_resource_bytes,
-                                         offline=self.offline, pilot=pilot, input_run=self.input_run,
-                                         frozen_from=(self.preflight_resources if pilot is None else None))
+                                         offline=self.offline, pilot=pilot or metric_revision, input_run=self.input_run,
+                                         frozen_from=(self.preflight_resources if pilot is None and not metric_revision else None))
             if self.enable_dataset_audit and spec["experiment_kind"] == "PILOT" and pilot is None:
                 if manifest.get("dataset_audit"):
                     self._verify_dataset_audit(directory, manifest)
@@ -267,7 +271,16 @@ class SupervisorAdapter:
                 else:
                     self._audit_dataset(research_id, spec, directory, manifest, deadline)
             profile, references = prepare_cells(directory, spec, manifest)
-            train(directory, spec, manifest, profile, self.generated_chat, deadline, pilot, self.max_repairs, container)
+            reused = metric_revision is not None and self._reuse_metric_observations(
+                metric_revision, directory, spec, references,
+            )
+            if not reused:
+                train(directory, spec, manifest, profile, self.generated_chat, deadline, pilot, self.max_repairs, container)
+            if metric_revision:
+                write_json_atomic(directory / "metric_revision_inputs.json", {
+                    "source_run_id": metric_revision.name,
+                    "disposition": "REUSED_OBSERVATIONS" if reused else "RETRAINED",
+                })
             verify_resources(directory, manifest)
             for cell, reference in references.items():
                 write_json_atomic(cell / "evaluator/reference.json", reference)
@@ -278,6 +291,68 @@ class SupervisorAdapter:
         except (GeneratedWorkerError, ArithmeticError, OSError, TypeError, ValueError) as exc:
             raise ExecutionError("FAILED_ENGINEERING", str(exc)) from exc
         return self._verify_run(research_id, spec, directory, deadline)
+
+    @staticmethod
+    def _check_metric_revision_source(source: Path, spec: dict) -> None:
+        """只允许从同一科学和训练协议下未评分的 Pilot 接续。"""
+        old = read_json(source / "experiment_spec.json")
+        checkpoint = read_json(source / "metric_preparation.json")
+        ignored = {"experiment_id", "generated_plan", "protocol_binding", "metric_definition_hashes", "metric_bindings"}
+        if (old["experiment_kind"] != "PILOT" or spec["experiment_kind"] != "PILOT"
+                or checkpoint["status"] != "NEEDS_DEFINITION_REVISION"
+                or checkpoint["request"]["definition_sha256"] not in old.get("metric_definition_hashes", {}).values()
+                or old.get("metric_definition_hashes") == spec.get("metric_definition_hashes")
+                or any((cell / "verified.json").exists() for cell in source.glob("cell-*"))
+                or any(old.get(key) != spec.get(key) for key in old.keys() | spec.keys() if key not in ignored)
+                or {key: value for key, value in old["generated_plan"].items() if key != "metrics"} !=
+                   {key: value for key, value in spec["generated_plan"].items() if key != "metrics"}):
+            raise ExecutionError("FAILED_POLICY", "指标定义修订的源 Pilot 或实验协议不匹配")
+
+    @staticmethod
+    def _reuse_metric_observations(source: Path, directory: Path, spec: dict, references: dict) -> bool:
+        """仅复制已验哈希的训练产物，新单元重新绑定观测并评分。"""
+        needed = required_observations(spec)
+        resource_hash = sha256_file(directory / "resources/manifest.json")
+        checkpoint = read_json(source / "metric_preparation.json")
+        copies = []
+        implementation = read_json(source / "worker_implementation.json")
+        environment = source / "code/worker_environment.json"
+        copies.extend([(environment, directory / "code/worker_environment.json"),
+                       (source / "worker_implementation.json", directory / "worker_implementation.json")])
+        for cell in references:
+            prior = source / cell.name
+            manifest_path = prior / MANIFEST_NAME
+            manifest, _ = read_metric_artifact_manifest(manifest_path)
+            if sha256_file(manifest_path) != checkpoint["artifact_manifests"][cell.name]:
+                raise ExecutionError("FAILED_POLICY", "原始指标产物清单发生改动")
+            if not needed <= {field["semantic"] for field in manifest["fields"].values()}:
+                return False
+            if any(sha256_file(prior / name) != sha256_file(cell / name)
+                   for name in ("split.json", "worker/training_data.json", "worker/experiment_spec.json")):
+                return False
+            training = read_json(prior / "worker/training.json")
+            arm = manifest["provenance"]["arm"]
+            code_name = f"code/worker_{arm}.py"
+            if training["resources_sha256"] != resource_hash:
+                return False
+            verified = {
+                "worker/predictions.json": training["prediction_sha256"],
+                "worker/training_data.json": training["training_sha256"],
+                "worker/generated_experiment.py": training["worker_code_sha256"],
+                f"worker/attempt-{training['attempt']}.log": training["log_sha256"],
+            }
+            if (sha256_file(environment) != training["environment_sha256"]
+                    or sha256_file(directory / "code/generated_runner.py") != training["worker_sha256"]
+                    or sha256_file(source / code_name) != training["worker_code_sha256"]
+                    or implementation["source_hashes"][arm] != training["worker_code_sha256"]
+                    or any(sha256_file(prior / name) != expected for name, expected in verified.items())):
+                raise ExecutionError("FAILED_POLICY", "原始训练产物或执行证据发生改动")
+            copies.append((source / code_name, directory / code_name))
+            copies.extend((prior / name, cell / name) for name in (*verified, "worker/training.json")
+                          if name != "worker/training_data.json")
+        for original, target in dict.fromkeys(copies):
+            shutil.copyfile(original, target)
+        return True
 
     def _audit_dataset(self, research_id: str, spec: dict, directory: Path, manifest: dict,
                        deadline: float) -> None:
@@ -367,7 +442,12 @@ class SupervisorAdapter:
                 bindings = prepare_metric_run(spec, cells, getattr(self, "metric_protocol", None),
                                               self.generated_chat, deadline)
             except MetricUnavailable as exc:
-                write_json_atomic(directory / "metric_preparation.json", {"status": exc.status, "reason": str(exc)})
+                checkpoint = {"status": exc.status, "reason": str(exc)}
+                if isinstance(exc, MetricDefinitionRevision):
+                    checkpoint.update(request=exc.request, artifact_manifests={
+                        cell.name: sha256_file(cell / MANIFEST_NAME) for cell in cells
+                    })
+                write_json_atomic(directory / "metric_preparation.json", checkpoint)
                 raise
             write_json_atomic(directory / PILOT_BINDINGS_FILE, bindings)
             from .supervisor_bridge import verify_cell

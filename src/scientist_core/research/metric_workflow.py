@@ -9,7 +9,8 @@ import time
 from ..contracts.loader import ContractError, read_json, sha256_file, write_json_atomic
 from .metric_adapter import adapt_metric_input, build_metric_adapter, readiness
 from .metric_artifacts import MANIFEST_NAME, OBSERVATION_FIELDS, read_metric_artifact_manifest
-from .metric_implementation import (build_metric_implementation, metric_container, run_metric_implementation,
+from .metric_implementation import (MetricDefinitionRevisionRequired, build_metric_implementation,
+                                    metric_container, run_metric_implementation,
                                     validate_metric_implementation)
 from .metric_registry import (
     _digest, executable_metric_bindings, get_metric_definition, load_executable_metric, publish_executable_metric,
@@ -28,6 +29,15 @@ class MetricUnavailable(ContractError):
         """记录明确的测量阻断类型。"""
         self.status = status
         super().__init__(f"{status} · {detail}")
+
+
+class MetricDefinitionRevision(MetricUnavailable):
+    """将 Builder 的定义问题连同当前版本交给 Manager。"""
+
+    def __init__(self, definition: dict, reason: str):
+        self.request = {"metric_id": definition["metric_id"], "version": definition["version"],
+                        "definition_sha256": _digest(definition), "reason": reason}
+        super().__init__("NEEDS_DEFINITION_REVISION", reason)
 
 
 def lifecycle_metrics(spec: dict) -> dict:
@@ -111,6 +121,8 @@ def _build_binding(spec: dict, definition: dict, manifest: dict, manifest_path: 
     try:
         implementation = (assets[0]["implementation"] if assets else
                           build_metric_implementation(definition, manifest, adapter, chat))
+    except MetricDefinitionRevisionRequired as exc:
+        raise MetricDefinitionRevision(definition, exc.reason) from exc
     except ContractError as exc:
         raise MetricUnavailable("IMPLEMENTATION_FAILED", exc) from exc
     try:
@@ -121,6 +133,8 @@ def _build_binding(spec: dict, definition: dict, manifest: dict, manifest_path: 
                                                                "validator_report": validation},
             )
             validation = validate_metric_implementation(definition, implementation, adapter, manifest, protocol.chat)
+    except MetricDefinitionRevisionRequired as exc:
+        raise MetricDefinitionRevision(definition, exc.reason) from exc
     except ContractError as exc:
         raise MetricUnavailable("VALIDATION_FAILED", exc) from exc
     if validation["verdict"] != "APPROVED":

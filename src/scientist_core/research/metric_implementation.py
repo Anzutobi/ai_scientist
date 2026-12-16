@@ -74,16 +74,26 @@ def check_metric_source(code: str) -> None:
             raise ContractError("指标实现使用了文件、反射或动态执行入口")
 
 
+class MetricDefinitionRevisionRequired(ContractError):
+    """Builder 按明确的状态请求修订已冻结的科学定义。"""
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(f"NEEDS_DEFINITION_REVISION · {reason}")
+
+
 def build_metric_implementation(definition: dict, manifest: dict, adapter: dict, chat: Callable, *,
                                 revision: dict | None = None) -> dict:
     """根据现有真实产物和 Adapter 生成标准化输入计算器。"""
     response = _query(chat, BUILDER_PROMPT, {"definition": definition, "manifest": manifest, "adapter": adapter,
                                             "allowed_modules": sorted(NUMERICAL_MODULES),
                                             "revision": revision})
-    if response.get("status") != "OK":
-        reason = response.get("reason")
-        status = "NEEDS_DEFINITION_REVISION" if response.get("status") == "NEEDS_DEFINITION_REVISION" else "IMPLEMENTATION_FAILED"
-        raise ContractError(f"{status}: {reason}")
+    status = response.get("status")
+    reason = response.get("reason")
+    if status == "NEEDS_DEFINITION_REVISION" and isinstance(reason, str) and reason.strip():
+        raise MetricDefinitionRevisionRequired(reason.strip()[:2000])
+    if status != "OK":
+        raise ContractError(f"Builder 未返回可用实现：{str(reason or status)[:2000]}")
     code = response.get("code")
     check_metric_source(code)
     code_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()

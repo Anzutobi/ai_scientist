@@ -1,5 +1,6 @@
 
 """用全新的 MCC 指标穿过 Planner、审查、真实训练和 Supervisor。"""
+from copy import deepcopy
 import json
 
 import pytest
@@ -33,7 +34,8 @@ def compute_metric(inputs):
 """
 
 
-def test_new_metric_resumes_pilot_and_freezes_confirmation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("revision", [None, "reuse", "missing", "limit"])
+def test_new_metric_resumes_pilot_and_freezes_confirmation(tmp_path, monkeypatch, revision):
     """训练一次，等待计算，再由同一批 Pilot 产物准备正式实验。"""
     root = tmp_path
     monkeypatch.setenv("SCIENTIST_METRIC_REGISTRY", str(root / "registry"))
@@ -101,6 +103,9 @@ def test_new_metric_resumes_pilot_and_freezes_confirmation(tmp_path, monkeypatch
     def worker(messages, **kwargs):
         if "Metric Builder" in messages[0]["content"]:
             roles.append("BUILDER")
+            payload = json.loads(messages[-1]["content"])
+            if revision and isolated and payload["definition"]["version"] == "1.0":
+                return {"status": "NEEDS_DEFINITION_REVISION", "reason": "零分母处理不完整。"}
             return {"status": "OK", "code": MCC_CODE}
         arm = json.loads(messages[-1]["content"])["arm"]
         roles.append(arm)
@@ -110,6 +115,20 @@ def test_new_metric_resumes_pilot_and_freezes_confirmation(tmp_path, monkeypatch
 
     class Planner(FakePlanner):
         """固定实验设计，其余按真实 Manager 调度和核验。"""
+
+        def revise_metric_definition(self, hypothesis, definition, request):
+            assert request["reason"] == "零分母处理不完整。"
+            roles.append("definition_revision")
+            if revision == "limit":
+                return {}
+            proposal = deepcopy(hypothesis["metric_definition_proposals"][0])
+            proposal.update(version="1.1", parent_version="1.0", edge_cases=["分母零时定义分数为 0.0"])
+            if revision == "missing":
+                proposal["input_contract"]["features"] = {
+                    "type": "array", "semantics": "留出特征", "observed_as": "evaluation_features"}
+                proposal["data_acquisition_requirements"].append({
+                    "observation": "evaluation_features", "provenance": "同一留出折", "requirement": "冻结实际特征"})
+            return {"proposal": proposal}
 
         def design_pilot(self, brief, selected, research_id, catalog, identifier, kind, previous, **context):
             """只用已冻结的 MCC 指标进行单元评分。"""
@@ -161,15 +180,31 @@ def test_new_metric_resumes_pilot_and_freezes_confirmation(tmp_path, monkeypatch
 
     isolated = True
     completed = manager.run()
+    if revision == "limit":
+        assert completed["status"] == "COMPONENT_PAUSED"
+        assert roles.count("definition_revision") == 3
+        assert completed["nodes"][-1]["metric_revision_request"]["version"] == "1.0"
+        assert manager.run()["status"] == "COMPONENT_PAUSED"
+        assert roles.count("definition_revision") == 3
+        assert executable_metric_bindings(METRIC, "1.0") == []
+        return
     assert completed["status"] == "FEASIBILITY_COMPLETE", completed["termination_reason"]
-    runs = [node for node in completed["nodes"] if node.get("spec")]
+    runs = [node for node in completed["nodes"] if node.get("spec") and node["status"] == "VERIFIED"]
+    if revision:
+        original = next(node for node in completed["nodes"] if node.get("metric_revision_approved"))
+        assert "result" not in original and original["status"] == "DRAFT_SUPERSEDED"
+        revised = root / "H1/runs" / runs[0]["run_id"]
+        reuse = read_json(revised / "metric_revision_inputs.json")
+        assert reuse["source_run_id"] == original["run_id"]
+        assert reuse["disposition"] == ("REUSED_OBSERVATIONS" if revision == "reuse" else "RETRAINED")
+        assert executable_metric_bindings(METRIC, "1.0") == []
     assert [row["spec"]["experiment_kind"] for row in runs] == ["PILOT", "CONFIRMATION"]
-    assert roles.count("baseline") == roles.count("candidate") == 1
+    assert roles.count("baseline") == roles.count("candidate") == (2 if revision == "missing" else 1)
     assert sha256_file(pilot / "cell-01-candidate/worker/training.json") == training_hash
     ready = runs[0]["result"]["metric_bindings"]
     assert runs[1]["spec"]["metric_bindings"] == ready
     assert runs[1]["result"]["metrics"][f"candidate_{METRIC}"] == 1.0
-    assert executable_metric_bindings(METRIC, "1.0") == ready[METRIC]
+    assert executable_metric_bindings(METRIC, "1.1" if revision else "1.0") == ready[METRIC]
     assert roles.index("METRIC_DEFINITION_REVIEW") < roles.index("BUILDER") < roles.index("VALIDATOR")
     assert roles.index("VALIDATOR") < roles.index("METRIC_IMPLEMENTATION_REVIEW")
     snapshot = read_json(root / "research/claim_evidence.json")

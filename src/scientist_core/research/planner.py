@@ -1463,6 +1463,17 @@ class ResearchPlanner:
             raise PlannerError("通用 Python Pilot 的两臂均须提供结构化算法步骤", "experimental_procedure")
         return payload
 
+    def revise_metric_definition(self, hypothesis: dict, definition: dict, request: dict) -> dict:
+        """按 Builder 反馈起草同一测量的子版本，保留已冻结的科学主张。"""
+        return self._ask(
+            "根据 Builder 报告的定义问题提交新的指标定义。保持 metric_id、construct、direction、task_types 和科学主张；"
+            "提供一个新 version，parent_version 指向当前版本。修订公式、边界或采集要求时给出严谨的说明和可核对材料。"
+            "只返回 proposal（完整 MetricDefinitionProposal），如当前版本没有对应的 MetricNeed，可另返回 metric_need。"
+            "科学目标不能保持时返回空对象。",
+            {"hypothesis": hypothesis, "current_definition": definition, "builder_review": request,
+             "proposal_schema": load_schema("metric_definition_proposal"), "need_schema": load_schema("metric_need")},
+        )
+
     def revise_evaluation(self, hypothesis: dict, feedback: dict, brief: ResearchBrief) -> dict:
         """在保持假设内容不变的前提下，根据审核意见修订分支评价候选。"""
         fields = {"metrics", "generated_plan", "dataset_candidates", "metric_candidates", "review_reply",

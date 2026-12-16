@@ -38,8 +38,8 @@ from .intent import INNOVATION, load_research_mode
 from .layout import experiment_directory, hypothesis_directory
 from .literature_refs import benchmark_rows
 from .metric_definition import validate_metric_discovery
-from .metric_registry import endpoint_problem
-from .metric_workflow import (MetricUnavailable, approved_definitions, lifecycle_metrics,
+from .metric_registry import endpoint_problem, get_metric_definition
+from .metric_workflow import (MetricDefinitionRevision, MetricUnavailable, approved_definitions, lifecycle_metrics,
                               require_confirmation_metrics, required_observations)
 from .models import ResearchBrief
 from .policy import DecisionPolicy, PlannerRecommendationPolicy, TransitionError
@@ -57,6 +57,7 @@ PAUSED = {"BUDGET_EXHAUSTED", "BUDGET_PAUSED", "COMPONENT_PAUSED"}
 MAX_DERIVED_HYPOTHESES = 3
 MAX_PROTOCOL_REVISIONS = 4
 MAX_PROTOCOL_ROUNDS = 16
+MAX_METRIC_DEFINITION_REVISIONS = 3
 
 
 def _hypothesis_for_planner(hypothesis: dict, *, status: str | None = None) -> dict:
@@ -815,6 +816,7 @@ class ExperimentManager:
         human_review = self._human_revision_context(hypothesis)
         revision = review.get("human_revision") or {}
         revised_draft = revision.get("experiment_draft")
+        metric_revision = previous.get("metric_revision_approved") if previous and kind == "PILOT" else None
         if (kind == "PILOT" and self.protocol and not hypothesis.get("evaluation_review")
                 and (load_research_mode(self.root) or {}).get("mode") == INNOVATION):
             audit_statistics = self._ensure_innovation_audit(tree, hypothesis)
@@ -934,6 +936,10 @@ class ExperimentManager:
                             or digest(revised_draft) != revision["experiment_draft_sha256"]):
                         raise ContractError("待复审的实验草案摘要或阶段与检查点不一致")
                     spec = copy.deepcopy(revised_draft)
+                elif metric_revision:
+                    spec = {key: value for key, value in copy.deepcopy(previous["spec"]).items()
+                            if key not in {"protocol_binding", "metric_definition_hashes", "metric_bindings"}}
+                    spec.update(experiment_id=experiment_id, generated_plan=hypothesis["generated_plan"])
                 else:
                     spec = self.planner.design_pilot(brief, _hypothesis_for_planner(hypothesis),
                                                      tree["research_id"], [entry], experiment_id,
@@ -1149,6 +1155,8 @@ class ExperimentManager:
         }
         if kind == "CONFIRMATION":
             node["pilot_run_id"] = previous.get("pilot_run_id", previous["run_id"])
+        if metric_revision:
+            node["metric_revision_source_run_id"] = previous["run_id"]
         tree["nodes"].append(node)
         hypothesis.pop("protocol_review", None)
         self._save(tree, "EXPERIMENT_RESERVED", experiment_id)
@@ -1606,12 +1614,115 @@ class ExperimentManager:
                 raise PlannerError("确认实验首个种子必须沿用 Pilot", "seeds")
         return len(list(experiment_pairs(spec))) * len(experiment_arms(spec))
 
+    def _revise_failed_metric(self, tree: dict, hypothesis: dict, node: dict) -> None:
+        """在未公开评分时有界修订定义，旧 Pilot 保留为原始产物来源。"""
+        request = node["metric_revision_request"]
+        name = request["metric_id"]
+        hypothesis_id = hypothesis["hypothesis_id"]
+        branch_observed = any(row.get("hypothesis_id") == hypothesis_id and
+                              (row.get("result_visibility") or row.get("result") or row.get("assessment"))
+                              for row in tree["nodes"])
+        if self.protocol is None or node["spec"]["experiment_kind"] != "PILOT" or branch_observed:
+            tree.update(status="COMPONENT_PAUSED", termination_reason="指标定义修订需要人工复核 · " + request["reason"])
+            self._save(tree, "METRIC_DEFINITION_REVISION_PAUSED", node["run_id"])
+            return
+
+        definition = approved_definitions(node["spec"])[name]
+        if (definition["version"], digest(definition)) != (request["version"], request["definition_sha256"]):
+            raise ContractError("Builder 修订请求与已冻结的科学定义不一致")
+        counters = tree.setdefault("protocol_revision_state", {}).setdefault(hypothesis_id, {})
+        key = f"metric_definition:{name}"
+        attempts = node.setdefault("metric_revision_attempts", [])
+        while counters.get(key, 0) < MAX_METRIC_DEFINITION_REVISIONS or any(
+            row.get("status") == "SUBMITTED" for row in attempts
+        ):
+            attempt = next((row for row in attempts if row.get("status") == "SUBMITTED"), None)
+            if attempt is None:
+                counters[key] = counters.get(key, 0) + 1
+                attempt = {"attempt": counters[key], "status": "STARTED"}
+                attempts.append(attempt)
+                self._save(tree, "METRIC_DEFINITION_REVISION_STARTED", node["run_id"])
+            try:
+                if attempt["status"] == "STARTED":
+                    response = self.planner.revise_metric_definition(
+                        _hypothesis_for_planner(hypothesis), definition,
+                        {**request, "prior_attempts": [row.get("reason") for row in attempts[:-1]]},
+                    )
+                    candidate = self._metric_revision_candidate(hypothesis, definition, response)
+                    attempt.update(status="SUBMITTED", response=response)
+                    self._save(tree, "METRIC_DEFINITION_REVISION_SUBMITTED", node["run_id"])
+                else:
+                    candidate = self._metric_revision_candidate(hypothesis, definition, attempt["response"],
+                                                                allow_registered=True)
+                review = self.protocol.evaluation(candidate, self._entry(candidate), self._benchmark_evidence(candidate),
+                                                  self.supervisor.evaluators)
+                attempt["review_path"] = review["path"]
+                if review["verdict"] != "APPROVED":
+                    raise PlannerError(review["reason"])
+                updated_spec = {**node["spec"], "generated_plan": candidate["generated_plan"]}
+                updated_spec.pop("metric_definition_hashes", None)
+                required_observations(updated_spec)
+            except BudgetError as exc:
+                if attempt["status"] == "STARTED":
+                    counters[key] -= 1
+                    attempts.remove(attempt)
+                tree.update(status="BUDGET_PAUSED", termination_reason=str(exc))
+                self._save(tree, "METRIC_DEFINITION_REVISION_PAUSED", node["run_id"])
+                return
+            except (PlannerError, ContractError, OSError, KeyError, TypeError, ValueError) as exc:
+                attempt.update(status="REJECTED", reason=str(exc))
+                self._save(tree, "METRIC_DEFINITION_REVISION_REJECTED", node["run_id"])
+                continue
+            hypothesis.update(candidate, evaluation_review={"path": review["path"], "sha256": digest(review)})
+            attempt["status"] = "APPROVED"
+            node.update(status="DRAFT_SUPERSEDED", metric_revision_approved=True)
+            self._save(tree, "METRIC_DEFINITION_REVISION_APPROVED", node["run_id"])
+            return
+        tree.update(status="COMPONENT_PAUSED",
+                    termination_reason=f"{name} 的自动定义修订已达 {MAX_METRIC_DEFINITION_REVISIONS} 次 · {request['reason']}")
+        self._save(tree, "METRIC_DEFINITION_REVISION_PAUSED", node["run_id"])
+
+    @staticmethod
+    def _metric_revision_candidate(hypothesis: dict, definition: dict, response: dict, *,
+                                   allow_registered: bool = False) -> dict:
+        """只替换当前指标的版本与定义材料，保持实验和 Claim 不变。"""
+        proposal = response.get("proposal")
+        validate_artifact("metric_definition_proposal", proposal, source="Builder 定义修订")
+        name = definition["metric_id"]
+        if (any(proposal[key] != definition[key] for key in ("metric_id", "construct", "direction", "task_types"))
+                or proposal.get("definition_origin", "literature_derived")
+                != definition.get("definition_origin", "literature_derived")
+                or proposal.get("parent_version") != definition["version"]
+                or proposal["version"] == definition["version"]
+                or not allow_registered and get_metric_definition(name, proposal["version"]) is not None):
+            raise PlannerError("修订须提交同一指标的全新子版本并保留构念、方向和适用范围")
+        previous = next((row for row in hypothesis.get("metric_definition_proposals", [])
+                         if row["metric_id"] == name and row["version"] == definition["version"]), None)
+        if previous and (proposal["related_metric_need_id"] != previous["related_metric_need_id"]
+                         or response.get("metric_need") is not None):
+            raise PlannerError("修订须沿用原有 MetricNeed")
+        config = copy.deepcopy(hypothesis["generated_plan"])
+        config["metrics"][name]["definition_version"] = proposal["version"]
+        updated = {**hypothesis, "generated_plan": config,
+                   "metric_definition_proposals": [row for row in hypothesis.get("metric_definition_proposals", [])
+                                                   if row["metric_id"] != name] + [proposal]}
+        if response.get("metric_need") is not None:
+            updated["metric_needs"] = [*hypothesis.get("metric_needs", []), response["metric_need"]]
+        need = validate_metric_discovery(updated)[proposal["related_metric_need_id"]]
+        claim_ids = {row["claim_id"] for row in hypothesis.get("scientific_claims", []) if row["metric"] == name}
+        if not claim_ids.intersection(need["related_claim_ids"]):
+            raise PlannerError("新定义须关联当前指标的原有科学主张")
+        return updated
+
     def _execute(self, tree: dict, hypothesis: dict, node: dict) -> None:
         """仅将 Supervisor 批准并复核过的结果交给 Planner。"""
         if (load_research_mode(self.root) or {}).get("mode") == INNOVATION:
             self.supervisor.preflight_resources = self._innovation_audit_root(hypothesis)
         spec = node["spec"]
         directory = experiment_directory(self.root, self.state, node)
+        if node.get("metric_revision_request") and node["status"] == "METRIC_PREPARATION_PENDING":
+            self._revise_failed_metric(tree, hypothesis, node)
+            return
         try:
             if node["status"] == "PLANNED" and not directory.exists():
                 if self.protocol:
@@ -1634,6 +1745,12 @@ class ExperimentManager:
                         tree["research_id"], spec, directory,
                         pilot_directory=experiment_directory(self.root, self.state, pilot),
                     )
+                elif source_run := node.get("metric_revision_source_run_id"):
+                    source_node = next(item for item in tree["nodes"] if item.get("run_id") == source_run)
+                    result = self.supervisor.execute(
+                        tree["research_id"], spec, directory,
+                        metric_revision_directory=experiment_directory(self.root, self.state, source_node),
+                    )
                 else:
                     result = self.supervisor.execute(tree["research_id"], spec, directory)
             elif node["status"] == "METRIC_PREPARATION_PENDING" or (
@@ -1642,6 +1759,12 @@ class ExperimentManager:
                 result = self.supervisor.resume_metric_preparation(tree["research_id"], spec, directory)
             else:
                 result = self.supervisor.collect(directory, spec)
+        except MetricDefinitionRevision as error:
+            node.update(status="METRIC_PREPARATION_PENDING", error=str(error),
+                        metric_revision_request=error.request)
+            self._save(tree, "METRIC_DEFINITION_REVISION_REQUESTED", node["run_id"], details=error.request)
+            self._revise_failed_metric(tree, hypothesis, node)
+            return
         except MetricUnavailable as error:
             status = "METRIC_PREPARATION_PENDING" if (directory / "metric_preparation.json").is_file() else "PLANNED"
             node.update(status=status, error=str(error))
