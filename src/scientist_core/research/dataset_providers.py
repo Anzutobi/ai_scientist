@@ -2,6 +2,7 @@
 """独立查询公开数据集平台，把官方元数据转换为解析器候选。"""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from http.client import HTTPException
 import os
@@ -80,6 +81,33 @@ def _candidate(provider: str, identifier: str, name: str, **info) -> dict:
     }
 
 
+def match_evidence(query: str, row: dict) -> dict:
+    """区分官方身份依据、登记别名和仅用于召回的名称相似性。"""
+    identity = row.get("canonical_dataset_id")
+    provider_identity = row.get("provider_dataset_id")
+    provider = row["provider"]
+    name = row["name"]
+    key = query.strip().casefold()
+    exact_provider = f"{'hf' if provider == 'huggingface' else provider}:{provider_identity}"
+    registered = [item for item in DATASETS if item["canonical_id"] == identity]
+    query_key = dataset_name_key(query)
+    if key == exact_provider.casefold() or provider == "huggingface" and key == str(provider_identity).casefold():
+        kind, confidence = "EXACT_PROVIDER_ID", 1.0
+    elif key == str(identity).casefold() or row.get("doi") and key == "doi:" + row["doi"].casefold():
+        kind, confidence = "EXACT_CANONICAL_ID", 1.0
+    elif query_key and query_key == dataset_name_key(name.rsplit("/", 1)[-1]):
+        kind, confidence = "EXACT_NAME", 0.95
+    elif query_key and any(query_key == dataset_name_key(alias)
+                           for item in registered for alias in (item["name"], item["dataset_id"], *item["aliases"])):
+        kind, confidence = "REGISTERED_ALIAS", 0.9
+    elif _match_score(query, name):
+        kind, confidence = "TOKEN_RETRIEVAL", 0.5
+    else:
+        kind, confidence = "UNVERIFIED_MATCH", 0.0
+    return {"match_type": kind, "confidence": confidence, "matched_query": query, "matched_name": name,
+            "provider_dataset_id": provider_identity, "canonical_dataset_id": identity, "reason": kind}
+
+
 def _match_score(query: str, name: str) -> int:
     """为目录检索保留符合名称或完整关键词的候选。"""
     target, available = set(dataset_name_key(query)), set(dataset_name_key(name))
@@ -130,6 +158,7 @@ def _uci(query: str, deadline: float, get) -> list[dict]:
             updated_at=row.get("last_updated"), task_types=[x.casefold() for x in row.get("tasks", [])],
             rows=row.get("num_instances"), feature_count=row.get("num_features"),
             fields=fields, target_classes=known.get("upstream_target_classes"),
+            domains=known.get("domains", []), modalities=["tabular"],
         ))
     return results
 
@@ -170,7 +199,7 @@ def _openml(query: str, deadline: float, get) -> list[dict]:
             landing_page=f"{OPENML}/d/{identifier}", file_type=str(row.get("format", "")).lower() or _file_format(url),
             fields=fields, license=row.get("licence") or row.get("license"), md5=row.get("md5_checksum"),
             updated_at=row.get("upload_date"), rows=qualities.get("NumberOfInstances"),
-            feature_count=qualities.get("NumberOfFeatures"), quality=qualities,
+            feature_count=qualities.get("NumberOfFeatures"), quality=qualities, modalities=["tabular"],
         ))
     return results
 
@@ -278,25 +307,43 @@ class WebSearchProvider:
         return ("FOUND" if matches else "NOT_FOUND"), matches
 
 
-def search_providers(query: str, deadline: float, get, *, offline: bool = False) -> dict:
-    """按平台和总时限返回候选，保留每个 Provider 的独立故障。"""
-    if offline:
-        return {name: {"status": "OFFLINE", "candidates": []} for name in ("uci", "openml", "huggingface", "zenodo", "web")}
-    results = {}
+def search_providers(query: str, deadline: float, get, *, offline: bool = False,
+                     no_paid_apis: bool = False) -> dict:
+    """并行查询适用平台，记录独立状态、证据与耗时。"""
+    searches = {"uci": _uci, "openml": _openml, "huggingface": _hub, "zenodo": _zenodo,
+                "web": WebSearchProvider().search}
     specific = re.match(r"^(uci|openml|hf|zenodo):", query, re.I)
     forced = {"hf": "huggingface"}.get(specific[1].lower(), specific[1].lower()) if specific else None
-    for name, search in (("uci", _uci), ("openml", _openml), ("huggingface", _hub), ("zenodo", _zenodo),
-                         ("web", WebSearchProvider().search)):
-        if forced and forced != name:
-            results[name] = {"status": "NOT_REQUESTED", "candidates": []}
-            continue
-        try:
-            provider_deadline = min(deadline, time.monotonic() + 5)
-            if provider_deadline <= time.monotonic():
-                raise TimeoutError
-            candidates = search(query, provider_deadline, get)
-            status, rows = candidates if name == "web" else ("FOUND" if candidates else "NOT_FOUND", candidates)
-        except (HTTPException, OSError, ValueError, TypeError, KeyError, AttributeError) as error:
-            status, rows = access_error(error), []
-        results[name] = {"status": status, "candidates": rows}
-    return results
+
+    def query_provider(name, search):
+        started = time.monotonic()
+        details = {}
+        if offline:
+            status, rows = "OFFLINE", []
+        elif name == "web" and no_paid_apis:
+            status, rows = "DISABLED_BY_POLICY", []
+        elif forced and forced != name:
+            status, rows = "NOT_REQUESTED", []
+        else:
+            try:
+                provider_deadline = min(deadline, started + 5)
+                if provider_deadline <= started:
+                    raise TimeoutError
+                candidates = search(query, provider_deadline, get)
+                status, rows = candidates if name == "web" else ("FOUND" if candidates else "NOT_FOUND", candidates)
+            except (HTTPException, OSError, ValueError, TypeError, KeyError, AttributeError) as error:
+                status, rows = access_error(error), []
+                if isinstance(error, HTTPError):
+                    details["http_status"] = error.code
+                    if error.headers and (retry := error.headers.get("Retry-After")):
+                        details["retry_after"] = str(retry)[:50]
+                    error.close()
+        return {"status": status, "candidates": [
+            {**row, "match_evidence": match_evidence(query, row)} for row in rows
+        ], "elapsed_seconds": round(time.monotonic() - started, 4), **details}
+
+    if forced or offline:
+        return {name: query_provider(name, search) for name, search in searches.items()}
+    with ThreadPoolExecutor(max_workers=len(searches)) as pool:
+        futures = {name: pool.submit(query_provider, name, search) for name, search in searches.items()}
+        return {name: future.result() for name, future in futures.items()}

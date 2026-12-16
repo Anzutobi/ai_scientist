@@ -13,7 +13,7 @@ from .catalog import load_dataset_bundle
 from .dataset_constraints import dataset_digest, parse_dataset_constraints, task_dataset_digest
 from .dataset_catalog import dataset_catalog, dataset_name_key, find_datasets
 from .dataset_formats import format_supported
-from .dataset_providers import FORMATS, _candidate, _file_format, search_providers
+from .dataset_providers import FORMATS, _candidate, _file_format, match_evidence, search_providers
 
 _URL = re.compile(r"""https://[^\s<>"'，。；）]+""")
 _PROVIDER_ID = re.compile(r"\b(?:uci\s*(?:dataset\s*)?(?:id\s*)?[:#]?\s*\d+|(?:openml|zenodo)\s*[:#]\s*\d+)", re.I)
@@ -123,19 +123,45 @@ def _safe_label(url: str) -> str:
 
 
 def _identity_match(row: dict, request: dict, names: set[str]) -> bool:
-    """以规范身份和名称证据检查候选是否测量同一研究对象。"""
-    identity = row.get("canonical_dataset_id")
-    repo = row.get("provider_dataset_id")
-    tags = {identity, "hf:" + str(repo) if row.get("provider") == "huggingface" else None}
+    """用平台匹配证据核实身份，硬身份仅由强标识和登记目录支持。"""
     if request["identities"]:
-        return bool(tags & set(request["identities"]))
-    if names:
-        return identity in names
-    query = request["requested_ref"]
-    if query.casefold() in {str(value).casefold() for value in tags | {repo}}:
+        return any(match_evidence(identity, row)["confidence"] == 1.0 for identity in request["identities"])
+    if names and row.get("canonical_dataset_id") in names:
         return True
-    name = row.get("name", "").rsplit("/", 1)[-1]
-    return dataset_name_key(query) == dataset_name_key(name)
+    return row.get("match_evidence", match_evidence(request["requested_ref"], row))["confidence"] >= 0.9
+
+
+def _search_queries(queries, deadline, get, request):
+    """同一平台可为多个约束检索，各查询与故障保留在来源记录。"""
+    by_provider = {}
+    for query in dict.fromkeys(queries):
+        reports = search_providers(query[:120], deadline, get, offline=request["offline"],
+                                   no_paid_apis=request["no_paid_apis"])
+        for name, report in reports.items():
+            if name not in by_provider:
+                by_provider[name] = {**report, "candidates": list(report["candidates"]), "queries": {}}
+            else:
+                group = by_provider[name]
+                group["candidates"].extend(report["candidates"])
+                group["elapsed_seconds"] += report["elapsed_seconds"]
+                if group["status"] == "NOT_REQUESTED" or report["status"] == "FOUND":
+                    group["status"] = report["status"]
+            by_provider[name]["queries"][query] = {key: val for key, val in report.items() if key != "candidates"}
+    return by_provider
+
+
+def _alternative_allowed(row: dict, request: dict) -> bool:
+    """只允许有平台或目录元数据支持的用户替代范围。"""
+    if not request["alternative"] or row.get("canonical_dataset_id") in request["preferences"]:
+        return False
+    for key in ("domains", "modalities"):
+        declared = {dataset_name_key(value) for value in row.get(key, [])}
+        required = {dataset_name_key(value) for value in request[f"alternative_{key}"]}
+        if not required <= declared:
+            return False
+    return (not request["alternative_license"] or row["license_status"] == "VERIFIED"
+            and all(name == "open" or dataset_name_key(name) == dataset_name_key(row.get("license", ""))
+                    for name in request["alternative_license"]))
 
 
 def _builtin_candidate(row: dict, request: dict, source: str) -> dict | None:
@@ -153,7 +179,8 @@ def _builtin_candidate(row: dict, request: dict, source: str) -> dict | None:
                                         for name in row.get("feature_names", [])],
         rows=row["rows"], feature_count=row["feature_count"],
         target_classes=row.get("target_classes"), equivalence=equivalence,
-        task_types=row["task_types"], preferred_builtin=exact_builtin,
+        task_types=row["task_types"], preferred_builtin=exact_builtin, domains=row["domains"],
+        modalities=[row["modality"]],
     )
     implementation["fields"].append({"name": "target", "role": "target", "type": "unknown"})
     return implementation
@@ -200,6 +227,9 @@ def _evaluate(row: dict, request: dict, deadline: float, byte_limit: int, probe,
         reason = "SOURCE_LOCK_MISMATCH"
     elif row.get("task_types") and request["task_type"] not in row["task_types"]:
         reason = "TASK_TYPE_MISMATCH"
+    elif any(not {dataset_name_key(item) for item in request[key]} <=
+             {dataset_name_key(item) for item in row.get(key, [])} for key in ("domains", "modalities")):
+        reason = "DATA_REQUIREMENT_UNVERIFIED"
     elif request["required_format"] and request["required_format"] != row.get("file_type"):
         reason = "FORMAT_MISMATCH"
     elif row["format_status"] != "SUPPORTED":
@@ -263,7 +293,7 @@ def resolve_sources(hypothesis: dict, evidence: list[dict], task: dict, *, deadl
                             revision=request["revision"], sha256=request["sha256"])
         official_id = _url_identity(locked_url)
         if official_id and direct["url"] and not request["offline"] and not dataset.get("source_metadata"):
-            providers = search_providers(official_id, deadline, get_metadata)
+            providers = _search_queries([official_id], deadline, get_metadata, request)
             registered = [row for record in providers.values() for row in record["candidates"]]
             verified = next((row for row in registered if row.get("url") == locked_url), None)
             if verified:
@@ -288,33 +318,35 @@ def resolve_sources(hypothesis: dict, evidence: list[dict], task: dict, *, deadl
         for builtin in catalog:
             candidate = _builtin_candidate(builtin, request, source)
             if candidate and (_identity_match(candidate, request, names)
+                              or _alternative_allowed(candidate, request)
                               or not (names or request["identities"]) and source == builtin["builtin_source"]):
                 rows.append(_evaluate(candidate, request, deadline, byte_limit, probe))
         should_search = not source.startswith("builtin:") or not any(row["status"] == "AVAILABLE" for row in rows)
         if should_search:
-            providers = search_providers(query[:120], deadline, get_metadata, offline=request["offline"])
+            queries = [*request["identities"], *request["preferences"]] or [query]
+            if request["alternative"] or not request["identities"]:
+                queries.extend(request["queries"])
+                queries.append(request["requested_ref"])
+            providers = _search_queries(queries, deadline, get_metadata, request)
         explicit_repo = query.removeprefix("hf:") if re.fullmatch(r"(?:hf:)?[\w.-]+/[\w.-]+", query) else None
         provider_rows = [row for record in providers.values() for row in record["candidates"]]
-        hit_by_doi = {}
-        for row in provider_rows:
-            if row.get("doi") and row.get("canonical_dataset_id"):
-                hit_by_doi.setdefault(row["doi"].casefold(), row["canonical_dataset_id"])
         seen = set()
         repo_files = {}
         for row in provider_rows:
             if (row.get("url") and format_supported(row.get("file_type"))
                     and row["provider"] in {"huggingface", "zenodo"}):
                 repo_files.setdefault((row["provider"], row["provider_dataset_id"], row.get("version")), set()).add(row["url"])
-        for raw in provider_rows[:24]:
+        provider_rows.sort(key=lambda row: -row.get("match_evidence", {}).get("confidence", 0))
+        for raw in provider_rows[:36]:
             row = {**raw}
             group = (row["provider"], row["provider_dataset_id"], row.get("version"))
-            if row.get("doi"):
-                row["canonical_dataset_id"] = hit_by_doi[row["doi"].casefold()]
-            key = (row.get("canonical_dataset_id"), row.get("version"), row.get("url"), row.get("container_member"))
+            key = (*group, row.get("url"), row.get("container_member"))
             if key in seen:
                 continue
             seen.add(key)
-            match = _identity_match(row, request, names) or (
+            alternative = _alternative_allowed(row, request)
+            row["alternative_candidate"] = alternative
+            match = _identity_match(row, request, names) or alternative or (
                 not request["identities"] and explicit_repo == row.get("provider_dataset_id")
             )
             if match and len(repo_files.get(group, ())) > 1 and not request["file_name"]:
@@ -340,6 +372,20 @@ def resolve_sources(hypothesis: dict, evidence: list[dict], task: dict, *, deadl
     usable = [row for row in rows if row.get("status") == "AVAILABLE"]
     identities = {row["canonical_dataset_id"] for row in usable}
     preferred_matches = identities & set(request["preferences"])
+    if request["alternative"] and not preferred_matches:
+        inaccessible = {"NOT_FOUND", "AUTH_REQUIRED", "FORBIDDEN", "OFFLINE"}
+        primary = [row for row in rows if row.get("canonical_dataset_id") in request["preferences"]]
+        failed = bool(primary) and all(row.get("selection_status") in inaccessible for row in primary)
+        if not primary and request["preferences"]:
+            platform = {"hf": "huggingface"}
+            failed = all(providers.get(platform.get(pref.split(":")[0], pref.split(":")[0]), {})
+                         .get("queries", {}).get(pref, {}).get("status") == "NOT_FOUND" for pref in request["preferences"])
+        for row in usable:
+            if (not _alternative_allowed(row, request) or
+                    request["alternative"] == "inaccessible" and not failed):
+                row.update(status="UNAVAILABLE", selection_status="ALTERNATIVE_CONDITION_UNMET")
+        usable = [row for row in usable if row["status"] == "AVAILABLE"]
+        identities = {row["canonical_dataset_id"] for row in usable}
     if len(preferred_matches) == 1:
         for row in usable:
             if row["canonical_dataset_id"] not in preferred_matches:
@@ -359,7 +405,11 @@ def resolve_sources(hypothesis: dict, evidence: list[dict], task: dict, *, deadl
     return {"request": recorded, "request_sha256": dataset_digest(request), "providers": providers,
             "candidates": rows, "selected_source_id": usable[0]["source_id"] if usable else None,
             "reason": "已匹配数据身份、来源边界和当前格式" if usable else
-                      "；".join(dict.fromkeys(row.get("selection_status", row["status"]) for row in rows)) or "NOT_FOUND"}
+                      "；".join(dict.fromkeys([*(row.get("selection_status", row["status"]) for row in rows),
+                                              *(record["status"] for record in providers.values()
+                                                if record["status"] not in {"FOUND", "NOT_REQUESTED", "NOT_FOUND",
+                                                                            "DISABLED_BY_POLICY", "NOT_CONFIGURED"})]))
+                      or "NOT_FOUND"}
 
 
 def freeze_dataset_source(hypothesis: dict, selected: dict) -> None:
