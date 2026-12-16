@@ -18,6 +18,7 @@ from ..analysis.service import DataAnalysisError
 from ..research.budget import BudgetError, ResearchChat, remaining_seconds
 from ..research.catalog import CATALOG
 from ..research.claims import CLAIM_MODE_REQUIRED, validate_hypothesis_claim_contract
+from ..research.dataset_catalog import DATASETS
 from ..research.dataset_constraints import parse_dataset_constraints, task_dataset_digest
 from ..research.dataset_sources import discover_sources
 from ..research.dataset_resolver import dataset_digest, dataset_request, freeze_dataset_source
@@ -126,8 +127,8 @@ class ResearchPlanStage:
                     "missing_experiment_fields": sorted(missing),
                 })
             else:
-                background = ctx.task.get("background", "")
-                explicit_source = ctx.task.get("dataset_input") or re.search(r"(?:https://|local:)[^\s]+", background)
+                raw_task = "\n".join(str(ctx.task.get(key, "")) for key in ("question", "background"))
+                explicit_source = ctx.task.get("dataset_input") or re.search(r"(?:https://|local:)[^\s]+", raw_task)
                 can_discover = missing == {"datasets"}
                 if not evidence or not (explicit_source or can_discover):
                     _clear_request(plan_dir)
@@ -160,8 +161,10 @@ class ResearchPlanStage:
                 if caveat not in synthesis["unknowns"]:
                     synthesis["unknowns"].append(caveat)
                     write_json_atomic(plan_dir / "literature_synthesis.json", synthesis)
+            experiment_catalog = CATALOG
             if ctx.state.get("workflow") == "research" and not (plan_dir / "research_plan.v1.json").is_file():
-                _dataset_constraints_snapshot(ctx, chat)
+                snapshot = _dataset_constraints_snapshot(ctx, chat)
+                experiment_catalog = _allowed_native_experiments(snapshot)
             if decision["mode"] == INNOVATION:
                 if not (evidence or enrichments):
                     return _innovation_knowledge_fallback(
@@ -182,11 +185,12 @@ class ResearchPlanStage:
             direct_experiment = decision["mode"] in {DIRECT_EXPERIMENT, EXPERIMENTAL}
             direct_spec = (_load_direct_experiment_spec(plan_dir, task=ctx.task)
                            if direct_experiment and (plan_dir / "user_experiment_spec.json").is_file()
-                           else planner.resolve_direct_experiment(brief, CATALOG) if direct_experiment else None)
+                           else planner.resolve_direct_experiment(brief, experiment_catalog) if direct_experiment else None)
             hypotheses = _load_hypotheses(
                 planner, brief, synthesis, [*evidence, *enrichments], plan_dir,
                 direct_experiment=direct_experiment, direct_spec=direct_spec,
                 require_claims=not (plan_dir / "research_plan.v1.json").is_file(),
+                experiment_catalog=experiment_catalog,
             )
             if direct_experiment and not (plan_dir / "user_experiment_spec.json").exists():
                 _write_user_experiment_spec(plan_dir, ctx.task, hypotheses[0], direct_spec)
@@ -252,6 +256,22 @@ def _dataset_constraints_snapshot(ctx, chat=None):
     return snapshot
 
 
+def _allowed_native_experiments(snapshot):
+    """让带用户数据约束的新实验走有完整资源冻结的执行入口。"""
+    rules = snapshot["rules"]
+    if any(rule["kind"] not in {"require_identity", "exclude_identity"} for rule in rules):
+        return ()
+    required = {rule["value"] for rule in rules if rule["kind"] == "require_identity"}
+    excluded = {rule["value"] for rule in rules if rule["kind"] == "exclude_identity"}
+    if len(required) > 1:
+        return ()
+    # 只有直接登记的表示可走原生执行器，其他身份需由 Resolver 检查等价来源。
+    licensed = {row["dataset_id"] for row in DATASETS if row["license_status"] == "VERIFIED"
+                and row["canonical_id"] == row["dataset_id"] and row["dataset_id"] not in excluded
+                and (not required or row["dataset_id"] in required)}
+    return tuple(item for item in CATALOG if item["dataset_ref"] in licensed)
+
+
 def _verify_public_sources(ctx, hypotheses, evidence, synthesis):
     """推荐前冻结已探测的公开文件，未获得可用来源的分支保留为不可执行候选。"""
     plan_dir = ctx.path("plan")
@@ -265,9 +285,14 @@ def _verify_public_sources(ctx, hypotheses, evidence, synthesis):
     byte_limit = int(constraints.get("max_dataset_gb", 1) * 10**9)
     deadline = time.monotonic() + min(25, remaining_seconds(dict(ctx.state), ctx.task))
     resolved = []
+    native = {item["executor_id"] for item in _allowed_native_experiments(snapshot)}
     for hypothesis in hypotheses:
         config = hypothesis.get("generated_plan", {})
         if hypothesis["candidate_experiment_id"] != GENERATED:
+            if hypothesis["candidate_experiment_id"] not in native | {"unsupported"}:
+                hypothesis = {**hypothesis, "candidate_experiment_id": "unsupported", "feasibility": {
+                    "score": 0, "reason": "登记执行器未满足许可证或用户数据约束，请使用可冻结数据的实验入口",
+                }}
             resolved.append(hypothesis)
             continue
         key = hypothesis["hypothesis_id"]
@@ -637,7 +662,7 @@ def _load_synthesis(planner, brief, evidence, enrichments, plan_dir):
 
 
 def _load_hypotheses(planner, brief, synthesis, evidence, plan_dir, *, direct_experiment=False,
-                     direct_spec=None, require_claims=True):
+                     direct_spec=None, require_claims=True, experiment_catalog=CATALOG):
     """核对候选 ID 与所有引用，再保存假设池。"""
     path = plan_dir / "hypothesis_pool.jsonl"
     if path.exists():
@@ -646,7 +671,7 @@ def _load_hypotheses(planner, brief, synthesis, evidence, plan_dir, *, direct_ex
         kwargs = {"direct_experiment": direct_experiment, "direct_spec": direct_spec}
         if "require_claims" in inspect.signature(planner.generate_hypotheses).parameters:
             kwargs["require_claims"] = require_claims
-        hypotheses = planner.generate_hypotheses(brief, synthesis, evidence, CATALOG, **kwargs)
+        hypotheses = planner.generate_hypotheses(brief, synthesis, evidence, experiment_catalog, **kwargs)
     if direct_experiment and len(hypotheses) != 1:
         raise PlannerError("DIRECT_EXPERIMENT 计划必须保持单一用户假设")
     valid_ids = {row.get("evidence_id") or row.get("paper_id") for row in evidence}

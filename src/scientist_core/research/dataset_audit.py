@@ -107,7 +107,7 @@ def prepare_innovation_dataset(
     else:
         manifest = prepare_resources(root, {"generated_plan": config}, deadline=deadline,
                                      byte_limit=byte_limit, offline=offline, pilot=None,
-                                     input_run=(research_root or root) if task.get("dataset_input") else None)
+                                     input_run=research_root or (root if task.get("dataset_input") else None))
     resource = next((item for item in manifest["files"] if item["path"] == "dataset"), None)
     if resource is None:
         raise DataAnalysisError("创新数据快照缺少 dataset 资源")

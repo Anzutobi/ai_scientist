@@ -75,7 +75,7 @@ def test_zip_validates_all_members_and_only_freezes_selected_file(tmp_path, monk
     if failure:
         with pytest.raises(ValueError, match=failure):
             prepare(tmp_path, monkeypatch, data, container_format="zip", container_member=member)
-        assert list((tmp_path / "resources").iterdir()) == [tmp_path / "resources/assets"]
+        assert not (tmp_path / "resources").exists()
         return
     config, manifest = prepare(tmp_path, monkeypatch, data, container_format="zip", container_member=member)
     result = manifest["dataset"]
@@ -102,7 +102,7 @@ def test_masquerading_html_and_interrupted_download_are_cleaned(tmp_path, monkey
     with pytest.raises(ValueError, match="connection lost"):
         prepare_resources(failed, {"generated_plan": generated(URL)}, deadline=time.monotonic()+10,
                           byte_limit=200_000, offline=False, pilot=None)
-    assert list((failed / "resources").iterdir()) == [failed / "resources/assets"]
+    assert not (failed / "resources").exists()
 
 
 @pytest.mark.parametrize("status", [200, 206])

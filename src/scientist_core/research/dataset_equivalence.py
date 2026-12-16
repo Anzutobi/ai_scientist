@@ -16,7 +16,8 @@ def _atom(value):
         number = Decimal(str(value))
         if not number.is_finite():
             raise ValueError("非有限数值")
-        return ["number", format(number.normalize() if number else Decimal(0), "f")]
+        text = format(number, "f") if number else "0"
+        return ["number", text.rstrip("0").rstrip(".") if "." in text else text]
     if value is None or type(value) in (str, bool):
         return [type(value).__name__, value]
     raise ValueError("不可比较的字段类型")

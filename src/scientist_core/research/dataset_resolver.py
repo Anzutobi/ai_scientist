@@ -66,6 +66,9 @@ def dataset_request(hypothesis: dict, task: dict, snapshot: dict | None = None) 
         if kind == "require_identity":
             identity_groups.setdefault(rule["evidence"], set()).add(value)
     hard = set.intersection(*identity_groups.values()) if identity_groups else set()
+    ambiguous_group = any(len(group) > 1 and len(re.findall(
+        r"\b(?:uci|openml|zenodo|hf)\b", evidence, re.I)) > 1 and
+        not re.search(r"或|\bor\b", evidence, re.I) for evidence, group in identity_groups.items())
     excluded = values.get("exclude_identity", set())
     sources = values.get("source", set())
     singles = ("revision", "sha256", "file", "target", "format", "license", "alternative")
@@ -84,8 +87,10 @@ def dataset_request(hypothesis: dict, task: dict, snapshot: dict | None = None) 
     return {
         "requested_ref": str(dataset["ref"]).strip(), "requested_source": dataset["source"],
         "identities": sorted(hard - excluded), "excluded_identities": sorted(excluded),
+        "identity_provenance": "USER_EXPLICIT_IDENTITY" if hard else None,
         "preferences": sorted(values.get("prefer_identity", set()) - excluded - hard),
         "required_providers": sorted(values.get("require_provider", set())),
+        "preferred_providers": sorted(values.get("prefer_provider", set()) - values.get("exclude_provider", set())),
         "excluded_providers": sorted(values.get("exclude_provider", set())),
         "source_lock": source, "url": source if source and source.startswith(("https://", "http://")) else None,
         "url_ambiguous": len(sources) > 1, "revision": revision, "sha256": sha256, "file_name": file_name,
@@ -97,7 +102,8 @@ def dataset_request(hypothesis: dict, task: dict, snapshot: dict | None = None) 
         "alternative_license": sorted(values.get("alternative_license", ())),
         "domains": sorted(values.get("domain", ())), "modalities": sorted(values.get("modality", ())),
         "queries": sorted(values.get("query", ())),
-        "constraint_status": "CONSTRAINT_CONFLICT" if conflicting else "AMBIGUOUS" if values.get("ambiguity") else None,
+        "constraint_status": ("CONSTRAINT_CONFLICT" if conflicting else
+                              "AMBIGUOUS" if ambiguous_group or values.get("ambiguity") else None),
         "task_type": config["task_type"], "format": dataset["format"], "features": dataset.get("features", []),
         "planned_target": dataset.get("target"), "offline": snapshot["offline"],
         "no_paid_apis": snapshot["no_paid_apis"], "dataset_input": bool(task.get("dataset_input")),
@@ -189,6 +195,8 @@ def _evaluate(row: dict, request: dict, deadline: float, byte_limit: int, probe,
     row["user_specified_source"] = explicit
     row.setdefault("provenance", "AUTOMATIC_PROVIDER")
     row["constraints_sha256"] = request["constraints_sha256"]
+    if request["target"]:
+        row["required_target"] = request["target"]
     reason = None
     fields = row.get("fields", [])
     targets = {field["name"].casefold() for field in fields if field["role"] == "target"}
@@ -257,7 +265,8 @@ def _rank(row: dict, request: dict) -> tuple:
     """优先选择满足约束、可信且字段信息完整的来源。"""
     return (
         row["status"] != "AVAILABLE", row.get("canonical_dataset_id") not in request["preferences"],
-        not row.get("user_specified_source"), row.get("provider") == "sklearn" and not row.get("preferred_builtin"),
+        not row.get("user_specified_source"), row.get("provider") not in request["preferred_providers"],
+        row.get("provider") == "sklearn" and not row.get("preferred_builtin"),
         row.get("license_status") != "VERIFIED", not bool(row.get("fields")),
         row.get("file_type") != request["format"], row.get("source_id", ""),
     )
@@ -289,9 +298,9 @@ def resolve_sources(hypothesis: dict, evidence: list[dict], task: dict, *, deadl
                             allowed_host=urlsplit(locked_url).hostname,
                             file_type=_file_format(locked_url) if _file_format(locked_url) in FORMATS else dataset["format"],
                             license=None,
-                            revision=request["revision"], sha256=request["sha256"])
+                            sha256=request["sha256"])
         official_id = _url_identity(locked_url)
-        if official_id and direct["url"] and not request["offline"] and not dataset.get("source_metadata"):
+        if official_id and direct["url"] and not request["offline"]:
             providers = _search_queries([official_id], deadline, get_metadata, request)
             registered = [row for record in providers.values() for row in record["candidates"]]
             verified = next((row for row in registered if row.get("url") == locked_url), None)
@@ -305,8 +314,10 @@ def resolve_sources(hypothesis: dict, evidence: list[dict], task: dict, *, deadl
             direct.update(url=None, download_url=None, access_status="REJECTED_UNSAFE_URL")
         identities = set(request["identities"])
         matches = not identities or _identity_match(direct, request, set())
-        rows.append(_evaluate(direct, request, deadline, byte_limit, probe,
-                              explicit=True, identity_match=matches))
+        row = _evaluate(direct, request, deadline, byte_limit, probe, explicit=True, identity_match=matches)
+        if not matches and direct.get("canonical_dataset_id"):
+            row["selection_status"] = "CONSTRAINT_CONFLICT"
+        rows.append(row)
     elif source.startswith(("local:", "input:")):
         row = _candidate("local", dataset["ref"], dataset["ref"], url=source, file_type=dataset["format"],
                          canonical_dataset_id=None, provenance="USER_LOCAL_FILE" if request["source_lock"] == source
@@ -446,7 +457,7 @@ def freeze_dataset_source(hypothesis: dict, selected: dict) -> None:
     old = config["dataset"]
     dataset = {key: value for key, value in old.items() if key != "fallback_sources"}
     source = selected["url"]
-    if not source or selected.get("status") != "AVAILABLE":
+    if not source or selected.get("status", "AVAILABLE") != "AVAILABLE":
         raise ValueError("可执行数据候选必须含有通过核验的具体文件")
     dataset["source"] = source
     for key, field in (("version", "revision"), ("license", "license"), ("sha256", "sha256"),
@@ -454,7 +465,7 @@ def freeze_dataset_source(hypothesis: dict, selected: dict) -> None:
                        ("container_member", "container_member")):
         if selected.get(key) is not None:
             dataset[field] = selected[key]
-        elif old.get("source") != source:
+        elif selected.get("provenance") or old.get("source") != source:
             dataset.pop(field, None)
     dataset["format"] = selected.get("file_type") or dataset["format"]
     if source.startswith("builtin:"):
@@ -463,8 +474,11 @@ def freeze_dataset_source(hypothesis: dict, selected: dict) -> None:
             hypothesis["dataset_candidates"] = [ref if value == old["ref"] else value
                                                  for value in hypothesis.get("dataset_candidates", [old["ref"]])]
             dataset.update(ref=ref, target="target", delimiter=",")
-    if selected.get("source_id"):
+    if selected.get("source_id") and (selected.get("provenance") or selected.get("canonical_dataset_id")):
         targets = [row["name"] for row in selected.get("fields", []) if row["role"] == "target"]
+        if selected.get("required_target") and config["task_type"] != "clustering":
+            name = selected["required_target"]
+            dataset["target"] = selected.get("equivalence", {}).get("field_mapping", {}).get(name, name)
         if len(targets) == 1 and dataset.get("target") in (None, "target", targets[0]) and config["task_type"] != "clustering":
             dataset["target"] = targets[0]
         supplied_metadata = {

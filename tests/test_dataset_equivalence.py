@@ -1,6 +1,4 @@
 """使用独立合成数据及权威 WDBC 快照测试同一验证算法。"""
-from copy import deepcopy
-
 import pytest
 
 from scientist_core.contracts.loader import sha256_file

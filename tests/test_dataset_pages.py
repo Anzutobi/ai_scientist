@@ -1,17 +1,24 @@
 """用固定网页内容验证来源关系、页面文件清单和付费策略。"""
 from email.message import Message
+import hashlib
 import io
 import time
 
 from scientist_core.research.dataset_pages import page_candidates
 from scientist_core.research.dataset_providers import search_providers
+from scientist_core.research.dataset_sources import discover_sources
+from scientist_core.research.dataset_resolver import freeze_dataset_source
+from scientist_core.research.resources import prepare_resources
+from tests.test_dataset_resolver import hypothesis
 
 
 class Response(io.BytesIO):
-    def __init__(self, content):
+    def __init__(self, content, kind="text/html"):
         super().__init__(content.encode())
         self.headers = Message()
-        self.headers["Content-Type"] = "text/html"
+        self.headers["Content-Type"] = kind
+        self.headers["Content-Length"] = str(len(content.encode()))
+        self.status = 200
 
 
 def test_same_host_download_and_structured_license(monkeypatch):
@@ -59,3 +66,37 @@ def test_no_paid_apis_skips_search_with_key(monkeypatch):
     assert all(results[provider]["status"] == "TIMEOUT" for provider in ("uci", "openml", "huggingface", "zenodo"))
     assert len(calls) == 4
     assert not any("brave.com" in url for url in calls)
+
+
+def test_paper_landing_page_downloads_and_freezes_under_automatic_license_policy(tmp_path, monkeypatch):
+    """以真实探测与资源调用证明论文中的数据页能进入完整文件链。"""
+    page = "https://publisher.example/dataset"
+    file = "https://publisher.example/files/station.csv"
+    data = "reading,class\n3,A\n5,B\n"
+    html = """<script type="application/ld+json">
+    {"@type":"Dataset","name":"Station records",
+     "license":"https://creativecommons.org/licenses/by/4.0/",
+     "distribution":{"contentUrl":"/files/station.csv"}}</script>"""
+    def unavailable(*args, **kwargs):
+        raise TimeoutError
+    def open_file(url, deadline, **kwargs):
+        assert url == file
+        return Response(data, "text/csv")
+
+    monkeypatch.setattr("scientist_core.research.dataset_sources.get_dataset_metadata", unavailable)
+    monkeypatch.setattr("scientist_core.research.dataset_pages.open_public_dataset",
+                        lambda url, deadline, **kwargs: Response(html))
+    monkeypatch.setattr("scientist_core.research.dataset_sources.open_public_dataset", open_file)
+    monkeypatch.setattr("scientist_core.research.resources.open_public_dataset", open_file)
+    proposed = hypothesis("Station records", target="class")
+    proposed["related_evidence_ids"] = ["E1"]
+    deadline = time.monotonic() + 5
+    result = discover_sources(proposed, [{"evidence_id": "E1", "dataset_link": page}], {},
+                              deadline=deadline, byte_limit=1024, include_resolution=True)
+    selected, = [row for row in result["candidates"] if row["status"] == "AVAILABLE"]
+    freeze_dataset_source(proposed, selected)
+    manifest = prepare_resources(tmp_path, proposed, deadline=deadline, byte_limit=1024, offline=False, pilot=None)
+    assert manifest["dataset"]["provenance"] == "PAPER_EVIDENCE"
+    assert manifest["dataset"]["license_evidence"] == page
+    assert manifest["dataset"]["downloaded_artifact_sha256"] == hashlib.sha256(data.encode()).hexdigest()
+    assert manifest["dataset"]["target_value_counts"] == {"A": 1, "B": 1}

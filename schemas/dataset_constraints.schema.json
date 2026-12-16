@@ -19,6 +19,7 @@
           "exclude_identity",
           "prefer_identity",
           "require_provider",
+          "prefer_provider",
           "exclude_provider",
           "source",
           "revision",

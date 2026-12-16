@@ -23,6 +23,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from ..contracts.loader import load_task, now_iso, read_json, sha256_file, validate_artifact, write_json_atomic
 from .backends import GENERATED, ExecutionBackend
 from .catalog import DATASET_LOADERS, load_dataset_bundle
+from .dataset_constraints import dataset_digest, task_dataset_digest
 from .dataset_formats import extract_zip, inspect_dataset, records
 from .dataset_providers import license_status
 from .dataset_sources import DISCOVER, dataset_size, open_public_dataset, validate_public_dataset_url
@@ -147,11 +148,11 @@ def _fetch(source: str, target: Path, root: Path | None, limit: int, deadline: f
         incoming = build_opener(_PublicRedirect()).open(
             Request(source, headers={"User-Agent": "AI-Scientist/1.0"}), timeout=min(remaining, 20))
     count = 0
-    with incoming, target.open("xb") as handle:
-        if public_dataset and incoming.status != 200:
+    with incoming as response, target.open("xb") as handle:
+        if public_dataset and response.status != 200:
             raise ValueError("数据源未返回完整文件")
-        length = dataset_size(incoming.headers, limit, archive=archive) if public_dataset else None
-        read = incoming.read1 if public_dataset else incoming.read
+        length = dataset_size(response.headers, limit, archive=archive) if public_dataset else None
+        read = response.read1 if public_dataset else response.read
         while batch := read(min(1024 * 1024, max(1, limit - count + 1))):
             count += len(batch)
             if count > limit:
@@ -169,16 +170,47 @@ def _fetch(source: str, target: Path, root: Path | None, limit: int, deadline: f
 def prepare_resources(directory: Path, spec: dict, *, deadline: float, byte_limit: int,
                       offline: bool, pilot: Path | None, input_run: Path | None = None,
                       frozen_from: Path | None = None) -> dict:
-    """冻结输入、复用创新阶段已审核的数据或复制经过验证的 Pilot 资源。"""
+    """原子发布已通过检查的资源目录，失败清理中途准备的文件。"""
+    directory.mkdir(parents=True, exist_ok=True)
+    destination = directory / "resources"
+    if destination.exists():
+        raise ValueError("资源目录已经存在，请复用已冻结资源或创建新的实验运行")
+    with TemporaryDirectory(dir=directory, prefix=".resources-") as staging:
+        working = Path(staging)
+        manifest = _prepare_resource_snapshot(working, spec, deadline=deadline, byte_limit=byte_limit,
+                                              offline=offline, pilot=pilot, input_run=input_run,
+                                              frozen_from=frozen_from)
+        os.rename(working / "resources", destination)
+    return manifest
+
+
+def _prepare_resource_snapshot(directory: Path, spec: dict, *, deadline: float, byte_limit: int,
+                               offline: bool, pilot: Path | None, input_run: Path | None,
+                               frozen_from: Path | None) -> dict:
+    """准备输入、创新预审核资源或经过验证的 Pilot 文件副本。"""
     config = spec["generated_plan"]
     validate_artifact("generated_plan", config)
-    declared = load_task(input_run / "task.yaml").get("dataset_input") if input_run else None
-    validate_dataset_source(config["dataset"], declared and declared["format"])
+    task_path = input_run / "task.yaml" if input_run else None
+    task = load_task(task_path) if task_path and task_path.is_file() else {}
+    declared = task.get("dataset_input")
+    dataset = config["dataset"]
+    validate_dataset_source(dataset, declared and declared["format"])
+    snapshot_path = input_run / "plan" / "dataset_constraints.json" if input_run else None
+    if snapshot_path and snapshot_path.is_file():
+        snapshot = read_json(snapshot_path)
+        if snapshot.get("offline"):
+            offline = True
+        _verify_dataset_binding(spec, task, snapshot)
+    elif dataset.get("source_metadata", {}).get("constraints_sha256") and (input_run or
+            dataset["source_metadata"].get("provenance") in {"USER_EXPLICIT_URL", "USER_LOCAL_FILE"}):
+        raise ValueError("CONSTRAINT_CONFLICT · 找不到执行所需的用户约束快照")
     folder = directory / "resources"
     (folder / "assets").mkdir(parents=True)
     if pilot is not None:
         manifest = read_json(pilot / "resources/manifest.json")
         verify_resources(pilot, manifest)
+        if manifest.get("dataset", {}).get("dataset_binding_sha256") not in (None, dataset_digest(dataset)):
+            raise ValueError("CONSTRAINT_CONFLICT · Confirmation 的数据计划与 Pilot 不一致")
         if audit := manifest.get("dataset_audit"):
             audit.setdefault("run_id", pilot.name)
         if sum(item["bytes"] for item in manifest["files"]) > byte_limit:
@@ -207,8 +239,56 @@ def prepare_resources(directory: Path, spec: dict, *, deadline: float, byte_limi
             files.append({"path": relative, **record})
         dataset = files[0].pop("dataset")
         manifest = {"files": files, "dataset": dataset}
+    verify_resources(directory, manifest)
     write_json_atomic(folder / "manifest.json", manifest)
     return manifest
+
+
+def _verify_dataset_binding(spec: dict, task: dict, snapshot: dict) -> None:
+    """资源准备和确认前重新核对 PLAN 冻结的用户边界。"""
+    from .dataset_providers import license_key, match_evidence
+    from .dataset_resolver import dataset_request
+
+    dataset = spec["generated_plan"]["dataset"]
+    metadata = dataset.get("source_metadata", {})
+    if snapshot["task_sha256"] != task_dataset_digest(task):
+        raise ValueError("CONSTRAINT_CONFLICT · 用户原始任务已变更")
+    if metadata.get("constraints_sha256") != dataset_digest(snapshot):
+        raise ValueError("CONSTRAINT_CONFLICT · 来源没有绑定用户数据约束")
+    request = dataset_request(spec, task, snapshot)
+    source = dataset["source"]
+    if request["constraint_status"]:
+        raise ValueError(request["constraint_status"] + " · 无法准备有未决约束的数据")
+    if request["source_lock"] and source != request["source_lock"]:
+        raise ValueError("SOURCE_LOCK_MISMATCH · 数据源与原始来源锁不一致")
+    if (request["revision"] and dataset.get("revision") != request["revision"]
+            or request["sha256"] and dataset.get("sha256") != request["sha256"]
+            or request["file_name"] and request["file_name"] not in (
+                dataset.get("container_member"), metadata.get("file_name"), Path(urlsplit(source).path).name)):
+        raise ValueError("SOURCE_LOCK_MISMATCH · 版本、文件名或校验和已变更")
+    provenance = metadata.get("provenance")
+    explicit = "USER_EXPLICIT_URL" if request["url"] else "USER_LOCAL_FILE" if request["source_lock"] else None
+    if (provenance in {"USER_EXPLICIT_URL", "USER_LOCAL_FILE"} and provenance != explicit
+            or explicit and provenance != explicit or provenance == "LEGACY_FROZEN"):
+        raise ValueError("CONSTRAINT_CONFLICT · 来源归属与用户原文不一致")
+    provider = metadata.get("provider")
+    row = {**metadata, "provider": provider, "name": dataset["ref"]}
+    if (metadata.get("canonical_dataset_id") in request["excluded_identities"]
+            or request["identities"] and not any(match_evidence(identity, row)["confidence"] == 1.0
+                                                 for identity in request["identities"])
+            or provider in request["excluded_providers"]
+            or request["required_providers"] and provider not in request["required_providers"]):
+        raise ValueError("IDENTITY_MISMATCH · 数据身份或平台不满足用户约束")
+    target = request["target"]
+    if target:
+        target = metadata.get("equivalence", {}).get("field_mapping", {}).get(target, target)
+    if (target and dataset.get("target") != target
+            or request["required_format"] and dataset["format"] != request["required_format"]):
+        raise ValueError("CONSTRAINT_CONFLICT · 格式或目标字段与用户要求不符")
+    wanted = request["license_requirement"]
+    if wanted and (metadata.get("license_status") != "VERIFIED" or
+                   wanted != "open" and license_key(dataset.get("license")) != license_key(wanted)):
+        raise ValueError("LICENSE_REQUIREMENT_UNMET · 数据许可证不满足用户约束")
 
 
 def generated_contract_sha256(config: dict) -> str:
@@ -330,6 +410,7 @@ def _dataset_manifest(resource: dict, source: str, facts: dict, raw_hash: str, d
     metadata = dict(resource.get("source_metadata", {}))
     if source.startswith("builtin:"):
         from .dataset_catalog import find_datasets
+        from .dataset_resolver import builtin_equivalence
 
         ref = source.removeprefix("builtin:")
         row, = find_datasets(ref)
@@ -341,6 +422,12 @@ def _dataset_manifest(resource: dict, source: str, facts: dict, raw_hash: str, d
         metadata.setdefault("target_classes", row.get("target_classes", {}))
         metadata.setdefault("license_status", row["license_status"])
         metadata.setdefault("license", row["license"])
+        if (claimed := metadata.get("equivalence")) and claimed.get("verification_status") == "VERIFIED":
+            actual = builtin_equivalence(ref)
+            if actual != claimed:
+                raise ValueError("VERIFICATION_FAILED · 实际内置表示与已验证表示不一致")
+            metadata["equivalence"] = {**claimed, "representation_artifact_sha256": digest,
+                                       "downloaded_artifact_sha256": raw_hash}
     license_state = metadata.get("license_status", "LICENSE_UNVERIFIED")
     if license_status(resource.get("license") or metadata.get("license")) == "LICENSE_RESTRICTED":
         license_state = "LICENSE_RESTRICTED"
@@ -357,6 +444,8 @@ def _dataset_manifest(resource: dict, source: str, facts: dict, raw_hash: str, d
     if license_state == "LICENSE_RESTRICTED":
         raise ValueError("LICENSE_RESTRICTED · 数据使用许可不符合实验要求")
     schema = _dataset_columns(resource, facts["column_names"], metadata.get("fields", []))
+    if metadata.get("constraints_sha256") and schema["schema_issues"]:
+        raise ValueError("；".join(schema["schema_issues"]))
     return {
         **metadata, **facts, **schema, "provenance": provenance or "LEGACY_FROZEN",
         "requested_ref": metadata.get("requested_ref", resource["ref"]),
@@ -366,6 +455,8 @@ def _dataset_manifest(resource: dict, source: str, facts: dict, raw_hash: str, d
         "warnings": sorted(warnings), "format": resource["format"],
         "target_column": resource.get("target"),
         "source_sha256": raw_hash, "normalized_sha256": digest, "source_bytes": count,
+        "downloaded_artifact_sha256": raw_hash if source.startswith("https://") else None,
+        "representation_artifact_sha256": digest, "dataset_binding_sha256": dataset_digest(resource),
         "container_format": resource.get("container_format"), "container_member": resource.get("container_member"),
         "retrieved_at": now_iso(),
     }
@@ -380,6 +471,8 @@ def _dataset_columns(dataset: dict, actual: list[str], declared: list[dict]) -> 
     if missing:
         issues.append("DATA_SCHEMA_INVALID · 官方字段缺失 " + "、".join(missing[:20]))
     official_targets = {name for name, row in official.items() if row["role"] == "target"}
+    if len(official_targets) > 1 and target not in official_targets:
+        issues.append("AMBIGUOUS · 多个官方目标列中没有选择实验目标")
     if target and (target not in actual or official_targets and target not in official_targets):
         issues.append("DATA_SCHEMA_INVALID · 目标列与实际字段或官方定义冲突")
     for name in actual:
@@ -397,7 +490,10 @@ def _dataset_columns(dataset: dict, actual: list[str], declared: list[dict]) -> 
         elif role in {"feature", "unknown"} and name != target:
             features.append(name)
     selected = dataset.get("features")
-    if selected and _resolve_columns(selected, actual) is None:
+    resolved = _resolve_columns(selected, actual) if selected else None
+    if resolved and not resolved <= set(features):
+        issues.append("DATA_SCHEMA_INVALID · 指定特征包含标识、目标或元数据列")
+    if selected and resolved is None:
         # 旧的内置 feature_N 计划仍可继续，具体转换在 load_rows 执行。
         if not dataset["source"].startswith("builtin:") or not all(re.fullmatch(r"feature_\d+", name) for name in selected):
             issues.append("DATA_SCHEMA_INVALID · 缺少协议指定的特征")
@@ -425,10 +521,11 @@ def verify_resources(directory: Path, manifest: dict) -> None:
     folder = (directory / "resources").resolve()
     for resource in manifest["files"]:
         path = (folder / resource["path"]).resolve()
-        if not path.is_relative_to(folder) or sha256_file(path) != resource["sha256"]:
+        if (not path.is_relative_to(folder) or not path.is_file() or sha256_file(path) != resource["sha256"]
+                or resource.get("bytes") not in (None, path.stat().st_size)):
             raise ValueError("实验资源已更改")
         if (resource["path"] == "dataset" and manifest.get("dataset")
-                and manifest["dataset"].get("normalized_sha256") != resource["sha256"]):
+                and manifest["dataset"].get("normalized_sha256", resource["sha256"]) != resource["sha256"]):
             raise ValueError("数据来源清单与实际冻结的数据摘要不一致")
 
 

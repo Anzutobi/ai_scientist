@@ -18,12 +18,13 @@ _DOI = re.compile(r"\b10\.\d{4,9}/[-._;()/:a-zA-Z0-9]+")
 _HASH = re.compile(r"\b[a-fA-F0-9]{64}\b")
 _PROVIDERS = {"uci": r"\buci\b", "openml": r"\bopenml\b", "huggingface": r"\bhugging\s*face\b|\bhf\b",
               "zenodo": r"\bzenodo\b", "sklearn": r"\b(?:sklearn|scikit-learn)\b"}
-_NEGATIVE = re.compile(r"禁止|不能|不得|不允许|不要|排除|\b(?:exclude|avoid|never|do not|don't|must not|cannot)\b", re.I)
+_NEGATIVE = re.compile(r"禁止|不能|不得|不允许|不要|不使用|排除|\b(?:exclude|avoid|never|do not|don't|must not|cannot|not)\b", re.I)
 _PREFER = re.compile(r"优先|最好|倾向|例如|比如|\b(?:prefer|preferably|ideally|for example)\b", re.I)
 _REQUIRE = re.compile(r"使用|采用|指定|仅限|\b(?:use|must|only|require[ds]?)\b", re.I)
 _CONDITIONAL = re.compile(r"如果|除非|否则|或(?:者|改用)|\b(?:if|unless|otherwise|or)\b", re.I)
 _INACCESSIBLE = re.compile(r"无法访问|无法下载|不可访问|\b(?:inaccessible|unreachable|cannot be accessed|cannot be downloaded)\b", re.I)
 _OPEN = re.compile(r"开放(?:许可|数据)|公开|open[- ](?:licen[cs]e|data)|public|CC\s*BY", re.I)
+_CITATION = re.compile(r"论文(?:中|使用|提到|报告)|文献(?:中|使用|提到)|\b(?:paper|study|authors)\s+(?:used|reports?|mentions?)\b", re.I)
 _SPLIT = re.compile(r"[。；，、！？\n;,!]+|(?<!\d)\.(?:\s+|$)|\bbut\b|但是|但(?=如果|允许|不能|不要)")
 _CONTEXT = re.compile(
     r"数据[集源表文件]|表格数据|训练数据|\b(?:datasets?|data source|data file|tabular data)\b|"
@@ -84,13 +85,17 @@ def _fallback(text: str) -> tuple[list[dict], bool]:
     rules = []
     complex_text = False
     for clause in (value.strip() for value in _SPLIT.split(text) if value.strip()):
+        if _CITATION.search(clause) and not re.search(r"必须|只能|\bmust\b", clause, re.I):
+            continue
         values = _entities(clause)
         negative = bool(_NEGATIVE.search(clause))
         preferred = bool(_PREFER.search(clause))
         required = bool(_REQUIRE.search(clause))
         if not _CONTEXT.search(clause) and not any(values.values()) and not _CONDITIONAL.search(clause):
             continue
-        if _CONDITIONAL.search(clause) or (negative and preferred) or (required and not any(values.values())):
+        explicit_ids = len(_PROVIDER_ID.findall(clause)) + len(_HUB_ID.findall(clause))
+        if (_CONDITIONAL.search(clause) or explicit_ids > 1 or (negative and preferred) or
+                re.search(r"必须|只能|仅限|\b(?:must|only)\b", clause, re.I) and not any(values.values())):
             complex_text = True
             continue
         def add(kind, value):
@@ -104,8 +109,8 @@ def _fallback(text: str) -> tuple[list[dict], bool]:
         providers = values.pop("providers")
         if not ids:
             for provider in providers:
-                if negative or required and re.search(r"仅|只|only", clause, re.I):
-                    add("exclude_provider" if negative else "require_provider", provider)
+                if negative or preferred or required and re.search(r"仅|只|only", clause, re.I):
+                    add("exclude_provider" if negative else "prefer_provider" if preferred else "require_provider", provider)
         if negative or preferred:
             complex_text |= any(values.values())
             continue
@@ -146,10 +151,14 @@ def _check_model(rules: list[dict], origins: list[str]) -> None:
         elif kind.endswith("_provider"):
             grounded = value in anchors["providers"] and (
                 kind != "exclude_provider" or bool(_NEGATIVE.search(quote)))
+            if kind == "prefer_provider":
+                grounded &= bool(_PREFER.search(quote))
+            elif kind == "require_provider":
+                grounded &= not bool(_PREFER.search(quote) or _NEGATIVE.search(quote))
         elif kind in anchors:
             grounded = any(value.casefold() == entity.casefold() for entity in anchors[kind])
             if kind == "source":
-                grounded &= not bool(_NEGATIVE.search(quote))
+                grounded &= not bool(_NEGATIVE.search(quote) or _PREFER.search(quote) or _CITATION.search(quote))
         elif kind == "alternative":
             grounded = bool(re.search(r"其他|替代|允许|备选|\b(?:alternativ\w*|fallback|other)\b", quote, re.I))
             grounded &= value in {"inaccessible", "unsuitable"}
@@ -159,8 +168,11 @@ def _check_model(rules: list[dict], origins: list[str]) -> None:
         elif kind in {"offline", "no_paid_apis"}:
             pattern = r"离线|不联网|\boffline\b" if kind == "offline" else r"不.*付费|禁.*付费|\bno paid\b"
             grounded = value == "true" and bool(re.search(pattern, quote, re.I))
+        elif kind == "ambiguity":
+            grounded = bool(_CONTEXT.search(quote) and (_CONDITIONAL.search(quote) or
+                            _NEGATIVE.search(quote) or _identity_mentions(quote)))
         else:
-            grounded = kind == "ambiguity" or value.casefold() in quote.casefold()
+            grounded = value.casefold() in quote.casefold()
         if not grounded:
             raise ValueError(f"数据约束引用无法核实 {kind}={value}")
 
@@ -179,7 +191,7 @@ def parse_dataset_constraints(task: dict, chat=None) -> dict:
                     "evidence 必须是 question 或 background 的连续原文，覆盖否定词、偏好和条件。"
                     "只提取用户明确表达的要求，不推断数据是否存在或许可有效，不输出不存在于原文的标识。"
                     "kind 可用 require_identity/exclude_identity/prefer_identity，使用规范 ID 如 uci:17。"
-                    "也可用 require_provider/exclude_provider（uci,openml,huggingface,zenodo,sklearn），"
+                    "也可用 require_provider/prefer_provider/exclude_provider（uci,openml,huggingface,zenodo,sklearn），"
                     "source（明确数据链接或本地引用）、revision、file、sha256、target、format、license、domain、modality、"
                     "alternative（inaccessible 或 unsuitable）、alternative_domain、alternative_modality、alternative_license、"
                     "query、offline、no_paid_apis、ambiguity。query、领域和模态使用原文片段。开放许可用 open。"
@@ -190,6 +202,11 @@ def parse_dataset_constraints(task: dict, chat=None) -> dict:
             model = reply["rules"]
             _check_model(model, origins)
             model_entities = {(row["kind"], row["value"]) for row in model}
+            reported_ids = {row["value"] for row in [*rules, *model] if row["kind"].endswith("_identity")}
+            if (complex_text and not {f"{provider.lower()}:{int(number)}" for provider, number in
+                                    _PROVIDER_ID.findall(text)} <= reported_ids
+                    and not any(row["kind"] == "ambiguity" for row in model)):
+                raise ValueError("模型漏掉复杂数据约束中的明确 ID")
             if any(row["kind"] == "exclude_identity" and ("exclude_identity", row["value"]) not in model_entities
                    for row in rules):
                 raise ValueError("模型漏掉明确排除的身份")

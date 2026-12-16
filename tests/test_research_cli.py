@@ -179,7 +179,7 @@ class ResearchCliTests(unittest.TestCase):
         with TemporaryDirectory(prefix="scientist-full-") as temporary, redirect_stdout(StringIO()) as output:
             root = Path(temporary)
             runs = root / "研究产物"
-            question = "在 Iris 数据集上标准化能改善 KNN 分类准确率吗？"
+            question = "在 sklearn.iris 数据集上标准化能改善 KNN 分类准确率吗？"
             with patch.dict(os.environ, {
                 "SCIENTIST_LLM_BASE_URL": "http://127.0.0.1:9999/v1",
                 "SCIENTIST_LLM_MODEL": "test-model",

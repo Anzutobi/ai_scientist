@@ -26,7 +26,7 @@
       "properties": {
         "no_paid_apis": {"type": "boolean", "default": true},
         "offline": {"type": "boolean", "default": false},
-        "dataset": {"type":"array","maxItems":64,"items":{"type":"object","required":["kind","value"],"additionalProperties":false,"properties":{"kind":{"enum":["require_identity","exclude_identity","prefer_identity","require_provider","exclude_provider","source","revision","file","sha256","target","format","license","domain","modality","alternative","alternative_domain","alternative_modality","alternative_license","query","offline","no_paid_apis","ambiguity"]},"value":{"type":"string","minLength":1,"maxLength":500},"evidence":{"type":"string","minLength":1,"maxLength":1500}}}},
+        "dataset": {"type":"array","maxItems":64,"items":{"type":"object","required":["kind","value"],"additionalProperties":false,"properties":{"kind":{"enum":["require_identity","exclude_identity","prefer_identity","require_provider","prefer_provider","exclude_provider","source","revision","file","sha256","target","format","license","domain","modality","alternative","alternative_domain","alternative_modality","alternative_license","query","offline","no_paid_apis","ambiguity"]},"value":{"type":"string","minLength":1,"maxLength":500},"evidence":{"type":"string","minLength":1,"maxLength":1500}}}},
         "max_dataset_gb": {"type": "number", "minimum": 0},
         "must_use_local_model": {"type": "boolean", "default": false}
       }

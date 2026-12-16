@@ -2,7 +2,9 @@
 """有界读取科学表格与仅提取已选成员的 ZIP 处理。"""
 from __future__ import annotations
 
+from collections import Counter
 import csv
+import hashlib
 import importlib.util
 import json
 import math
@@ -31,11 +33,22 @@ def _scalar(value: str):
     return value
 
 
+def _json_fields(pairs):
+    """拒绝 JSON 重复字段，避免后出现的值静默覆盖。"""
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError("DATA_SCHEMA_INVALID · JSON 含重复字段")
+    return value
+
+
 def _parquet_records(path: Path):
     """逐批读取 Parquet 记录，保持可选依赖。"""
     import pyarrow.parquet as parquet
 
     file = parquet.ParquetFile(path)
+    names = file.schema_arrow.names
+    if len(set(names)) != len(names):
+        raise ValueError("DATA_SCHEMA_INVALID · Parquet 含重复字段")
     for batch in file.iter_batches(batch_size=2048):
         yield from batch.to_pylist()
 
@@ -70,13 +83,16 @@ def records(path: Path, dataset: dict):
             raise ValueError("DATA_PARSE_FAILED · Parquet 内容标记不匹配")
         yield from _parquet_records(path)
         return
+    if kind in {"csv", "tsv"} and (prefix.startswith((b"{", b"[", b"PAR1"))
+                                        or lower.startswith((b"@relation", b"@attribute"))):
+        raise ValueError("DATA_PARSE_FAILED · 内容签名与分隔表格不一致")
     with path.open(encoding="utf-8-sig", newline="") as handle:
         if kind in {"csv", "tsv"}:
             delimiter = "\t" if kind == "tsv" else dataset.get("delimiter", ",")
             reader = csv.reader(handle, delimiter=delimiter, strict=True)
             names = next(reader, [])
             columns = {index: name for index, name in enumerate(names) if name.strip()}
-            if not columns or len(set(columns.values())) != len(columns):
+            if not columns or len(columns) != len(names) or len({name.strip() for name in names}) != len(names):
                 raise ValueError("DATA_SCHEMA_INVALID · 缺少字段或含重复列名")
             for row in reader:
                 if not row:
@@ -87,9 +103,9 @@ def records(path: Path, dataset: dict):
         elif kind == "jsonl":
             for line in handle:
                 if line.strip():
-                    yield json.loads(line)
+                    yield json.loads(line, object_pairs_hook=_json_fields)
         elif kind == "json":
-            values = json.load(handle)
+            values = json.load(handle, object_pairs_hook=_json_fields)
             if not isinstance(values, list):
                 raise ValueError("DATA_PARSE_FAILED · JSON 需要记录数组")
             yield from values
@@ -100,6 +116,10 @@ def records(path: Path, dataset: dict):
 def inspect_dataset(path: Path, dataset: dict, deadline: float) -> dict:
     """下载完成后核实格式并统计真实字段，供资源清单及 DA Worker 使用。"""
     columns = {}
+    missing, observed, duplicates, classes = Counter(), Counter(), 0, Counter()
+    seen = set()
+    track_duplicates = True
+    target = dataset.get("target")
     count = 0
     for row in records(path, dataset):
         if not isinstance(row, dict) or not row:
@@ -107,10 +127,31 @@ def inspect_dataset(path: Path, dataset: dict, deadline: float) -> dict:
         if time.monotonic() >= deadline:
             raise TimeoutError("数据格式核验超过时限")
         count += 1
-        columns.update(dict.fromkeys(row))
+        for name, value in row.items():
+            types = columns.setdefault(name, set())
+            observed[name] += 1
+            if value is None or (isinstance(value, str) and not value.strip()) or (
+                    isinstance(value, float) and not math.isfinite(value)):
+                missing[name] += 1
+            else:
+                types.add(type(value).__name__)
+                if name == target and (len(classes) < 100 or str(value) in classes):
+                    classes[str(value)] += 1
+        if track_duplicates:
+            payload = json.dumps(row, sort_keys=True, default=str, separators=(",", ":")).encode()
+            fingerprint = hashlib.sha256(payload).digest()
+            if fingerprint in seen:
+                duplicates += 1
+            else:
+                seen.add(fingerprint)
+                track_duplicates = len(seen) < 100_000
     if count == 0:
         raise ValueError("DATA_PARSE_FAILED · 文件没有数据记录")
-    return {"rows": count, "columns": len(columns), "column_names": list(columns)}
+    return {"rows": count, "columns": len(columns), "column_names": list(columns),
+            "inferred_types": {name: sorted(types) for name, types in columns.items()},
+            "missing_by_column": {name: count - observed[name] + missing[name] for name in columns},
+            "duplicate_rows": duplicates, "duplicate_count_complete": track_duplicates,
+            "target_value_counts": dict(classes) if 0 < len(classes) < 100 else None}
 
 
 def extract_zip(archive: Path, destination: Path, member_name: str, limit: int, deadline: float) -> None:

@@ -65,3 +65,18 @@ def test_user_source_and_planner_draft_are_independent():
     assert actual["file_name"] == "data.csv"
     assert actual["sha256"] == "a" * 64
     assert dataset_request(idea, {})["url"] is None
+
+
+def test_flexible_description_separates_provider_preference_and_search_terms():
+    query = "葡萄酒品种识别表格数据"
+    pref = "优先考虑 UCI 发布的数据文件"
+    task = {"question": f"希望使用带真实标签的{query}。{pref}。"}
+    snapshot = parse_dataset_constraints(task, lambda _: {"rules": [
+        {"kind": "query", "value": query, "evidence": query},
+        {"kind": "prefer_provider", "value": "uci", "evidence": pref},
+    ]})
+    request = dataset_request(hypothesis("Wine", target="class"), task, snapshot)
+    assert request["identities"] == request["required_providers"] == []
+    assert request["preferred_providers"] == ["uci"]
+    assert request["queries"] == [query]
+    assert request["constraint_status"] is None

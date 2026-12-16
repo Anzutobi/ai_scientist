@@ -69,8 +69,8 @@ def _check_endpoint(url: str, *, redirect=False, metadata=False, allowed_host=No
     validate_public_dataset_url(url, redirect=redirect, metadata=metadata, allowed_host=allowed_host)
     addresses = {ipaddress.ip_address(row[4][0])
                  for row in socket.getaddrinfo(urlsplit(url).hostname, 443, type=socket.SOCK_STREAM)}
-    if not addresses or any(not (ip.ipv4_mapped or ip).is_global if ip.version == 6 else not ip.is_global
-                            for ip in addresses) or any(ip.is_multicast or ip.is_reserved for ip in addresses):
+    public_ips = [getattr(ip, "ipv4_mapped", None) or ip for ip in addresses]
+    if not public_ips or any(not ip.is_global or ip.is_multicast or ip.is_reserved for ip in public_ips):
         raise ValueError("公开数据集端点未解析到公网")
     return [str(ip) for ip in sorted(addresses, key=lambda ip: (ip.version, int(ip)))]
 
