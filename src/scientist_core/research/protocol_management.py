@@ -32,7 +32,7 @@ from .human_constraints import explicit_assignments, validate_assignment_contrac
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
 
 RULESET = "protocol-rules-v2"
-REVIEW_PROMPT_VERSION = "protocol-review-v23"
+REVIEW_PROMPT_VERSION = "protocol-review-v24"
 METRIC_REVIEW_KINDS = {METRIC_DEFINITION_REVIEW, METRIC_IMPLEMENTATION_REVIEW}
 EXPERIMENT_STAGES = ("PILOT", "CONFIRMATION")
 REVIEW_PROMPT = """你是独立的实验协议审稿人。审查对象可能是 charter、evaluation、experiment 或 analysis。
@@ -54,6 +54,7 @@ recommended_value（可选，供用户明确采用的推荐答案）。只有研
 issue_id 使用稳定的小写英文标识。同一字段上的不同根因必须有不同 ID；原问题即使改了描述或字段位置仍沿用 ID。
 如果 context.previous_issues 有内容，逐条对照当前草案重新验证，仍未解决的问题必须列在 issues 中。
 已解决的问题写入 resolutions 数组，每项包含 issue_id 和 reason，说明草案中如何解决。不能仅省略问题来关闭它。
+即使本轮裁决为 APPROVED，也必须把每个此前阻断问题逐项写入 resolutions 或 issues；不能只返回空 issues 了事。
 每个问题提供 criterion，简短记录当前审核标准。沿用原标准；若改了标准、严重度或阻塞范围，须提供 criterion_change_reason 解释依据。
 解释必须指向实际变化的相关草案字段或新增证据，不能仅复述新旧结论。
 只有 NEEDS_EVIDENCE 时提供 search_query，使用公共学术关键词或论文题名，不含私有背景或本地信息。
@@ -64,6 +65,15 @@ warning 是非阻断建议，使用空数组；只影响确认实验的必要修
 "issues":[{"issue_id":"小写英文","category":"非空","field":"草案字段","reason":"非空","action":"非空",
 "severity":"blocking|warning","blocking_scope":["PILOT"|"CONFIRMATION"]}],"evidence_refs":["仅输入中出现的 ID"]}。
 APPROVED 时 issues 可为空；其他裁决至少一条 issue。不要输出 schema 之外的顶层字段。"""
+
+RESOLUTION_PROMPT = (
+    "\n本轮是定向复核：你上一轮回复遗漏了 resolution_request 中此前阻断问题的复核，"
+    "既未列入 issues，也未列入 resolutions。请逐项对照当前草案：已解决的问题写入 "
+    "resolutions（issue_id 与非空 reason，说明当前草案中的依据）；仍未解决的问题写入 "
+    "issues（完整 issue 对象）。不得遗漏，也不得用新的问题替代这些旧问题。"
+    "只要仍有未解决的阻断问题，verdict 必须为 NEEDS_REVISION；返回完整 JSON 对象，"
+    "字段为 verdict、reason、issues、resolutions、evidence_refs。"
+)
 
 
 def digest(value: dict) -> str:
@@ -1070,7 +1080,11 @@ class ProtocolManagement:
                 preceding.extend(identify_issue(item) for item in previous_agent_review.get("suggestions", []))
             if preceding:
                 context = {**context, "previous_issues": preceding,
-                           "previous_review_version": previous_agent_review["version"]}
+                           "previous_review_version": previous_agent_review["version"],
+                           "previous_blocking_issue_ids": sorted({
+                               identify_issue(item)["issue_id"]
+                               for item in previous_agent_review.get("issues", [])
+                           })}
                 if context.get("planner_reply"):
                     old = previous_agent_review["draft"]
                     context["changed_draft_fields"] = sorted(
@@ -1100,10 +1114,10 @@ class ProtocolManagement:
 
     @staticmethod
     def _apply_human_field_resolutions(record: dict) -> None:
-        """仅按已通过 Schema 校验且确实写入草案的人工字段值关闭对应旧意见。"""
+        """按已落实的人工字段值或已采纳且复审未再提出的旧意见关闭问题。"""
         human = record.get("context", {}).get("human_review") or {}
         constraints = human.get("field_constraints", [])
-        if not constraints:
+        if not human:
             return
 
         def value_at(path: str):
@@ -1125,19 +1139,87 @@ class ProtocolManagement:
             if any(item["path"] == field and value_at(field) == item["expected_value"]
                    for item in constraints):
                 resolved.append(issue_item)
-        resolved_ids = {item.get("issue_id") for item in resolved if item.get("issue_id")}
+        resolved_field_ids = {item.get("issue_id") for item in resolved if item.get("issue_id")}
+        decisions = human.get("decisions") or []
+        replies = record.get("context", {}).get("planner_reply") or []
+        if isinstance(replies, dict):
+            replies = [replies]
+        answered = {row.get("issue_id") for row in decisions if isinstance(row, dict)}
+        adopted = {row.get("issue_id") for row in replies
+                   if isinstance(row, dict) and row.get("decision") == "adopt"}
+        active = {item.get("issue_id") for item in [*record.get("issues", []),
+                                                    *record.get("suggestions", [])]}
+        resolved_human_ids = {
+            item.get("issue_id") for item in record.get("context", {}).get("previous_issues", [])
+            if item.get("issue_id") in answered and item.get("issue_id") in adopted
+            and item.get("issue_id") not in active
+        }
+        resolved_ids = resolved_field_ids | resolved_human_ids
         for collection in ("issues", "suggestions"):
             record[collection] = [item for item in record.get(collection, [])
                                   if item.get("issue_id") not in resolved_ids]
         if resolved_ids:
-            record["resolutions"] = [*record.get("resolutions", []),
-                                      *[{"issue_id": identifier,
-                                         "reason": "已验证人工明确指定的字段值已写入当前协议草案。"}
-                                        for identifier in sorted(resolved_ids)]]
+            existing = {item.get("issue_id") for item in record.get("resolutions", [])
+                        if isinstance(item, dict)}
+            additions = []
+            for identifier in sorted(resolved_field_ids - existing):
+                additions.append({"issue_id": identifier,
+                                  "reason": "已验证人工明确指定的字段值已写入当前协议草案。"})
+            for identifier in sorted(resolved_human_ids - existing - resolved_field_ids):
+                additions.append({"issue_id": identifier,
+                                  "reason": "研究者已逐项回答且 Planner 采纳，复审未再提出该问题。"})
+            record["resolutions"] = [*record.get("resolutions", []), *additions]
             record["resolved_issue_ids"] = sorted(set(record.get("resolved_issue_ids", [])) | resolved_ids)
             if not record.get("issues") and record.get("verdict") in {"NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED"}:
                 record["verdict"] = "APPROVED"
-                record["reason"] = "人工明确指定的字段值已写入草案并通过确定性 Schema 校验。"
+                record["reason"] = ("已验证人工明确指定的字段值已写入当前协议草案。"
+                                    if resolved_field_ids else "研究者意见已落实，复审未再提出旧问题。")
+
+    def _confirm_omitted_previous_issues(self, payload: dict, review: dict, system_prompt: str) -> dict:
+        """对审稿人遗漏答复的旧阻断问题做定向复核，避免重复询问人工。"""
+        context = payload.get("context") or {}
+        blocking = context.get("previous_blocking_issue_ids")
+        blocking_ids = set(blocking) if isinstance(blocking, list) else None
+        prior = {
+            item["issue_id"]: item
+            for item in context.get("previous_issues", [])
+            if isinstance(item, dict) and isinstance(item.get("issue_id"), str)
+            and (blocking_ids is None or item["issue_id"] in blocking_ids)
+        }
+        if not prior:
+            return review
+        for _ in range(2):
+            active = {item.get("issue_id") for item in review.get("issues", [])}
+            resolved = {item.get("issue_id") for item in review.get("resolutions", [])
+                        if isinstance(item, dict)}
+            missing = {key: prior[key] for key in prior if key not in active | resolved}
+            if not missing:
+                break
+            focus = {**payload,
+                     "resolution_request": sorted(missing.values(), key=lambda row: row["issue_id"])}
+            try:
+                followup = self._ask(focus, system_prompt=system_prompt + RESOLUTION_PROMPT)
+            except ContractError:
+                break
+            progress = False
+            for item in followup.get("issues", []):
+                identifier = item.get("issue_id")
+                if identifier in missing:
+                    review["issues"] = [row for row in review.get("issues", [])
+                                        if row.get("issue_id") != identifier]
+                    review["issues"].append(item)
+                    progress = True
+            known = {row.get("issue_id") for row in review.get("resolutions", [])
+                     if isinstance(row, dict)}
+            for item in followup.get("resolutions", []):
+                identifier = item.get("issue_id")
+                if identifier in missing and identifier not in known:
+                    review.setdefault("resolutions", []).append(item)
+                    known.add(identifier)
+                    progress = True
+            if not progress:
+                break
+        return review
 
     @staticmethod
     def _validate_review_continuity(record: dict, previous: dict) -> None:
@@ -1341,6 +1423,7 @@ class ProtocolManagement:
                     review["issues"] = [identify_issue(issue(
                         kind, review["reason"], "人工补充或核对证据后重新提交"
                     ))]
+        review = self._confirm_omitted_previous_issues(payload, review, reviewer)
         stage = draft.get("experiment_kind") if kind == "experiment" else None
         if stage == "PILOT":
             for item in review["issues"]:
@@ -1391,6 +1474,9 @@ class ProtocolManagement:
             review["verdict"] = "APPROVED"
             if audit_conflicts:
                 review["reason"] = "完整数据的编码频数已核验正类，其他意见均未阻塞当前审核。"
+        if review["issues"] and review["verdict"] == "APPROVED":
+            review["verdict"] = "NEEDS_REVISION"
+            review["reason"] = "此前阻断问题经复核仍未解决。"
         return {**record, **review, "agent_reviewed": True, "review_input_sha256": digest(payload)}
 
     def _ask(self, payload: dict, *, system_prompt: str = REVIEW_PROMPT) -> dict:

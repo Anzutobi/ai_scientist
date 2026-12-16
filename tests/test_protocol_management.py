@@ -1057,6 +1057,7 @@ class ProtocolTests(unittest.TestCase):
         responses = iter([
             {**APPROVE, "verdict": "NEEDS_REVISION", "issues": [finding]},
             APPROVE,
+            APPROVE,
             {**APPROVE, "resolutions": [{"issue_id": "training-only", "reason": "已锁定训练折拟合"}]},
         ])
 
@@ -1075,6 +1076,64 @@ class ProtocolTests(unittest.TestCase):
                 self.assertEqual(result["resolved_issue_ids"], [])
         self.assertEqual(result["verdict"], "APPROVED")
         self.assertEqual(result["resolved_issue_ids"], ["training-only"])
+
+    def test_omitted_issue_is_confirmed_by_targeted_follow_up(self):
+        """审稿人漏写 resolutions 时定向补问，而不是把同一问题再丢给用户。"""
+        finding = {"issue_id": "training-only", "field": "controls", "reason": "拟合范围不清楚",
+                   "action": "仅使用训练折拟合", "severity": "blocking",
+                   "blocking_scope": ["PILOT"], "category": "protocol"}
+        responses = iter([
+            {**APPROVE, "verdict": "NEEDS_REVISION", "issues": [finding]},
+            APPROVE,
+            {**APPROVE, "resolutions": [{"issue_id": "training-only", "reason": "当前草案已限定训练折拟合"}]},
+        ])
+
+        def reviewer(messages):
+            request = json.loads(messages[-1]["content"])
+            return APPROVE if request["protocol_review_kind"] == "charter" else next(responses)
+
+        protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
+        hypothesis = self.plan["hypotheses"][0]
+        first = protocol.experiment({"experiment_kind": "PILOT", "controls": {"revision": 1}},
+                                    hypothesis, {}, [], [], None, [])
+        self.assertEqual(first["verdict"], "NEEDS_REVISION")
+        second = protocol.experiment({"experiment_kind": "PILOT", "controls": {"revision": 2}},
+                                     hypothesis, {}, [], [], None, [])
+        self.assertEqual(second["verdict"], "APPROVED")
+        self.assertIn("training-only", second["resolved_issue_ids"])
+
+    def test_adopted_human_answer_closes_issue_even_if_reviewer_omits_resolution(self):
+        """人工已逐项回答、Planner 已采纳且复审未再提出时，旧问题不再复活。"""
+        finding = {"issue_id": "budget", "field": "stop_conditions", "reason": "预算口径冲突",
+                   "action": "改用每单元与总次数分开的表述", "severity": "blocking",
+                   "blocking_scope": ["PILOT"], "category": "protocol"}
+        responses = iter([
+            {**APPROVE, "verdict": "NEEDS_REVISION", "issues": [finding]},
+            APPROVE,
+            APPROVE,
+        ])
+
+        def reviewer(messages):
+            request = json.loads(messages[-1]["content"])
+            return APPROVE if request["protocol_review_kind"] == "charter" else next(responses)
+
+        protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
+        hypothesis = self.plan["hypotheses"][0]
+        first = protocol.experiment({"experiment_kind": "PILOT", "stop_conditions": ["旧表述"]},
+                                    hypothesis, {}, [], [], None, [])
+        self.assertEqual(first["verdict"], "NEEDS_REVISION")
+        human = {
+            "decisions": [{"issue_id": "budget", "field": "stop_conditions", "target_field": "stop_conditions",
+                           "instruction": "每训练单元 5 次、合计 10 次", "reason": "研究者确认"}],
+            "field_constraints": [],
+            "submission": {"candidate": {"kind": "experiment"}, "answers": {}},
+        }
+        reply = [{"issue_id": "budget", "decision": "adopt", "reason": "已按研究者意见修改"}]
+        second = protocol.experiment({"experiment_kind": "PILOT", "stop_conditions": ["新表述"]},
+                                     hypothesis, {}, [], [], None, [], planner_reply=reply,
+                                     human_review=human)
+        self.assertEqual(second["verdict"], "APPROVED")
+        self.assertIn("budget", second["resolved_issue_ids"])
 
     def test_corrected_rule_issue_is_rechecked_by_code(self):
         """已修复的确定性问题留在历史中，避免审稿人沿用旧草案的错误。"""
