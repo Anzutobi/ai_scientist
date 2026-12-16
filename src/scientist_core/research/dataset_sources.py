@@ -5,14 +5,12 @@ from http.client import HTTPException
 import ipaddress
 import hashlib
 import json
-import re
 import socket
 import time
-from urllib.parse import parse_qsl, quote, urlencode, urlsplit
+from urllib.parse import parse_qsl, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 DISCOVER = "discover:public"
-_FORMATS = {"csv", "json", "jsonl"}
 _HOSTS = {
     "huggingface.co", "raw.githubusercontent.com", "media.githubusercontent.com",
     "zenodo.org", "osf.io", "files.osf.io", "archive.ics.uci.edu",
@@ -27,9 +25,6 @@ _API_QUERIES = {
     ("zenodo.org", "/api/records"): {"q", "size"},
     ("api.search.brave.com", "/res/v1/web/search"): {"q", "count"},
 }
-_HF_REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
-_HF_REVISION = re.compile(r"[0-9a-f]{40}")
-_URL = re.compile(r"""https://[^\s<>"'，。；）]+""")
 
 
 def validate_public_dataset_url(url: str, *, redirect: bool = False, metadata: bool = False) -> None:
@@ -124,38 +119,13 @@ def dataset_size(headers, byte_limit: int) -> int | None:
 
 
 def discover_sources(hypothesis: dict, evidence: list[dict], synthesis: dict, *, deadline: float,
-                     byte_limit: int) -> list[dict]:
-    """在推荐前探测明确直链、关联文献和 Hub 搜索命中的结构化数据。"""
-    dataset = hypothesis["generated_plan"]["dataset"]
-    citations = set(hypothesis["related_evidence_ids"])
-    references = [row for row in evidence if citations & {row.get("evidence_id"), row.get("paper_id")}]
-    # 显式链接优先，其次是相关文献，再搜索文献中有名称的数据集。
-    direct = [{"url": url, "license": dataset.get("license"), "version": dataset.get("revision"),
-               "sha256": dataset.get("sha256")}
-              for url in (dataset["source"], *dataset.get("fallback_sources", []))]
-    if dataset["source"] == DISCOVER:
-        direct = [
-            {"url": found.rstrip(").,]"), "paper_ref": row.get("paper_id") or row.get("evidence_id")}
-            for row in references for found in _URL.findall(json.dumps(row, ensure_ascii=False))
-        ]
-    sources = []
-    seen = set()
-    for candidate in direct:
-        url = candidate["url"]
-        if (len(seen) >= 8 or not url.startswith("https://") or url in seen
-                or (dataset["source"] == DISCOVER
-                    and not url.split("?", 1)[0].lower().endswith("." + dataset["format"]))):
-            continue
-        seen.add(url)
-        sources.append(_probe(candidate, dataset["format"], byte_limit, deadline))
-    if dataset["source"] == DISCOVER and not any(item["status"] == "AVAILABLE" for item in sources):
-        for candidate in _hub_sources(dataset, references, synthesis, deadline):
-            if len(sources) >= 8:
-                break
-            if candidate["url"] not in seen:
-                seen.add(candidate["url"])
-                sources.append(_probe(candidate, dataset["format"], byte_limit, deadline))
-    return sources
+                     byte_limit: int, task: dict | None = None, include_resolution: bool = False):
+    """通过统一解析器提供候选列表，保留旧调用入口。"""
+    from .dataset_resolver import resolve_sources
+
+    result = resolve_sources(hypothesis, evidence, task or {}, deadline=deadline, byte_limit=byte_limit,
+                             get_metadata=get_dataset_metadata, probe=_probe)
+    return result if include_resolution else result["candidates"]
 
 
 def get_dataset_metadata(url: str, deadline: float, *, headers: dict | None = None):
@@ -171,74 +141,17 @@ def get_dataset_metadata(url: str, deadline: float, *, headers: dict | None = No
     return json.loads(data)
 
 
-def _metadata(path: str, deadline: float):
-    """供旧 Hub 发现调用，委托共享元数据入口。"""
-    return get_dataset_metadata("https://huggingface.co" + path, deadline)
-
-
-def _hub_sources(dataset: dict, references: list[dict], synthesis: dict, deadline: float):
-    """按候选数据名称检索 Hugging Face，并将文件 URL 固定到仓库提交。"""
-    refs = {}
-    for row in references:
-        for repo in re.findall(r"https://huggingface\.co/datasets/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)",
-                               json.dumps(row, ensure_ascii=False)):
-            refs.setdefault(repo, row.get("paper_id") or row.get("evidence_id"))
-    name = dataset["ref"].strip()
-    if _HF_REPO.fullmatch(name):
-        refs.setdefault(name, None)
-    names = [name, *(item for item in synthesis.get("datasets", []) if isinstance(item, str)
-                     and name.casefold() in item.casefold())]
-    for name in list(dict.fromkeys(names))[:3]:
-        if time.monotonic() >= deadline or len(refs) >= 4:
-            break
-        try:
-            results = _metadata("/api/datasets?" + urlencode({"search": name[:100], "limit": 3}), deadline)
-        except (HTTPException, OSError, ValueError):
-            continue
-        for row in results if isinstance(results, list) else ():
-            repo = row.get("id") if isinstance(row, dict) else None
-            if isinstance(repo, str) and _HF_REPO.fullmatch(repo):
-                refs.setdefault(repo, None)
-    for repo, paper_ref in list(refs.items())[:4]:
-        if not _HF_REPO.fullmatch(repo) or any(part in {".", ".."} for part in repo.split("/")):
-            continue
-        try:
-            info = _metadata(f"/api/datasets/{repo}?blobs=true", deadline)
-        except (HTTPException, OSError, ValueError):
-            continue
-        if not isinstance(info, dict) or info.get("private") or info.get("gated"):
-            continue
-        revision = info.get("sha")
-        card = info.get("cardData")
-        license_id = card.get("license") if isinstance(card, dict) else None
-        if (not isinstance(revision, str) or not _HF_REVISION.fullmatch(revision)
-                or not isinstance(license_id, str) or not license_id.strip()):
-            continue
-        siblings = info.get("siblings")
-        if not isinstance(siblings, list):
-            continue
-        for file in siblings:
-            path = file.get("rfilename") if isinstance(file, dict) else None
-            if (not isinstance(path, str) or not path.lower().endswith("." + dataset["format"])
-                    or any(part in {"", ".", ".."} for part in path.split("/"))):
-                continue
-            lfs = file.get("lfs")
-            checksum = lfs.get("sha256") if isinstance(lfs, dict) else None
-            yield {"url": f"https://huggingface.co/datasets/{repo}/resolve/{revision}/{quote(path, safe='/')}",
-                   "paper_ref": paper_ref, "version": revision, "license": license_id,
-                   "size_bytes": file.get("size") if type(file.get("size")) is int else None,
-                   "sha256": checksum if isinstance(checksum, str) and
-                   re.fullmatch(r"[0-9a-fA-F]{64}", checksum) else None}
-
-
 def _probe(candidate: dict, file_type: str, byte_limit: int, deadline: float) -> dict:
     """保留轻量 HEAD 核验及可供调度参考的最小来源元数据。"""
     result = {key: value for key, value in candidate.items() if value is not None}
-    result.update(source_id=hashlib.sha256(candidate["url"].encode("utf-8")).hexdigest()[:16],
-                  file_type=file_type, status="UNAVAILABLE")
+    from .dataset_providers import access_error
+
+    result.update(source_id=candidate.get("source_id") or hashlib.sha256(candidate["url"].encode()).hexdigest()[:16],
+                  file_type=file_type, status="UNAVAILABLE", access_status="PROBE_FAILED")
     try:
         declared = result.get("size_bytes")
         if type(declared) is int and not 0 < declared <= byte_limit:
+            result["access_status"] = "SIZE_LIMIT"
             raise ValueError("仓库记录的文件大小超出额度")
         with open_public_dataset(candidate["url"], deadline, method="HEAD") as response:
             if response.status != 200:
@@ -246,9 +159,13 @@ def _probe(candidate: dict, file_type: str, byte_limit: int, deadline: float) ->
             size = dataset_size(response.headers, byte_limit)
         if size is not None and type(declared) is int and size != declared:
             raise ValueError("探测大小与仓库元数据不一致")
-        result.update(status="AVAILABLE", size_bytes=size if size is not None else declared)
+        result.update(status="AVAILABLE", access_status="AVAILABLE", size_bytes=size if size is not None else declared)
     except (HTTPException, OSError, ValueError) as exc:
         code = getattr(exc, "code", None)
+        if result["access_status"] != "SIZE_LIMIT":
+            result["access_status"] = access_error(exc)
+            if isinstance(exc, ValueError) and ("端点" in str(exc) or "URL" in str(exc) or "HTTPS" in str(exc)):
+                result["access_status"] = "REJECTED_UNSAFE_URL"
         result["reason"] = ("需要授权或禁止匿名访问" if code in {401, 403} else
                             f"HTTP {code}" if code else str(exc)[:180] if isinstance(exc, ValueError)
                             else "公开数据源暂不可访问")

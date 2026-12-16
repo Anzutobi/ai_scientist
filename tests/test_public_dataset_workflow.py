@@ -64,14 +64,16 @@ class PublicSourceTests(unittest.TestCase):
         with TemporaryDirectory() as folder:
             ctx = SimpleNamespace(path=lambda name: Path(folder) / name, state={"created_at": now_iso()},
                                   task={"budget": {"max_wall_minutes": 2}})
-            with patch("scientist_core.research.dataset_sources._metadata",
-                       side_effect=lambda path, deadline: [] if "?search=" in path else repo), patch(
+            with patch("scientist_core.research.dataset_sources.get_dataset_metadata",
+                       return_value=repo), patch(
                 "scientist_core.research.dataset_sources.open_public_dataset", return_value=Response()
             ) as opened:
                 resolved, sources = _verify_public_sources(ctx, [hypothesis], [], {})
                 opened.assert_called_once()
                 self.assertEqual(opened.call_args.kwargs["method"], "HEAD")
-                self.assertEqual(resolved[0]["generated_plan"]["dataset"], {
+                frozen = resolved[0]["generated_plan"]["dataset"].copy()
+                self.assertEqual(frozen.pop("source_metadata")["provider_dataset_id"], "demo/data")
+                self.assertEqual(frozen, {
                     **generated(URL)["dataset"], "revision": "a" * 40, "license": "cc0-1.0",
                     "size_bytes": len(DATA), "sha256": DIGEST,
                 })
@@ -88,7 +90,8 @@ class PublicSourceTests(unittest.TestCase):
                 validate_public_dataset_url(url)
         hypothesis = {"related_evidence_ids": ["P1"], "generated_plan": generated(URL)}
         with patch("scientist_core.research.dataset_sources.open_public_dataset", return_value=Response()):
-            sources = discover_sources(hypothesis, [], {}, deadline=time.monotonic() + 10, byte_limit=7)
+            sources = discover_sources(hypothesis, [], {}, deadline=time.monotonic() + 10, byte_limit=7,
+                                       task={"background": f"使用 {URL}"})
         self.assertEqual(sources[0]["status"], "UNAVAILABLE")
 
     def test_offline_planning_leaves_public_hypothesis_unavailable(self):
@@ -96,7 +99,7 @@ class PublicSourceTests(unittest.TestCase):
         hypothesis = {"hypothesis_id": "H1", "related_evidence_ids": ["P1"],
                       "candidate_experiment_id": GENERATED, "generated_plan": generated()}
         with TemporaryDirectory() as folder, patch(
-            "scientist_core.stages.research_plan.discover_sources"
+            "scientist_core.research.dataset_sources.get_dataset_metadata"
         ) as discover:
             ctx = SimpleNamespace(path=lambda name: Path(folder) / name, state={"created_at": now_iso()},
                                   task={"budget": {"max_wall_minutes": 2}, "constraints": {"offline": True}})

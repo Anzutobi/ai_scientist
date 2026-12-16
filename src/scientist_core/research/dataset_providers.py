@@ -90,6 +90,9 @@ def _match_score(query: str, name: str) -> int:
 
 def _field(name: str, role: str, kind: str | None, **details) -> dict:
     """保留官方命名、字段角色、类型及可用描述。"""
+    role = {"other": "metadata"}.get(role, role)
+    if role not in {"id", "feature", "target", "ignore", "metadata"}:
+        role = "unknown"
     return {"name": name, "role": role, "type": kind or "unknown", **details}
 
 

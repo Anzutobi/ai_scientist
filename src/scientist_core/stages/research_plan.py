@@ -19,6 +19,7 @@ from ..research.budget import BudgetError, ResearchChat, remaining_seconds
 from ..research.catalog import CATALOG
 from ..research.claims import CLAIM_MODE_REQUIRED, validate_hypothesis_claim_contract
 from ..research.dataset_sources import DISCOVER, discover_sources
+from ..research.dataset_resolver import dataset_digest, dataset_request, freeze_dataset_source
 from ..research.dataset_audit import load_innovation_dataset_audit, prepare_innovation_dataset
 from ..research.execution import ExecutionError, SupervisorAdapter
 from ..research.innovation import InnovationDiscoveryWorkflow, WORKFLOW_PATH
@@ -126,7 +127,7 @@ class ResearchPlanStage:
             else:
                 background = ctx.task.get("background", "")
                 explicit_source = ctx.task.get("dataset_input") or re.search(r"(?:https://|local:)[^\s]+", background)
-                can_discover = missing == {"datasets"} and not ctx.task.get("constraints", {}).get("offline")
+                can_discover = missing == {"datasets"}
                 if not evidence or not (explicit_source or can_discover):
                     _clear_request(plan_dir)
                     result = _blocked(plan_dir, summary, missing)
@@ -251,31 +252,31 @@ def _verify_public_sources(ctx, hypotheses, evidence, synthesis):
         config = hypothesis.get("generated_plan", {})
         dataset = config.get("dataset", {})
         if (hypothesis["candidate_experiment_id"] != GENERATED
-                or not dataset["source"].startswith(("https://", DISCOVER))):
+                or dataset["source"].startswith(("local:", "input:"))):
             resolved.append(hypothesis)
             continue
         key = hypothesis["hypothesis_id"]
-        if key not in saved:
-            candidates = ([] if constraints.get("offline") else
-                          discover_sources(hypothesis, evidence, synthesis, deadline=deadline, byte_limit=byte_limit))
-            saved[key] = {"candidates": candidates}
-        available = next((row for row in saved[key]["candidates"] if row["status"] == "AVAILABLE"), None)
+        request = dataset_request(hypothesis, ctx.task)
+        record = saved.get(key)
+        # 旧版来源记录无请求摘要，保留其已探测来源供旧研究恢复。
+        if record is None or record.get("request_sha256", dataset_digest(request)) != dataset_digest(request):
+            record = discover_sources(hypothesis, evidence, synthesis, deadline=deadline, byte_limit=byte_limit,
+                                      task=ctx.task, include_resolution=True)
+            if isinstance(record, list):
+                record = {"candidates": record}
+            saved[key] = record
+            write_json_atomic(path, saved)
+        available = next((row for row in record["candidates"] if row["status"] == "AVAILABLE"
+                          and not (constraints.get("offline") and row.get("url", "").startswith("https://"))), None)
         if available is None:
-            reason = "离线约束禁止发现公开数据" if constraints.get("offline") else "未找到可访问且格式匹配的开放数据源"
-            feasibility = {"score": 0, "reason": reason}
-            resolved.append({**hypothesis, "candidate_experiment_id": "unsupported", "feasibility": feasibility})
+            resolved.append({**hypothesis, "candidate_experiment_id": "unsupported", "feasibility": {
+                "score": 0, "reason": "未找到可选数据源 · " + record.get("reason", "OFFLINE" if constraints.get("offline") else "NOT_FOUND"),
+            }})
             continue
-        frozen = {name: value for name, value in dataset.items()
-                  if name not in {"fallback_sources", "revision", "license", "sha256", "size_bytes"}}
-        frozen["source"] = available["url"]
-        for source_key, field in (("version", "revision"), ("license", "license"), ("sha256", "sha256"),
-                                  ("size_bytes", "size_bytes")):
-            if available.get(source_key) is not None:
-                frozen[field] = available[source_key]
-        validate_artifact("generated_plan", {**config, "dataset": frozen})
-        resolved.append({**hypothesis, "generated_plan": {**config, "dataset": frozen}})
-    if saved and not path.exists():
-        write_json_atomic(path, saved)
+        candidate = {**hypothesis, "generated_plan": dict(config)}
+        freeze_dataset_source(candidate, available)
+        validate_artifact("generated_plan", candidate["generated_plan"])
+        resolved.append(candidate)
     return resolved, saved
 
 
@@ -451,7 +452,7 @@ def _discover_innovation_sources(ctx, hypothesis, evidence, synthesis):
     """探测前排 Idea 的公开文件或可用本地快照，暂不下载任何数据。"""
     dataset = hypothesis["generated_plan"]["dataset"]
     source = dataset["source"]
-    if source.startswith(("https://", DISCOVER)):
+    if source.startswith(("https://", DISCOVER, "builtin:")):
         resolved, saved = _verify_public_sources(ctx, [hypothesis], evidence, synthesis)
         candidates = saved.get(hypothesis["hypothesis_id"], {}).get("candidates", [])
         return resolved[0], candidates

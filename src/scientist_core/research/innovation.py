@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Mapping
 
 from ..analysis.service import DataAnalysisComponentError, DataAnalysisError
+from .dataset_resolver import freeze_dataset_source
 from ..contracts.loader import read_json, read_yaml, validate_artifact, write_json_atomic, write_jsonl_atomic
 from .models import ResearchBrief
 from .planner import PlannerError, ResearchPlanner
@@ -360,7 +361,7 @@ class InnovationDiscoveryWorkflow:
                                         and item.get("status") == "AVAILABLE"), None)
                 if selected_source is None:
                     raise PlannerError("冻结的 DatasetSourceCandidate 不在 Idea 的可用来源中")
-                _freeze_candidate_source(idea["hypothesis"], selected_source)
+                freeze_dataset_source(idea["hypothesis"], selected_source)
                 idea["selected_dataset_source_id"] = selected_source_id
                 self._update_card(idea, idea["hypothesis"])
             elif idea["status"] in {"DATA_READY", "FEASIBLE"}:
@@ -392,7 +393,7 @@ class InnovationDiscoveryWorkflow:
             executable = idea is selected or (idea["status"] in {"UNSELECTED", "DATA_READY"} and source is not None)
             if idea is not selected and executable and source:
                 hypothesis["generated_plan"] = dict(hypothesis["generated_plan"])
-                _freeze_candidate_source(hypothesis, source)
+                freeze_dataset_source(hypothesis, source)
             if not executable:
                 hypothesis["candidate_experiment_id"] = "unsupported"
                 hypothesis.pop("generated_plan", None)
@@ -448,19 +449,6 @@ class InnovationDiscoveryWorkflow:
         return (-idea["feasibility"]["score"], -hypothesis["discovery_value"]["score"],
                 -hypothesis["performance_value"]["score"], hypothesis["expected_cost"]["wall_minutes"],
                 idea["idea_id"])
-
-
-def _freeze_candidate_source(hypothesis: dict, source: dict) -> None:
-    """按选中的来源冻结版本和摘要，避免沿用另一个候选文件的元数据。"""
-    old = hypothesis["generated_plan"]["dataset"]
-    dataset = {k: v for k, v in old.items() if k != "fallback_sources"}
-    for key, field in (("version", "revision"), ("license", "license"), ("sha256", "sha256"), ("size_bytes", "size_bytes")):
-        if source.get(key) is not None:
-            dataset[field] = source[key]
-        elif old.get("source") != source["url"]:
-            dataset.pop(field, None)
-    dataset["source"] = source["url"]
-    hypothesis["generated_plan"]["dataset"] = dataset
 
 
 def _novelty_query(brief: ResearchBrief, hypothesis: Mapping) -> str:

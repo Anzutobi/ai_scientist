@@ -32,6 +32,7 @@ from .dossier import apply_dossier_decision, write_experiment_dossier
 from .dataset_audit import load_innovation_dataset_audit, prepare_innovation_dataset
 from .data_intervention import experiment_pairs
 from .dataset_sources import discover_sources
+from .dataset_resolver import freeze_dataset_source
 from .innovation import _substantive_revision_fields, screen_innovation_novelty
 from .intent import INNOVATION, load_research_mode
 from .layout import experiment_directory, hypothesis_directory
@@ -2106,8 +2107,8 @@ class ExperimentManager:
                     or self.budget.get("max_experiment_cells", 24) - tree["budget"]["cells_used"] < 2):
                 return "衍生假设预计时间、费用或 Pilot 实验单元超出当前剩余预算"
             sources = discover_sources(derived, evidence, plan["literature_synthesis"],
-                                       deadline=time.monotonic() + max(1, remaining_seconds(self.state, self.task)),
-                                       byte_limit=int(float(self.brief.hard_constraints.get("max_dataset_gb", 1))
+                                       deadline=time.monotonic() + min(25, remaining_seconds(self.state, self.task)),
+                                       task=self.task, byte_limit=int(float(self.brief.hard_constraints.get("max_dataset_gb", 1))
                                                       * 10**9))
             try:
                 selection = self.planner.select_innovation_idea(
@@ -2122,18 +2123,7 @@ class ExperimentManager:
                                     and item.get("status") == "AVAILABLE"), None)
             if selected_source is None:
                 return "衍生假设没有通过来源可访问性和数据容量探测"
-            dataset = derived["generated_plan"]["dataset"]
-            dataset["source"] = selected_source["url"]
-            for key, field in (("version", "revision"), ("license", "license"),
-                               ("sha256", "sha256"), ("size_bytes", "size_bytes")):
-                if selected_source.get(key) is not None:
-                    dataset[field] = selected_source[key]
-                else:
-                    dataset.pop(field, None)
-            if selected_source.get("size_bytes") is not None:
-                dataset["size_bytes"] = selected_source["size_bytes"]
-            else:
-                dataset.pop("size_bytes", None)
+            freeze_dataset_source(derived, selected_source)
             derived.update(novelty_status="PROVISIONAL" if novelty["decision"] == "PROVISIONAL_PASS"
                            else "ACCEPTED", feasibility_status="FEASIBLE",
                            revision_count=revision_count)

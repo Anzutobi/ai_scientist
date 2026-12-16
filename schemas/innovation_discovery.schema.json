@@ -156,13 +156,13 @@
       "required": ["source_id", "url", "file_type", "status"],
       "properties": {
         "source_id": {"type": "string", "pattern": "^[a-f0-9]{16}$"},
-        "url": {"type": "string", "minLength": 8},
-        "file_type": {"enum": ["csv", "json", "jsonl"]},
-        "status": {"enum": ["AVAILABLE", "UNAVAILABLE"]},
+        "url": {"type": ["string", "null"], "minLength": 8},
+        "file_type": {"type": ["string", "null"]},
+        "status": {"enum": ["AVAILABLE", "UNAVAILABLE", "METADATA_ONLY", "AUTH_REQUIRED", "FORBIDDEN"]},
         "size_bytes": {"type": ["integer", "null"], "minimum": 1},
         "version": {"type": ["string", "null"]}, "license": {"type": ["string", "null"]},
         "sha256": {"type": ["string", "null"], "pattern": "^[a-fA-F0-9]{64}$"},
-        "reason": {"type": "string"}, "paper_ref": {"type": "string"}
+        "reason": {"type": "string"}, "paper_ref": {"type": ["string", "null"]}
       }
     },
     "dataset_audit": {
