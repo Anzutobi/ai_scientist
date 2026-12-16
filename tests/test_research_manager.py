@@ -556,6 +556,41 @@ class ManagerTests(unittest.TestCase):
                          (hypothesis_directory(self.root, "H1-R1") / "preflight").resolve())
         self.assertTrue((hypothesis_directory(self.root, "H1-R1") / "假设.md").is_file())
 
+    def test_optimization_derivation_reviews_resources_and_sources_without_novelty(self):
+        """优化候选根据核验诊断衍生，照常通过 Claim、预算和来源校验。"""
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from scientist_core.research.intent import MODE_PATH, SOLUTION_OPTIMIZATION
+        from tests.test_innovation_workflow import innovative_hypothesis
+
+        write_json_atomic(self.root / MODE_PATH, {"mode": SOLUTION_OPTIMIZATION, "reason": "改进现有算法"})
+        planner = SimpleNamespace(assess_innovation_feasibility=lambda *args, **kwargs: {
+            "decision": "FEASIBLE", "score": 0.9, "reason": "采用可执行的已有方案",
+            "expected_cost": {"wall_minutes": 1.0, "api_cost_usd": 0.05},
+        })
+        manager = self.manager(planner, FakeSupervisor())
+        manager.protocol = object()
+        parent = self.plan["hypotheses"][0]
+        child = innovative_hypothesis("H1-R1")
+        child.update(parent_hypothesis_id="H1", origin="FAILURE_DERIVED", novelty_status="PENDING",
+                     feasibility_status="PENDING", related_evidence_ids=[], status="CANDIDATE",
+                     derived_from={"run_id": "PILOT-001", "finding_refs": ["finding-001"],
+                                   "decision_id": "DEC-PILOT-001"})
+        decision = {"derived_hypothesis": child, "required_checks": ["BUDGET", "NOVELTY_REVIEW"]}
+        source = {"source_id": "verified-source", "url": "builtin:sklearn.iris", "status": "AVAILABLE"}
+        tree = {"hypotheses": [parent], "budget": {"cells_used": 2}}
+        with patch("scientist_core.research.manager.discover_sources", return_value=[source]), patch(
+            "scientist_core.research.manager.screen_innovation_novelty",
+            side_effect=AssertionError("优化候选不应触发新颖性审核"),
+        ):
+            issue = manager._prepare_derived_hypothesis(tree, parent, {}, decision)
+        self.assertIsNone(issue)
+        self.assertEqual(decision["derived_hypothesis"]["feasibility_status"], "FEASIBLE")
+        self.assertNotIn("novelty_status", decision["derived_hypothesis"])
+        self.assertEqual(set(decision["required_checks"]), {"BUDGET", "FEASIBILITY", "DATA_SOURCE", "PROTOCOL"})
+        self.assertEqual(decision["derivation_review"]["selected_dataset_source"], source)
+
     def test_promotion_requires_verified_evidence_reference(self):
         """无支持证据引用时，不接受 Planner 的晋升建议。"""
         class UnsupportedPlanner(FakePlanner):

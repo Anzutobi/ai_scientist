@@ -6,7 +6,7 @@
   "required": ["mode", "reason"],
   "properties": {
     "mode": {"enum": ["KNOWLEDGE_SYNTHESIS", "EXPLORATORY_ANALYSIS", "EXPERIMENTAL_VALIDATION",
-      "INNOVATION_DISCOVERY", "REPRODUCTION", "DIRECT_EXPERIMENT", "DATA_EXPLORATION"]},
+      "INNOVATION_DISCOVERY", "SOLUTION_OPTIMIZATION", "REPRODUCTION", "DIRECT_EXPERIMENT", "DATA_EXPLORATION"]},
     "reason": {"type": "string", "pattern": "\\S"},
     "source": {"enum": ["PLANNER", "EXPLICIT_REQUEST", "EXISTING_EXPERIMENT"]}
   }

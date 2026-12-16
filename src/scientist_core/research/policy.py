@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Mapping, Protocol
 
 
@@ -66,3 +67,40 @@ class PlannerRecommendationPolicy:
                 return Transition("TERMINATE_BRANCH", status)
             return Transition(action, status)
         raise TransitionError(f"action {action!r} is not valid in {stage!r}")
+
+
+def optimization_candidates(tree: dict, *, require_promising: bool = True) -> list[dict]:
+    """按开发集主指标排序同一可比范围内的核验 Pilot。"""
+    eligible = {item["hypothesis_id"] for item in tree.get("hypotheses", [])
+                if not require_promising or item["status"] == "PROMISING"}
+    latest = {}
+    for node in tree.get("nodes", []):
+        spec = node.get("spec", {})
+        identifier = node.get("hypothesis_id")
+        if (identifier in eligible and spec.get("experiment_kind") == "PILOT"
+                and node["status"] == "VERIFIED" and node.get("assessment")):
+            latest[identifier] = node
+    candidates = []
+    for node in latest.values():
+        spec, result = node["spec"], node["result"]
+        metric = spec["primary_metric"]
+        score = result["metrics"].get(f"candidate_{metric}")
+        if type(score) not in (int, float) or not math.isfinite(score):
+            continue
+        direction = spec.get("metric_directions", {}).get(metric)
+        comparison = result.get("pilot_comparison_sha256")
+        if direction not in {"maximize", "minimize"} or not comparison:
+            comparison = node["run_id"]
+        candidates.append((comparison, score if direction == "minimize" else -score, node))
+    if not candidates:
+        return []
+    scope = candidates[0][0]
+    return [node for _, _, node in sorted(
+        (row for row in candidates if row[0] == scope), key=lambda row: (row[1], row[2]["run_id"]),
+    )]
+
+
+def optimization_confirmation(tree: dict) -> dict | None:
+    """从事件恢复已经冻结的确认对象，后续执行和报告共用这一决定。"""
+    return next((event for event in reversed(tree.get("events", []))
+                 if event["event"] == "OPTIMIZATION_CONFIRMATION_SELECTED"), None)

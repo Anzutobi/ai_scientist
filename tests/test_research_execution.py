@@ -14,7 +14,8 @@ sys.path.insert(0, str(ROOT / "src"))
 from scientist_core.research.execution import SupervisorAdapter
 from scientist_core.research.resources import scale_experiment_split
 from scientist_core.analysis.error_analysis import ErrorAnalysisService
-from scientist_core.contracts.loader import read_json
+from scientist_core.contracts.loader import read_json, write_json_atomic
+from scientist_core.research.intent import MODE_PATH, SOLUTION_OPTIMIZATION
 from scientist_core.research.worker_agent import source_for
 from scientist_core.supervisor.registry import BUNDLED_SUPERVISOR
 
@@ -69,9 +70,11 @@ class ResearchExecutionIntegrationTests(unittest.TestCase):
                     "candidate": source_for(request["candidate_method"]),
                 }
 
-            adapter = SupervisorAdapter(BUNDLED_SUPERVISOR, worker_chat=fake_worker_chat)
+            write_json_atomic(Path(name) / MODE_PATH, {"mode": SOLUTION_OPTIMIZATION, "reason": "实测候选方案"})
+            adapter = SupervisorAdapter(BUNDLED_SUPERVISOR, worker_chat=fake_worker_chat, input_run=Path(name))
             result = adapter.execute("2026-11-30-001", spec, directory)
             self.assertEqual(result["verification_status"], "VERIFIED")
+            self.assertRegex(result["pilot_comparison_sha256"], r"^[0-9a-f]{64}$")
             self.assertEqual(len(result["cells"]), 2)
             self.assertTrue(result["evaluation_ids"])
             self.assertEqual(len(worker_calls), 1)

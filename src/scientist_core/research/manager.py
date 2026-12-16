@@ -34,7 +34,7 @@ from .data_intervention import experiment_pairs
 from .dataset_sources import discover_sources
 from .dataset_resolver import freeze_dataset_source
 from .innovation import _substantive_revision_fields, screen_innovation_novelty
-from .intent import INNOVATION, load_research_mode
+from .intent import INNOVATION, SOLUTION_OPTIMIZATION, load_research_mode
 from .layout import experiment_directory, hypothesis_directory
 from .literature_refs import benchmark_rows
 from .metric_definition import validate_metric_discovery
@@ -42,7 +42,8 @@ from .metric_registry import endpoint_problem, get_metric_definition
 from .metric_workflow import (MetricDefinitionRevision, MetricUnavailable, approved_definitions, lifecycle_metrics,
                               require_confirmation_metrics, required_observations)
 from .models import ResearchBrief
-from .policy import DecisionPolicy, PlannerRecommendationPolicy, TransitionError
+from .policy import (DecisionPolicy, PlannerRecommendationPolicy, TransitionError,
+                     optimization_candidates, optimization_confirmation)
 from .planner import PlannerError, ResearchPlanner
 from .protocol_management import (ProtocolChangeRequested, ProtocolManagement, digest, field_value, issue,
                                  identify_issue, normalize_change_request)
@@ -160,7 +161,8 @@ def apply_user_research_decision(root: Path, choice: str) -> dict:
             validate_hypothesis_claim_contract(candidate, source="Approved derived hypothesis")
             parent = next((item for item in tree["hypotheses"]
                            if item["hypothesis_id"] == candidate.get("parent_hypothesis_id")), None)
-            if (parent is None or candidate.get("novelty_status") not in {"ACCEPTED", "PROVISIONAL"}
+            optimization = (load_research_mode(Path(root)) or {}).get("mode") == SOLUTION_OPTIMIZATION
+            if (parent is None or (not optimization and candidate.get("novelty_status") not in {"ACCEPTED", "PROVISIONAL"})
                     or candidate.get("feasibility_status") != "FEASIBLE"
                     or candidate.get("origin") != "FAILURE_DERIVED"):
                 raise PlannerError("衍生假设的谱系、新颖性或可行性门禁未通过")
@@ -172,8 +174,8 @@ def apply_user_research_decision(root: Path, choice: str) -> dict:
             tree["hypotheses"].append(candidate)
             tree["current_hypothesis_id"] = None
             decision["user_choice"] = "APPROVE_DERIVED_HYPOTHESIS"
-            for event_name in ("HYPOTHESIS_NOVELTY_REVIEWED", "HYPOTHESIS_FEASIBILITY_REVIEWED",
-                               "HYPOTHESIS_DERIVED"):
+            review_events = [] if optimization else ["HYPOTHESIS_NOVELTY_REVIEWED"]
+            for event_name in [*review_events, "HYPOTHESIS_FEASIBILITY_REVIEWED", "HYPOTHESIS_DERIVED"]:
                 tree["events"].append({"at": now_iso(), "event": event_name,
                                        "id": candidate["hypothesis_id"]})
         else:
@@ -300,15 +302,18 @@ class ExperimentManager:
 
     def _advance(self, tree: dict) -> None:
         """推进实验队列，等待中的实验优先从检查点恢复。"""
+        optimization = (load_research_mode(self.root) or {}).get("mode") == SOLUTION_OPTIMIZATION
         while tree["status"] not in TERMINAL | PAUSED | {"WAITING_HUMAN"}:
             if self.protocol:
                 self._interpret_pending_human_reviews(tree)
                 if tree["status"] in PAUSED:
                     break
             if not tree["current_hypothesis_id"]:
-                derived = next((item for item in tree["hypotheses"]
-                                if item.get("status") == "CANDIDATE"
-                                and item.get("origin") == "FAILURE_DERIVED"), None)
+                selection = optimization_confirmation(tree) if optimization else None
+                derived = (next((item for item in tree["hypotheses"]
+                                 if item.get("status") == "CANDIDATE"
+                                 and item.get("origin") == "FAILURE_DERIVED"), None)
+                           if selection is None else None)
                 if derived is not None:
                     self._prepare_derived_candidate(tree, derived)
                     if derived.get("status") != "QUEUED":
@@ -320,8 +325,21 @@ class ExperimentManager:
                     tree["current_hypothesis_id"] = derived["hypothesis_id"]
                     self._save(tree, "HYPOTHESIS_DERIVED_READY", derived["hypothesis_id"])
                     continue
-                hypothesis = next((h for h in tree["hypotheses"] if h["status"] in {"QUEUED", "PROMISING"}), None)
+                hypothesis = (self._select_optimization_candidate(tree) if optimization else
+                              next((h for h in tree["hypotheses"] if h["status"] in {"QUEUED", "PROMISING"}), None))
                 if hypothesis is None:
+                    selection = optimization_confirmation(tree) if optimization else None
+                    if selection:
+                        selected = next(item for item in tree["hypotheses"]
+                                        if item["hypothesis_id"] == selection["id"])
+                        if _budget_limited_hypothesis(selected):
+                            tree.update(status="BUDGET_PAUSED", current_hypothesis_id=None,
+                                        termination_reason=selected["failure_reason"])
+                            self._save(tree, "PAUSED_BUDGET", selected["hypothesis_id"])
+                            break
+                        if not (selected["status"] == "BLOCKED_PROTOCOL" and self._requires_protocol_review(selected)):
+                            self._finish(tree, "INCONCLUSIVE", "已选优化方案未获得独立确认；保留开发集观察。")
+                            break
                     if self._only_budget_limited(tree):
                         reasons = [item.get("failure_reason", "") for item in tree["hypotheses"]
                                    if item.get("failure_reason")]
@@ -331,7 +349,8 @@ class ExperimentManager:
                         break
                     pending = [item["hypothesis_id"] for item in tree["hypotheses"]
                                if item["status"] == "BLOCKED_PROTOCOL"
-                               and self._requires_protocol_review(item)]
+                               and self._requires_protocol_review(item)
+                               and (selection is None or item["hypothesis_id"] == selection["id"])]
                     if pending:
                         reason = f"候选 {'、'.join(pending)} 的协议仍需人工复核，详情见运行总览。"
                         tree.update(status="WAITING_HUMAN", termination_reason=reason,
@@ -386,6 +405,36 @@ class ExperimentManager:
                         break
                     continue
             self._execute(tree, hypothesis, node)
+
+    def _select_optimization_candidate(self, tree: dict) -> dict | None:
+        """先尝试预算内的候选，最终从共享开发集协议的 Pilot 中冻结一项。"""
+        if selection := optimization_confirmation(tree):
+            return next((item for item in tree["hypotheses"] if item["hypothesis_id"] == selection["id"]
+                         and item["status"] == "PROMISING"), None)
+        queued = next((item for item in tree["hypotheses"] if item["status"] == "QUEUED"), None)
+        ranked = optimization_candidates(tree)
+        if not ranked:
+            return queued
+        pilot = ranked[0]
+        cells, seconds = self._confirmation_allowance(pilot["spec"])
+        remaining = self.budget["max_experiment_cells"] - tree["budget"]["cells_used"]
+        if queued and remaining >= cells + 2 and remaining_seconds(self.state, self.task) >= seconds + 5:
+            return queued
+        if any(item["status"] == "BLOCKED_PROTOCOL" and self._requires_protocol_review(item)
+               for item in tree["hypotheses"]) and remaining >= cells + 2:
+            return None
+        identifier = pilot["hypothesis_id"]
+        self._save(tree, "OPTIMIZATION_CONFIRMATION_SELECTED", identifier, details={
+            "pilot_run_id": pilot["run_id"], "comparable_pilot_run_ids": [node["run_id"] for node in ranked],
+        })
+        return next(item for item in tree["hypotheses"] if item["hypothesis_id"] == identifier)
+
+    @staticmethod
+    def _confirmation_allowance(pilot: dict) -> tuple[int, int]:
+        """按同一实验臂和干预条件，为常规确认的三个种子留出额度。"""
+        confirmation = {**pilot, "seeds": [0, 1, 2]}
+        return (len(list(experiment_pairs(confirmation))) * len(experiment_arms(confirmation)),
+                pilot["resource_budget"]["max_wall_seconds"])
 
     def _interpret_pending_human_reviews(self, tree: dict) -> None:
         """将已提交的人工补丁和修订草案作为同一个恢复检查点保存。"""
@@ -634,9 +683,13 @@ class ExperimentManager:
                     failure_reason="衍生假设未在 Claim Registry 中登记结构化科学主张",
                 )
                 return
-        review = hypothesis.get("derivation_review", {})
+        optimization = (load_research_mode(self.root) or {}).get("mode") == SOLUTION_OPTIMIZATION
+        trigger_run = hypothesis.get("derived_from", {}).get("run_id")
+        trigger = next((item for item in tree["nodes"] if item.get("run_id") == trigger_run), None)
+        decision = (trigger or {}).get("research_decision") or {}
+        review = decision.get("derivation_review") or hypothesis.get("derivation_review", {})
         selected_source = review.get("selected_dataset_source")
-        if (hypothesis.get("novelty_status") not in {"ACCEPTED", "PROVISIONAL"}
+        if ((not optimization and hypothesis.get("novelty_status") not in {"ACCEPTED", "PROVISIONAL"})
                 or hypothesis.get("feasibility_status") != "FEASIBLE"
                 or not isinstance(selected_source, dict) or selected_source.get("status") != "AVAILABLE"
                 or selected_source.get("source_id") is None):
@@ -653,8 +706,6 @@ class ExperimentManager:
             return
         parent_id = hypothesis.get("parent_hypothesis_id")
         parent = next((item for item in tree["hypotheses"] if item.get("hypothesis_id") == parent_id), None)
-        trigger_run = hypothesis.get("derived_from", {}).get("run_id")
-        trigger = next((item for item in tree["nodes"] if item.get("run_id") == trigger_run), None)
         if parent is None or trigger is None or trigger.get("status") != "VERIFIED":
             hypothesis.update(status="BLOCKED_PROTOCOL", failure_reason="衍生假设父分支或触发 run 无法核验")
             return
@@ -704,14 +755,15 @@ class ExperimentManager:
             child_directory.mkdir(parents=True, exist_ok=True)
             (child_directory / "假设.md").write_text(_render_derived_hypothesis(hypothesis, audit),
                                                          encoding="utf-8")
-            write_json_atomic(audit_root / "derived_idea.json", {
-                "hypothesis_id": hypothesis["hypothesis_id"],
-                "parent_hypothesis_id": hypothesis["parent_hypothesis_id"],
-                "trigger_run_id": hypothesis["derived_from"]["run_id"],
-                "finding_refs": hypothesis["derived_from"]["finding_refs"],
-                "dataset_source_id": hypothesis["derivation_review"]["selected_dataset_source"]["source_id"],
-                "dataset_audit": audit["audit"],
-            })
+            if not optimization:
+                write_json_atomic(audit_root / "derived_idea.json", {
+                    "hypothesis_id": hypothesis["hypothesis_id"],
+                    "parent_hypothesis_id": hypothesis["parent_hypothesis_id"],
+                    "trigger_run_id": hypothesis["derived_from"]["run_id"],
+                    "finding_refs": hypothesis["derived_from"]["finding_refs"],
+                    "dataset_source_id": selected_source["source_id"],
+                    "dataset_audit": audit["audit"],
+                })
             pool_path = self.root / "plan" / "hypothesis_pool.jsonl"
             pool = ([json.loads(line) for line in pool_path.read_text(encoding="utf-8").splitlines()
                      if line.strip()] if pool_path.is_file() else [])
@@ -738,6 +790,7 @@ class ExperimentManager:
         """按证据、成本及可准备的内置或通用资源筛选候选。"""
         budget = self.budget
         recommendation = read_json(self.root / "plan" / "recommendation.json")
+        optimization = (load_research_mode(self.root) or {}).get("mode") == SOLUTION_OPTIMIZATION
         hypotheses = []
         remaining_wall_minutes = remaining_seconds(self.state, self.task) / 60
         remaining_api_usd = self._remaining_api_usd()
@@ -760,7 +813,7 @@ class ExperimentManager:
                     f"数据集至少需要 {entry.get('dataset_bytes', 0)} 字节，容量上限 {max_dataset_bytes:g} 字节"
                 )
             viable = bool(
-                entry and spec["related_evidence_ids"]
+                entry and (optimization or spec["related_evidence_ids"])
                 and entry["dataset_ref"] in spec["dataset_candidates"]
                 and entry["baseline_ref"] in spec["baseline_candidates"]
                 and set(entry["method_refs"]) & set(spec["method_candidates"])
@@ -771,12 +824,15 @@ class ExperimentManager:
             if viable and resource_limits:
                 hypothesis["failure_reason"] = "资源预估超过任务边界 · " + "；".join(resource_limits)
             elif not viable:
-                hypothesis["failure_reason"] = "缺少可调度的已登记实验能力、数据、指标或关联证据"
+                hypothesis["failure_reason"] = ("缺少可调度的实验能力、数据、指标或对照"
+                                                if optimization else
+                                                "缺少可调度的已登记实验能力、数据、指标或关联证据")
             hypotheses.append(hypothesis)
         hypotheses.sort(key=lambda h: (
             h["hypothesis_id"] != recommendation["recommended_hypothesis_id"],
-            -h["feasibility"]["score"], -h["discovery_value"]["score"],
-            -h["performance_value"]["score"], h["expected_cost"]["wall_minutes"], h["hypothesis_id"],
+            -h["feasibility"]["score"], -h["performance_value" if optimization else "discovery_value"]["score"],
+            -h["discovery_value" if optimization else "performance_value"]["score"],
+            h["expected_cost"]["wall_minutes"], h["hypothesis_id"],
         ))
         tree = {
             "schema_version": 1, "research_id": plan["research_id"], "research_question": plan["research_question"],
@@ -917,9 +973,18 @@ class ExperimentManager:
                 "source": {key: verified_audit["resource"].get(key) for key in
                            ("source", "revision", "license", "bytes", "sha256")},
             }
+        comparison_pilot = None
+        if mode and mode["mode"] == SOLUTION_OPTIMIZATION and kind == "PILOT":
+            keys = ("dataset_ref", "split_ref", "baseline_ref", "evaluator_ref")
+            comparison_pilot = next((node["spec"] for node in tree["nodes"]
+                                     if node.get("status") == "VERIFIED"
+                                     and node["spec"]["experiment_kind"] == "PILOT"
+                                     and all(node["spec"].get(key) == entry[key] for key in keys)), None)
         while True:
             options = {"previous_assessment": previous and previous.get("assessment"),
                        "benchmark_evidence": evidence, "dataset_audit": dataset_audit}
+            if comparison_pilot is not None:
+                options["comparison_pilot"] = comparison_pilot
             revision_responses = []
             user_spec_path = self.root / "plan" / "user_experiment_spec.json"
             if user_spec_path.is_file():
@@ -1146,6 +1211,16 @@ class ExperimentManager:
                               f"剩余 {int(remaining_seconds(self.state, self.task))} 秒")
             self._mark_resource_infeasible(tree, hypothesis, "；".join(limits))
             return None
+        if mode and mode["mode"] == SOLUTION_OPTIMIZATION and kind == "PILOT":
+            ranked = optimization_candidates(tree)
+            if ranked:
+                confirm_cells, confirm_seconds = self._confirmation_allowance(ranked[0]["spec"])
+                required_cells = confirm_cells + cells
+                required_seconds = confirm_seconds + spec["resource_budget"]["max_wall_seconds"]
+                if required_cells > remaining_cells or required_seconds > remaining_seconds(self.state, self.task):
+                    hypothesis.update(required_cells=required_cells, required_seconds=required_seconds)
+                    self._mark_resource_infeasible(tree, hypothesis, "保留独立确认的实验单元与时间")
+                    return None
         limits["cells_used"] += cells
         node = {
             "node_type": "EXPERIMENT", "node_id": experiment_id,
@@ -1718,8 +1793,13 @@ class ExperimentManager:
 
     def _execute(self, tree: dict, hypothesis: dict, node: dict) -> None:
         """仅将 Supervisor 批准并复核过的结果交给 Planner。"""
-        if (load_research_mode(self.root) or {}).get("mode") == INNOVATION:
+        mode = (load_research_mode(self.root) or {}).get("mode")
+        optimization = mode == SOLUTION_OPTIMIZATION
+        if mode == INNOVATION:
             self.supervisor.preflight_resources = self._innovation_audit_root(hypothesis)
+        elif optimization and hasattr(self.supervisor, "preflight_resources"):
+            self.supervisor.preflight_resources = (self._innovation_audit_root(hypothesis)
+                                                   if hypothesis.get("dataset_audit_ref") else None)
         spec = node["spec"]
         directory = experiment_directory(self.root, self.state, node)
         if node.get("metric_revision_request") and node["status"] == "METRIC_PREPARATION_PENDING":
@@ -1870,7 +1950,7 @@ class ExperimentManager:
                 diagnostics, exploration = self._analyze_verified_run(tree, directory, node)
                 assessment = self.planner.analyze_experiment(spec, result, {
                     "run_dir": str(self.root),
-                    "domain": self.brief.domain,
+                    "domain": self.brief.domain, "research_mode": mode,
                     "hypothesis": _hypothesis_for_planner(hypothesis), "background": self.brief.background,
                     "benchmark_evidence": self._benchmark_evidence(hypothesis),
                     "remaining_wall_seconds": int(remaining_seconds(self.state, self.task)),
@@ -1922,7 +2002,7 @@ class ExperimentManager:
             return
         decision = None
         proposer = getattr(self.planner, "propose_research_decision", None)
-        if callable(proposer):
+        if callable(proposer) and not (optimization and spec["experiment_kind"] == "CONFIRMATION"):
             node["decision_state"] = "PENDING"
             self._save(tree, "RESEARCH_DECISION_PENDING", node["run_id"])
             try:
@@ -1937,7 +2017,7 @@ class ExperimentManager:
                     assessment,
                     {"hypothesis_id": hypothesis["hypothesis_id"], "experiment_id": spec["experiment_id"],
                      "experiment_kind": spec["experiment_kind"],
-                     "domain": self.brief.domain,
+                     "domain": self.brief.domain, "research_mode": mode,
                      "source_hypothesis": _hypothesis_for_planner(hypothesis),
                      "allowed_derived_ids": allowed_derived_ids,
                      "analysis_report": (diagnostics or {}).get("analysis_report") if diagnostics else None,
@@ -1991,7 +2071,16 @@ class ExperimentManager:
                     self._request_next_branch_decision(tree, node, hypothesis, assessment)
                     return
                 decision = None
-            innovation = (load_research_mode(self.root) or {}).get("mode") == INNOVATION
+            if (optimization and decision and decision["proposed_action"] in {"STOP_RESEARCH", "SWITCH_HYPOTHESIS"}
+                    and (assessment["recommended_action"] in {"RUN_CONFIRMATION", "PROMOTE_TO_FEASIBILITY"}
+                         or any(item["status"] in {"QUEUED", "PROMISING"} for item in tree["hypotheses"]))):
+                decision.update(status="REJECTED", rejection_reason="完成预算内的开发集比较后统一选择确认候选")
+                node["research_decision"] = decision
+                if assessment["recommended_action"] not in {"RUN_CONFIRMATION", "PROMOTE_TO_FEASIBILITY"}:
+                    self._request_next_branch_decision(tree, node, hypothesis, assessment)
+                    return
+                decision = None
+            innovation = mode == INNOVATION
             if (innovation and decision and decision["proposed_action"] == "SWITCH_HYPOTHESIS"
                     and any(item["hypothesis_id"] == decision.get("target_hypothesis_id")
                             and item["status"] == "QUEUED" for item in tree["hypotheses"])):
@@ -2052,6 +2141,14 @@ class ExperimentManager:
             tree["current_hypothesis_id"] = target["hypothesis_id"]
         if transition.tree_status:
             self._finish(tree, transition.tree_status, transition.termination_reason or transition.action)
+            return
+        if optimization and spec["experiment_kind"] == "CONFIRMATION":
+            self._finish(tree, "INCONCLUSIVE", "独立确认未达到已登记的判定条件。")
+            return
+        if optimization and (transition.hypothesis_status == "PROMISING" or
+                             transition.action in {"TERMINATE_BRANCH", "SWITCH_HYPOTHESIS"}):
+            tree["current_hypothesis_id"] = None
+            self._save(tree, "ASSESSMENT_APPLIED", node["run_id"])
             return
         if ((transition.action == "TERMINATE_BRANCH"
              or transition.hypothesis_status in {"INCONCLUSIVE", "CONTRADICTED"})
@@ -2157,20 +2254,25 @@ class ExperimentManager:
                     or candidate["hypothesis_id"] == hypothesis["hypothesis_id"]):
                 return "Switch target must be another queued hypothesis"
         if action == "SPAWN_HYPOTHESIS":
+            optimization = (load_research_mode(self.root) or {}).get("mode") == SOLUTION_OPTIMIZATION
+            if optimization and spec["experiment_kind"] != "PILOT":
+                return "优化方向须依据开发集诊断衍生，确认集只用于独立验证"
             candidate = decision.get("derived_hypothesis")
             allowed_ids = {f"{hypothesis['hypothesis_id']}-R{index}"
                            for index in range(1, MAX_DERIVED_HYPOTHESES + 1)}
             if (not isinstance(candidate, dict) or candidate.get("hypothesis_id") not in allowed_ids
                     or candidate.get("parent_hypothesis_id") != hypothesis["hypothesis_id"]
                     or not decision.get("user_approval_required")
-                    or not decision.get("derivation_review")
-                    or candidate.get("novelty_status") not in {"ACCEPTED", "PROVISIONAL"}
-                    or candidate.get("feasibility_status") != "FEASIBLE"):
+                    or (not optimization and (
+                        not decision.get("derivation_review")
+                        or candidate.get("novelty_status") not in {"ACCEPTED", "PROVISIONAL"}
+                        or candidate.get("feasibility_status") != "FEASIBLE"
+                    ))):
                 return "Derived hypothesis lineage or user-approval binding is invalid"
             cost = candidate.get("expected_cost", {})
             if (cost.get("wall_minutes", float("inf")) * 60 > remaining_seconds(self.state, self.task)
                     or cost.get("api_cost_usd", float("inf")) > self._remaining_api_usd()
-                    or len(decision.get("required_checks", [])) < 4):
+                    or (not optimization and len(decision.get("required_checks", [])) < 4)):
                 decision.update(status="DEFERRED", rejection_reason="Derived idea exceeds budget or lacks required gates")
                 return "Derived idea is deferred because its budget or gate record is incomplete"
         if action == "STOP_RESEARCH" and any(
@@ -2205,19 +2307,21 @@ class ExperimentManager:
 
     def _request_next_branch_decision(self, tree: dict, node: dict, hypothesis: dict,
                                      assessment: dict) -> None:
-        """创新研究继续队列中的既有候选，其他模式保留跨方向审批。"""
+        """结束当前分支并继续已规划队列，按研究模式处理跨方向审批。"""
         hypothesis["status"] = ("CONTRADICTED" if assessment.get("scientific_status") == "CONTRADICTED"
                                 else "INCONCLUSIVE")
         tree["current_hypothesis_id"] = None
         remaining = [item for item in tree["hypotheses"] if item.get("status") == "QUEUED"
                      and not self._hypothesis_resource_limit(item)]
-        if (load_research_mode(self.root) or {}).get("mode") == INNOVATION and any(
-                item["status"] == "QUEUED" for item in tree["hypotheses"]):
+        mode = (load_research_mode(self.root) or {}).get("mode")
+        if mode == SOLUTION_OPTIMIZATION or (mode == INNOVATION and any(
+                item["status"] == "QUEUED" for item in tree["hypotheses"])):
             node["decision_state"] = "APPLIED"
             self._write_run_dossier(experiment_directory(self.root, self.state, node), node, assessment=assessment,
                                     decision=node.get("research_decision"))
             self._record_dossier_written(tree, node)
-            self._save(tree, "NEXT_INNOVATION_CANDIDATE", hypothesis["hypothesis_id"])
+            event = "NEXT_OPTIMIZATION_CANDIDATE" if mode == SOLUTION_OPTIMIZATION else "NEXT_INNOVATION_CANDIDATE"
+            self._save(tree, event, hypothesis["hypothesis_id"])
             return
         if not remaining:
             self._finish(tree, "INCONCLUSIVE", "当前假设分支已结束，剩余候选暂不可执行")
@@ -2284,7 +2388,8 @@ class ExperimentManager:
 
     def _prepare_derived_hypothesis(self, tree: dict, parent: dict, assessment: dict,
                                     decision: dict) -> str | None:
-        """在请求用户批准前完成衍生假设的新颖性、可行性及来源门禁。"""
+        """审核衍生候选的资源和来源，创新研究额外检查新颖性。"""
+        optimization = (load_research_mode(self.root) or {}).get("mode") == SOLUTION_OPTIMIZATION
         candidate = decision.get("derived_hypothesis")
         if not isinstance(candidate, dict):
             return "SPAWN_HYPOTHESIS 缺少衍生假设"
@@ -2299,16 +2404,18 @@ class ExperimentManager:
             try:
                 derived = ResearchPlanner._validate_hypothesis(
                     candidate, {row.get("evidence_id") or row.get("paper_id") for row in evidence},
-                    self.brief, True,
+                    self.brief, True, allow_unreferenced=optimization,
                 )
             except (ContractError, PlannerError, ValueError) as error:
                 return f"衍生假设未通过 Claim Contract 或结构校验 · {error}"
             if self.protocol is None:
-                return "衍生假设缺少 ProtocolManagement，无法完成新颖性检索"
+                return "衍生假设缺少 ProtocolManagement，无法复核实验"
+            if optimization and derived["candidate_experiment_id"] != GENERATED:
+                return "衍生优化方案需要使用支持独立冻结数据和审核实验步骤的通用执行器"
             reviews = []
             revision_count = 0
             supplementary = False
-            while True:
+            while not optimization:
                 novelty = screen_innovation_novelty(
                     self.brief, derived, self.planner, self.protocol, evidence,
                     plan["literature_synthesis"], len(reviews) + 1, supplementary=supplementary,
@@ -2341,7 +2448,9 @@ class ExperimentManager:
                 if novelty["decision"] in {"PASS", "PROVISIONAL_PASS"}:
                     break
                 return "衍生假设被有直接机制证据的相关工作覆盖"
-            feasibility = self.planner.assess_innovation_feasibility(self.brief, derived)
+            feasibility = self.planner.assess_innovation_feasibility(
+                self.brief, derived, **({"solution_optimization": True} if optimization else {}),
+            )
             if feasibility["decision"] != "FEASIBLE":
                 return "衍生假设未通过资源可行性门禁"
             derived["feasibility"] = {"score": feasibility["score"], "reason": feasibility["reason"]}
@@ -2358,35 +2467,45 @@ class ExperimentManager:
                                        deadline=time.monotonic() + min(25, remaining_seconds(self.state, self.task)),
                                        task=self.task, byte_limit=int(float(self.brief.hard_constraints.get("max_dataset_gb", 1))
                                                       * 10**9))
-            try:
-                selection = self.planner.select_innovation_idea(
-                    [derived], {derived["hypothesis_id"]: sources}, self.brief.budget, brief=self.brief,
-                )
-            except PlannerError as error:
-                return f"衍生假设的数据源选择未通过 · {error}"
-            if selection["recommended_hypothesis_id"] != derived["hypothesis_id"]:
-                return "衍生 Idea 的来源选择返回了错误假设"
-            selected_source = next((item for item in sources
-                                    if item.get("source_id") == selection["selected_dataset_source_id"]
-                                    and item.get("status") == "AVAILABLE"), None)
+            if optimization:
+                selected_source = next((item for item in sources
+                                        if item.get("source_id") and item.get("status") == "AVAILABLE"), None)
+                selection = {"recommended_hypothesis_id": derived["hypothesis_id"],
+                             "selected_dataset_source_id": selected_source["source_id"] if selected_source else None}
+            else:
+                try:
+                    selection = self.planner.select_innovation_idea(
+                        [derived], {derived["hypothesis_id"]: sources}, self.brief.budget, brief=self.brief,
+                    )
+                except PlannerError as error:
+                    return f"衍生假设的数据源选择未通过 · {error}"
+                if selection["recommended_hypothesis_id"] != derived["hypothesis_id"]:
+                    return "衍生 Idea 的来源选择返回了错误假设"
+                selected_source = next((item for item in sources
+                                        if item.get("source_id") == selection["selected_dataset_source_id"]
+                                        and item.get("status") == "AVAILABLE"), None)
             if selected_source is None:
                 return "衍生假设没有通过来源可访问性和数据容量探测"
             freeze_dataset_source(derived, selected_source)
-            derived.update(novelty_status="PROVISIONAL" if novelty["decision"] == "PROVISIONAL_PASS"
-                           else "ACCEPTED", feasibility_status="FEASIBLE",
-                           revision_count=revision_count)
-            if record.get("candidate_status") == "PROVISIONAL_PASS":
-                derived["novelty_status"] = "PROVISIONAL"
+            derived.update(feasibility_status="FEASIBLE", revision_count=revision_count)
+            checks = ["FEASIBILITY", "BUDGET", "DATA_SOURCE"]
+            if optimization:
+                derived.pop("novelty_status", None)
+                checks.append("PROTOCOL")
+            else:
+                derived["novelty_status"] = ("PROVISIONAL" if novelty["decision"] == "PROVISIONAL_PASS"
+                                             or record.get("candidate_status") == "PROVISIONAL_PASS" else "ACCEPTED")
+                checks.insert(0, "NOVELTY_REVIEW")
             decision["derived_hypothesis"] = derived
             decision["derivation_review"] = {
-                "novelty_reviews": reviews, "feasibility": feasibility,
-                "dataset_selection": selection,
-                "selected_dataset_source": selected_source,
-                "required_checks": ["NOVELTY_REVIEW", "FEASIBILITY", "BUDGET", "DATA_SOURCE"],
+                **({"novelty_reviews": reviews} if not optimization else {}), "feasibility": feasibility,
+                "dataset_selection": selection, "selected_dataset_source": selected_source,
+                "required_checks": checks,
             }
-            decision["required_checks"] = list(dict.fromkeys(
-                [*decision.get("required_checks", []), "NOVELTY_REVIEW", "FEASIBILITY", "BUDGET", "DATA_SOURCE"]
-            ))
+            decision["required_checks"] = list(dict.fromkeys([
+                *(key for key in decision.get("required_checks", []) if not optimization or key != "NOVELTY_REVIEW"),
+                *checks,
+            ]))
             validate_artifact("hypothesis", derived)
             return None
         except (BudgetError, ContractError, PlannerError, OSError, TypeError, ValueError) as error:
@@ -2570,7 +2689,8 @@ def _render_derived_hypothesis(hypothesis: dict, audit: dict) -> str:
         "## 假设", "", hypothesis["claim"], "", "## 机制", "", hypothesis["mechanism"], "",
         "## 预测与证伪", "", *[f"- 预测：{item}" for item in hypothesis["predictions"]],
         *[f"- 证伪：{item}" for item in hypothesis["falsification_criteria"]], "",
-        "## 审查状态", "", f"- 新颖性：{hypothesis['novelty_status']}",
+        "## 审查状态", "",
+        *([f"- 新颖性：{hypothesis['novelty_status']}"] if hypothesis.get("novelty_status") else []),
         f"- 可行性：{hypothesis['feasibility_status']}",
         f"- DatasetAudit：{audit['audit']['feasibility']['verdict']} · {audit['audit']['feasibility']['reason']}",
         "",

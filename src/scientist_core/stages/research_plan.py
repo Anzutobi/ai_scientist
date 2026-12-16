@@ -19,6 +19,7 @@ from ..research.budget import BudgetError, ResearchChat, remaining_seconds
 from ..research.catalog import CATALOG
 from ..research.claims import CLAIM_MODE_REQUIRED, validate_hypothesis_claim_contract
 from ..research.dataset_catalog import DATASETS
+from ..research.dataset_clarification import clarification_for_fallback
 from ..research.dataset_constraints import parse_dataset_constraints, task_dataset_digest
 from ..research.dataset_sources import discover_sources
 from ..research.dataset_resolver import dataset_digest, dataset_request, freeze_dataset_source
@@ -27,7 +28,7 @@ from ..research.execution import ExecutionError, SupervisorAdapter
 from ..research.innovation import InnovationDiscoveryWorkflow, WORKFLOW_PATH
 from ..research.resources import GENERATED
 from ..research.intent import (DATA_EXPLORATION, DIRECT_EXPERIMENT, EXPERIMENTAL, EXPLORATORY,
-                               INNOVATION, KNOWLEDGE, MODE_PATH,
+                               INNOVATION, KNOWLEDGE, MODE_PATH, SOLUTION_OPTIMIZATION,
                                select_research_mode)
 from ..research.knowledge import REPORT_PATH, save_knowledge_report
 from ..research.layout import hypothesis_directory
@@ -76,6 +77,7 @@ class ResearchPlanStage:
                               detail="此任务需要数据探索。当前入口支持知识综合和受控实验，请单独提交这两类问题。")],
                 artifacts=[MODE_PATH], wait_for_human=True,
             )
+        optimization = decision["mode"] == SOLUTION_OPTIMIZATION
         budget = ctx.task["budget"]
         deep_reads = _read_deep_reads(literature / "deep_read_index.json")
         query = _read_json_if_exists(literature / "query_plan.json")
@@ -121,7 +123,11 @@ class ResearchPlanStage:
                     Check("RESEARCH-ENRICHMENT", True, detail="deep-read requested"),
                     Check("RESEARCH-ENRICHMENT-COVERAGE", False, "warn", ", ".join(sorted(missing))),
                 ], artifacts=["plan/reading_request.json"])
-            if decision["mode"] == INNOVATION and evidence:
+            if optimization:
+                write_json_atomic(plan_dir / "literature_enrichment.json", {
+                    **summary, "missing_experiment_fields": sorted(missing),
+                })
+            elif decision["mode"] == INNOVATION and evidence:
                 write_json_atomic(plan_dir / "literature_enrichment.json", {
                     **summary, "status": "INNOVATION_WITH_EVIDENCE_GAPS",
                     "missing_experiment_fields": sorted(missing),
@@ -190,7 +196,7 @@ class ResearchPlanStage:
                 planner, brief, synthesis, [*evidence, *enrichments], plan_dir,
                 direct_experiment=direct_experiment, direct_spec=direct_spec,
                 require_claims=not (plan_dir / "research_plan.v1.json").is_file(),
-                experiment_catalog=experiment_catalog,
+                experiment_catalog=experiment_catalog, solution_optimization=optimization,
             )
             if direct_experiment and not (plan_dir / "user_experiment_spec.json").exists():
                 _write_user_experiment_spec(plan_dir, ctx.task, hypotheses[0], direct_spec)
@@ -211,14 +217,15 @@ class ResearchPlanStage:
                                      "risks": [], "evidence_refs": []}
                                     if direct_experiment else planner.recommend_hypothesis(
                                   hypotheses, synthesis, brief.budget,
-                                  **({"dataset_sources": sources} if sources else {})))
+                                  **({"dataset_sources": sources} if sources else {}),
+                                  **({"solution_optimization": True} if optimization else {})))
                               )
             _validate_recommendation(recommendation, hypotheses, synthesis)
             if not recommendation_path.exists():
                 write_json_atomic(recommendation_path, recommendation)
             if not (plan_dir / "research_plan.v1.json").exists():
                 write_json_atomic(plan_dir / "research_plan.v1.json", plan)
-            _write_hypotheses_markdown(plan_dir / "hypotheses.md", hypotheses, recommendation)
+            _write_hypotheses_markdown(plan_dir / "hypotheses.md", hypotheses, recommendation, optimization=optimization)
             return GateResult(checks=[
                 Check("RESEARCH-PLAN", True, detail=f"{len(hypotheses)} hypotheses"),
                 Check("RESEARCH-PLAN-REFERENCES", True),
@@ -455,6 +462,14 @@ def _innovation_plan(ctx, plan_dir, brief, planner, protocol, supervisor_root, e
                        "plan/hypothesis_pool.jsonl"], wait_for_human=True,
         )
     if result["status"] == "KNOWLEDGE_FALLBACK":
+        clarification = clarification_for_fallback(ctx.run_dir, result["reason"])
+        if clarification is not None:
+            return GateResult(
+                checks=[Check("DATASET-AMBIGUITY", False, detail=clarification["question"])],
+                artifacts=[MODE_PATH, WORKFLOW_PATH, "plan/dataset_constraints.json",
+                           "plan/dataset_sources.json", "plan/dataset_clarification.json"],
+                wait_for_human=True,
+            )
         return _innovation_knowledge_fallback(ctx, plan_dir, brief, evidence, enrichments, result["reason"])
 
     for hypothesis in result["hypotheses"]:
@@ -662,13 +677,15 @@ def _load_synthesis(planner, brief, evidence, enrichments, plan_dir):
 
 
 def _load_hypotheses(planner, brief, synthesis, evidence, plan_dir, *, direct_experiment=False,
-                     direct_spec=None, require_claims=True, experiment_catalog=CATALOG):
+                     direct_spec=None, require_claims=True, experiment_catalog=CATALOG, solution_optimization=False):
     """核对候选 ID 与所有引用，再保存假设池。"""
     path = plan_dir / "hypothesis_pool.jsonl"
     if path.exists():
         hypotheses = _read_jsonl(path)
     else:
         kwargs = {"direct_experiment": direct_experiment, "direct_spec": direct_spec}
+        if solution_optimization:
+            kwargs["solution_optimization"] = True
         if "require_claims" in inspect.signature(planner.generate_hypotheses).parameters:
             kwargs["require_claims"] = require_claims
         hypotheses = planner.generate_hypotheses(brief, synthesis, evidence, experiment_catalog, **kwargs)
@@ -679,6 +696,8 @@ def _load_hypotheses(planner, brief, synthesis, evidence, plan_dir, *, direct_ex
         validate_artifact("hypothesis", item)
         if require_claims:
             validate_hypothesis_claim_contract(item, source="research plan hypothesis")
+        if not solution_optimization and not item["related_evidence_ids"]:
+            raise PlannerError(f"{item['hypothesis_id']} 须引用现有文献证据")
         if not set(item["related_evidence_ids"]) <= valid_ids:
             raise PlannerError(f"{item['hypothesis_id']} cites an unknown evidence ID")
     if len({item["hypothesis_id"] for item in hypotheses}) != len(hypotheses):
@@ -809,11 +828,11 @@ def _blocked(plan_dir: Path, summary: dict, missing: set[str]) -> GateResult:
     )
 
 
-def _write_hypotheses_markdown(path: Path, hypotheses: List[dict], recommendation: dict) -> None:
+def _write_hypotheses_markdown(path: Path, hypotheses: List[dict], recommendation: dict, *, optimization=False) -> None:
     """生成人工可读的假设比较表并列出 Planner 推荐。"""
     lines = [
         "# 候选研究假设", "",
-        "| ID | 可行性 | 性能价值 | 科学发现价值 | 成本（分钟） |",
+        f"| ID | 可行性 | 性能价值 | {'比较价值' if optimization else '科学发现价值'} | 成本（分钟） |",
         "|---|---:|---:|---:|---:|",
     ]
     for item in hypotheses:
@@ -826,7 +845,7 @@ def _write_hypotheses_markdown(path: Path, hypotheses: List[dict], recommendatio
         lines.extend([
             "", f"## {item['hypothesis_id']}", "", item["claim"], "",
             f"- 机制：{item['mechanism']}",
-            f"- 创新依据：{item['novelty_gap']}",
+            f"- {'待验证的性能缺口' if optimization else '创新依据'}：{item['novelty_gap']}",
             f"- 预测：{'；'.join(item['predictions'])}",
             f"- 证伪条件：{'；'.join(item['falsification_criteria'])}",
             f"- 文献证据：{', '.join(item['related_evidence_ids'])}", "",

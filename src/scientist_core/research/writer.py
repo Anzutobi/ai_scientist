@@ -13,7 +13,8 @@ from ..contracts.loader import (ContractError, read_json, sha256_file, validate_
                                 write_json_atomic, write_jsonl_atomic)
 from ..supervisor.analysis_artifact_gate import read_approved_analysis
 from .claims import load_registry, registry_sha256
-from .intent import load_research_mode
+from .intent import SOLUTION_OPTIMIZATION, load_research_mode
+from .policy import optimization_candidates, optimization_confirmation
 from .layout import experiment_directory
 from .result_claims import build_result_claims, write_result_claims
 
@@ -221,6 +222,10 @@ def build_writer_input(root: Path) -> dict:
     selected = confirmed[-1] if confirmed else tree.get("current_hypothesis_id") or recommendation.get(
         "recommended_hypothesis_id")
     mode = load_research_mode(root)
+    if mode and mode["mode"] == SOLUTION_OPTIMIZATION:
+        selection = optimization_confirmation(tree)
+        exploratory = optimization_candidates(tree, require_promising=False) if not selection else []
+        selected = selection["id"] if selection else exploratory[0]["hypothesis_id"] if exploratory else None
     outcome = tree["status"]
     writer_input = {
         "schema_version": 1, "research_id": tree["research_id"],
@@ -376,6 +381,12 @@ def write_research_report(root: Path, chat: Callable[[list[dict]], dict]) -> dic
                "deterministic_result_claims": result_claims,
                "verified_experimental_numbers": sorted(reportable_numbers)}
     system_prompt = WRITER_SYSTEM
+    if writer_input["research_mode"] == SOLUTION_OPTIMIZATION:
+        system_prompt += (
+            "\n本次是已有方法的实验优化。描述实际对比的候选、基线、数据与指标，避免原创性主张。"
+            "只有在评价定义、数据和比较范围一致时才汇报范围内领先方案；说明稳定性和未覆盖的范围。"
+            "区分开发折的筛选观察与冻结候选的独立确认，不能用确认集结果重新挑选模型。"
+        )
     if result_claims:
         system_prompt += (
             "\n\ndeterministic_result_claims 是程序按预登记规则生成的定量结论，是实验事实的唯一来源。"

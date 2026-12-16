@@ -18,6 +18,7 @@ from .data_intervention import normalize_interventions, task_interventions
 from .dataset_catalog import dataset_catalog
 from .experiment_procedure import bind_imputation_inputs
 from .generated_evaluator import DIRECTIONS, supported_recipes, validate_metrics
+from .intent import SOLUTION_OPTIMIZATION
 from .metric_definition import validate_metric_discovery
 from .metric_registry import (METRIC_CONSTRUCTS, approved_metric_definitions, endpoint_problem,
                               expand_registered_metrics, registered_metrics)
@@ -36,22 +37,29 @@ except OSError:
 
 INTENT_SYSTEM = """你是 Research Planner 的研究意图判断模式。结合研究问题、研究背景、领域和是否附有数据，
 判断用户这一次希望得到的交付物。返回 JSON 对象，字段为 mode 和 reason。reason 用简短中文说明具体依据。
-开放式问题明确要求提出新方法、新机制或新发现时，使用 INNOVATION_DISCOVERY。
+用户明确要求有学术新颖性的方法、新机制或科学发现时，使用 INNOVATION_DISCOVERY。
+用户希望实际训练、实测、调参或比较由系统选出的已有方法，以寻找有效方案时，使用 SOLUTION_OPTIMIZATION。
+任务已指定待测方法或比较双方时，可按 DIRECT_EXPERIMENT 或 EXPERIMENTAL_VALIDATION 处理。
 用户给出论文、已有方法或具体目标，要求复现、验证已发表结果时，使用 REPRODUCTION。
-用户明确提出假设、比较条件、指标或实验目标时，使用 DIRECT_EXPERIMENT。
+用户锁定要实测的方法或干预、比较目标和范围时，使用 DIRECT_EXPERIMENT。仅给出指标、数据集或性能目标不能锁定实验。
 要求了解或综述已有知识时，使用 KNOWLEDGE_SYNTHESIS。
 直接要求检查给定数据、描述分布时，使用 DATA_EXPLORATION。
 KNOWLEDGE_SYNTHESIS 用于解释、综述、推荐方法、比较适用性，或基于已有文献回答效果问题。
 DATA_EXPLORATION 用于检查给定的数据、了解分布或发现规律。旧任务兼容 EXPLORATORY_ANALYSIS。
 EXPERIMENTAL_VALIDATION 用于用户希望系统实际运行对照、测量效果或验证具体可检验假设的任务。
-例如“我想探索提高小样本学习泛化能力的新方法”属于 INNOVATION_DISCOVERY。
-“复现论文中的方法并核对报告指标”属于 REPRODUCTION。
+“提出一种新的小样本学习方法，并验证是否优于已有方法”属于 INNOVATION_DISCOVERY。
+“帮我在这个小样本数据集上尝试不同方法，找到泛化效果最好的方案”属于 SOLUTION_OPTIMIZATION。
+“帮我训练一个效果尽可能好的分类模型，不要求创新”属于 SOLUTION_OPTIMIZATION。
+“在给定数据集上尝试特征选择、采样、不同模型，寻找性能最好的组合”属于 SOLUTION_OPTIMIZATION。
+“比较 KNN 和随机森林在这个数据集上的准确率”属于 DIRECT_EXPERIMENT。
+“复现这篇论文中的算法”属于 REPRODUCTION。
 “检验标准化是否提升 Iris 分类准确率”属于 DIRECT_EXPERIMENT。
-“有什么好的方法可以提升小样本学习的效果？”希望获得方法建议，属于 KNOWLEDGE_SYNTHESIS。
+“有什么方法可以提升小样本学习效果？”希望获得方法建议，属于 KNOWLEDGE_SYNTHESIS。
 “有没有研究比较过两种方法的准确率？”希望了解已有证据，属于 KNOWLEDGE_SYNTHESIS。
+“综述类别不平衡学习的主流方法”“只想综述已有论文，不做实验”属于 KNOWLEDGE_SYNTHESIS。
 “实际比较这两个方法在 Iris 上的留出集准确率”属于 EXPERIMENTAL_VALIDATION。
 “先看看这份数据的缺失和类别分布，再讨论可以怎么做实验”属于 EXPLORATORY_ANALYSIS。
-理解否定、条件和背景中的限定。仅提到数据、指标、提升或实验不能推定用户要求实测。
+理解否定、条件和背景中的限定。“不要求创新”“不需要论文，只需要实验结果”没有要求学术创新。仅提到数据、指标、提升或实验不能推定用户要求实测。
 实验条件缺失时仍按用户意图分类，具体可行性留给后续审核。意图无法确定时选择 KNOWLEDGE_SYNTHESIS。
 """
 
@@ -61,10 +69,7 @@ LITERATURE_SYSTEM = """你是 Research Planner 的文献综合模式。只根据
 所有 evidence_refs 必须是输入中出现的 evidence_id 或 paper_id。
 """
 
-HYPOTHESIS_SYSTEM = """你是 Research Planner 的假设生成模式。提出 3–5 个可证伪且有文献依据的候选假设。依据证据和预算选择数量，优先覆盖不同机制或实验条件。每项简明，避免重复字段解释。
-每个假设必须给出机制、明确预测、证伪条件、混杂因素、候选数据集/基线/指标、预估成本与可行性/价值说明。
-创新探索时每个候选额外给出 target_phenomenon，明确要解释或改变的具体现象，并将它与笼统研究主题区分开。
-每条 scientific_claim 的 statement 必须写出可证伪的具体科学主张（研究对象、比较或机制、预期方向与适用条件），
+HYPOTHESIS_CONTRACT = """每条 scientific_claim 的 statement 必须写出可证伪的具体科学主张（研究对象、比较或机制、预期方向与适用条件），
 不能只是研究目标、方法名称或笼统现象。metric、direction、required_stage、role 与 decision_rule 必须共同表达同一主张：
 阈值型主张的 minimum_effect 是支持门槛，改善量不大于 0 才构成方向相反，介于 0 与门槛之间是证据不足；
 显著性型主张的 statistical_requirement 必须与实验 statistical_plan 的检验、方向和显著性水平一致。
@@ -95,6 +100,18 @@ candidate_experiment_id 可以使用登记目录、python.generated.v1 或 unsup
 例如 sklearn.digits 的 dataset 可写 {"ref":"sklearn.digits","source":"builtin:sklearn.digits","format":"csv","target":"target"}，并且 dataset_candidates 必须包含完全相同的 "sklearn.digits"。baseline_candidates[0] 与 method_candidates 中至少一项必须是不同方法标识，二者都须是 worker 已知能力中可实现的不同机制，不可重复填写同一方法。
 如果已有证据不足，明确把缺项写入 novelty_gap 和 confounders，不要把未知内容写成事实。可复用已有登记公式，新提出的公式只提交科学定义。
 只返回 JSON 对象，格式为 {"hypotheses": [...]}。
+"""
+
+HYPOTHESIS_SYSTEM = """你是 Research Planner 的假设生成模式。提出 3–5 个可证伪且有文献依据的候选假设。依据证据和预算选择数量，优先覆盖不同机制或实验条件。每项简明，避免重复字段解释。
+每个假设必须给出机制、明确预测、证伪条件、混杂因素、候选数据集/基线/指标、预估成本与可行性/价值说明。
+创新探索时每个候选额外给出 target_phenomenon，明确要解释或改变的具体现象，并将它与笼统研究主题区分开。
+""" + HYPOTHESIS_CONTRACT
+
+OPTIMIZATION_HYPOTHESIS_SYSTEM = """你负责为用户的实际问题设计 2–5 个可执行、可比较的候选方案。
+可以采用成熟算法、朴素对照、论文方法、特征处理、采样、超参数或已有技术组合。保持候选的主要比较指标、数据范围、对照方法和验证协议可比，明确各方案真实的配置或训练策略差异。
+选择 Worker 支持的方法并说明基线理由。朴素基线可以没有论文出处；无可核对的引文时相关引用留空。预算不足或不支持时如实说明。
+novelty_gap 填写实际性能缺口或尚待实测的问题。discovery_value 描述实验的决策信息价值。任务没有学术创新性要求。
+各方案给出相对基线的可证伪性能预测、判定阈值和失败条件。特征选择、预处理、采样与调参只在训练折内部进行，比较使用开发数据，确认集只用于预先冻结方案的独立检验。
 """
 
 RECOMMEND_SYSTEM = """你是 Research Planner 的假设评议模式。比较候选的创新证据、科学价值、可行性、成本和失败后的信息价值。
@@ -362,6 +379,7 @@ class ResearchPlanner:
         direct_experiment: bool = False,
         direct_spec: Mapping[str, Any] | None = None,
         innovation_frame: Mapping[str, Any] | None = None,
+        solution_optimization: bool = False,
         require_claims: bool = True,
     ) -> List[Dict[str, Any]]:
         """生成并逐条校验有预测、反证条件和来源的候选假设。"""
@@ -403,10 +421,13 @@ class ResearchPlanner:
         }
         if self.validation_feedback:
             context["previous_plan_validation_feedback"] = self.validation_feedback[:2000]
+        minimum_count = 1 if direct_experiment else 2 if solution_optimization else 3
         validation_history = []
         skill_text = skill_context_for("PLAN", brief, purpose="hypothesis")
         for attempt in range(HYPOTHESIS_VALIDATION_REPAIRS + 1):
             system_prompt = HYPOTHESIS_SYSTEM
+            if solution_optimization:
+                system_prompt = OPTIMIZATION_HYPOTHESIS_SYSTEM + HYPOTHESIS_CONTRACT
             if direct_experiment:
                 system_prompt = (
                     "你负责把用户明确指定的对照实验写成唯一、等价的可检验假设。"
@@ -482,17 +503,26 @@ class ResearchPlanner:
                 if direct_experiment and (not isinstance(raw_hypotheses, list) or len(raw_hypotheses) != 1):
                     raise ContractError("DIRECT_EXPERIMENT 必须只生成一个用户指定假设")
                 hypotheses, failures = self._validate_hypotheses(
-                    raw_hypotheses, valid_ids, brief, minimum=1 if direct_experiment else 3,
-                    require_claims=require_claims,
+                    raw_hypotheses, valid_ids, brief, minimum=minimum_count,
+                    require_claims=require_claims, allow_unreferenced=solution_optimization,
                 )
-                valid = []
+                valid, designs = [], set()
                 for position, item in enumerate(hypotheses, start=1):
                     try:
-                        valid.append(self._finalize_candidate(
+                        candidate = self._finalize_candidate(
                             item, valid_ids, brief, innovative=innovative,
                             innovation_frame=innovation_frame, direct_experiment=direct_experiment,
                             direct_spec=direct_spec, generated_direct=generated_direct,
-                        ))
+                        )
+                        if solution_optimization:
+                            design = (candidate["candidate_experiment_id"],
+                                      tuple(sorted(set(candidate["method_candidates"]))),
+                                      " ".join(candidate["mechanism"].casefold().split())
+                                      if candidate["candidate_experiment_id"] == GENERATED else "")
+                            if design in designs:
+                                raise PlannerError("优化候选重复了已提交的算法或配置", "method_candidates")
+                            designs.add(design)
+                        valid.append(candidate)
                     except (ContractError, PlannerError, KeyError, TypeError, ValueError) as exc:
                         failures.append(self._validation_failure(position, item, exc))
             except (ContractError, PlannerError, KeyError, TypeError, ValueError) as exc:
@@ -547,7 +577,6 @@ class ResearchPlanner:
                 self._record_failures(context, failures, raw_hypotheses,
                                       validation_history, attempt,
                                       direct_experiment=direct_experiment)
-                minimum_count = 1 if direct_experiment else 3
                 if attempt >= HYPOTHESIS_VALIDATION_REPAIRS:
                     if len(valid) >= minimum_count:
                         return valid
@@ -775,10 +804,11 @@ class ResearchPlanner:
 
     @staticmethod
     def _validate_hypotheses(hypotheses, valid_ids: set, brief: ResearchBrief, *, minimum: int = 3,
-                             require_claims: bool = False) -> tuple[list[dict], list[dict]]:
+                             require_claims: bool = False,
+                             allow_unreferenced: bool = False) -> tuple[list[dict], list[dict]]:
         """验证候选的结构、资源声明与引文归属，返回通过项与逐候选失败原因。"""
         if not isinstance(hypotheses, list) or not minimum <= len(hypotheses) <= 5:
-            raise ContractError("新研究需要 3–5 个候选假设")
+            raise ContractError(f"研究需要 {minimum}–5 个候选假设")
         normalized, failures = [], []
         for position, item in enumerate(hypotheses, start=1):
             hypothesis = dict(item) if isinstance(item, dict) else item
@@ -787,7 +817,7 @@ class ResearchPlanner:
                 hypothesis["expected_cost"] = {key: cost[key] for key in ("wall_minutes", "api_cost_usd") if key in cost}
             try:
                 normalized.append(ResearchPlanner._validate_hypothesis(
-                    hypothesis, valid_ids, brief, require_claims))
+                    hypothesis, valid_ids, brief, require_claims, allow_unreferenced=allow_unreferenced))
             except (ContractError, PlannerError, KeyError, TypeError, ValueError) as exc:
                 failures.append(ResearchPlanner._validation_failure(position, item, exc))
         return normalized, failures
@@ -904,9 +934,11 @@ class ResearchPlanner:
 
     @staticmethod
     def _validate_hypothesis(hypothesis: dict, valid_ids: set, brief: ResearchBrief,
-                             require_claims: bool = False) -> dict:
+                             require_claims: bool = False, *, allow_unreferenced: bool = False) -> dict:
         """核验单个创意或其修订版仍符合数据、实验与引文契约。"""
         validate_artifact("hypothesis", hypothesis, source="Planner hypothesis")
+        if not allow_unreferenced and not hypothesis["related_evidence_ids"]:
+            raise PlannerError("候选假设须至少引用一条现有文献证据", "related_evidence_ids")
         _normalize_builtin_metric_recipes(hypothesis)
         needs = validate_metric_discovery(hypothesis)
         executor = hypothesis["candidate_experiment_id"]
@@ -1163,10 +1195,12 @@ class ResearchPlanner:
                 repaired.setdefault("target_phenomenon", hypothesis["target_phenomenon"])
             return self._validate_hypothesis(repaired, valid_ids, brief, True)
 
-    def assess_innovation_feasibility(self, brief: ResearchBrief, hypothesis: Mapping[str, Any]) -> dict:
-        """在检索数据源前审核 Idea 的技术成本、预算及初步可行性。"""
+    def assess_innovation_feasibility(self, brief: ResearchBrief, hypothesis: Mapping[str, Any], *,
+                                      solution_optimization: bool = False) -> dict:
+        """在探测来源前审核技术可行性和成本，优化候选使用相同资源契约。"""
+        guidance = ("本次评估已知方法组合的实验可行性。" if solution_optimization else INNOVATION_GUIDANCE)
         result = self._ask(
-            INNOVATION_GUIDANCE + "\n先根据执行能力、数据和方法评估技术可行性。时间和费用单独估算，由系统核对额度，勿仅因预算给出 INFEASIBLE。"
+            guidance + "\n先根据执行能力、数据和方法评估技术可行性。时间和费用单独估算，由系统核对额度，勿仅因预算给出 INFEASIBLE。"
             "分别给出 FEASIBLE、DEFER 或 INFEASIBLE，评分 0 到 1，估计总 wall_minutes 和 api_cost_usd。"
             "FEASIBLE 表示适合继续探测数据源，不表示实验结果成立。只返回 decision、score、reason、"
             "wall_minutes、api_cost_usd。",
@@ -1366,10 +1400,15 @@ class ResearchPlanner:
 
     def recommend_hypothesis(
         self, hypotheses: List[Mapping[str, Any]], synthesis: Mapping[str, Any], budget: Mapping[str, Any],
-        *, dataset_sources: Mapping[str, Any] | None = None,
+        *, dataset_sources: Mapping[str, Any] | None = None, solution_optimization: bool = False,
     ) -> Dict[str, Any]:
-        """提出带证据和风险说明的科学推荐，假设状态仍由 Manager 决定。"""
-        payload = self._ask(RECOMMEND_SYSTEM, {
+        """提出带证据和风险说明的候选优先级，假设状态仍由 Manager 决定。"""
+        prompt = RECOMMEND_SYSTEM
+        if solution_optimization:
+            prompt = ("你负责为实验优化任务推荐优先验证的方案。考虑预期性能、对风险和稳定性的辨识力、"
+                      "数据来源、执行可行性和预算。优先可执行且可与朴素基线公平比较的候选。"
+                      + RECOMMEND_SYSTEM.split("\n", 1)[1])
+        payload = self._ask(prompt, {
             "hypotheses": list(hypotheses),
             "dataset_sources": dict(dataset_sources or {}),
             "research_gaps": list(synthesis.get("research_gaps", [])),
@@ -1425,11 +1464,14 @@ class ResearchPlanner:
         revision_responses: list[dict] | None = None,
         dataset_audit: Mapping[str, Any] | None = None,
         user_experiment_spec: Mapping[str, Any] | None = None,
+        comparison_pilot: Mapping[str, Any] | None = None,
     ) -> Dict[str, Any]:
         """为活跃假设设计 Pilot，并将结果校验为 ExperimentSpec。"""
         entries = list(catalog)
         guidance = _pilot_guidance(brief, experiment_kind=kind)
-        pilot_sample_fraction = previous.get("pilot_sample_fraction") if previous else PILOT_SAMPLE_FRACTION
+        reference_pilot = previous if previous is not None else comparison_pilot
+        pilot_sample_fraction = (reference_pilot.get("pilot_sample_fraction") if reference_pilot is not None
+                                 else PILOT_SAMPLE_FRACTION)
         context = {
             "experiment_schema": load_schema("experiment"),
             "research_id": research_id,
@@ -1448,6 +1490,13 @@ class ResearchPlanner:
             "dataset_audit": dict(dataset_audit) if dataset_audit is not None else None,
             "user_experiment_spec": dict(user_experiment_spec) if user_experiment_spec is not None else None,
         }
+        if comparison_pilot is not None:
+            context["comparison_pilot"] = {key: comparison_pilot[key] for key in (
+                "dataset_ref", "split_ref", "baseline_ref", "evaluator_ref", "primary_metric", "seeds",
+                "pilot_sample_fraction",
+            ) if key in comparison_pilot}
+            guidance += ("\n本轮用于同一开发集比较已有方案；在用户约束允许时沿用 comparison_pilot 的"
+                         "主指标、配对种子、抽样比例和基线，使分数可以直接比较。")
         draft = (protocol_feedback or {}).get("draft")
         retry_instruction = ("\n上一轮提交的完整草案与退修前逐字段相同。请对照 unchanged_fields 和 issues，"
                              "在返回的草案中实际改动相关算法、步骤或参数。"
@@ -1899,6 +1948,8 @@ class ResearchPlanner:
                                                              "finding_refs": valid_findings,
                                                              "decision_id": f"DEC-{assessment['run_id']}"})
             validate_artifact("hypothesis", derived, source="Planner derived hypothesis")
+            if dossier_context.get("research_mode") != SOLUTION_OPTIMIZATION and not derived["related_evidence_ids"]:
+                raise PlannerError("衍生假设须引用已有文献证据", "related_evidence_ids")
             validate_hypothesis_claim_contract(derived, source="Planner derived hypothesis")
         elif derived is not None:
             raise PlannerError("非 SPAWN_HYPOTHESIS 决策不能附加衍生假设")

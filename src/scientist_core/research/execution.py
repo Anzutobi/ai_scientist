@@ -33,6 +33,7 @@ from .generated_worker import (DEFAULT_WORKER_REPAIRS, GeneratedWorkerError, Wor
 from .metric_artifacts import MANIFEST_NAME, read_metric_artifact_manifest, write_cell_metric_manifest
 from .metric_workflow import (PILOT_BINDINGS_FILE, RUNTIME_FILE, MetricDefinitionRevision, MetricUnavailable, approved_definitions,
                               lifecycle_metrics, prepare_metric_run, require_confirmation_metrics, required_observations)
+from .intent import SOLUTION_OPTIMIZATION, load_research_mode
 from .layout import filesystem_path
 from .planner import PlannerError
 from .protocol_management import verify_binding
@@ -680,6 +681,9 @@ class SupervisorAdapter:
             raise ExecutionError("FAILED_POLICY", "通用实验缺少已冻结的数据资源清单")
         if generated:
             registration = directory / "evaluator_registration.json"
+        optimization_pilot = (spec["experiment_kind"] == "PILOT" and self.input_run is not None
+                              and (load_research_mode(self.input_run) or {}).get("mode") == SOLUTION_OPTIMIZATION)
+        comparison_splits = []
         cells = []
         dynamic = lifecycle_metrics(spec)
         metric_bindings = read_json(directory / PILOT_BINDINGS_FILE) if dynamic else {}
@@ -853,6 +857,12 @@ class SupervisorAdapter:
                         raise ExecutionError("FAILED_POLICY", "数据干预记录与冻结条件不一致")
                     pairing += (training["training_sha256"],)
                 if arm == "baseline":
+                    if optimization_pilot and split is not None:
+                        comparison_splits.append({
+                            "dataset_sha256": training["dataset_sha256"],
+                            "train_ids": split["train_ids"], "evaluation_ids": split["evaluation_ids"],
+                            "condition": interventions, "seed": seed, "targets": targets,
+                        })
                     reference = pairing, split
                     if confirmation:
                         if split is None:
@@ -897,6 +907,20 @@ class SupervisorAdapter:
             "evaluation_ids": [item for cell in cells for item in cell["evaluation_ids"]],
             "cells": cells,
         }
+        if optimization_pilot and len(comparison_splits) == len(pairs):
+            metric = spec["primary_metric"]
+            comparison = {
+                "splits": comparison_splits, "baseline": spec["baseline_ref"],
+                "baseline_source_sha256": implementation["source_hashes"]["baseline"],
+                "task_type": entry.get("task_type", spec.get("generated_plan", {}).get("task_type")),
+                "target": spec.get("generated_plan", {}).get("dataset", {}).get("target"),
+                "evaluator": spec["evaluator_ref"], "metric": metric,
+                "direction": spec.get("metric_directions", {}).get(metric),
+                "metric_definition": spec.get("generated_plan", {}).get("metrics", {}).get(metric),
+                "metric_bindings": metric_bindings.get(metric) if dynamic else None,
+            }
+            result["pilot_comparison_sha256"] = hashlib.sha256(
+                json.dumps(comparison, sort_keys=True, allow_nan=False).encode("utf-8")).hexdigest()
         if dynamic:
             result.update(metric_bindings=metric_bindings, metric_receipts=metric_receipts)
         if confirmation:

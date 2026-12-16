@@ -10,7 +10,9 @@
 python -m scientist_core study
 ~~~
 
-终端会先请你描述研究问题，再询问可选背景、时间预算、API 费用上限和结果保存位置。可选项按回车使用默认值。确认后，程序会自动创建本次研究文件夹，保存初始任务协议并检索文献，再由 Planner 路由到知识综合、创新探索、论文复现、直接实验或数据探索。知识问题生成带出处的 `LITERATURE_ONLY` 报告。验证和复现任务沿用现有协议、Pilot 与 Confirmation 流程。创新探索会生成 3–5 条有文献引用的 Idea，对每条执行新颖性检索，最多修订两次，找不到足以判断重复的原文时保留候选，并注明新颖性待验证。系统对可行候选按顺序探测数据源。Planner 冻结首选方向后，系统先下载并审核数据，Supervisor 批准数据审计且 Planner 判为适用后，才设计 Pilot。首选方向的数据审核或协议修订失败时，系统尝试其余可执行候选。每个候选单独核验数据，同一协议字段最多自动退修四次。若没有合适数据源，实验分支转为基于文献的知识综合，不启动实验。模式和理由保存在 `plan/research_mode.json`，审查进度与来源记录保存在 `plan/innovation_discovery.json` 和 `plan/dataset_sources.json`，恢复时复用。
+终端会先请你描述研究问题，再询问可选背景、时间预算、API 费用上限和结果保存位置。可选项按回车使用默认值。确认后，程序会自动创建本次研究文件夹，保存初始任务协议并检索文献，再由 Planner 路由到知识综合、实验优化、创新探索、论文复现、直接实验或数据探索。知识问题生成带出处的 `LITERATURE_ONLY` 报告。验证和复现任务沿用现有协议、Pilot 与 Confirmation 流程。创新探索会生成 3–5 条有文献引用的 Idea，对每条执行新颖性检索，最多修订两次，找不到足以判断重复的原文时保留候选，并注明新颖性待验证。系统对可行候选按顺序探测数据源。Planner 冻结首选方向后，系统先下载并审核数据，Supervisor 批准数据审计且 Planner 判为适用后，才设计 Pilot。首选方向的数据审核或协议修订失败时，系统尝试其余可执行候选。每个候选单独核验数据，同一协议字段最多自动退修四次。若没有合适数据源，实验分支转为基于文献的知识综合，不启动实验。模式和理由保存在 `plan/research_mode.json`，审查进度与来源记录保存在 `plan/innovation_discovery.json` 和 `plan/dataset_sources.json`，恢复时复用。
+
+实验优化适合“在这个数据上尝试现有方法，找一个表现较好的方案”。Planner 设计多个候选及基线。系统用开发集比较预算内的 Pilot，为独立确认预留资源，再冻结一个候选。报告给出主要指标、与基线的差异和适用范围。候选沿用实验协议与科学主张核验，跳过新颖性审查。
 
 研究预算按最长运行时间和 API 费用执行，模型调用次数保留在预算账本中供复核。训练单元数仍可在 `configs/feasibility_task.yaml` 中调整。
 
@@ -164,6 +166,7 @@ task.yaml → LIT
                 ├─ INNOVATION_DISCOVERY → Idea → Novelty (≤2 revisions) → Feasibility
                 │                        → Top-3 source probe → freeze exact source
                 │                        → download/audit → Planner suitability → EXP
+                ├─ SOLUTION_OPTIMIZATION → PLAN → 可比 Pilot → 单一候选 Confirmation
                 ├─ REPRODUCTION / DIRECT_EXPERIMENT → ordinary evidence-gated PLAN → EXP
                 └─ DATA_EXPLORATION → explicit human-input gate
 

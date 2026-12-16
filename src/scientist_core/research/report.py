@@ -7,7 +7,8 @@ import os
 from pathlib import Path
 
 from ..contracts.loader import read_json, read_yaml
-from .intent import KNOWLEDGE, load_research_mode
+from .intent import KNOWLEDGE, SOLUTION_OPTIMIZATION, load_research_mode
+from .policy import optimization_candidates, optimization_confirmation
 from .knowledge import MARKDOWN_PATH, REPORT_PATH, load_knowledge_report
 from .layout import GROUPED_LAYOUT, experiment_directory, filesystem_path, hypothesis_directory, overview_path
 OUTCOMES = {
@@ -241,7 +242,10 @@ def write_report(root: Path, state: dict, tree: dict | None = None) -> Path:
             _experiment(lines, experiment_directory(root, state, node), file, node)
     if hypotheses:
         lines.extend(["", "## 4. 候选进度与阻塞明细", ""])
-        _candidate_outcomes(lines, root, file, hypotheses, nodes, started_run_ids)
+        _candidate_outcomes(lines, root, file, hypotheses, nodes, started_run_ids,
+                            optimization=bool(mode and mode["mode"] == SOLUTION_OPTIMIZATION))
+    if mode and mode["mode"] == SOLUTION_OPTIMIZATION:
+        _write_optimization_outcome(lines, tree, nodes)
     if nodes:
         lines.extend(["", "## 结果适用范围", "",
                       "结论适用于本次数据、对照方法和留出划分。"
@@ -251,7 +255,42 @@ def write_report(root: Path, state: dict, tree: dict | None = None) -> Path:
     return file
 
 
-def _candidate_outcomes(lines, root, report, hypotheses, nodes, started_run_ids):
+def _write_optimization_outcome(lines, tree, nodes):
+    """在既有总览中标出开发集比较、基线得分和独立确认状态。"""
+    lines.extend(["", "## 优化结果", ""])
+    selected = optimization_confirmation(tree)
+    if selected:
+        pilot = next(node for node in nodes if node["run_id"] == selected["pilot_run_id"])
+        comparison = set(selected["comparable_pilot_run_ids"])
+    else:
+        ranked = optimization_candidates(tree, require_promising=False)
+        if not ranked:
+            lines.append("尚无可报告的开发集 Pilot 结果。")
+            return
+        pilot, *others = ranked
+        comparison = {node["run_id"] for node in (pilot, *others)}
+    spec, metrics = pilot["spec"], pilot["result"]["metrics"]
+    metric = spec["primary_metric"]
+    observed = {node["run_id"] for node in nodes
+                if node["spec"]["experiment_kind"] == "PILOT" and node["status"] == "VERIFIED"}
+    title = ("同一比较范围内领先候选" if len(comparison) > 1 else
+             "进入确认的候选" if selected else "已有开发集结果的候选")
+    lines.append(f"- {title} · {pilot['hypothesis_id']} · {_text(spec['method_ref'])}")
+    if f"baseline_{metric}" in metrics:
+        lines.append(f"- 开发集 {_text(metric)} · 候选 {metrics[f'candidate_{metric}']:.4g} · "
+                     f"基线 {_text(spec['baseline_ref'])} {metrics[f'baseline_{metric}']:.4g}")
+    scope = "可比且具备确认资格" if selected else "本组可比"
+    lines.append(f"- {scope}的 Pilot · {len(comparison)} 个")
+    if observed - comparison:
+        lines.append(f"- 另有 {len(observed - comparison)} 个已核验 Pilot 单独报告，"
+                     "依据其各自的可比范围和确认资格解释。")
+    confirmed = any(h["hypothesis_id"] == pilot["hypothesis_id"]
+                    and h["status"] == "CONFIRMED_WITHIN_SCOPE" for h in tree["hypotheses"])
+    lines.append("- 独立确认 · " + ("当前范围内获得支持" if confirmed else "尚无获得支持的独立确认结论"))
+    lines.append("- Pilot 依据开发数据选择方案。稳定性结论以独立确认及其随机种子范围为依据。")
+
+
+def _candidate_outcomes(lines, root, report, hypotheses, nodes, started_run_ids, *, optimization=False):
     """汇总每个候选的筛选状态、真实运行及仍未修复的问题。"""
     fit_status = {"SUITABLE": "适用", "UNSUITABLE": "不适用", "UNCERTAIN": "证据不足"}
     for hypothesis in hypotheses:
@@ -261,7 +300,7 @@ def _candidate_outcomes(lines, root, report, hypotheses, nodes, started_run_ids)
                   and (node["run_id"] in started_run_ids or node["status"] == "VERIFIED")]
         scientific = next((node["assessment"]["scientific_status"] for node in reversed(branch)
                            if node.get("assessment") and node["status"] == "VERIFIED"), "未验证")
-        status = ("新颖性审查淘汰" if hypothesis.get("novelty_status") == "REJECTED"
+        status = ("新颖性审查淘汰" if not optimization and hypothesis.get("novelty_status") == "REJECTED"
                   else _label(hypothesis.get("status", "CANDIDATE")))
         lines.extend([f"### {identifier} · {status}", "",
                       f"- Pilot 已启动 · {', '.join(node['run_id'] for node in pilots) if pilots else '否'}",
