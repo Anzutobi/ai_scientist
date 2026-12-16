@@ -12,7 +12,8 @@ from urllib.parse import urlsplit, urlunsplit
 
 from .catalog import load_dataset_bundle
 from .dataset_catalog import dataset_catalog, dataset_name_key, find_datasets
-from .dataset_providers import FORMATS, _candidate, search_providers
+from .dataset_formats import format_supported
+from .dataset_providers import FORMATS, _candidate, _file_format, search_providers
 
 _URL = re.compile(r"""https://[^\s<>"'，。；）]+""")
 _PROVIDER_ID = re.compile(r"\b(?:uci\s*(?:dataset\s*)?(?:id\s*)?[:#]?\s*\d+|(?:openml|zenodo)\s*[:#]\s*\d+)", re.I)
@@ -167,17 +168,17 @@ def _builtin_candidate(row: dict, request: dict, source: str) -> dict | None:
     return implementation
 
 
-def _format_supported(name: str | None) -> bool:
-    """只选择当前资源加载器已支持的文件格式。"""
-    return name in {"csv", "json", "jsonl"}
-
-
 def _evaluate(row: dict, request: dict, deadline: float, byte_limit: int, probe,
               *, identity_match: bool = True, explicit: bool = False) -> dict:
     """按身份、文件版本、权限、格式和许可证分别核对候选。"""
     row = deepcopy(row)
+    if _file_format(row.get("url")) == "zip":
+        row["container_format"] = "zip"
+        if request["file_name"] and not row.get("container_member"):
+            row["container_member"] = request["file_name"]
+        row["file_type"] = row["format"] = _file_format(row.get("container_member"))
     row["identity_status"] = "MATCHED" if identity_match else "UNVERIFIED_IDENTITY"
-    row["format_status"] = "SUPPORTED" if _format_supported(row.get("file_type")) else "UNSUPPORTED_FORMAT"
+    row["format_status"] = "SUPPORTED" if format_supported(row.get("file_type")) else "UNSUPPORTED_FORMAT"
     row["user_specified_source"] = explicit
     reason = None
     fields = row.get("fields", [])
@@ -253,7 +254,8 @@ def resolve_sources(hypothesis: dict, evidence: list[dict], task: dict, *, deadl
     if request["url"]:
         locked_url = request["url"]
         direct = _candidate("explicit", "url", request["requested_ref"], url=locked_url,
-                            file_type=dataset["format"], license=dataset.get("license") if dataset.get("source_metadata") else None,
+                            file_type=_file_format(locked_url) if _file_format(locked_url) in FORMATS else dataset["format"],
+                            license=dataset.get("license") if dataset.get("source_metadata") else None,
                             revision=request["revision"], sha256=request["sha256"])
         if len(request["identities"]) == 1:
             direct["canonical_dataset_id"] = request["identities"][0]
@@ -281,7 +283,7 @@ def resolve_sources(hypothesis: dict, evidence: list[dict], task: dict, *, deadl
         seen = set()
         repo_files = {}
         for row in provider_rows:
-            if (row.get("url") and _format_supported(row.get("file_type"))
+            if (row.get("url") and format_supported(row.get("file_type"))
                     and row["provider"] in {"huggingface", "zenodo"}):
                 repo_files.setdefault((row["provider"], row["provider_dataset_id"], row.get("version")), set()).add(row["url"])
         for raw in provider_rows[:24]:

@@ -13,14 +13,17 @@ import random
 import re
 import shutil
 import socket
+from tempfile import TemporaryDirectory
 import time
+from zipfile import BadZipFile
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from ..contracts.loader import load_task, now_iso, read_json, sha256_file, validate_artifact, write_json_atomic
 from .backends import GENERATED, ExecutionBackend
-from .catalog import DATASET_LOADERS, load_dataset
+from .catalog import DATASET_LOADERS, load_dataset_bundle
+from .dataset_formats import extract_zip, inspect_dataset, records
 from .dataset_sources import DISCOVER, dataset_size, open_public_dataset, validate_public_dataset_url
 
 GENERATED_CAPABILITY = {
@@ -28,10 +31,10 @@ GENERATED_CAPABILITY = {
     "backend_id": ExecutionBackend.GENERATED_PYTHON.value,
     "scope": "按研究问题生成完整的 Python 训练代码，并准备外部数据和可选预训练权重",
     "resource_contract": """generated_plan 必填 task_type(classification/regression/structured/clustering)、dataset、metrics，可选 assets、packages。
-dataset 包含 ref、source、format(csv/json/jsonl)。监督任务必须指定 target；聚类只有外部参考标签时才指定 target。CSV 可选 delimiter。可用 features 显式指定输入列，max_rows 固定抽样上限。
+dataset 包含 ref、source、format(csv/tsv/json/jsonl/arff/parquet)。监督任务必须指定 target；聚类只有外部参考标签时才指定 target。CSV 可选 delimiter。可用 features 显式指定输入列，max_rows 固定抽样上限。
 dataset.source 可用支持平台的公开直达 HTTPS 文件、builtin:<登记数据集 ID> 或 input:dataset。
 只知道公开数据集名称时写 discover:public，把所需名称放在 ref，并提供可核对的格式和字段需求。
-内置数据由加载器生成 CSV，使用 format=csv、target=target，输入列由系统命名，可省略 features。
+内置数据由加载器生成 CSV，使用 format=csv、target=target，按已登记的真实字段写入输入列，可省略 features。
 input:dataset 仅在 task_dataset_input 存在时使用，沿用其 format，目标列由用户背景或已知数据结构确定。
 本地 legacy 引用 local:相对路径须来自用户背景的明确声明。公开镜像须对应同一版本。不将目标别名或泄漏标签的列列为 features。
 assets 每项含 name、source，可选 revision、sha256、license；使用明确文件链接提供权重、tokenizer 等。packages 为 Python 导入名列表，例如发行包 scikit-learn 的导入名是 sklearn。
@@ -123,7 +126,7 @@ class _PublicRedirect(HTTPRedirectHandler):
 
 
 def _fetch(source: str, target: Path, root: Path | None, limit: int, deadline: float,
-           *, public_dataset: bool = False) -> int:
+           *, public_dataset: bool = False, archive: bool = False) -> int:
     """按时间与字节上限保存公开下载或已授权的本地文件。"""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -145,12 +148,8 @@ def _fetch(source: str, target: Path, root: Path | None, limit: int, deadline: f
     with incoming, target.open("xb") as handle:
         if public_dataset and incoming.status != 200:
             raise ValueError("数据源未返回完整文件")
-        length = dataset_size(incoming.headers, limit) if public_dataset else None
+        length = dataset_size(incoming.headers, limit, archive=archive) if public_dataset else None
         read = incoming.read1 if public_dataset else incoming.read
-        if public_dataset:
-            first = incoming.peek(8)[:8]
-            if first.startswith((b"PK\x03\x04", b"\x1f\x8b", b"BZh", b"\xfd7zXZ", b"PAR1")):
-                raise ValueError("公开数据集需要直接使用 CSV、JSON 或 JSONL 文件")
         while batch := read(min(1024 * 1024, max(1, limit - count + 1))):
             count += len(batch)
             if count > limit:
@@ -204,7 +203,8 @@ def prepare_resources(directory: Path, spec: dict, *, deadline: float, byte_limi
                                    input_run=input_run, declared=declared, is_dataset=relative == "dataset")
             byte_limit -= record["bytes"]
             files.append({"path": relative, **record})
-        manifest = {"files": files}
+        dataset = files[0].pop("dataset")
+        manifest = {"files": files, "dataset": dataset}
     write_json_atomic(folder / "manifest.json", manifest)
     return manifest
 
@@ -264,31 +264,51 @@ def _copy_frozen_resources(directory: Path, spec: dict, source: Path, deadline: 
 def _prepare_file(resource: dict, destination: Path, root: Path | None, limit: int,
                   deadline: float, offline: bool, *, input_run: Path | None, declared: dict | None,
                   is_dataset: bool = False) -> dict:
-    """依次尝试资源与镜像，只记录实际取得且校验通过的来源。"""
+    """流式准备资源，内容、大小和摘要同时通过后才发布到冻结目录。"""
     errors = []
     for source in [resource["source"], *resource.get("fallback_sources", [])]:
         if offline and source.startswith("https://"):
             errors.append("离线约束禁止下载")
             continue
+        archive = is_dataset and resource.get("container_format") == "zip"
         try:
-            expected = resource.get("sha256")
-            if source == "input:dataset":
-                if declared is None or input_run is None:
-                    raise ValueError("任务未绑定本地数据")
-                count = _fetch("local:dataset", destination, (input_run / "inputs").resolve(), limit, deadline)
-                expected = declared["sha256"]
-            elif source.startswith("builtin:"):
-                count = _write_builtin(source.removeprefix("builtin:"), destination, limit, deadline)
-            else:
-                count = _fetch(source, destination, root, limit, deadline,
-                               public_dataset=is_dataset and source.startswith("https://"))
-            if is_dataset and resource.get("size_bytes") not in (None, count):
-                raise ValueError("下载大小与来源探测记录不一致")
-            digest = sha256_file(destination)
-            if expected and expected.lower() != digest:
-                raise ValueError("资源校验和不匹配")
-        except (HTTPException, OSError, ValueError) as exc:
-            destination.unlink(missing_ok=True)
+            with TemporaryDirectory(dir=destination.parent, prefix=".resource-") as temporary:
+                scratch = Path(temporary)
+                downloaded = scratch / "download"
+                expected = resource.get("sha256")
+                if source == "input:dataset":
+                    if declared is None or input_run is None:
+                        raise ValueError("任务未绑定本地数据")
+                    count = _fetch("local:dataset", downloaded, (input_run / "inputs").resolve(), limit, deadline)
+                    expected = declared["sha256"]
+                elif source.startswith("builtin:"):
+                    count = _write_builtin(source.removeprefix("builtin:"), downloaded, limit, deadline)
+                else:
+                    count = _fetch(source, downloaded, root, limit, deadline,
+                                   public_dataset=is_dataset and source.startswith("https://"), archive=archive)
+                if is_dataset and resource.get("size_bytes") not in (None, count):
+                    raise ValueError("下载大小与来源探测记录不一致")
+                raw_hash = sha256_file(downloaded)
+                if expected and expected.lower() != raw_hash:
+                    raise ValueError("CHECKSUM_MISMATCH · 资源校验和不匹配")
+                expected_md5 = resource.get("source_metadata", {}).get("md5")
+                if expected_md5 and re.fullmatch(r"[0-9a-fA-F]{32}", expected_md5):
+                    checksum = hashlib.md5(usedforsecurity=False)
+                    with downloaded.open("rb") as handle:
+                        while chunk := handle.read(64 * 1024):
+                            checksum.update(chunk)
+                    if checksum.hexdigest() != expected_md5.lower():
+                        raise ValueError("CHECKSUM_MISMATCH · 平台文件校验和不匹配")
+                prepared = downloaded
+                if archive:
+                    prepared = scratch / "prepared"
+                    extract_zip(downloaded, prepared, resource["container_member"], limit, deadline)
+                info = inspect_dataset(prepared, resource, deadline) if is_dataset else None
+                digest = sha256_file(prepared) if archive else raw_hash
+                size = prepared.stat().st_size
+                dataset_record = _dataset_manifest(resource, source, info, raw_hash, digest, count) if is_dataset else None
+                os.replace(prepared, destination)
+        except (BadZipFile, csv.Error, HTTPException, OSError, ValueError, NotImplementedError) as exc:
             if isinstance(exc, TimeoutError) and time.monotonic() >= deadline:
                 raise
             error = (f"HTTP {exc.code}" if isinstance(exc, HTTPError) else "网络连接失败"
@@ -296,25 +316,63 @@ def _prepare_file(resource: dict, destination: Path, root: Path | None, limit: i
             errors.append(error)
             continue
         return {"source": source, "revision": resource.get("revision"), "license": resource.get("license"),
-                "sha256": digest, "bytes": count,
-                **({"downloaded_at": now_iso()} if is_dataset and source.startswith("https://") else {})}
+                "sha256": digest, "bytes": size,
+                **({"downloaded_at": now_iso()} if is_dataset and source.startswith("https://") else {}),
+                **({"dataset": dataset_record} if dataset_record is not None else {})}
     raise ValueError(f"无法准备资源 {destination.name} · " + "；".join(errors))
 
 
+def _dataset_manifest(resource: dict, source: str, facts: dict, raw_hash: str, digest: str, count: int) -> dict:
+    """将研究要求、平台元数据与实际读取结果绑定到同一数据清单。"""
+    metadata = dict(resource.get("source_metadata", {}))
+    if source.startswith("builtin:"):
+        from .dataset_catalog import find_datasets
+
+        ref = source.removeprefix("builtin:")
+        row, = find_datasets(ref)
+        metadata.setdefault("canonical_dataset_id", row["canonical_id"])
+        metadata.setdefault("provider", "sklearn")
+        metadata.setdefault("provider_dataset_id", ref)
+        metadata.setdefault("landing_page", row["source_page"])
+        metadata.setdefault("doi", row["doi"])
+        metadata.setdefault("target_classes", row.get("target_classes", {}))
+        metadata.setdefault("license_status", row["license_status"])
+        metadata.setdefault("license", row["license"])
+    license_state = metadata.get("license_status", "LICENSE_UNVERIFIED")
+    warnings = set(metadata.get("warnings", []))
+    if license_state == "LICENSE_UNVERIFIED":
+        warnings.add(license_state)
+    if license_state == "LICENSE_RESTRICTED":
+        raise ValueError("LICENSE_RESTRICTED · 数据使用许可不符合实验要求")
+    fields = metadata.get("fields", [])
+    return {
+        **metadata, **facts, "requested_ref": metadata.get("requested_ref", resource["ref"]),
+        "canonical_dataset_id": metadata.get("canonical_dataset_id"),
+        "source_url": source, "provider_version": resource.get("revision"),
+        "license": resource.get("license") or metadata.get("license"), "license_status": license_state,
+        "warnings": sorted(warnings), "format": resource["format"],
+        "target_column": resource.get("target"),
+        "id_columns": [row["name"] for row in fields if row["role"] == "id"],
+        "source_sha256": raw_hash, "normalized_sha256": digest, "source_bytes": count,
+        "container_format": resource.get("container_format"), "container_member": resource.get("container_member"),
+        "retrieved_at": now_iso(),
+    }
+
+
 def _write_builtin(ref: str, destination: Path, limit: int, deadline: float) -> int:
-    """用登记加载器生成标准 CSV，使各成员无需预置数据文件。"""
-    features, targets = load_dataset(ref)
+    """用 sklearn 登记加载器保留原始特征名和可重复的 CSV 序列化。"""
+    dataset = load_dataset_bundle(ref)
+    names = list(dataset.feature_names)
     with destination.open("x", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle, lineterminator="\n")
-        writer.writerow([*(f"feature_{index}" for index in range(features.shape[1])), "target"])
-        for row, target in zip(features.tolist(), targets.tolist()):
+        writer.writerow([*names, "target"])
+        for row, target in zip(dataset.data.tolist(), dataset.target.tolist(), strict=True):
             if time.monotonic() >= deadline:
                 raise TimeoutError("内置数据准备超时")
             writer.writerow([*row, target])
-    size = destination.stat().st_size
-    if size > limit:
-        raise ValueError("内置数据超过文件容量额度")
-    return size
+            if handle.tell() > limit:
+                raise ValueError("内置数据超过文件容量额度")
+    return destination.stat().st_size
 
 
 def verify_resources(directory: Path, manifest: dict) -> None:
@@ -324,33 +382,15 @@ def verify_resources(directory: Path, manifest: dict) -> None:
         path = (folder / resource["path"]).resolve()
         if not path.is_relative_to(folder) or sha256_file(path) != resource["sha256"]:
             raise ValueError("实验资源已更改")
-
-
-def _scalar(value: str):
-    """读取 CSV 的有限数值，保留其他文本字段。"""
-    try:
-        parsed = json.loads(value)
-        if type(parsed) in (float, int, bool) and math.isfinite(parsed):
-            return parsed
-    except (ValueError, OverflowError):
-        pass
-    return value
+        if (resource["path"] == "dataset" and manifest.get("dataset")
+                and manifest["dataset"].get("normalized_sha256") != resource["sha256"]):
+            raise ValueError("数据来源清单与实际冻结的数据摘要不一致")
 
 
 def load_rows(directory: Path, config: dict) -> tuple[list[dict], list | None, dict]:
     """解析结构化样本，移除留出特征中的目标字段。"""
     dataset = config["dataset"]
-    with (directory / "resources/dataset").open(encoding="utf-8-sig", newline="") as handle:
-        if dataset["format"] == "csv":
-            reader = csv.DictReader(handle, delimiter=dataset.get("delimiter", ","))
-            fields = [name for name in (reader.fieldnames or []) if name and name.strip()]
-            reader.fieldnames = fields
-            rows = [{key: _scalar(value) for key, value in row.items()
-                     if key in fields and value is not None} for row in reader]
-        elif dataset["format"] == "jsonl":
-            rows = [json.loads(line) for line in handle if line.strip()]
-        else:
-            rows = json.load(handle)
+    rows = list(records(directory / "resources/dataset", dataset))
     kind, target = config["task_type"], dataset.get("target")
     if kind != "clustering" and target is None:
         raise ValueError("监督任务需要目标字段")
@@ -362,7 +402,15 @@ def load_rows(directory: Path, config: dict) -> tuple[list[dict], list | None, d
         indexes = sorted(random.Random(2026).sample(range(len(rows)), dataset["max_rows"]))
         rows = [rows[index] for index in indexes]
     names = dataset.get("features")
-    resolved_names = _resolve_columns(names, rows[0].keys()) if names else None
+    actual_names = list(rows[0])
+    builtin_legacy_columns = dataset["source"].startswith("builtin:") and names and all(
+        re.fullmatch(r"feature_\d+", name) for name in names
+    ) and not any(name in actual_names for name in names)
+    if builtin_legacy_columns:
+        feature_names = [name for name in actual_names if name != target]
+        names = [feature_names[int(name.split("_")[-1])] if int(name.split("_")[-1]) < len(feature_names)
+                 else name for name in names]
+    resolved_names = _resolve_columns(names, actual_names) if names else None
     if names and (target in names or resolved_names is None):
         raise ValueError("数据缺少指定特征列，或特征包含目标字段")
     if names is None:

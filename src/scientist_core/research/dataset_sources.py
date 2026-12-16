@@ -5,8 +5,10 @@ from http.client import HTTPException
 import ipaddress
 import hashlib
 import json
+import re
 import socket
 import time
+from urllib.error import HTTPError
 from urllib.parse import parse_qsl, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
@@ -81,8 +83,11 @@ class _DatasetRedirect(HTTPRedirectHandler):
             raise TimeoutError("公开数据源跳转超过时限")
         req.timeout = min(remaining, 5)
         request = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if request is not None and req.get_method() == "HEAD":
-            request.method = "HEAD"
+        if request is not None:
+            if req.get_method() == "HEAD":
+                request.method = "HEAD"
+            if req.has_header("Range"):
+                request.add_unredirected_header("Range", req.get_header("Range"))
         return request
 
 
@@ -103,10 +108,12 @@ def open_public_dataset(url: str, deadline: float, *, method: str = "GET",
     return build_opener(ProxyHandler({}), _DatasetRedirect(deadline)).open(request, timeout=min(remaining, 5))
 
 
-def dataset_size(headers, byte_limit: int) -> int | None:
-    """下载或探测时过滤页面及压缩包，并检查已声明的大小。"""
-    if (headers.get_content_type() in {"text/html", "application/xhtml+xml", "application/zip",
-                                      "application/gzip", "application/x-gzip", "application/x-tar"}
+def dataset_size(headers, byte_limit: int, *, archive: bool = False) -> int | None:
+    """过滤页面和未获明确选择的压缩包，并验证声明大小。"""
+    invalid = {"text/html", "application/xhtml+xml", "application/gzip", "application/x-gzip", "application/x-tar"}
+    if not archive:
+        invalid.add("application/zip")
+    if (headers.get_content_type() in invalid
             or headers.get("Content-Encoding", "identity").lower() != "identity"):
         raise ValueError("数据源返回网页、压缩包或不支持的内容编码")
     raw_size = headers.get("Content-Length")
@@ -142,7 +149,7 @@ def get_dataset_metadata(url: str, deadline: float, *, headers: dict | None = No
 
 
 def _probe(candidate: dict, file_type: str, byte_limit: int, deadline: float) -> dict:
-    """保留轻量 HEAD 核验及可供调度参考的最小来源元数据。"""
+    """优先 HEAD，在服务端不支持时只读取 Range GET 的一个字节。"""
     result = {key: value for key, value in candidate.items() if value is not None}
     from .dataset_providers import access_error
 
@@ -153,10 +160,31 @@ def _probe(candidate: dict, file_type: str, byte_limit: int, deadline: float) ->
         if type(declared) is int and not 0 < declared <= byte_limit:
             result["access_status"] = "SIZE_LIMIT"
             raise ValueError("仓库记录的文件大小超出额度")
-        with open_public_dataset(candidate["url"], deadline, method="HEAD") as response:
-            if response.status != 200:
-                raise ValueError("数据源未返回完整文件")
-            size = dataset_size(response.headers, byte_limit)
+        archive = candidate.get("container_format") == "zip"
+        try:
+            with open_public_dataset(candidate["url"], deadline, method="HEAD") as response:
+                if response.status != 200:
+                    raise HTTPError(candidate["url"], response.status, "HEAD", response.headers, None)
+                size = dataset_size(response.headers, byte_limit, archive=archive)
+                result["probe_method"] = "HEAD"
+        except HTTPError as head:
+            if head.code not in {403, 405, 501}:
+                raise
+            head.close()
+            result.update(probe_method="RANGE_GET", head_status="HEAD_UNSUPPORTED")
+            with open_public_dataset(candidate["url"], deadline, headers={"Range": "bytes=0-0"}) as response:
+                if response.status not in {200, 206}:
+                    raise HTTPError(candidate["url"], response.status, "Range GET", response.headers, None)
+                size = dataset_size(response.headers, byte_limit, archive=archive)
+                if response.status == 206:
+                    match = re.fullmatch(r"bytes 0-0/([1-9][0-9]*)", response.headers.get("Content-Range", ""))
+                    if not match:
+                        raise ValueError("Range GET 返回无效的总文件长度")
+                    size = int(match[1])
+                    if size > byte_limit:
+                        raise ValueError("公开数据集超出容量额度")
+                if not response.read(1):
+                    raise ValueError("公开数据集为空")
         if size is not None and type(declared) is int and size != declared:
             raise ValueError("探测大小与仓库元数据不一致")
         result.update(status="AVAILABLE", access_status="AVAILABLE", size_bytes=size if size is not None else declared)
@@ -164,8 +192,11 @@ def _probe(candidate: dict, file_type: str, byte_limit: int, deadline: float) ->
         code = getattr(exc, "code", None)
         if result["access_status"] != "SIZE_LIMIT":
             result["access_status"] = access_error(exc)
-            if isinstance(exc, ValueError) and ("端点" in str(exc) or "URL" in str(exc) or "HTTPS" in str(exc)):
-                result["access_status"] = "REJECTED_UNSAFE_URL"
+            if isinstance(exc, ValueError):
+                if any(word in str(exc) for word in ("端点", "URL", "HTTPS")):
+                    result["access_status"] = "REJECTED_UNSAFE_URL"
+                elif "容量" in str(exc):
+                    result["access_status"] = "SIZE_LIMIT"
         result["reason"] = ("需要授权或禁止匿名访问" if code in {401, 403} else
                             f"HTTP {code}" if code else str(exc)[:180] if isinstance(exc, ValueError)
                             else "公开数据源暂不可访问")
