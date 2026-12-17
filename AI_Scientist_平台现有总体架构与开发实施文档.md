@@ -1,8 +1,8 @@
 # AI Scientist 平台现有总体架构与开发实施文档
 
-> **文档版本：** V1.2
-> **设计基准日期：** 2026-12-05
-> **代码现状核查：** 本文最初的逐项快照截至 c7b809b。当前已继续实现创新选题、AnalysisReport/Dossier、失败分类、ResearchDecision、可恢复暂停、用户决策和受限 Writer；以本文件末尾“2026-12-05 实现状态增补”及源码/Schema 为准。
+> **文档版本：** V1.3
+> **设计基准日期：** 2026-12-05（目标架构与历史论证）
+> **当前代码核查：** 2026-12-17。当前实现状态、研究模式分类和科研工作流以 0.3、第 26 章及源码/Schema 为准；其余章节保留目标设计与历史论证，若与当前实现冲突则以第 26 章为准。
 > **目标：** 在现有 `ai_scientist` 文献检索/方案评估平台和 `SupervisorSystem` 运行时监督原型的基础上，逐步建设一个高度自主、优先追求科学发现并保留实证验证能力的 AI Scientist 平台。
 > **设计原则：** 少量 Agent、明确的数据契约、由 Manager 管理研究进展树、由 Planner 负责科学决策、由 Supervisor 控制可信执行。
 
@@ -49,46 +49,43 @@
 8. **默认单活跃假设、单 GPU 实验串行执行。** 可保留多个文本候选假设，但默认只激活一个研究分支；后续根据资源能力扩展有限并行。
 9. **现有 `ai_scientist` 是主平台和唯一科研编排器。** `SupervisorSystem` 作为运行时监督依赖/适配服务接入，不再另建一套并行 Orchestrator。
 
-10. **创新型研究先通过有证据支撑的选题门禁。** IdeaCandidate 的最近邻挑战、暂定新颖性与预算评估完成后，再筛查数据来源。Manager 选定候选后，系统才冻结正式数据并启动实验。
+10. **创新型研究先通过有证据支撑的选题门禁。** 新任务先由 Innovation Frame 生成 Idea Card 并评分初筛，再对逐张展开的候选做最近邻挑战、暂定新颖性、可行性、来源筛查和数据审计；只有审核通过的方向写入正式计划并由 Manager 调度，旧完整多候选池保留兼容路径。
 
-### 0.3 2026-12-05 当前实现状态与权威流程
+### 0.3 2026-12-17 当前实现状态与权威流程
 
-本文件前面的原始能力盘点和阶段实施清单形成于旧版代码快照。后续已先完成并本地提交创新选题门禁（`651f137`），再按《科研闭环流程开发文档》完成 Dossier/Decision/FailureTriage/Writer 扩展，并通过当前回归测试。本版本文档同步本次已实现代码；`EVOLVE` 和跨任务 `MEM` 仍为占位。最终合并点与推送状态以本次最终 HEAD 及 Git 状态为准。
+本版以当前 `python -m scientist_core study` 主线为准，详细工作流见第 26 章。前面的角色、目标状态和接口仍是设计背景，不能直接当作已实现行为；`EVOLVE` 和跨任务 `MEM` 仍为占位。
 
 | 能力 | 当前状态 | 权威实现与产物 |
 |---|---|---|
-| 模式路由与 Innovation Discovery | 已接入 | `research/intent.py`、`research/innovation.py`、`schemas/innovation_discovery.schema.json`；PLAN 3–5 Idea、每项最多两次新颖性修订、Feasibility、Top-3 来源探测、Planner 联合选择 Idea/source、选中后下载审计 |
-| DatasetAudit | 已接入 | 冻结 `resources/manifest.json` → ProtocolManagement review → DA Worker Skill → Supervisor ArtifactGate → Planner 适用性判断；首次生成式 Pilot 前只复核并复用相同数据 hash 和 receipt |
-| AnalysisReport | 已接入并兼容迁移 | `analysis/error_analysis/analysis.json` 经 `analysis_record.json`、ArtifactGate 和审计 seal 验证；现有 stats/JSONL 暂时保留给旧 Gate 和诊断 UI |
-| ExperimentDossier / FailureTriage | 已接入 | `research/dossier.py` 生成每次 run 的 `analysis/dossier.json` 与 `analysis/report.md`；`analysis/failure_triage.py` 分类失败，Policy/Quarantine 不做普通重试 |
-| ResearchDecision | 已接入 | Planner 只提议；Manager 校验证据、目标、预算与上限后写入 Research Tree；`TERMINATE_BRANCH` 保留并重排其他方向，`STOP_RESEARCH` 才终止整项研究 |
-| 人工决策、暂停与恢复 | 已接入 | Switch/Spawn 经 `WAITING_HUMAN`，需要 `--decision approve|stop`；预算用 `--add-minutes`、`--add-cost-usd`、`--add-cells` 明确追加；原 task hash 绑定的 amendment 文件保留追加记录 |
-| H1-R1 派生假设 | 已接入 | 仅由已核验 AnalysisReport finding 派生；经过新颖性挑战（最多两次修订）、可行性、来源精确选择及 DA Worker/Supervisor 数据审计，用户批准后作为新对象加入树。父节点不覆盖 |
-| 实验 Writer | 已接入 | `paper/writer_input.json` hash manifest、`paper/paper.md`、`paper/claims.jsonl`、`paper/checklist.md`；Writer 验证 source hashes、citation IDs、证据链接和实验数字 |
-| 自进化 / 通用跨任务记忆 | 未接入 | `EVOLVE` / `MEM` 仍是占位，不属于本次研究完成路径 |
+| 阶段与编排 | 已接入 | `orchestrator.py`：`LIT → PLAN → EXP → DIAG → WRITE`；research 路线的 `EXP` 由 `ExperimentManager` 内部推进完整实验、分析与决策循环；`DIAG` 在 research registry 中为兼容空阶段，真实分析产物在 `EXP` 内生成；`EVOLVE`/`MEM` 未接入 |
+| 模式路由 | 已接入 | `research/intent.py`、`plan/research_mode.json`；`KNOWLEDGE_SYNTHESIS`、`INNOVATION_DISCOVERY`、`SOLUTION_OPTIMIZATION`、`EXPERIMENTAL_VALIDATION`、`DIRECT_EXPERIMENT`、`REPRODUCTION`、`DATA_EXPLORATION`，并兼容旧 `EXPLORATORY_ANALYSIS` |
+| 创新发现 | 已接入 | `research/innovation.py`、`schemas/innovation_discovery.schema.json`；新任务从 2–4 张带 Gap 证据的 Idea Card 评分初筛开始，按分数逐卡展开；展开后的候选再执行完整最近邻新颖性审查（最多两轮修订）、可行性、来源探测、选型与数据审计；失败/暂停记入 `card_failures`，首张不可用时尝试下一张；旧 3–5 完整候选池保留兼容路径 |
+| 优化、实验验证与复现 | 已接入 | `research/planner.py` 的 Idea Card 生成、初审与单卡展开；`plan/idea_pool.jsonl`；新任务生成 2–4 张（复现 1–4 张）卡片，优化使用 `schemas/idea_review.schema.json`，实验验证与复现使用 `schemas/experiment_idea_review.schema.json`；`NO_FEASIBLE_IDEA` 在 `PLAN` 暂停 |
+| 直接实验与兼容路径 | 已接入 | `DIRECT_EXPERIMENT` 使用用户锁定的单一比较；旧版完整假设池、`research_plan` 或 `innovation_discovery` 检查点继续原路径；均经过 Claim Contract、来源核验、协议审核后进入 Manager |
+| 数据约束与来源 | 已接入 | `plan/dataset_constraints.json`、`plan/dataset_sources.json`；模型约束提取最多修复两次后降级；显式硬约束/用户指定来源强制采用，`AMBIGUOUS` 带警告继续；创新回退前可由 `plan/dataset_clarification.json` 触发人工确认，`--dataset-answer` 提交 |
+| 协议与 Claim | 已接入 | `ProtocolManagement` 独立审稿（charter/evaluation/experiment）；人工复核表单与 `--protocol-answers`；`Claim Contract REQUIRED`、动态 Claim Registry、指标定义/实现审核与自定义配方登记 |
+| 实验、分析与决策 | 已接入 | `ExperimentManager` 维护 `research/tree.json`、Pilot/Confirmation、预算/单位预留、Worker/Supervisor 核验、AnalysisReport/Dossier、FailureTriage、RunAssessment/ResearchDecision |
+| 写作与知识综合 | 已接入 | 终态 Research Tree 生成 hash 绑定的 `writer_input.json`、`paper/paper.md`、`paper/claims.jsonl`、`paper/checklist.md`，可按配置生成 LaTeX 产物；`KNOWLEDGE_SYNTHESIS` 只生成 `LITERATURE_ONLY` 报告 |
+| 人工与恢复 | 已接入 | `WAITING_HUMAN` 处理协议复核、跨候选/派生路线批准、数据源确认、预算或组件暂停；`--decision`、`--protocol-answers`、`--dataset-answer`、`--add-minutes/--add-cost-usd/--add-cells`、`--decision supervision-reviewed` |
+| 自进化 / 通用跨任务记忆 | 未接入 | `EVOLVE` / `MEM` 仍是占位，不属于当前研究完成路径 |
 
-当前 end-to-end research 路径为：
+当前 end-to-end 主线：
 
 ```text
-task.yaml → LIT → PLAN intent route
-  ├─ knowledge → LITERATURE_ONLY → WRITE → DONE
-  ├─ innovation → Idea/Novelty/Feasibility → Top-3 source probe
-  │              → freeze exact source → download + DA/Supervisor audit
-  │              → Planner suitability → Protocol review → Pilot/Confirmation
-  ├─ reproduction/direct experiment → evidence-gated plan → Protocol review → Pilot/Confirmation
-  └─ exploration request → explicit PLAN human-input gate
-
-each VERIFIED run → AnalysisReport → RunAssessment → ResearchDecision
-  ├─ continue/revise/add evidence within budget
-  ├─ terminate current branch → re-rank remaining candidates
-  ├─ switch/spawn → WAITING_HUMAN → user decision → validate and resume same tree
-  └─ STOP_RESEARCH or all branches exhausted
-
-reportable ResearchTree terminal → WriterInput hashes → claims/number/citation gates → DONE
-budget/component pause → checkpoint resume without rerunning VERIFIED execution
+task.yaml → LIT
+  → PLAN 模式路由
+     ├─ KNOWLEDGE_SYNTHESIS → LITERATURE_ONLY 报告 → WRITE
+     ├─ INNOVATION_DISCOVERY → 2–4 张 Idea Card → 评分初筛 → 按分数逐卡展开
+     │                         → 完整新颖性/≤2 修订 → 可行性 → 来源探测 → 选型/冻结 → 数据审计/适用性
+     ├─ SOLUTION_OPTIMIZATION / EXPERIMENTAL_VALIDATION / REPRODUCTION
+     │                         → 2–4（复现 1–4）张 Idea Card → 初审 → 选一张 → 展开 → 来源核验
+     ├─ DIRECT_EXPERIMENT → 用户锁定的单一比较 → 来源核验
+     └─ DATA_EXPLORATION → 人工输入门禁（当前不自动实验）
+  → EXP（Manager：协议/评估审核 → Worker → Supervisor 核验 → Analysis/Dossier → Decision）
+  → DIAG（research 路线兼容空阶段，分析已内含于 EXP）→ WRITE
 ```
 
-Pilot is a feasibility signal; exploratory findings are not confirmatory evidence. `ACCEPT` is only a provisional nearest-work challenge outcome, not proof of originality. The first version caps additional-evidence iterations and derived hypotheses. When model/API response contracts or evidence are insufficient, the Planner/Manager records a pause or candidate rejection instead of silently widening the action.
+Pilot 是可行性信号，探索性结果不能替代 Confirmation 结论；`ACCEPT` 只表示当前检索证据下暂未发现明显重复，不证明绝对原创。模型、证据或资源不足时记录暂停或拒绝，不静默放宽约束。第 26 章是当前实现工作流的详细权威版本。
 
 ---
 
@@ -107,7 +104,7 @@ Pilot is a feasibility signal; exploratory findings are not confirmatory evidenc
 - 对可访问的 HTML、arXiv HTML 或开放 PDF 进行全文深读；
 - 在深读结果中抽取 methods、baselines、datasets、metrics、experimental_design、useful_methods 和 limitations；
 - 使用 CLI、run state、阶段门禁、运行历史和 Schema 校验推进任务；
-- 在 PLAN 由 Planner 将请求分类为知识综合、探索分析或实验验证，并为知识综合生成带文献引用的 LITERATURE_ONLY 报告；
+- 在 PLAN 由 Planner 将请求路由为知识综合、创新发现、优化、实验验证、复现、直接实验或数据探索，并为知识综合生成带文献引用的 LITERATURE_ONLY 报告；
 - 在受控实验路线中由 Manager 建立候选研究树，审查协议，安排 Pilot/Confirmation，并通过 Supervisor 核验。
 
 当前阶段接入情况：
@@ -115,14 +112,14 @@ Pilot is a feasibility signal; exploratory findings are not confirmatory evidenc
 | 阶段 | 当前状态 | 当前实际行为 |
 |---|---|---|
 | LIT | 已接入 | 多源检索、候选排序、claim 抽取、证据整理、补查和全文深读 |
-| PLAN | 已接入 | Knowledge/innovation/reproduction/direct/exploratory intent routing；创新 Idea 最多两轮 novelty revision、feasibility gate、Top-3 source probe、冻结确切来源与 DA Worker/Supervisor/Planner dataset audit |
+| PLAN | 已接入 | 模式路由（知识/创新/优化/实验验证/复现/直接/数据探索）；新任务以 Idea Card 初审为入口：创新卡片评分初筛后逐卡展开，展开候选再执行新颖性（最多两轮修订）、可行性与来源/数据审计；优化/验证/复现先卡片初审再展开单一假设；冻结来源并执行 DA Worker/Supervisor/Planner 数据审计（创新预检及首次生成式 Pilot） |
 | EXP | 已接入 | Manager 初始化并恢复 Research Tree，ProtocolManagement 审核，Pilot/Confirmation，Supervisor 可信核验，RunAssessment 与独立 ResearchDecision 应用 |
 | DIAG | 已接入于 EXP | VERIFIED 后生成 `analysis.json`；按需运行经 Planner 批准的补充探索；当前兼容期仍保留 stats/JSONL 供既有 ArtifactGate 复核 |
 | WRITE | 已接入 | 终态写入 hash 绑定 `writer_input.json`，生成 paper/claims/checklist，验证文献引用、证据路径和实验数字 |
 | EVOLVE | 占位 | 自我改进、回归 A/B 和回滚尚未实现 |
 | MEM | 占位 | 跨次研究记忆的读写尚未接入 |
 
-创新选题已有独立 ResearchMode 和持久化 IdeaCard/NoveltyReview/Feasibility/SourceSelection 状态。Planner 的 `ACCEPT` 只表示当前证据下未发现明显重复，并不证明绝对原创。只有 Top-3 可行 Idea 做来源探测；Manager/Planner 冻结一个 Idea 和来源 ID 后才下载并审计数据。跨分支研究决策经用户确认后才执行。
+创新选题已有独立 ResearchMode 和持久化 IdeaCard/NoveltyReview/Feasibility/SourceSelection 状态。新任务从 2–4 张带 Gap 证据的 Idea Card 评分初筛开始，按分数逐卡展开；展开后的候选执行正式新颖性（最多两轮修订）、可行性与来源审核，失败候选记录后尝试下一张。Planner 的 `ACCEPT` 只表示当前证据下未发现明显重复，并不证明绝对原创。新路径选中后才下载并审计数据；旧完整候选池仍按原多候选审查和来源探测路径恢复。跨分支研究决策经用户确认后才执行。
 
 ### 1.1.1 现有 LIT 与 PLAN 组件可复用点
 
@@ -308,7 +305,7 @@ Research Planner 是系统唯一的科学决策 Agent。它不仅在研究启动
 | 模式 | 触发时机 | 输入 | 输出 |
 |---|---|---|---|
 | `literature_synthesis` | LIT 检索/深读完成后 | PaperEvidence、检索覆盖、冲突证据 | LiteratureSynthesis、ResearchGapCandidates |
-| intent_routing | 新研究开始时 | ResearchBrief、背景和数据说明 | 四类研究模式及理由 |
+| intent_routing | 新研究开始时 | ResearchBrief、背景和数据说明 | 当前顶层 ResearchMode 及理由（见 26.2） |
 | idea_generation | 用户明确要求创新发现时 | ResearchBrief、研究趋势、ResearchGapCandidates | 多个待挑战 IdeaCandidate |
 | novelty_challenge | IdeaCandidate 每轮生成后 | 候选、最近邻工作和定向检索证据 | 重叠分析、补查/修订/驳回建议 |
 | `hypothesis_generation` | 研究计划初始化或需要新方向时 | ResearchBrief、LiteratureSynthesis | HypothesisPool |
@@ -386,40 +383,37 @@ Manager 判断研究任务满足终止条件。
 
 ### 3.1.2.1 创新型研究的选题发现闭环
 
-此路线已在 PLAN 中接入有限版本。Planner 路由意图；ResearchPlan 持久化 Idea 状态并依序执行新颖性、最多两轮修订、可行性、Top-3 精确 source probe、Planner 联合选择 Idea/source、下载审计。`ACCEPT` 只表示当前相关工作证据下暂未发现明显重复，不表示证明原创。详细实际契约见本文件 0.3 与 `schemas/innovation_discovery.schema.json`。
+此路线已在 PLAN 中接入有限版本。新任务的 Planner 先形成 `innovation_frame` 并生成 2–4 张带 Gap 证据的 Idea Card，评分初筛后按分数逐卡展开；每个展开候选执行正式最近邻新颖性审查（最多两轮修订）、可行性、来源探测和数据审计，失败/暂停记录后尝试下一张卡片。旧任务完整 3–5 候选池继续原有“多候选新颖性/可行性审查 + 来源探测”路径。`ACCEPT`/`PASS` 只表示当前相关工作证据下暂未发现明显重复，不表示证明原创。`SOLUTION_OPTIMIZATION`、`EXPERIMENTAL_VALIDATION` 与 `REPRODUCTION` 的 Idea Card 初审和单卡展开见 26.4；实际字段以 `schemas/` 和源码为准。
 
 ~~~text
 Research Brief
     -> Planner Intent Routing
-    -> Literature Landscape and Gap Map
-    -> Idea Candidates
-    -> Nearest-Work Challenge
-       -> high overlap or insufficient evidence
-          -> mine cited limitations or a distinct research angle
-          -> revise and run targeted retrieval again
-       -> provisional distinction and budget feasibility
-          -> screen literature-grounded public dataset sources
-          -> READY_CANDIDATE
-          -> Planner recommends; Manager selects
-          -> inspect and freeze the selected dataset
-          -> Protocol Review -> Pilot -> Confirmation
+    -> Literature Landscape / Gap Map
+    -> Innovation Frame (有出处的 Gap)
+    -> 2–4 Idea Cards -> Card Screen（评分 / ELIGIBLE / BLOCKED；非正式新颖性结论）
+    -> 按分数逐张展开 ELIGIBLE 卡片为完整 Idea
+       -> Nearest-Work Challenge（最多两轮实质修订、必要时补充检索/深读）
+       -> 可行性、预算和执行能力判断
+       -> 当前候选来源探测 -> 选型/冻结 -> 数据审计
+       -> 候选失败：记录并尝试下一张卡片
+    -> 数据审计适用 -> 正式计划（新卡片路径仅选中方向） -> Protocol Review -> Pilot -> Confirmation
 ~~~
 
 阶段约束：
 
-1. **界定问题与发现目标。** Planner 将宽泛主题拆成任务对象、预期贡献类型、研究对象/数据条件和已知限制。只在会改变研究路线时澄清关键歧义。
+1. **界定问题与发现目标。** Planner 将宽泛主题拆成任务对象、预期贡献类型、研究对象/数据条件和已知限制，形成 innovation frame；只把会影响路线的关键歧义交给人工确认。
 2. **建立领域图景。** LIT 检索多篇相关工作并深读代表论文，提取方法、研究对象、机制、数据、结论和局限。单篇论文或摘要不构成完整领域判断。
-3. **提出可区分的点子。** Planner 产生有限个 IdeaCandidate，描述研究问题、作用机制、相对已有工作的预期差异、可观察预测、反证条件和粗略资源成本。此时不冻结具体数据 URL、划分或指标协议。
-4. **主动寻找最近邻反例。** 对每个候选生成定向检索词，查找研究问题或贡献最接近的工作。比较任务定义、研究对象、干预机制、数据条件、结果指标和贡献范围，不只比较标题或向量相似度。
-5. **据证据迭代。** 若发现高度覆盖工作，候选不进入正式队列。Planner 可根据原文局限提出更窄、更正交或机制不同的方向，再做新一轮最近邻检索。保留每轮查询、证据、意见、候选版本和修订理由。迭代次数受预算约束。
-6. **评估暂定新颖性与可行性。** 候选说明最近邻工作、重叠部分、差异贡献、检索覆盖和尚未排除的相似工作，同时提出可证伪的粗略实验方案和成本。高重叠退回修订，证据不足触发补查，仍不确定则暂停或输出限定结论。
-7. **点子通过后筛查数据源。** 从多篇代表论文的数据集描述和可用信息中生成选项，比较任务适配、版本、许可、规模、官方划分和入口状态。来源页面可达不等于数据已下载、许可已核实或质量已验证。
-8. **形成可选择的研究候选。** 暂定新颖性、粗略预算可行性以及至少一个有文献依据且来源可核对的数据选项通过后，才进入 READY_CANDIDATE。Planner 推荐，Manager 按硬约束、预算、发现价值和证据质量选择。
-9. **正式选定后准备实验数据。** Manager 选定候选后才解析具体数据版本、许可、文件清单与访问要求，按授权和预算下载并计算哈希。通过数据检查、评价协议和 Baseline 审核后才启动 Pilot。未选中的点子不下载数据、不占训练预算。
+3. **提出轻量 Idea Card。** Planner 生成 2–4 张卡片，描述研究问题、作用机制、相对已有工作的预期差异、可观察预测、反证条件、数据/执行需求和 Gap 证据；此时不冻结具体数据 URL、划分、指标协议或下载数据。
+4. **卡片评分初筛。** Planner 逐张给出 0–1 分、`ELIGIBLE`/`BLOCKED` 和理由，检查是否锚定研究问题与 Gap、是否实质重复、预期价值及初步可行性。初筛只决定展开顺序，不是正式新颖性结论。
+5. **展开后做最近邻挑战。** 对每张通过初筛的卡片逐张展开为完整 Hypothesis，再生成定向检索词查找最近邻工作；比较任务定义、机制、数据条件、结果指标和贡献范围，不只比较标题或向量相似度。高度重叠时按证据修订；证据不足触发补查或记录为暂定候选；每条展开候选最多两轮实质修订，不凭零结果声称原创。
+6. **可行性与当前候选来源探测。** 通过新颖性初筛后评估技术可行性、数据/标签条件、预算和执行能力；只对当前展开候选探测公开来源，核对身份、版本、文件、目标字段、许可、格式、大小和可访问性。来源页面可达不等于已下载、已授权或质量合格。
+7. **选中后冻结与审计。** 有可用来源的候选选定后固定具体版本、文件清单、许可和哈希，下载到 `resources/`，通过 DA Worker 数据质量审计、Supervisor ArtifactGate 和 Planner 适用性判断后才进入实验协议路径。未选中的卡片和旧候选不下载完整数据、不占训练预算。
+8. **失败切换与兼容路径。** 当前卡片在展开、新颖性、可行性、来源或数据审核失败时记入 `card_failures`，按顺序尝试下一张可行卡片；恢复时复用同一卡片池、初筛结果和已完成审查。新卡片路径的正式计划只包含选中方向；已有完整 3–5 条候选池的旧任务继续多候选、后备候选和来源探测路径。
+9. **数据歧义与终止。** 所有候选都失败时，若来源存在会阻断选源的歧义，先触发 26.5.1 的数据确认；否则转 `KNOWLEDGE_FALLBACK`，输出已发现工作、未排除风险和知识缺口，不把未验证方向伪装成实验已完成。
 
 新颖性只能根据检索范围和现有证据作暂定判断，不能声称穷尽全世界文献或证明绝对原创。记录检索日期、来源、查询范围、最近邻工作、证据等级、冲突和未解决的不确定性。相似度检索只用于召回候选，不作为自动拒绝或认定原创的唯一指标。
 
-复用同一个 Research Planner、现有 LIT/Deep Read、补查机制、预算账本、Manager 和 Supervisor，不新增多 Agent 协作系统。ProtocolManagement 负责候选确定后的研究边界与可执行协议审查，不代替最近邻工作核验。宽泛主题可先用于生成研究方向，不应在具体 IdeaCandidate 形成之前被当作最终实验协议要求评判。
+复用同一个 Research Planner、现有 LIT/Deep Read、补查机制、预算账本、Manager 和 Supervisor，不新增多 Agent 协作系统。ProtocolManagement 负责候选确定后的研究边界与可执行协议审查，不代替最近邻工作核验。宽泛主题可先用于形成研究方向，不应在具体候选形成之前被当作最终实验协议要求评判。
 
 ### 3.1.3 Planner 必须完成的科学工作
 
@@ -801,9 +795,9 @@ ResearchPlan 可以随着证据更新生成新版本，但每个版本都必须�
 
 ### 5.2.1 研究模式与 IdeaCandidate
 
-Planner 应区分 Knowledge Synthesis、Exploratory Analysis、Experimental Validation 和 Novelty-Driven Discovery。创新路线先基于检索证据形成暂定新颖性评估和粗略可行性判断，再把通过选题门禁的方向转成实验 HypothesisSpec。
+当前顶层研究模式由 Planner 意图路由产生：`KNOWLEDGE_SYNTHESIS`、`INNOVATION_DISCOVERY`、`SOLUTION_OPTIMIZATION`、`EXPERIMENTAL_VALIDATION`、`DIRECT_EXPERIMENT`、`REPRODUCTION`、`DATA_EXPLORATION`，并兼容旧 `EXPLORATORY_ANALYSIS`。创新新任务先基于检索证据形成 `innovation_frame` 和 2–4 张轻量 Idea Card，评分初筛后按顺序展开候选，再执行正式新颖性、可行性、来源与数据审核；优化、实验验证与复现也先做卡片初审后展开一张；旧完整候选池或计划继续原有恢复路径。详细分流与候选流程见 26.2 和 26.4。
 
-创新发现状态当前由 `schemas/innovation_discovery.schema.json` 的有限版本管理，`IdeaCard` 字段和每次 `NoveltyReviewRecord` 均包含在 `plan/innovation_discovery.json`，实验 `HypothesisSpec` 只在首选方向冻结后进入 Manager。旧方案中独立丰富 GapMap/多维近邻解释可作为后续增强，不应误读为当前已有的逐维完整审查：
+创新发现状态当前由 `schemas/innovation_discovery.schema.json` 的有限版本管理，`IdeaCard`、`NoveltyReviewRecord` 和来源/审计记录均包含在 `plan/innovation_discovery.json` 及相关产物中，实验 `HypothesisSpec` 只在首选方向冻结后进入 Manager。当前字段以 Schema 与第 26.4.1 节为准；下面 JSON 保留概念性 Idea 字段示意，不是对当前文件字段的逐字镜像。旧方案中独立丰富 GapMap/多维近邻解释可作为后续增强，不应误读为当前已有的逐维完整审查：
 
 ~~~json
 {
@@ -1835,6 +1829,8 @@ class ResourceManager:
 
 # 12. 目标系统执行顺序（端到端）
 
+> 本节保留目标执行顺序（尤其是旧版 Manager/Worker 阶段划分）；当前实现的主线、模式分类、Idea Card 初审、来源确认、协议审核和分析循环以第 26 章为准。
+
 以下编号描述 Manager 已选中实验型候选后的执行链。知识问答、探索分析和创新选题在 12.1 Mermaid 中显示其不同入口。
 
 | 顺序 | 模块 | 具体行动 | 主要产物/检查点 |
@@ -2392,7 +2388,7 @@ Claim C1: 方法在 Dataset A 的 few-shot 设置下提升 Accuracy
 
 ## Phase 2A：Novelty-Driven Discovery（已完成第一版）
 
-当前对应 `InnovationDiscoveryWorkflow` 与 `innovation_discovery.schema.json`。IdeaCard/NoveltyReviewRecord 以有限版字段合并到一个可恢复 `plan/innovation_discovery.json`；每个 Idea 最多两轮 revision，只对 Top-3 可行 Idea 做 source probe。多维 novelty overlay 和人工审阅 UI 属于后续增强。
+当前对应 `InnovationDiscoveryWorkflow` 与 `innovation_discovery.schema.json`。新任务先由 2–4 张带 Gap 证据的 Idea Card 评分初筛，再按分数逐卡展开并执行正式新颖性审查；每个展开候选最多两轮 revision，旧完整 3–5 候选池仍按原多候选路径做 source probe。IdeaCard/NoveltyReviewRecord 以有限版字段合并到一个可恢复的 `plan/innovation_discovery.json`。多维 novelty overlay 和人工审阅 UI 属于后续增强。
 
 ### 目标
 
@@ -2937,6 +2933,185 @@ Planner Prompt 或测试夹具中伪造这些字段。
 
 ---
 
+# 26. 当前科研工作流（2026-12-17 实现版）
+
+> 本章描述 `python -m scientist_core study` 当前实际运行主线，是工作流细节的权威说明。其他章节保留目标架构、历史论证及必要的同步说明；与本章冲突时以本章、Schema 和源码为准。所有阶段都遵循：先冻结任务/模式与输入，再检索、筛查和选型；先审协议，再执行；先核验，再用于分析、决策和写作；失败和人工决策保留可恢复检查点。
+
+## 26.1 阶段、角色与产物
+
+```text
+task.yaml → LIT → PLAN → EXP → DIAG → WRITE → DONE
+```
+
+- `EXP` 的 `ResearchExperimentStage` 调用 `ExperimentManager`，在内部完成实验设计、协议审核、Pilot/Confirmation、结果核验、分析、失败分类和后续研究决策。
+- 当前 research registry 没有独立的 DIAG 实现；`DIAG` 是兼容空阶段，真实的分析产物在 `EXP` 内由 Manager 生成。
+- `KNOWLEDGE_SYNTHESIS` 在 `PLAN` 生成知识报告后跳过 `EXP`/`DIAG`，由 `WRITE` 落盘；`EVOLVE`/`MEM` 仍是占位，research 任务在 `WRITE` 后结束。
+- Planner 只提出建议和结构化产物；Manager 才写入研究树、预算和状态；ProtocolManagement 进行独立协议审核，Supervisor 进行可信执行与结果准入。
+
+| 组件 | 当前实际职责 | 关键输入/产物 |
+|---|---|---|
+| Orchestrator | 推进阶段、收集门禁结果、保存任务与预算状态 | `task.yaml`、`state.json`、`gates/` |
+| ResearchPlanner | 模式路由、文献综合、候选/卡片生成与审查、实验设计、结果评估与后续建议 | `plan/research_mode.json`、`hypothesis_pool.jsonl`、`idea_pool.jsonl`、`recommendation.json`、`research_plan.v1.json` |
+| ExperimentManager | 维护 Research Tree、候选选择、预算预留、Pilot/Confirmation、分析与 ResearchDecision | `research/tree.json`、`H*/runs/*`、`总览.md` |
+| ProtocolManagement | 独立协议审稿、人工复核归并、协议版本与 hash 绑定 | 各 `protocols/` 版本、`protocol_review`、`evaluation_review` |
+| Supervisor / Worker | 受控执行、数据审计、指标核验、ArtifactGate 与审计 Receipt | `resources/manifest.json`、EvaluationRecord、Supervisor 产物 |
+| 数据集约束与 Resolver | 约束解析、来源发现、探测/选择、用户确认、来源冻结与数据审计入口 | `plan/dataset_constraints.json`、`plan/dataset_sources.json`、`resources/manifest.json` |
+| Writer | 读取终态研究树和 hash 绑定输入，生成证据约束报告与 claims | `paper/writer_input.json`、`paper/paper.md`、`paper/claims.jsonl`、`paper/checklist.md` |
+
+## 26.2 研究模式分类与路由
+
+`PLAN` 开始时由 `select_research_mode()` 让 Planner 根据问题、背景、数据说明和已有产物分类，结果持久化到 `plan/research_mode.json`（`source=PLANNER` 或已有产物续跑的标记）。恢复运行时优先复用已保存模式；已有完整实验文件时不会静默换模式。
+
+| 顶层模式 | 典型输入/问题 | 候选生成与审查 | 后续路径 |
+|---|---|---|---|
+| `KNOWLEDGE_SYNTHESIS` | 综述、解释已有知识、比较方法适用性 | 不生成实验候选；基于文献证据生成知识报告 | 生成 `LITERATURE_ONLY` 报告；跳过 EXP/DIAG，直接 WRITE |
+| `INNOVATION_DISCOVERY` | 要求新方法、新机制或科学发现 | 新任务：2–4 张带 Gap 证据的 Idea Card → 评分初筛 → 按分数逐卡展开；展开候选再做正式最近邻新颖性审查（≤2 轮修订）、可行性与来源审核。旧任务完整 3–5 Idea 池保留原多候选路径 | 每张展开候选完成来源探测、选型、数据审计后才会进入计划；首张不可用时尝试下一张；旧候选池沿用后备候选 |
+| `SOLUTION_OPTIMIZATION` | 在给定数据上尝试已有方法/干预，找较好的有效方案 | 2–4 张 Idea Card；初审可行性、成功概率、性能价值、成本与风险；选一张后展开为完整假设 | 不做新颖性审查；来源核验后进入 EXP；Manager 按共享开发口径处理 Pilot 并为 Confirmation 预留额度 |
+| `EXPERIMENTAL_VALIDATION` | 用户给出待验证主张/现象/边界，具体检验路径交给系统 | 2–4 张 Idea Card；初审是否忠实原主张、预测/反证可观察、数据和对照可用；选一张后展开为完整假设 | 与常规实验相同的来源核验、协议审核、Pilot/Confirmation；新任务不再走旧版直接假设路径 |
+| `DIRECT_EXPERIMENT` | 用户锁定方法、对照、数据、评价目标和比较范围 | 不生成 Idea Card；`resolve_direct_experiment` 或 `user_experiment_spec.json` 形成单一假设/锁定比较 | 来源核验、协议审核、Pilot/Confirmation；保持用户锁定目标 |
+| `REPRODUCTION` | 复现论文、算法或已有结果 | 新任务：1–4 张 Idea Card（只有一条忠实路径时可只有一张）→ `experiment_idea_review` 复现初审（目标论文、原方法、结果、实验条件、复现范围）→ 选最忠实的一张展开 | 来源核验、协议审核、Pilot/Confirmation；无单独复现专用执行器 |
+| `DATA_EXPLORATION`（旧 `EXPLORATORY_ANALYSIS`） | 检查给定数据、描述分布或发现规律 | 当前 `PLAN` 返回人工输入门禁，尚不自动生成实验路径 | `NEEDS_USER_INPUT`，不进入 EXP |
+
+上表是**研究类型判定**；实验执行器、任务类型和实验阶段是另一层分类，见 26.6.1。新任务的创新、优化、实验验证和复现均以 Idea Card 为入口；旧任务若已有完整 `hypothesis_pool.jsonl`、`research_plan.v1.json` 或创新工作流检查点，继续按其既有路径恢复，旧计划不会被新卡片流程覆盖。
+
+## 26.3 LIT：文献检索与证据增强
+
+1. **检索。** CLI/研究入口保存 `task.yaml` 后，LIT 根据研究问题和背景生成查询计划，检索 OpenAlex、arXiv 等来源（Crossref 作为补充/元数据来源），对候选论文去重、排序并记录查询、来源和抓取信息。
+2. **证据整理。** 从摘要提取初始论断，保留出处和质量等级；对需要方法细节、对照设计或局限的候选结论，读取可访问的 HTML、arXiv HTML 或开放 PDF 进行深读，抽取 `methods`、`baselines`、`datasets`、`metrics`、`experimental_design`、`limitations` 等字段和引用位置。
+3. **按需求补查。** `PLAN` 评估检索与字段覆盖；若证据不足且预算、轮次仍有余额，写 `plan/reading_request.json` 请求补充检索或定向深读，LIT 在下一轮继续。缺少全文时明确记录缺口，不把模型补写当成证据。
+4. **证据消费。** 产出 `literature/evidence.jsonl`、`literature/paper_evidence.jsonl`、`deep_read_index.json` 等；`PLAN` 形成 `plan/literature_synthesis.json` 和 `plan/literature_enrichment.json`。Planner 只能引用输入中真实存在的 evidence/paper ID；知识综合、Idea 审查和实验设计均复用同一证据池和补查机制。
+
+## 26.4 候选假设/Idea 的产生、审查与选择
+
+所有实验路径的候选都必须结构化、可证伪并带证据引用；Schema 校验、Claim Contract 和 Manager 状态约束由程序执行，模型只提出建议。候选失败会按候选记录并反馈给模型修订，不能删除预测、伪造证据或改变用户边界来绕过校验。
+
+### 26.4.1 INNOVATION_DISCOVERY：Idea Card 初筛、正式新颖性与数据审计
+
+新任务从轻量卡片开始，不再直接批量生成完整假设；完整假设路径只用于旧任务兼容：
+
+1. **研究框架。** Planner 先根据问题、背景和 LIT 证据形成 `plan/innovation_frame.json`：研究对象/设定、预计贡献类型、可核验的文献空白（`candidate_gaps`）和未知项。框架中的空白必须能回溯到证据；该阶段不冻结数据 URL、实验协议或最终指标。
+2. **生成 Idea Card。** Planner 围绕 `innovation_frame` 生成 2–4 张轻量 `idea_card`，保存到 `plan/idea_pool.jsonl`。每张写清具体问题、不同核心机制、对照思路、可观察预测、反证条件、数据/执行要求和 Gap 证据引用，保留用户硬约束与 `dataset_rules`。卡片通过 Schema、ID、引文和机制去重校验；创新卡片必须引用研究框架中候选 Gap 的证据。
+3. **卡片评分初筛。** Planner 以独立初筛调用逐张评估是否锚定研究问题与 Gap、是否实质重复、预期价值及初步可行性，写出 0–1 分、`ELIGIBLE`/`BLOCKED` 和理由，保存到 `plan/innovation_discovery.json` 的 `card_screen`。初筛必须覆盖全部卡片 ID，分数只用于安排展开顺序；正式新颖性仍由后续检索和审查决定，初筛不能替代正式审查。
+4. **逐卡展开与正式审查。** 对 `ELIGIBLE` 卡片按分数从高到低**逐张**展开为完整创新 Hypothesis：保留 `hypothesis_id`、问题、机制、预测、反证和 Gap 证据，补齐实验/方法/指标/执行条件并通过完整假设与 Claim Contract 校验。每个展开候选继续执行正式最近邻新颖性审查：定向检索、必要时全文阅读，按机制/数据/指标/贡献判断；最多两轮实质修订，证据不足时补充检索，`PASS`/`PROVISIONAL_PASS` 只表示当前检索范围下暂未发现明显重复。随后评估技术可行性、预算与执行能力。
+5. **来源探测、数据审计与候选切换。** 对当前展开候选探测来源、选择精确 source，并将选中候选冻结来源、下载到 `resources/`，执行 DA Worker 数据审计 → ProtocolManagement 分析审核 → Supervisor ArtifactGate receipt → Planner 数据适用性判断。展开、新颖性、可行性、来源或数据审核失败的候选记录到 `card_failures`，按顺序尝试下一张 `ELIGIBLE` 卡片；成功的候选冻结来源并进入正式计划。预算、组件或人工暂停保留检查点，恢复时复用同一卡片池和已完成审查。若所有候选都失败且来源存在歧义，先走 26.5.1 的确认门禁，再决定是否转 `KNOWLEDGE_FALLBACK`。
+6. **产物与最终计划。** 新卡片路径的 `research_plan.v1.json` 只包含完成来源探测和数据审核的选中方向，不再把未展开卡片作为最终后备假设；推荐另见 `recommendation.json`。`innovation_discovery.json` 保留 `idea_pool_sha256`、`card_screen`、`card_failures`、展开候选的新颖性/可行性/来源/审计记录。主要产物：`innovation_frame.json`、`idea_pool.jsonl`、`innovation_discovery.json`、`innovation.md`、`hypothesis_pool.jsonl`、`dataset_sources.json`、`recommendation.json`、`resources/manifest.json` 及审计目录。所有执行假设冻结 `claim_contract=REQUIRED` 的结构化科学主张。
+7. **旧任务兼容。** 若任务已有完整的 3–5 条创新假设池或旧 `innovation_discovery` 检查点，则沿用原多候选路径：对每条 Idea 做新颖性、可行性、可行候选来源探测和 Planner 联合选择/审计，必要时将可用后备候选写入计划；该路径不重新生成卡片，也不是新任务的默认路径。
+
+### 26.4.2 Idea Card 初审与单卡展开（SOLUTION_OPTIMIZATION / EXPERIMENTAL_VALIDATION / REPRODUCTION）
+
+这三种模式的新任务共用**轻量卡片 → 初审 → 选一张 → 展开为完整假设**流程，但目标、卡片数量和初审 Schema 不同：
+
+- `SOLUTION_OPTIMIZATION`：生成 2–4 张 `idea_card`，重点是不同的解决机制、干预和对照；用 `idea_review` 初审，检查每张的可行性、`blocking_issues`、主观 `success_probability`/`performance_value`/`cost_level` 和风险，优先 `FEASIBLE` 并综合收益、成本和风险。
+- `EXPERIMENTAL_VALIDATION`：生成 2–4 张卡片，重点是对照、观测方式或验证路径的差异，保留用户指定的对象、条件、数据和比较范围；用 `experiment_idea_review` 初审，检查是否忠实原主张、预测/反证是否可观察、数据和对照是否可用，优先最直接的 `FEASIBLE` 路径。
+- `REPRODUCTION`：生成 1–4 张卡片（只有一条忠实路径时可只有一张），写明目标论文和待复现结果、原论文方法、复现范围与当前环境差异；用 `experiment_idea_review` 初审，检查目标论文/原方法/科学主张/实验条件/复现范围，优先最忠实的 `FEASIBLE` 路径。
+- 三种模式全部不可行时都返回 `NO_FEASIBLE_IDEA` 并暂停；初审的分数/排序只用于规划，不是最终实验结论或协议批准（`EXPERIMENTAL_VALIDATION`/`REPRODUCTION` 的初审 Schema 不含成功概率等分数）。
+
+具体流程：
+
+1. `PLAN` 在卡片生成前冻结 `plan/dataset_constraints.json`，把其中的规则作为 `data_rules` 传给卡片生成、初审和展开。
+2. Planner 按模式和数量生成并校验卡片，保存到 `plan/idea_pool.jsonl`；卡片包含 `hypothesis_id`、`research_problem`、`proposed_mechanism`、`approach_outline`、`prediction`、`falsification`、`data_requirements`、`execution_requirements` 和 `evidence_refs`。实验验证与复现卡片须有真实文献引用；复现候选须保留目标论文依据。
+3. Planner 以独立提示词/调用执行初审，校验证据 ID、评估覆盖、状态与推荐 ID 的一致性，保存 `plan/recommendation.json` 与 `plan/hypotheses.md`。初审是规划筛选，不是独立协议审稿，也不是 Supervisor 的可信执行核验。
+4. 全部卡片 `INFEASIBLE` 时，`PLAN` 返回 `NO_FEASIBLE_IDEA` 并等待人工处理，不生成假设、不开始来源探测。
+5. 只有 `recommended_hypothesis_id` 对应的卡片进入 `expand_selected_idea()`，展开为**一个**完整假设：保留卡片的 ID、研究问题、机制、预测、反证和证据引用，补齐数据、对照、方法与指标，并通过完整假设和 Claim Contract 校验。优化模式补全候选方法与基线；验证模式保留用户原主张和冻结数据规则；复现模式保留目标论文、原方法、基线、结果和复现范围，并区分原论文设定与当前环境差异。
+6. 展开成功后，经 26.5 的来源解析/冻结进入 `research_plan.v1.json`，再由 Manager 进入协议审核和 Pilot/Confirmation。直接实验仍走 `DIRECT_EXPERIMENT`，不使用这条卡片路径；旧任务若已有完整 `hypothesis_pool.jsonl`、`research_plan.v1.json` 或创新检查点，保留原恢复路径。
+
+### 26.4.3 DIRECT_EXPERIMENT、旧完整候选池与通用候选路径
+
+- **直接实验。** `DIRECT_EXPERIMENT` 从用户锁定的比较目标构造单一假设和 `user_experiment_spec.json`，不在 PLAN 阶段换题目、增加 Idea Card 或做新颖性审查；保留用户指定的方法、对照、数据和评价目标。
+- **旧完整候选池。** 已有完整 `hypothesis_pool.jsonl`、`research_plan.v1.json` 或创新工作流检查点的任务继续原路径；旧创新任务保留多候选新颖性/可行性/来源探测和后备候选，旧复现/验证计划不被新卡片流程覆盖。新复现走 26.4.2 的卡片路径；当前没有额外的复现专用执行器或复现公式。
+- **通用完整假设。** 其他需要完整假设的路径使用 Planner 的完整假设生成（通常 3–5 条）和推荐；新旧任务都需通过 `research_plan`、Claim Contract 和执行器/协议校验。
+- **候选级退修。** 完整假设在一次批量校验中失败时，错误按候选收集并反馈给模型；达到有效候选最低数量时可保留合格候选，不会因单个坏候选作废整批。最大修复轮次由当前 Planner 常量约束（当前为初次加最多两次）；仍不足才使 PLAN 失败并记录验证诊断。
+
+## 26.5 数据集发现、约束确认、下载与审计
+
+### 26.5.1 约束解析与人工确认
+
+1. **快照。** `PLAN` 在生成候选前解析用户任务，生成 `plan/dataset_constraints.json`。输入包括 `task.question`、`background`、`constraints.dataset`、`dataset_input` 和显式本地/URL 数据声明；快照绑定原任务摘要，恢复时直接复核同一份快照。
+2. **规则。** 规则由 `kind`、`value` 和原文 `evidence` 组成，区分强制身份/来源、排除项、版本/文件/哈希/目标字段、格式/许可、偏好、预算/离线/是否允许付费查询等。用户明确写出的数据集身份、来源和排除约束优先于 Planner 的自动选择。
+3. **模型解析的校验—反馈—修复。** 复杂作用域和语义由模型帮助解析；模型规则若未通过原文证据、范围、明确 ID 或明确排除项等校验，系统把具体错误反馈给模型，最多修复两次（共三次调用）。仍失败则回落到确定性规则，并在快照中记录 `parser_attempts`、`parser_error` 和歧义规则。模型不能凭空补造数据约束。
+4. **冲突与歧义。** `CONSTRAINT_CONFLICT`（硬约束互相矛盾）继续阻断选源。`AMBIGUOUS` 不再作为所有来源的提前终止条件：Resolver 继续按硬身份、显式来源、用户偏好和目录候选解析；有可用来源时带 `CONSTRAINT_AMBIGUOUS` warning 继续并写入来源/候选元数据，没有可用来源时才进入后续的处理或回退。用户没有明确数据集时允许探索合适来源；用户提供明确数据集时必须采纳其硬约束。
+5. **人工确认。** 若歧义确实阻断创新路径的数据源选择、工作流原本要转知识综合，系统生成 `plan/dataset_clarification.json` 和具体问题（含推荐来源），`PLAN` 以 `DATASET-AMBIGUITY` 暂停。用户可交互输入 `y`/`n`/具体数据集，或对非交互运行使用 `--dataset-answer`；确认/自定义答案保存到快照的 `user_confirmation`，清除该歧义并只重跑数据源发现，保留已完成的新颖性/可行性结果；后续恢复不重复提问。用户拒绝确定来源时才进入知识综合。当前确认暂停接在创新数据源回退处；其他模式的歧义按 warning 继续，来源不可用时候选不可执行。
+
+### 26.5.2 来源发现、探测与选择
+
+- **来源入口。** Resolver/Catalog 组合用户本地或 `--data` 快照、输入数据、内置 catalog、UCI/OpenML/Hugging Face/Zenodo 等 Provider、用户显式 URL、论文线索和网页元数据。每个候选记录来源、身份、版本/文件/哈希、目标字段、格式、大小、许可、可访问性和匹配证据；弱名称匹配用于召回，身份/字段/内容证据用于确认，共享别名不能自动当作同一数据集。
+- **解析与探测。** 来源候选先做元数据核对和轻量可访问性探测（HEAD、必要时有限 Range GET），记录 Provider 状态、失败原因和警告；不把“页面可达”当成“已下载、许可合格或数据可用”。支持的用户数据/来源还要满足许可和格式规则；自动来源需要可核验许可，明确受限许可阻断，用户显式 URL 可记录 `LICENSE_UNVERIFIED` 后继续核对，但不能绕过阻断性约束。
+- **选择与冻结。** 新创新卡片路径在逐卡展开后，对当前展开候选探测来源，成功则进入数据审核、失败则记录并尝试下一张卡片；旧完整 Idea 池路径仍对所有可行候选探测来源，由 Planner 选择 Idea 与精确 source，并保留可用后备候选。优化、实验验证、复现等新卡片路径在单卡展开后由 `_verify_public_sources` 探测/绑定可用来源，直接实验也走同一来源核验入口。选定写入 `plan/dataset_sources.json`（请求、候选、稳定 `source_id`、探测状态、警告和选择理由），并冻结到对应 Hypothesis 的 `generated_plan.dataset`。未选中的 Idea 不下载完整数据、不占训练预算。
+- **本地/输入数据。** `--data` 文件在新建任务时复制到本次运行目录并记录 SHA-256；`input:dataset` 使用任务输入快照。恢复运行不依赖原始本机路径。
+
+### 26.5.3 下载、冻结与 DA 审计
+
+- **下载时机。** 只有被选中的来源进入下载阶段。创新路径在 PLAN 首选阶段完成下载与数据审计；其他需要生成式实验的路径在 PLAN 冻结来源，首个 Pilot 执行前若尚无审计则由 SupervisorAdapter 触发审计。来源探测阶段不下载完整数据。
+- **数据审计链。** 冻结 `resources/manifest.json` → 构造 dataset audit 分析任务 → ProtocolManagement 审核分析任务 → DA Worker 在隔离环境中统计字段、缺失、重复、标签分布和潜在泄漏 → Supervisor ArtifactGate 核验并生成 receipt → Planner 判断数据是否适用于当前候选。审计不适用时对应候选被标为数据阻断，不启动训练；组件失败保留检查点并暂停，不伪造审计结论。
+- **产物与复用。** `resources/manifest.json` 保存来源、版本、许可、下载文件哈希、实际实验文件哈希、字段角色、格式、行数、标签/分组信息和审计引用。Pilot 和 Confirmation 复用同一冻结数据和审计 receipt；Audit 失败或首选来源不适用时按可行性/排序尝试后备候选。
+- **结束条件。** 创新路径没有可用来源时转知识综合（若歧义阻断则先触发 26.5.1 的人工确认）；其他路径将无来源候选标为不可执行，不下载、不训练。
+
+## 26.6 实验分类、协议审核与执行循环
+
+### 26.6.1 实验分类维度
+
+| 维度 | 当前取值/默认 | 对后续流程的影响 |
+|---|---|---|
+| 顶层研究模式 | `INNOVATION_DISCOVERY`、`SOLUTION_OPTIMIZATION`、`EXPERIMENTAL_VALIDATION`、`DIRECT_EXPERIMENT`、`REPRODUCTION`、`KNOWLEDGE_SYNTHESIS`、`DATA_EXPLORATION` | 决定候选形态、是否做新颖性审查、是否生成知识报告/数据探索门禁 |
+| 候选形态 | 轻量 Idea Card（创新、优化、验证、复现；创新先评分初筛再逐卡展开，其他先初审后单卡展开）、用户锁定比较（直接实验）、旧完整候选池（兼容恢复） | 决定初审、展开、Claim Contract 与来源绑定方式 |
+| 执行器 | Catalog/内置实验或 `python.generated.v1` 生成式实验；暂不支持的执行器标为不可用 | 决定代码/配方来源、协议编译器、Worker 与评价器路径；注册执行器必须在能力目录内 |
+| 生成任务类型 | classification、regression、结构化预测、clustering 等当前支持的任务 | 决定字段角色、目标/评价、生成计划和指标配方；超出支持范围时任务不可执行 |
+| 实验阶段 | `PILOT` → `CONFIRMATION` | Pilot 用有限预算检验可行性与初步信号；Confirmation 使用冻结数据/已审协议做独立确认；探索性结果不能直接写成正式结论 |
+| 指标来源 | 内置/登记指标；自定义公式需登记定义与实现；概率、伪标签等受专门输入契约约束 | 进入指标候选和协议前必须通过定义、实现、测量契约与 Supervisor 核验；未知或来源受限配方不能冒充正式支持 |
+
+`SOLUTION_OPTIMIZATION` 跳过新颖性审查，但仍在完整假设、Claim Contract、来源、协议和 Supervisor 路径上执行；展开后的完整假设承载方法、基线和指标候选，Manager 对同一共享开发口径的可比 Pilot 排序，为独立 Confirmation 预留预算后冻结确认对象。`INNOVATION_DISCOVERY` 的 Idea 来源/审计结果会被记录，后续 Confirmation 复用同一数据和审核回执。
+
+### 26.6.2 协议审核与人工复核
+
+`ProtocolManagement` 是独立于 Planner/Manager 执行动作的协议审稿链，审核建议与证据一起保存，修改必须生成新版本并绑定草案 hash：
+
+1. **Charter。** research 路线在 `PLAN` 生成候选前审核研究问题的边界、用户硬约束、数据和执行条件；它与后面的实验协议审核分开，不因题目宽泛而提前要求完整实验方案。
+2. **Evaluation review。** Pilot/确认前由审稿模式检查数据、指标、对照、统计和任务可执行性；创新路径同时输入数据审计统计和适用性，避免把数据问题带进实验。
+3. **Experiment review。** 对每个 `PILOT`/`CONFIRMATION` 的草案检查数据、评价器、对照、方法/基线、预算与资源、Claim 可度量性；生成的协议通过审核后才允许预留单元并运行。
+4. **修订与人工复核。** Reviewer 的问题按字段和请求记录，Planner 产生修订草案；达到自动退修上限或需要评价口径/范围判断时，Manager 进入 `WAITING_HUMAN` 并生成复核表单。交互终端可逐候选填写意见（`c`/`x`、必填项、回车采用推荐、`y` 提交），无交互运行用 `--protocol-answers answers.json`；Reviewer 将人工意见转换为结构化补丁，Manager 校验后更新同一草案。每轮草案、补丁、审核结果和协议版本保存在对应 `protocols/` 或树事件中；未批准协议不会进入 ACTIVE。
+5. **Claim 与测量。** 新建实验型计划必须满足 `Claim Contract REQUIRED`；假设、冻结 Registry、协议绑定和实际评价共享同一指标/主张定义。测量合约核对原始输入来源，未知或非法配方直接阻断；只有显式 `LEGACY` 历史任务才按旧规则核验。
+
+### 26.6.3 Manager 的研究树循环
+
+1. **初始化。** 读取 `research_plan.v1.json` 和 `research_mode.json`；校验 Claim Contract，建立或恢复 `research/tree.json`，按预算、来源和执行能力把候选放入队列或标为不可行/待人工。
+2. **选择与预留。** 默认只推进一个活跃假设；选择候选时检查剩余时间、API 费用、实验单元、数据/来源、协议与评估审核。`_reserve()` 原子预留训练单元；生成实验在这时编译/绑定协议，确认阶段复制 Pilot 冻结数据与审计。
+3. **执行与核验。** Catalog/生成式 Worker 按协议执行；SupervisorAdapter 进行策略、协议、数据、代码和产物检查，并计算可信 EvaluationRecord。生成式实验在产生真实结果前不接受 Worker 自报的指标；未通过完整性和策略检查的结果不进入科学分析。
+4. **分析。** 对 VERIFIED 结果生成确定性 `AnalysisReport`（`analysis/error_analysis/analysis.json` 及兼容产物）和 `analysis/dossier.json`/`analysis/report.md`；可对已批准的问题运行 DA Worker 补充探索。失败结果由 FailureTriage 分类为工程/组件/数据/策略/预算等，不把科学负结果当工程错误重跑到成功。
+5. **决策。** Planner 只提出 `RunAssessment`/`ResearchDecision`；Manager 校验证据、预算、目标、上限和协议后更新树：继续/修订、进入 Confirmation、结束当前分支并重排后备候选、或终止研究。`TERMINATE_BRANCH` 不结束整项研究；跨分支切换、派生假设或新建方向需用户 `--decision approve|stop`。派生假设需由已核验 finding 触发，经过新颖性、可行性、来源和数据审计后再加入树。
+6. **循环与终态。** 在预算和协议范围内循环；预算/组件/监督阻断保存暂停检查点。可写作终态为 `FEASIBILITY_COMPLETE`、`INCONCLUSIVE`、`CONDITIONS_LIMITED` 等，其他失败/阻断保留状态与原因，不能伪装为有科学结论。
+
+## 26.7 结论、知识与写作
+
+- 实验型任务在可写作终态进入 `WRITE`。Writer 先构建带 hash 的 `paper/writer_input.json`，读取终态 Research Tree、Claim Registry、证据和审计产物，生成 `paper/paper.md`、`paper/claims.jsonl`、`paper/checklist.md`，核对引用 ID、来源 hash、实验数字、主张与证据；可按任务配置额外生成 LaTeX 基线/最终稿产物。写作者不修改研究决策或补造实验结果。
+- `KNOWLEDGE_SYNTHESIS` 不启动实验，使用 LIT 证据生成 `LITERATURE_ONLY` 知识报告，并在 `WRITE` 落盘；无实验内容时不能写成实验结论。
+- 当前 `DIAG` 的实际分析由 EXP 内的 AnalysisReport/Dossier 承担；`EVOLVE`、`MEM` 及跨任务记忆/自进化仍未接入。
+
+## 26.8 人工介入、预算与恢复
+
+| 触发点 | 当前状态/判断 | 恢复方式 |
+|---|---|---|
+| 协议需要人工复核 | `WAITING_HUMAN`，保留 `pending_protocol_review` 表单 | 交互填写或 `--protocol-answers`；Manager 校验后继续同一研究树 |
+| 切换候选/创建派生方向 | `pending_decision` | `--resume` 加 `--decision approve` 或 `stop` |
+| 创新数据约束歧义阻断选源 | `DATASET-AMBIGUITY`，`plan/dataset_clarification.json` | 交互回答或 `--dataset-answer`；确认后重跑数据源发现 |
+| 预算不足/耗尽 | `BUDGET_PAUSED` 或阶段预算检查点 | `--add-minutes`、`--add-cost-usd`、`--add-cells`；追加值与原始 `task.yaml` hash 绑定，任务快照不改写 |
+| 数据/组件失败 | `COMPONENT_PAUSED`，保留已完成检索、审查和验证结果 | 修复组件/环境后 `--resume`；已完成且已核验的 run 不重跑 |
+| Supervisor 策略/隔离阻断 | `SUPERVISION_BLOCKED` | 完成人工复核后 `--decision supervision-reviewed` 或 `stop` |
+| 全部 Idea Card 不可行 | `NO_FEASIBLE_IDEA` 停在 PLAN | 查看 `plan/hypotheses.md` 的阻断原因并处理输入/方向 |
+| 模型/API 或配置失败 | 阶段返回失败检查点，必要时暂停 | 修正 `.env`/端点/依赖后恢复同一运行目录 |
+
+恢复原则：`task.yaml` 是冻结快照；预算增加通过 amendment 记录；状态、协议、数据、Claim Registry 和产物通过 hash/版本绑定；阶段可重试但有限，不覆盖已冻结证据，不静默改变用户输入。`EVOLVE`/`MEM` 未接入，因此没有跨任务学习的恢复/回滚路径。
+
+## 26.9 当前实现边界
+
+- `EVOLVE`/`MEM` 仍是占位；research 任务在 WRITE 后结束，当前没有跨任务记忆/自进化闭环。
+- `DATA_EXPLORATION`/旧 `EXPLORATORY_ANALYSIS` 当前只有人工输入门禁，没有自动化的数据探索到实验路径。
+- 默认单活跃假设、串行执行；跨候选切换、派生方向、协议人工修订、预算追加和同一研究的跨机器恢复仍依赖明确的人工/CLI 检查点，未提供 Web UI。
+- 通用生成式 Worker 主要支持当前登记的分类、回归、结构化预测/聚类等能力；领域 Skill 增加方法判断，不自动扩展执行器；自定义指标必须经过定义、实现、测量契约和 Supervisor 路径。
+- 数据集确认暂停当前接在创新路径的数据源回退处；其他模式的歧义按 warning 继续或留下不可执行候选。模型约束解析和候选校验都有有限修复上限，超过上限会降级/暂停/留诊断，不保证每次自动修复成功。
+- 新颖性审查只是在已检索证据范围内的暂定判断，不是绝对原创证明；Pilot、探索性分析和未通过完整协议的产物不能当成最终确认结论。
+
+---
+
 # 附录 A：主要现有目录与目标模块映射
 
 以下映射依据用户提供的项目说明，不代表已经完成迁移。
@@ -2979,17 +3154,23 @@ Planner Prompt 或测试夹具中伪造这些字段。
 | Pilot | 用有限预算判断工程可行性和初步科学信号的实验阶段 |
 | Confirmation | 用重复、消融和独立评价对主要结论进行确认的阶段 |
 | Claim-to-Evidence Map | 论文主张与文献/实验数据/评价记录之间的映射 |
+| ResearchMode | Planner 顶层意图分类，决定知识报告、创新、优化、验证、复现、直接实验或数据探索路径 |
+| Idea Card | 创新、优化、实验验证和复现路径的轻量候选；创新先评分初筛后逐卡展开，其他模式经初审选中一张再展开为完整 Hypothesis |
+| DatasetConstraintSnapshot | `plan/dataset_constraints.json`，绑定原始任务摘要的规则、解析器尝试记录和用户确认 |
+| DatasetClarification | `plan/dataset_clarification.json`，在数据源歧义确实阻断选源时向用户提出的具体确认问题 |
 
 # 附录 C：本文所依据的项目资料
 
-1. 仓库 `docs/10-first-workflow.md`、README、运行 Schema、research Manager/Planner/Supervisor/Writer 源码与测试。
+1. 仓库 `README.md`、`docs/00-overview.md`、`docs/02-plan.md`、`docs/03-experiment.md`、`docs/10-first-workflow.md`、`docs/11-dataset-discovery.md`、运行 Schema、research Manager/Planner/Supervisor/Writer/Source/Data 源码与测试。
 2. 本地开发参考《科研闭环流程开发文档.md》，其功能清单按 Phase 状态表标注已经落地、部分实现与后续工作。
 
-原有 V1.1 各章节保留了系统目标设计和较早阶段的架构论证。它们不是逐行镜像的运行手册；与当前实现冲突时，以文件顶部元信息、0.3 当前实现、Schemas 与代码为准。
+原有 V1.1 各章节保留了系统目标设计和较早阶段的架构论证。它们不是逐行镜像的运行手册；与当前实现冲突时，以文件顶部元信息、0.3 当前实现、第 26 章、Schemas 与代码为准。
 
 ---
 
-# 附录 D：2026-12-05 科研闭环实施顺序和状态
+# 附录 D：2026-12-05 科研闭环实施顺序和状态（历史记录）
+
+> 下表记录 2026-12-05 的阶段状态，保留作历史依据；当前实现状态与工作流见第 26 章。
 
 | 指南阶段 | 当前状态 | 剩余工作 |
 |---|---|---|
