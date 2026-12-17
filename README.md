@@ -166,7 +166,7 @@ task.yaml → LIT
                 ├─ INNOVATION_DISCOVERY → Idea → Novelty (≤2 revisions) → Feasibility
                 │                        → Top-3 source probe → freeze exact source
                 │                        → download/audit → Planner suitability → EXP
-                ├─ SOLUTION_OPTIMIZATION → PLAN → 可比 Pilot → 单一候选 Confirmation
+                ├─ SOLUTION_OPTIMIZATION → 2–4 张 Idea Card → 可行性初审 → 展开首选 → EXP
                 ├─ REPRODUCTION / DIRECT_EXPERIMENT → ordinary evidence-gated PLAN → EXP
                 └─ DATA_EXPLORATION → explicit human-input gate
 
@@ -181,6 +181,10 @@ budget/component/supervision stop → resumable or approval-gated checkpoint
 ```
 
 每次研究落在 `runs/<run_id>/`，阶段状态写在 `state.json`，Research Tree 和 Decision 事件写在 `research/tree.json`。每个失败有确定性 FailureTriage 分类。`BUDGET_PAUSED`、`COMPONENT_PAUSED` 保留 VERIFIED 结果，可在补预算或修复组件后恢复同一树；Supervisor policy/quarantine 违规会阻断。跨候选切换、派生研究方向必须用 `--decision approve|stop` 明确确认。门禁和产物路径见 [docs/10-first-workflow.md](docs/10-first-workflow.md) 与 [docs/04-error-analysis.md](docs/04-error-analysis.md)。
+
+优化任务在 `plan/idea_pool.jsonl` 保存轻量方向，在 `plan/recommendation.json` 保存初审和推荐。`FEASIBLE` 优先于 `CONDITIONAL`，同档由 Reviewer 综合预计收益、成本和风险。全部受阻时以 `NO_FEASIBLE_IDEA` 暂停在 PLAN，具体原因见 `plan/hypotheses.md`。
+
+首选方向展开并通过完整假设与科学主张校验后写入 `plan/hypothesis_pool.jsonl`，接着核验数据源并保存正式计划。恢复时复用已有检查点。已有完整假设或计划的旧任务继续沿用之前的产物。EXP 的 Pilot 与独立确认基于实际运行的候选，卡片初审分数只用于规划。
 
 ---
 

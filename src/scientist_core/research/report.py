@@ -163,8 +163,14 @@ def write_report(root: Path, state: dict, tree: dict | None = None) -> Path:
     if (root / "research/protocols/charter-v001.json").is_file():
         charter_link = "research/protocols/charter-v001.json" if grouped else "protocols/charter-v001.json"
         lines.extend([f"[研究边界审核]({charter_link})", ""])
-    if recommendation:
+    if recommendation.get("status") == "NO_FEASIBLE_IDEA":
+        lines.extend([f"**没有通过初审的方向**　{_text(recommendation['reason'])}", ""])
+    elif recommendation:
         lines.extend([f"**推荐 {recommendation['recommended_hypothesis_id']}**　{_text(recommendation['reason'])}", ""])
+    ideas_file = root / "plan" / "hypotheses.md"
+    if (root / "plan" / "idea_pool.jsonl").is_file() and ideas_file.is_file():
+        link = Path(os.path.relpath(ideas_file, file.parent)).as_posix()
+        lines.extend([f"[查看 Idea 初审依据]({link})", ""])
     synthesis = plan.get("literature_synthesis", {}).get("summary")
     if synthesis:
         label = "设计依据" if task.get("constraints", {}).get("offline") else "文献综述"
@@ -287,7 +293,7 @@ def _write_optimization_outcome(lines, tree, nodes):
     confirmed = any(h["hypothesis_id"] == pilot["hypothesis_id"]
                     and h["status"] == "CONFIRMED_WITHIN_SCOPE" for h in tree["hypotheses"])
     lines.append("- 独立确认 · " + ("当前范围内获得支持" if confirmed else "尚无获得支持的独立确认结论"))
-    lines.append("- Pilot 依据开发数据选择方案。稳定性结论以独立确认及其随机种子范围为依据。")
+    lines.append("- Pilot 使用开发数据检验实际运行的候选。稳定性结论以独立确认及其随机种子范围为依据。")
 
 
 def _candidate_outcomes(lines, root, report, hypotheses, nodes, started_run_ids, *, optimization=False):

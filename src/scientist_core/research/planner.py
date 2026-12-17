@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 import re
+import unicodedata
 from difflib import SequenceMatcher
 from importlib.metadata import packages_distributions
 from pathlib import Path
@@ -112,6 +114,32 @@ OPTIMIZATION_HYPOTHESIS_SYSTEM = """你负责为用户的实际问题设计 2–
 选择 Worker 支持的方法并说明基线理由。朴素基线可以没有论文出处；无可核对的引文时相关引用留空。预算不足或不支持时如实说明。
 novelty_gap 填写实际性能缺口或尚待实测的问题。discovery_value 描述实验的决策信息价值。任务没有学术创新性要求。
 各方案给出相对基线的可证伪性能预测、判定阈值和失败条件。特征选择、预处理、采样与调参只在训练折内部进行，比较使用开发数据，确认集只用于预先冻结方案的独立检验。
+"""
+
+IDEA_CARD_SYSTEM = """你是 Research Planner，先为这个优化问题生成 2–4 张简短 Idea Card。
+每张聚焦一个具体问题和不同的解决机制。逐对比较核心机制，淘汰仅更换模型名称、超参数、数据集或表述的重复项。
+概述干预和可比对照，说明可以观察到的预测结果及否定思路的条件，简述所需数据类型、标签与执行能力。
+遵守硬约束和预算。引文只能使用输入里真实的 evidence_id 或 paper_id，缺乏依据时留空。
+本轮避免详细实验规格、下载地址、SHA、方法登记 ID、指标配方和统计方案。
+只返回 {"ideas": [...]}，每项按 idea_card_schema 填写。
+"""
+
+IDEA_REVIEW_SYSTEM = """你是 Research Planner 的 Idea Card 初审模式。完成每张卡的下列两步评估。
+先判断可行性，检查用户硬约束、数据类型和标签、执行能力、预算、泄漏风险、评估障碍和对照。
+明确硬性阻断为 INFEASIBLE，列明 blocking_issues，成功概率和性能价值为 null。缺少具体下载地址属于待查证。
+能解决的未决条件为 CONDITIONAL，没有明显阻断为 FEASIBLE。这两档的 blocking_issues 必须留空，待确认条件写入理由或风险。
+再评估通过门禁的卡片，填写 0–1 的主观成功概率与性能价值、成本档和风险，考虑机制依据、收益、验证难度与风险。
+优先从 FEASIBLE 中选出综合最优的一张。仅在没有 FEASIBLE 时考虑 CONDITIONAL。
+全部不可行则返回 NO_FEASIBLE_IDEA 和 null 推荐 ID。选中时返回 SELECTED，解释所选方案的取舍。
+引文限于输入证据。只返回符合 idea_review_schema 的对象，逐张评估，使用原有 ID。
+"""
+
+IDEA_EXPANSION_SYSTEM = """将 selected_idea 展开为一份完整、可执行的优化假设。
+只返回一个 hypothesis，保留 hypothesis_id。逐字复制 research_problem 到 research_question，
+proposed_mechanism 到 mechanism，将 prediction 和 falsification 分别写入单元素 predictions 和 falsification_criteria，
+并保持 related_evidence_ids 与 evidence_refs 一致。claim 和 scientific_claims 应把该预测与证伪条件变成可测量的判定。
+按能力目录补全可用数据、对照、方法和指标。使用相同留出划分和配对条件，特征选择、预处理和调参限于训练折。
+novelty_gap 描述待验证的性能缺口，discovery_value 描述实测带来的决策价值。使用合规的成熟方法即可。
 """
 
 RECOMMEND_SYSTEM = """你是 Research Planner 的假设评议模式。比较候选的创新证据、科学价值、可行性、成本和失败后的信息价值。
@@ -368,6 +396,156 @@ class ResearchPlanner:
         ]))
         return result
 
+    def generate_idea_cards(self, brief: ResearchBrief, synthesis: Mapping[str, Any],
+                            evidence: list[dict], experiment_catalog: Iterable[Mapping[str, Any]], *,
+                            data_rules: Iterable[Mapping[str, Any]] = ()) -> list[dict]:
+        """为优化初审生成轻量候选，只重试格式或候选契约错误。"""
+        context = self._idea_context(brief, synthesis, evidence, experiment_catalog, data_rules)
+        context["idea_card_schema"] = load_schema("idea_card")
+        for attempt in range(2):
+            response = self._ask(IDEA_CARD_SYSTEM, context)
+            try:
+                ideas = response.get("ideas")
+                self.validate_idea_cards(ideas, evidence)
+                return ideas
+            except ContractError as exc:
+                if attempt:
+                    raise
+                context["format_feedback"] = str(exc)
+
+    def review_idea_cards(self, brief: ResearchBrief, synthesis: Mapping[str, Any],
+                          evidence: list[dict], experiment_catalog: Iterable[Mapping[str, Any]],
+                          ideas: list[dict], *, data_rules: Iterable[Mapping[str, Any]] = ()) -> dict:
+        """独立初审整组卡片，代码校验通过可行性门禁的推荐。"""
+        context = self._idea_context(brief, synthesis, evidence, experiment_catalog, data_rules)
+        context.update(ideas=ideas, idea_review_schema=load_schema("idea_review"))
+        for attempt in range(2):
+            review = self._ask(IDEA_REVIEW_SYSTEM, context)
+            try:
+                self.validate_idea_review(review, ideas, evidence)
+                return review
+            except ContractError as exc:
+                if attempt:
+                    raise
+                context["format_feedback"] = str(exc)
+
+    @staticmethod
+    def _idea_context(brief, synthesis, evidence, experiment_catalog, data_rules) -> dict:
+        """给卡片生成和初审提供同一份简要事实与执行边界。"""
+        locality = {"source": "input:dataset", "format": brief.dataset_format} if brief.dataset_format else None
+        return {
+            "research_question": brief.research_question, "background": brief.background,
+            "domain": brief.domain, "budget": dict(brief.budget), "hard_constraints": dict(brief.hard_constraints),
+            "dataset_rules": list(data_rules), "task_dataset_input": locality,
+            "literature_synthesis": dict(synthesis),
+            "abstract_evidence": _compact([row for row in evidence if row.get("evidence_id")][:12], 470),
+            "paper_enrichment": _compact([row for row in evidence if row.get("paper_id")][:6], 560),
+            "dataset_catalog": [] if locality else [{
+                key: row[key] for key in ("dataset_id", "task_types", "modality", "target_name",
+                                          "rows", "license_status", "builtin_source")
+            } for row in dataset_catalog()],
+            "experiment_catalog": [] if locality else list(experiment_catalog),
+            "generated_experiment_capability": {
+                key: GENERATED_CAPABILITY[key] for key in ("executor_id", "scope")
+            },
+        }
+
+    @staticmethod
+    def validate_idea_cards(ideas, evidence: Iterable[Mapping[str, Any]]) -> None:
+        """生成和恢复时核对轻量字段、引文、ID 和明显重复的核心机制。"""
+        if not isinstance(ideas, list) or not 2 <= len(ideas) <= 4:
+            raise ContractError("优化任务需要 2–4 张 Idea Card")
+        valid_refs = _evidence_ids(evidence)
+        ids, mechanisms = set(), []
+        for idea in ideas:
+            validate_artifact("idea_card", idea, source="Planner Idea Card")
+            identifier = idea["hypothesis_id"]
+            if identifier in ids:
+                raise ContractError(f"重复 Idea ID · {identifier}")
+            if not set(idea["evidence_refs"]) <= valid_refs:
+                raise ContractError(f"{identifier} 引用了未知文献证据")
+            mechanism = "".join(c for c in unicodedata.normalize(
+                "NFKC", idea["proposed_mechanism"]).casefold() if c.isalnum())
+            if not mechanism or any(
+                mechanism == previous or (
+                    min(len(mechanism), len(previous)) >= 24
+                    and SequenceMatcher(None, mechanism, previous).ratio() >= 0.92
+                ) for previous in mechanisms
+            ):
+                raise ContractError(f"{identifier} 的核心机制为空或与其他 Idea 重复")
+            ids.add(identifier)
+            mechanisms.append(mechanism)
+
+    @staticmethod
+    def validate_idea_review(review: dict, ideas: list[dict], evidence: Iterable[Mapping[str, Any]]) -> None:
+        """防止漏审、错用分数或因高收益越过可行性优先规则。"""
+        validate_artifact("idea_review", review, source="Planner Idea Review")
+        if not set(review["evidence_refs"]) <= _evidence_ids(evidence):
+            raise ContractError("Idea 初审引用了未知文献证据")
+        assessments = review["idea_assessments"]
+        by_id = {row["hypothesis_id"]: row["feasibility_status"] for row in assessments}
+        if len(by_id) != len(assessments) or set(by_id) != {idea["hypothesis_id"] for idea in ideas}:
+            raise ContractError("Idea 初审必须逐张评估，每个原有 ID 恰好出现一次")
+        for row in assessments:
+            scores = (row["success_probability"], row["performance_value"])
+            if row["feasibility_status"] == "INFEASIBLE":
+                if not row["blocking_issues"] or scores != (None, None):
+                    raise ContractError(f"{row['hypothesis_id']} 不可行时须列出阻断原因，分数使用 null")
+            elif row["blocking_issues"] or not row["cost_level"] or any(
+                score is None or not math.isfinite(score) for score in scores
+            ):
+                raise ContractError(f"{row['hypothesis_id']} 通过可行性时须提供有效分数和成本档，阻断问题留空")
+        selected = review["recommended_hypothesis_id"]
+        eligible = next((status for status in ("FEASIBLE", "CONDITIONAL") if status in by_id.values()), None)
+        if eligible is None:
+            if review["status"] != "NO_FEASIBLE_IDEA" or selected is not None:
+                raise ContractError("全部 Idea 不可行时须返回 NO_FEASIBLE_IDEA")
+        elif review["status"] != "SELECTED" or by_id.get(selected) != eligible:
+            raise ContractError("推荐 ID 必须来自候选池中可行性最高的一档")
+
+    def expand_selected_idea(self, brief: ResearchBrief, synthesis: Mapping[str, Any],
+                             evidence: list[dict], experiment_catalog: Iterable[Mapping[str, Any]], *,
+                             selected_idea: Mapping[str, Any]) -> dict:
+        """用完整假设生成和退修流程展开唯一选中的卡片。"""
+        return self.generate_hypotheses(
+            brief, synthesis, evidence, experiment_catalog,
+            solution_optimization=True, selected_idea=selected_idea,
+        )[0]
+
+    @staticmethod
+    def validate_idea_expansion(hypotheses: list[dict], selected_idea: Mapping[str, Any]) -> None:
+        """生成和恢复时，确认完整假设仍保留获选卡片的研究承诺。"""
+        if not isinstance(hypotheses, list) or len(hypotheses) != 1:
+            raise ContractError("Idea 展开必须返回唯一一份完整假设")
+        item = hypotheses[0]
+        expected = {
+            "hypothesis_id": selected_idea["hypothesis_id"],
+            "research_question": selected_idea["research_problem"],
+            "mechanism": selected_idea["proposed_mechanism"],
+            "predictions": [selected_idea["prediction"]],
+            "falsification_criteria": [selected_idea["falsification"]],
+        }
+        for field, value in expected.items():
+            if item.get(field) != value:
+                raise PlannerError(f"Idea 展开必须保留所选卡片的 {field}", field)
+        if set(item["related_evidence_ids"]) != set(selected_idea["evidence_refs"]):
+            raise PlannerError("Idea 展开必须保留所选卡片的证据引用", "related_evidence_ids")
+
+    @staticmethod
+    def _validate_expanded_executor(candidate: dict, catalog: list[dict]) -> None:
+        """避免选中的唯一假设引用未登记或不匹配的原生能力。"""
+        executor = candidate["candidate_experiment_id"]
+        if executor == GENERATED:
+            return
+        entry = next((row for row in catalog if row["executor_id"] == executor), None)
+        if entry is None:
+            raise PlannerError("Idea 展开须使用当前可用的实验能力", "candidate_experiment_id")
+        if not (entry["dataset_ref"] in candidate["dataset_candidates"]
+                and entry["baseline_ref"] in candidate["baseline_candidates"]
+                and set(candidate["method_candidates"]) <= set(entry["method_refs"])
+                and set(candidate["metric_candidates"]) <= set(entry["metrics"])):
+            raise PlannerError("实验能力须支持展开假设的数据、对照、方法和指标", "candidate_experiment_id")
+
     def generate_hypotheses(
         self,
         brief: ResearchBrief,
@@ -381,10 +559,12 @@ class ResearchPlanner:
         innovation_frame: Mapping[str, Any] | None = None,
         solution_optimization: bool = False,
         require_claims: bool = True,
+        selected_idea: Mapping[str, Any] | None = None,
     ) -> List[Dict[str, Any]]:
         """生成并逐条校验有预测、反证条件和来源的候选假设。"""
         evidence_rows = list(evidence)
-        valid_ids = {row.get("evidence_id") or row.get("paper_id") for row in evidence_rows}
+        valid_ids = _evidence_ids(evidence_rows)
+        catalog = list(experiment_catalog)
         context = {
             "generated_experiment_capability": GENERATED_CAPABILITY,
             "registered_metrics": registered_metrics(),
@@ -414,19 +594,25 @@ class ResearchPlanner:
             "abstract_evidence": _compact([row for row in evidence_rows if row.get("evidence_id")][:12], 470),
             "paper_enrichment": _compact([row for row in evidence_rows if row.get("paper_id")][:6], 560),
             "dataset_catalog": [] if brief.dataset_format else dataset_catalog(),
-            "experiment_catalog": [] if brief.dataset_format else list(experiment_catalog),
+            "experiment_catalog": [] if brief.dataset_format else catalog,
             "direct_experiment_spec": dict(direct_spec) if direct_spec else None,
             "innovation_research_frame": dict(innovation_frame) if innovation_frame else None,
             "innovation_evidence_ids": sorted(str(item) for item in valid_ids if item),
         }
         if self.validation_feedback:
             context["previous_plan_validation_feedback"] = self.validation_feedback[:2000]
-        minimum_count = 1 if direct_experiment else 2 if solution_optimization else 3
+        expansion = selected_idea is not None
+        if expansion:
+            validate_artifact("idea_card", selected_idea)
+            context["selected_idea"] = dict(selected_idea)
+        minimum_count = 1 if direct_experiment or expansion else 2 if solution_optimization else 3
         validation_history = []
         skill_text = skill_context_for("PLAN", brief, purpose="hypothesis")
         for attempt in range(HYPOTHESIS_VALIDATION_REPAIRS + 1):
             system_prompt = HYPOTHESIS_SYSTEM
-            if solution_optimization:
+            if expansion:
+                system_prompt = IDEA_EXPANSION_SYSTEM + HYPOTHESIS_CONTRACT
+            elif solution_optimization:
                 system_prompt = OPTIMIZATION_HYPOTHESIS_SYSTEM + HYPOTHESIS_CONTRACT
             if direct_experiment:
                 system_prompt = (
@@ -441,8 +627,8 @@ class ResearchPlanner:
                 context["direct_experiment_requirements"] = {
                     "single_hypothesis": True,
                     "preserve_research_question_scope": True,
-                    "methods_must_come_from_catalog": [item for item in experiment_catalog],
-                    "metrics_supported_by_catalog": sorted({metric for item in experiment_catalog
+                    "methods_must_come_from_catalog": catalog,
+                    "metrics_supported_by_catalog": sorted({metric for item in catalog
                                                             for metric in item.get("metrics", [])}),
                     "changes_outside_user_requested_comparison": "forbidden",
                     "omitted_parameters": "use registered defaults shared by both arms",
@@ -489,7 +675,12 @@ class ResearchPlanner:
                     "previous_plan_validation_feedback，避免重复同一错误。只修正结构、资源或指标定义中不符合契约的字段，"
                     "保持用户研究问题、候选核心主张、目标现象、机制、数据边界及时间顺序约束。"
                 )
-            if attempt:
+            if attempt and expansion:
+                system_prompt += (
+                    "\n依据 format_feedback 修复唯一展开的假设。保留 selected_idea 的承诺与科学主张，"
+                    "返回仅含一个对象的 hypotheses 数组。"
+                )
+            elif attempt:
                 system_prompt += (
                     "上一轮部分候选未通过校验。严格按输入 format_feedback 指出的候选和字段修复，"
                     "参考 invalid_hypotheses 中的原始候选，保留 hypothesis_id 及其它有效内容；"
@@ -502,9 +693,11 @@ class ResearchPlanner:
             try:
                 if direct_experiment and (not isinstance(raw_hypotheses, list) or len(raw_hypotheses) != 1):
                     raise ContractError("DIRECT_EXPERIMENT 必须只生成一个用户指定假设")
+                if expansion and (not isinstance(raw_hypotheses, list) or len(raw_hypotheses) != 1):
+                    raise ContractError("Idea 展开必须返回唯一一份完整假设")
                 hypotheses, failures = self._validate_hypotheses(
                     raw_hypotheses, valid_ids, brief, minimum=minimum_count,
-                    require_claims=require_claims, allow_unreferenced=solution_optimization,
+                    require_claims=expansion or require_claims, allow_unreferenced=expansion or solution_optimization,
                 )
                 valid, designs = [], set()
                 for position, item in enumerate(hypotheses, start=1):
@@ -514,7 +707,10 @@ class ResearchPlanner:
                             innovation_frame=innovation_frame, direct_experiment=direct_experiment,
                             direct_spec=direct_spec, generated_direct=generated_direct,
                         )
-                        if solution_optimization:
+                        if expansion:
+                            self.validate_idea_expansion([candidate], selected_idea)
+                            self._validate_expanded_executor(candidate, context["experiment_catalog"])
+                        elif solution_optimization:
                             design = (candidate["candidate_experiment_id"],
                                       tuple(sorted(set(candidate["method_candidates"]))),
                                       " ".join(candidate["mechanism"].casefold().split())
@@ -576,7 +772,7 @@ class ResearchPlanner:
             if failures:
                 self._record_failures(context, failures, raw_hypotheses,
                                       validation_history, attempt,
-                                      direct_experiment=direct_experiment)
+                                      direct_experiment=direct_experiment, expansion=expansion)
                 if attempt >= HYPOTHESIS_VALIDATION_REPAIRS:
                     if len(valid) >= minimum_count:
                         return valid
@@ -834,7 +1030,7 @@ class ResearchPlanner:
         }
 
     @staticmethod
-    def _repair_guidance(error: str, field_path: str | None) -> str:
+    def _repair_guidance(error: str, field_path: str | None, *, preserve_idea=False) -> str:
         """按确定性错误类型给出候选级退修要求，保留已明确的科学边界。"""
         if "数据泄漏" in error:
             return (error + " 候选机制把评估折或测试折样本用于模型拟合、筛选、伪标签或阈值选择。"
@@ -848,19 +1044,23 @@ class ResearchPlanner:
                     "audit_labeled_fraction，用于从每个训练折冻结审计无标签池；比例必须在 0 和 1 之间。"
                     "评估折与测试集保持隔离，不得混入审计池。")
         if field_path:
+            if preserve_idea:
+                return error + f" 请修订字段 {field_path}，保留所选 Idea 与原有科学主张。"
             return (error + f" 请修订该候选的字段 {field_path}，保持其余有效内容与用户边界；"
                     "无法在该候选内修复时，用合规的替代候选替换。")
         return error[:1500]
 
     @staticmethod
-    def _candidate_repair_feedback(failures: list[dict], direct_experiment: bool) -> str:
+    def _candidate_repair_feedback(failures: list[dict], direct_experiment: bool, *, expansion=False) -> str:
         """把多个候选的校验失败整理为逐候选退修指令。"""
         lines = []
         for failure in failures:
             label = failure.get("hypothesis_id") or f"第{failure.get('index', '?')}个候选"
             guidance = ResearchPlanner._repair_guidance(
-                failure.get("error", ""), failure.get("field_path"))
+                failure.get("error", ""), failure.get("field_path"), preserve_idea=expansion)
             lines.append(f"- {label}：{guidance}")
+        if expansion:
+            return "请修复唯一展开的假设，并保持原 Idea 与科学主张。\n" + "\n".join(lines)
         count = "唯一的候选假设" if direct_experiment else "完整的 3–5 个候选假设"
         return ("以下候选未通过校验，请按候选逐条修复：\n" + "\n".join(lines)
                 + f"\n已通过校验的候选请原样保留，不要改动其研究内容；修复后仍须返回{count} JSON。")
@@ -877,10 +1077,10 @@ class ResearchPlanner:
     @staticmethod
     def _record_failures(context: dict, failures: list[dict], raw_hypotheses: Any,
                          validation_history: list[dict], attempt: int, *,
-                         direct_experiment: bool) -> None:
+                         direct_experiment: bool, expansion=False) -> None:
         """记录候选级失败，并生成下一次调用使用的定向退修反馈。"""
         context["format_feedback"] = ResearchPlanner._candidate_repair_feedback(
-            failures, direct_experiment)
+            failures, direct_experiment, expansion=expansion)
         paths = {failure.get("field_path") for failure in failures if failure.get("field_path")}
         if len(paths) == 1:
             context["validation_field_path"] = next(iter(paths))
@@ -2030,6 +2230,11 @@ class ResearchPlanner:
         if not isinstance(response, dict):
             raise PlannerError("model response must be a JSON object")
         return response
+
+
+def _evidence_ids(rows: Iterable[Mapping[str, Any]]) -> set[str]:
+    """收集输入中可引用的摘要证据与论文 ID。"""
+    return {row[key] for row in rows for key in ("evidence_id", "paper_id") if row.get(key)}
 
 
 def _compact(rows: Iterable[Mapping[str, Any]], max_chars: int) -> List[Dict[str, Any]]:

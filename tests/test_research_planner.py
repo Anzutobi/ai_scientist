@@ -1,6 +1,7 @@
 """Research Planner 的结构化结果、证据边界与调用预算测试。"""
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import datetime, timezone
 import json
 import sys
@@ -44,6 +45,167 @@ def hypothesis(identifier: str = "H1") -> dict:
         "discovery_value": {"score": 0.7, "reason": "Tests a controlled preprocessing factor."},
         "candidate_experiment_id": "iris_knn",
     }
+
+
+def optimization_cards(reference="EV_001") -> list[dict]:
+    """构造三个各有独立机制的优化方向。"""
+    cards = [
+        ("H1", "少数类漏判拉低不平衡数据上的整体分类质量。",
+         "根据训练折中的类别频数对损失加权，减少少数类训练偏差。",
+         "使用相同分类器比较类别加权与常规训练，保持留出划分一致。",
+         "类别加权将提升留出数据上的少数类召回率。",
+         "留出数据上的少数类召回率没有稳定提高。", "需要标签和足量少数类样本。", "CPU 支持按类加权"),
+        ("H2", "特征尺度差异干扰小样本分类模型的泛化。",
+         "在训练折内标准化特征，减少尺度差异对逻辑回归正则化的影响。",
+         "比较未标准化和标准化的逻辑回归，沿用相同数据划分。",
+         "标准化后在独立留出数据上的宏平均 F1 将提高。",
+         "配对确认显示宏平均 F1 的改善低于预登记阈值。", "需要多尺度的有标签表格数据。", "单机 CPU"),
+        ("H3", "小样本下直接监督训练难以学到通用表示。",
+         "使用大规模无标签数据预训练编码器，再从少量标签学习分类。",
+         "比较从头训练与预训练微调，沿用相同下游数据划分。",
+         "预训练方案在独立留出数据上的分类质量将提高。",
+         "预训练方案未提高独立留出数据上的分类质量。", "需要大规模无标签语料及标签。", "多个 GPU"),
+    ]
+    return [{
+        "hypothesis_id": identifier, "research_problem": problem, "proposed_mechanism": mechanism,
+        "approach_outline": outline, "prediction": prediction, "falsification": falsification,
+        "data_requirements": data, "execution_requirements": [resource],
+        "evidence_refs": [reference] if identifier == "H2" else [],
+    } for identifier, problem, mechanism, outline, prediction, falsification, data, resource in cards]
+
+
+def optimization_review(*, reference="EV_001", blocked=False) -> dict:
+    """模拟 Reviewer 逐一评议，条件候选具有更高估计收益。"""
+    assessments = []
+    for identifier, status, reason, probability, value in (
+        ("H1", "CONDITIONAL", "需核对少数类是否有足够的留出样本。", 0.90, 0.95),
+        ("H2", "FEASIBLE", "现有表格数据和 CPU 能力支持标准化对比。", 0.75, 0.82),
+        ("H3", "INFEASIBLE", "预算无法承担多 GPU 预训练。", None, None),
+    ):
+        if blocked:
+            status, reason, probability, value = "INFEASIBLE", "当前数据缺少所需标签。", None, None
+        assessments.append({
+            "hypothesis_id": identifier, "feasibility_status": status, "feasibility_reason": reason,
+            "blocking_issues": [reason] if status == "INFEASIBLE" else [],
+            "success_probability": probability, "performance_value": value,
+            "cost_level": "LOW" if identifier == "H2" else "HIGH",
+            "risks": ["实际改善幅度有待核验。"] if status != "INFEASIBLE" else [],
+        })
+    return {
+        "status": "NO_FEASIBLE_IDEA" if blocked else "SELECTED",
+        "recommended_hypothesis_id": None if blocked else "H2",
+        "reason": "当前数据和预算内没有可行方向。" if blocked else "现有数据和 CPU 可直接验证 H2。",
+        "risks": [], "evidence_refs": [] if blocked else [reference], "idea_assessments": assessments,
+    }
+
+
+def optimization_expansion(idea: dict) -> dict:
+    """构造能交给 Manager 的登记执行器假设。"""
+    result = hypothesis(idea["hypothesis_id"])
+    result.update(
+        candidate_experiment_id="sklearn.wine.v1", dataset_candidates=["sklearn.wine"],
+        baseline_candidates=["classification.logistic"], method_candidates=["classification.scaled_logistic"],
+        metric_candidates=["macro_f1"], claim="标准化逻辑回归的配对宏平均 F1 改善至少为 0.01。",
+        research_question=idea["research_problem"], mechanism=idea["proposed_mechanism"],
+        predictions=[idea["prediction"]], falsification_criteria=[idea["falsification"]],
+        related_evidence_ids=idea["evidence_refs"],
+    )
+    result["scientific_claims"][0].update(metric="macro_f1", statement=result["claim"])
+    return result
+
+
+class IdeaCardTests(unittest.TestCase):
+    """验证优化规划的实际生成、初审和单候选展开契约。"""
+
+    def setUp(self):
+        from scientist_core.research.catalog import CATALOG
+
+        self.brief = ResearchBrief("提高小样本表格分类的表现。", "machine-learning",
+                                   {"max_wall_minutes": 20}, {})
+        self.synthesis = {"summary": "Comparison of supervised approaches."}
+        self.evidence = [{"evidence_id": "EV_001", "paper_id": "paper-1"}]
+        self.catalog = CATALOG
+        self.ideas = optimization_cards()
+
+    def generate(self, ideas):
+        """通过生成入口执行同生产环境相同的候选校验。"""
+        planner = ResearchPlanner(lambda _: {"ideas": ideas})
+        return planner.generate_idea_cards(self.brief, self.synthesis, self.evidence, self.catalog)
+
+    def review(self, result):
+        """通过独立模型调用走可行性门禁。"""
+        planner = ResearchPlanner(lambda _: result)
+        return planner.review_idea_cards(self.brief, self.synthesis, self.evidence, self.catalog, self.ideas)
+
+    def test_generate_valid_cards_with_evidence_or_paper_id(self):
+        self.ideas[1]["evidence_refs"] = ["EV_001", "paper-1"]
+        self.assertEqual(self.generate(self.ideas), self.ideas)
+
+    def test_generation_rejects_invalid_inflated_or_repeated_cards(self):
+        for field, value in (("hypothesis_id", "H1"), ("evidence_refs", ["unknown"]),
+                             ("generated_plan", {}), ("scientific_claims", []),
+                             ("proposed_mechanism", self.ideas[0]["proposed_mechanism"] + "。"),
+                             ("proposed_mechanism", self.ideas[0]["proposed_mechanism"] + "执行")):
+            with self.subTest(field=field, value=value):
+                ideas = deepcopy(self.ideas)
+                ideas[1][field] = value
+                with self.assertRaises(ContractError):
+                    self.generate(ideas)
+        for ideas in (self.ideas[:1], [self.ideas[0], {"hypothesis_id": "H2"}]):
+            with self.assertRaises(ContractError):
+                self.generate(ideas)
+
+    def test_reviewer_prefers_feasibility_and_allows_unblocked_conditional(self):
+        review = optimization_review()
+        self.assertEqual(self.review(review)["recommended_hypothesis_id"], "H2")
+        review["idea_assessments"][1]["feasibility_status"] = "CONDITIONAL"
+        review["recommended_hypothesis_id"] = "H1"
+        self.assertEqual(self.review(review)["recommended_hypothesis_id"], "H1")
+        self.assertEqual(self.review(optimization_review(blocked=True))["status"], "NO_FEASIBLE_IDEA")
+
+    def test_reviewer_rejects_invalid_recommendations_and_assessments(self):
+        for identifier in ("H1", "H3", "H4"):
+            with self.subTest(recommendation=identifier), self.assertRaises(ContractError):
+                self.review({**optimization_review(), "recommended_hypothesis_id": identifier})
+        for field, value in (("hypothesis_id", "H2"), ("blocking_issues", ["没有标签"]),
+                             ("feasibility_status", "UNKNOWN"), ("success_probability", float("nan")),
+                             ("success_probability", -0.1), ("performance_value", 1.1),
+                             ("cost_level", None)):
+            with self.subTest(field=field, value=value), self.assertRaises(ContractError):
+                review = optimization_review()
+                review["idea_assessments"][0][field] = value
+                self.review(review)
+        for review in (optimization_review(), optimization_review(blocked=True)):
+            with self.subTest(review=review["status"]), self.assertRaises(ContractError):
+                review["idea_assessments"].pop()
+                self.review(review)
+        review = optimization_review(blocked=True)
+        with self.assertRaises(ContractError):
+            self.review({**review, "status": "SELECTED", "recommended_hypothesis_id": "H2"})
+
+    def test_expansion_reuses_hypothesis_and_claim_validation(self):
+        selected = self.ideas[1]
+        complete = optimization_expansion(selected)
+
+        def expand(candidates):
+            planner = ResearchPlanner(lambda _: {"hypotheses": deepcopy(candidates)})
+            return planner.expand_selected_idea(self.brief, self.synthesis, self.evidence, self.catalog,
+                                                selected_idea=selected)
+
+        result = expand([complete])
+        self.assertEqual(result, complete)
+        validate_artifact("hypothesis", result)
+        invalid_fields = [
+            ("hypothesis_id", "H1"), ("research_question", "改成另一个研究问题，偏离已选方向。"),
+            ("mechanism", self.ideas[0]["proposed_mechanism"]), ("predictions", [self.ideas[0]["prediction"]]),
+            ("falsification_criteria", [self.ideas[0]["falsification"]]), ("related_evidence_ids", ["paper-1"]),
+            ("candidate_experiment_id", "not.registered"), ("scientific_claims", []), ("metric_candidates", []),
+        ]
+        for field, value in invalid_fields:
+            with self.subTest(field=field), self.assertRaises(PlannerError):
+                expand([{**complete, field: value}])
+        with self.assertRaisesRegex(PlannerError, "唯一一份完整假设"):
+            expand([complete, optimization_expansion(self.ideas[0])])
 
 
 def forecasting_hypothesis(

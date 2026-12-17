@@ -13,12 +13,13 @@ import yaml
 from scientist_core import orchestrator
 from scientist_core.cli import build_parser
 from scientist_core.study_cli import _interview
-from scientist_core.contracts.loader import read_json, write_json_atomic, write_jsonl_atomic
+from scientist_core.contracts.loader import load_task, read_json, write_json_atomic, write_jsonl_atomic
 from scientist_core.research.intent import (DIRECT_EXPERIMENT, EXPERIMENTAL, EXPLORATORY, INNOVATION, KNOWLEDGE,
                                              REPRODUCTION, SOLUTION_OPTIMIZATION, select_research_mode)
 from scientist_core.research.models import ResearchBrief
-from scientist_core.stages.base import GateResult
+from scientist_core.stages.base import GateResult, StageContext, derive_verdict
 from scientist_core.stages.registry import build_registry
+from tests.test_research_planner import optimization_cards, optimization_expansion, optimization_review
 
 
 class ResearchIntentTests(unittest.TestCase):
@@ -194,45 +195,46 @@ class ResearchIntentTests(unittest.TestCase):
                 self.assertIn("理解否定、条件", system)
                 self.assertEqual(self.intent_calls()[-1]["question"], question)
 
-    def test_optimization_runs_comparable_pilots_then_confirms_one_candidate(self):
-        """通过生产 PLAN 和 EXP 阶段验证模式、可比 Pilot、确认预算及可读报告。"""
+    def optimization_response(self, messages, *, blocked=False):
+        """为优化测试提供三个卡片、一次独立初审和唯一展开结果。"""
+        system, payload = messages[0]["content"], json.loads(messages[-1]["content"])
+        if "研究意图判断模式" in system:
+            return {"mode": SOLUTION_OPTIMIZATION, "reason": "用户要求实测并比较已有方法。"}
+        if "protocol_review_kind" in payload:
+            return {"verdict": "APPROVED", "reason": "协议使用配对留出与登记评价器。", "issues": [], "evidence_refs": []}
+        if "文献综合模式" in system:
+            return {"summary": "已有方法可供比较，效果仍需实测。", "evidence_refs": [self.reference]}
+        if "idea_card_schema" in payload:
+            for field in ("candidate_schema", "generated_plan_schema", "builtin_metric_directions"):
+                self.assertNotIn(field, payload)
+            return {"ideas": optimization_cards(self.reference)}
+        if "idea_review_schema" in payload:
+            self.assertEqual(payload["ideas"], optimization_cards(self.reference))
+            return optimization_review(reference=self.reference, blocked=blocked)
+        if "selected_idea" in payload:
+            self.assertEqual(payload["selected_idea"], optimization_cards(self.reference)[1])
+            self.assertNotIn("ideas", payload)
+            return {"hypotheses": [optimization_expansion(payload["selected_idea"])]}
+        raise AssertionError(system[:200])
+
+    def optimization_calls(self):
+        """提取实际发送给模型的三个优化阶段，便于核对恢复调用次数。"""
+        keys = {"idea_card_schema", "idea_review_schema", "selected_idea"}
+        return [
+            key for call in self.chat.call_args_list
+            for key in keys.intersection(json.loads(call.args[0][-1]["content"]))
+        ]
+
+    def test_optimization_expands_one_idea_runs_pilot_and_confirms(self):
+        """通过生产 PLAN 与 EXP 验证唯一假设可通过 Worker 和 Supervisor 调度边界。"""
         from scientist_core.research.catalog import experiment_entry
         from scientist_core.research.claims import CLAIM_MODE_REQUIRED
         from scientist_core.research.dataset_constraints import parse_dataset_constraints
         from scientist_core.research.layout import overview_path
         from tests.test_research_manager import FakePlanner, FakeSupervisor
-        from tests.test_research_planner import hypothesis
 
         question = "我有一个类别不平衡的分类数据集，请尝试不同算法、采样和训练策略，选出更稳定的方案，不要求新算法。"
         entry = experiment_entry("sklearn.wine.v1")
-        proposals = []
-        methods = ("classification.decision_tree", "classification.random_forest", "classification.scaled_logistic")
-        for index, method in enumerate(methods, 1):
-            candidate = hypothesis(f"H{index}")
-            candidate.update(
-                claim=f"{method} improves Macro-F1 over plain logistic regression.",
-                mechanism=f"Fit and compare the registered {method} configuration.",
-                candidate_experiment_id=entry["executor_id"], dataset_candidates=[entry["dataset_ref"]],
-                baseline_candidates=[entry["baseline_ref"]], method_candidates=[method],
-                metric_candidates=["macro_f1"], related_evidence_ids=["ev-001"] if index == 2 else [],
-            )
-            candidate["scientific_claims"][0].update(statement=candidate["claim"], metric="macro_f1")
-            proposals.append(candidate)
-
-        def respond(messages):
-            system, payload = messages[0]["content"], json.loads(messages[-1]["content"])
-            if "研究意图判断模式" in system:
-                return {"mode": SOLUTION_OPTIMIZATION, "reason": "用户要求实测并比较已有方法。"}
-            if "protocol_review_kind" in payload:
-                return {"verdict": "APPROVED", "reason": "协议使用配对留出与登记评价器。", "issues": [], "evidence_refs": []}
-            if "文献综合模式" in system:
-                return {"summary": "已有方法可供比较，效果仍需实测。", "evidence_refs": ["ev-001"]}
-            if "设计 2–5 个" in system:
-                self.assertIn("朴素基线可以没有论文出处", system)
-                return {"hypotheses": proposals}
-            if "推荐优先验证" in system:
-                return {"recommended_hypothesis_id": "H1", "reason": "先测成本较低的树模型。"}
-            raise AssertionError(system[:200])
 
         class OptimizationPlanner(FakePlanner):
             def assess_dataset(self, *_):
@@ -253,7 +255,7 @@ class ResearchIntentTests(unittest.TestCase):
             def execute(self, research_id, spec, directory, pilot_directory=None):
                 """模拟 Supervisor 交付带可比划分摘要的核验结果。"""
                 result = super().execute(research_id, spec, directory, pilot_directory)
-                gain = 0.12 if spec["hypothesis_id"] == "H2" else 0.04
+                gain = 0.12
                 result["metrics"].update(baseline_macro_f1=0.70, candidate_macro_f1=0.70 + gain,
                                          delta_macro_f1=gain, improvement_macro_f1=gain)
                 result["pilot_comparison_sha256"] = "c" * 64
@@ -262,7 +264,7 @@ class ResearchIntentTests(unittest.TestCase):
         planner, supervisor = OptimizationPlanner(), OptimizationSupervisor()
         supervisor.evaluators = {entry["evaluator_ref"]: {"status": "APPROVED", "supported_metrics": entry["metrics"]}}
         self.chat.config = SimpleNamespace(model="optimization-test")
-        self.chat.side_effect = respond
+        self.chat.side_effect = self.optimization_response
         self.registry["EXP"] = build_registry(live=True, research=True)["EXP"]
         self.registry["DIAG"].run.return_value = GateResult()
         self.registry["WRITE"] = Mock()
@@ -285,19 +287,153 @@ class ResearchIntentTests(unittest.TestCase):
         self.assertEqual(read_json(run / "plan/research_mode.json")["mode"], SOLUTION_OPTIMIZATION)
         plan = read_json(run / "plan/research_plan.v1.json")
         self.assertEqual(plan["claim_contract"], CLAIM_MODE_REQUIRED)
-        self.assertEqual(len(plan["hypotheses"]), 3)
+        ideas = StageContext(run, {}, {}).read_jsonl("plan", "idea_pool.jsonl")
+        self.assertEqual(ideas, optimization_cards(self.reference))
+        self.assertEqual(plan["hypotheses"], [optimization_expansion(ideas[1])])
+        self.assertEqual(StageContext(run, {}, {}).read_jsonl("plan", "hypothesis_pool.jsonl"), plan["hypotheses"])
+        self.assertEqual(self.optimization_calls(), ["idea_card_schema", "idea_review_schema", "selected_idea"])
         self.assertFalse((run / "plan/innovation_discovery.json").exists())
         self.assertFalse((run / "plan/user_experiment_spec.json").exists())
         tree = read_json(run / "research/tree.json")
         self.assertEqual(tree["status"], "FEASIBILITY_COMPLETE", [h.get("failure_reason") for h in tree["hypotheses"]])
-        self.assertEqual(tree["budget"]["cells_used"], 10)
+        self.assertEqual([item["hypothesis_id"] for item in tree["hypotheses"]], ["H2"])
+        self.assertEqual(tree["budget"]["cells_used"], 8)
         self.assertEqual([(node["hypothesis_id"], node["spec"]["experiment_kind"]) for node in tree["nodes"]
-                          if node.get("spec")], [("H1", "PILOT"), ("H2", "PILOT"), ("H2", "CONFIRMATION")])
+                          if node.get("spec")], [("H2", "PILOT"), ("H2", "CONFIRMATION")])
         self.assertTrue(all("protocol_binding" in node["spec"] for node in tree["nodes"] if node.get("spec")))
+        self.assertTrue(all(node["status"] == "VERIFIED" for node in tree["nodes"] if node.get("spec")))
         report = overview_path(run, state).read_text(encoding="utf-8")
-        self.assertIn("同一比较范围内领先候选 · H2", report)
+        self.assertIn("进入确认的候选 · H2", report)
+        self.assertNotIn("领先候选", report)
         self.assertIn("独立确认 · 当前范围内获得支持", report)
         self.assertNotIn("新颖性审查淘汰", report)
+
+    def test_optimization_resumes_each_checkpoint_without_repeating_completed_calls(self):
+        """在每个检查点之后注入一次中断并比较恢复前后的只读产物。"""
+        self.chat.config = SimpleNamespace(model="optimization-test")
+        steps = ["idea_card_schema", "idea_review_schema", "selected_idea"]
+        checkpoint_paths = ("idea_pool.jsonl", "recommendation.json", "hypothesis_pool.jsonl")
+        for index, checkpoint in enumerate(checkpoint_paths):
+            with self.subTest(checkpoint=checkpoint):
+                root = self.run_dir("请实测能提高小样本分类性能的已有方法。")
+                plan_dir = root / "plan"
+                state = read_json(root / "state.json")
+                ctx = StageContext(root, load_task(root / "task.yaml"), {**state, "workflow": "research"})
+                self.chat.reset_mock()
+
+                def interrupted(messages):
+                    payload = json.loads(messages[-1]["content"])
+                    if index < 2 and steps[index + 1] in payload:
+                        raise RuntimeError("模拟中断")
+                    return self.optimization_response(messages)
+
+                self.chat.side_effect = interrupted
+                if index == 2:
+                    with patch("scientist_core.stages.research_plan._verify_public_sources",
+                               side_effect=OSError("模拟中断")) as verify:
+                        self.assertEqual(derive_verdict(self.registry["PLAN"].run(ctx).checks), "FAIL")
+                        verify.assert_called_once()
+                else:
+                    self.assertEqual(derive_verdict(self.registry["PLAN"].run(ctx).checks), "FAIL")
+                self.assertFalse((plan_dir / "research_plan.v1.json").exists())
+                saved = {name: (plan_dir / name).read_bytes() for name in checkpoint_paths[:index + 1]}
+                self.chat.reset_mock()
+                self.chat.side_effect = self.optimization_response
+                gate = self.registry["PLAN"].run(ctx)
+                self.assertNotEqual(derive_verdict(gate.checks), "FAIL", gate.checks)
+                self.assertEqual(self.optimization_calls(), steps[index + 1:])
+                self.assertEqual({name: (plan_dir / name).read_bytes() for name in saved}, saved)
+                self.assertEqual([item["hypothesis_id"] for item in
+                                  read_json(plan_dir / "research_plan.v1.json")["hypotheses"]], ["H2"])
+
+    def test_optimization_freezes_resolved_data_into_formal_plan(self):
+        """通用执行器展开后仍走实际 Resolver，正式计划保留来源核验结果。"""
+        self.chat.config = SimpleNamespace(model="optimization-test")
+        root = self.run_dir("请实测能提高小样本分类性能的已有方法。")
+        task = load_task(root / "task.yaml")
+        task["constraints"]["offline"] = True
+        state = read_json(root / "state.json")
+        ctx = StageContext(root, task, {**state, "workflow": "research"})
+
+        def respond(messages):
+            response = self.optimization_response(messages)
+            if "hypotheses" in response:
+                response["hypotheses"][0].update(
+                    candidate_experiment_id="python.generated.v1",
+                    generated_plan={
+                        "task_type": "classification",
+                        "dataset": {"ref": "sklearn.wine", "source": "discover:public", "format": "csv",
+                                    "target": "target"},
+                        "metrics": {"macro_f1": {"recipe": "macro_f1", "direction": "maximize"}},
+                    },
+                )
+            return response
+
+        self.chat.side_effect = respond
+        gate = self.registry["PLAN"].run(ctx)
+        self.assertNotEqual(derive_verdict(gate.checks), "FAIL", gate.checks)
+        raw = ctx.read_jsonl("plan", "hypothesis_pool.jsonl")[0]
+        expanded = ctx.read_json("plan", "research_plan.v1.json")["hypotheses"][0]
+        self.assertEqual(raw["generated_plan"]["dataset"]["source"], "discover:public")
+        frozen = expanded["generated_plan"]["dataset"]
+        self.assertEqual(frozen["source"], "builtin:sklearn.wine")
+        record = ctx.read_json("plan", "dataset_sources.json")["H2"]
+        self.assertEqual(frozen["source_metadata"]["source_id"], record["selected_source_id"])
+
+    def test_no_feasible_idea_pauses_at_plan(self):
+        """没有通过初审的卡片时，保留阻断理由并停止到 EXP 的转换。"""
+        self.chat.config = SimpleNamespace(model="optimization-test")
+        self.chat.side_effect = lambda messages: self.optimization_response(messages, blocked=True)
+        root = self.run_dir("请实测能提高小样本分类性能的已有方法。")
+        state = orchestrator.run(root, self.registry, research=True)
+        self.assertEqual((state["stage"], state["status"]), ("PLAN", "WAITING_HUMAN"))
+        gate = read_json(root / "gates/02_plan.json")
+        self.assertEqual(gate["checks"][0]["id"], "NO_FEASIBLE_IDEA")
+        self.assertIn("缺少所需标签", gate["checks"][0]["detail"])
+        recommendation = read_json(root / "plan/recommendation.json")
+        self.assertEqual(recommendation["status"], "NO_FEASIBLE_IDEA")
+        self.assertIsNone(recommendation["recommended_hypothesis_id"])
+        for name in ("hypothesis_pool.jsonl", "research_plan.v1.json"):
+            self.assertFalse((root / "plan" / name).exists())
+        self.assertEqual(self.optimization_calls(), ["idea_card_schema", "idea_review_schema"])
+        self.registry["EXP"].run.assert_not_called()
+
+    def test_optimization_keeps_legacy_plan_or_hypothesis_pool(self):
+        """旧优化任务只有正式计划或完整假设池时，沿用既有假设和推荐。"""
+        from scientist_core.contracts.loader import now_iso
+
+        for formal_plan in (False, True):
+            with self.subTest(formal_plan=formal_plan):
+                self.chat.config = SimpleNamespace(model="optimization-test")
+                self.chat.side_effect = self.optimization_response
+                self.chat.reset_mock()
+                root = self.run_dir("请实测能提高小样本分类性能的已有方法。")
+                plan_dir = root / "plan"
+                task = load_task(root / "task.yaml")
+                state = read_json(root / "state.json")
+                write_json_atomic(plan_dir / "research_mode.json", {
+                    "mode": SOLUTION_OPTIMIZATION, "reason": "旧任务已识别为优化研究。",
+                })
+                complete = optimization_expansion(optimization_cards(self.reference)[1])
+                if formal_plan:
+                    write_json_atomic(plan_dir / "research_plan.v1.json", {
+                        "schema_version": 1, "research_id": state["run_id"], "research_question": task["question"],
+                        "hypotheses": [complete], "created_at": now_iso(),
+                        "literature_synthesis": {"summary": "沿用已保存的优化计划。", "research_gaps": [],
+                                                 "unknowns": [], "evidence_refs": [self.reference]},
+                    })
+                else:
+                    write_jsonl_atomic(plan_dir / "hypothesis_pool.jsonl", [complete])
+                recommendation = {"recommended_hypothesis_id": "H2", "reason": "旧流程保留的推荐。",
+                                  "risks": [], "evidence_refs": [self.reference]}
+                write_json_atomic(plan_dir / "recommendation.json", recommendation)
+                ctx = StageContext(root, task, {**state, "workflow": "research"})
+                gate = self.registry["PLAN"].run(ctx)
+                self.assertNotEqual(derive_verdict(gate.checks), "FAIL", gate.checks)
+                self.assertEqual(read_json(plan_dir / "research_plan.v1.json")["hypotheses"], [complete])
+                self.assertEqual(read_json(plan_dir / "recommendation.json"), recommendation)
+                self.assertEqual(self.optimization_calls(), [])
+                self.assertFalse((plan_dir / "idea_pool.jsonl").exists())
 
     def test_optimizer_ranks_only_same_verified_scope_and_honors_minimization(self):
         """绝对分数更低但来自不同留出划分的候选不进入同组排名。"""
