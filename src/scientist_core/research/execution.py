@@ -39,15 +39,17 @@ from .intent import SOLUTION_OPTIMIZATION, load_research_mode
 from .layout import filesystem_path
 from .planner import PlannerError
 from .protocol_management import verify_binding
-from .resources import prepare_resources, scale_experiment_split, verify_resources
+from .resources import (prepare_resources, resource_budget_problems, runtime_capacity_problems,
+                        scale_experiment_split, verify_resources)
 from .worker_container import IsolationError, WorkerContainer, execution_mode
 from .worker_agent import prepare_implementation
+from .worker_environment import EnvironmentUnavailable
 
 SOURCE_FILES = ("worker.py", "worker_agent.py", "supervisor_bridge.py", "execution.py", "manager.py", "catalog.py")
 
 GENERATED_FILES = ("generated_worker.py", "generated_runner.py", "generated_evaluator.py", "resources.py",
                    "data_intervention.py", "experiment_procedure.py", "observation_artifacts.py",
-                   "worker_container.py", "backends.py")
+                   "worker_environment.py", "worker_container.py", "backends.py")
 
 
 class ExecutionError(RuntimeError):
@@ -225,11 +227,30 @@ class SupervisorAdapter:
             raise ExecutionError("FAILED_POLICY", "ErrorAnalysis artifacts were quarantined by Supervisor")
         return receipt
 
+    def _task_budget(self) -> dict | None:
+        """读取冻结任务的资源预算；直接执行测试没有任务文件时返回空。"""
+        if not self.input_run or not (self.input_run / "task.yaml").is_file():
+            return None
+        from .budget import effective_task
+
+        try:
+            return effective_task(self.input_run).get("budget")
+        except (ContractError, ValueError):
+            return None
+
     def _execute_generated(self, research_id: str, spec: dict, directory: Path, pilot: Path | None,
                            metric_revision: Path | None = None) -> dict:
         """冻结数据和评价定义，再运行 Worker 自行编写的训练实现。"""
         config = spec.get("generated_plan")
         validate_artifact("generated_plan", config)
+        requirements = config.get("compute_requirements")
+        if isinstance(requirements, dict):
+            budget = self._task_budget()
+            resource_problems = runtime_capacity_problems(requirements)
+            if budget:
+                resource_problems = [*resource_budget_problems(requirements, budget), *resource_problems]
+            if resource_problems:
+                raise ExecutionError("FAILED_CONDITIONS", "RESOURCE_BLOCKED · " + "；".join(resource_problems))
         metrics = [spec["primary_metric"], *spec["secondary_metrics"]]
         methods = experiment_arms(spec)
         if (spec.get("task_type") != config["task_type"] or spec["dataset_ref"] != config["dataset"]["ref"]
@@ -299,7 +320,15 @@ class SupervisorAdapter:
                 metric_revision, directory, spec, references,
             )
             if not reused:
-                train(directory, spec, manifest, profile, self.generated_chat, deadline, pilot, self.max_repairs, container)
+                previous = pilot or metric_revision
+                environment_options = {"offline": self.offline}
+                if previous is not None:
+                    previous_environment = previous / "code" / "worker_environment.json"
+                    if previous_environment.is_file():
+                        environment_options["preferred_interpreter"] = read_json(
+                            previous_environment).get("interpreter")
+                train(directory, spec, manifest, profile, self.generated_chat, deadline, pilot,
+                      self.max_repairs, container, environment_options=environment_options)
             if metric_revision:
                 write_json_atomic(directory / "metric_revision_inputs.json", {
                     "source_run_id": metric_revision.name,
@@ -310,7 +339,7 @@ class SupervisorAdapter:
                 write_json_atomic(cell / "evaluator/reference.json", reference)
         except (subprocess.TimeoutExpired, TimeoutError) as exc:
             raise ExecutionError("TIMED_OUT", "通用训练或资源准备超时") from exc
-        except (WorkerRepairExhausted, IsolationError) as exc:
+        except (WorkerRepairExhausted, IsolationError, EnvironmentUnavailable) as exc:
             raise ExecutionError("FAILED_CONDITIONS", str(exc)) from exc
         except (GeneratedWorkerError, ArithmeticError, OSError, TypeError, ValueError) as exc:
             raise ExecutionError("FAILED_ENGINEERING", str(exc)) from exc

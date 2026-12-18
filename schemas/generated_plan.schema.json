@@ -92,6 +92,14 @@
    }
   }},
   "packages": {"type": "array", "maxItems": 20, "uniqueItems": true, "items": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,79}$"}},
+  "environment": {
+   "type": "object", "additionalProperties": false,
+   "properties": {
+    "requirements": {"type": "array", "maxItems": 20, "uniqueItems": true,
+      "items": {"type": "string", "minLength": 1, "maxLength": 160}},
+    "python": {"type": "string", "minLength": 1, "maxLength": 40}
+   }
+  },
   "compute_requirements": {
    "type": "object", "additionalProperties": false,
    "required": ["cpu_cores", "memory_gb", "disk_gb", "gpu", "wall_seconds"],

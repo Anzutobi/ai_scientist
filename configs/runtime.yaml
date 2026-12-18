@@ -1,2 +1,4 @@
 # Worker code executes in this environment. Use docker for isolation or local to use this project's Python environment.
 worker_execution: local
+# New experiment environments are collected here. Existing suitable Python environments are reused first.
+environment_root: environments

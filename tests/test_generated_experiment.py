@@ -405,6 +405,49 @@ def predict(train_rows, test_rows, seed, resources, observations_dir):
                 self.assertEqual(inputs["weights"], [[1.0, 2.0], [3.0, 4.0]])
 
 
+class ResourceBudgetTests(unittest.TestCase):
+    """执行前按 task.budget 和实际宿主容量核对计划资源。"""
+
+    def test_resource_blocked_before_creating_run_directory(self):
+        from scientist_core.research.execution import ExecutionError
+
+        spec = {
+            "schema_version": 1, "experiment_id": "EXP001-H1", "hypothesis_id": "H1",
+            "experiment_kind": "PILOT", "research_question": "Does a large model reduce error?",
+            "executor_id": GENERATED, "dataset_ref": "test.external", "split_ref": "generated-holdout-v1",
+            "evaluator_ref": "generated.metrics.v1", "task_type": "regression",
+            "primary_metric": "mae", "secondary_metrics": [], "metric_directions": {"mae": "minimize"},
+            "seeds": [42], "resource_budget": {"max_wall_seconds": 60, "max_evaluator_calls": 1},
+            "controls": {"same_data_split": True, "paired_seed": True},
+            "promotion_conditions": ["Lower error."], "stop_conditions": ["Stop on budget."],
+            "source_plan_version": "RP_v1",
+            "generated_plan": {
+                "task_type": "regression",
+                "dataset": {"ref": "test.external", "source": "local:public.csv", "format": "csv", "target": "y"},
+                "metrics": {"mae": {"recipe": "mae", "direction": "minimize"}},
+                "compute_requirements": {"cpu_cores": 10 ** 6, "memory_gb": 10 ** 6, "disk_gb": 0,
+                                         "gpu": "required", "wall_seconds": 60},
+            },
+            "groups": [
+                {"group_id": "baseline", "description": "基线", "method": "mean"},
+                {"group_id": "candidate", "description": "大模型", "method": "large"},
+            ],
+            "comparisons": [{"comparison_id": "C1", "reference_group": "baseline",
+                             "target_group": "candidate", "role": "primary"}],
+            "baseline_ref": "mean", "method_ref": "large",
+        }
+        with TemporaryDirectory(prefix="science-budget-") as temporary:
+            root = Path(temporary)
+            adapter = SupervisorAdapter(BUNDLED_SUPERVISOR, offline=True, trusted_generated=True,
+                                        input_run=root)
+            directory = root / "would-run"
+            with self.assertRaises(ExecutionError) as raised:
+                adapter.execute("research-budget", spec, directory)
+            self.assertEqual(raised.exception.status, "FAILED_CONDITIONS")
+            self.assertIn("RESOURCE_BLOCKED", str(raised.exception))
+            self.assertFalse(directory.exists())
+
+
 class GeneratedMetricTests(unittest.TestCase):
     """检查结构化指标和错误公式的评分边界。"""
 

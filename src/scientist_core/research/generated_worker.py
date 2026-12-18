@@ -90,13 +90,15 @@ def _interpreter() -> str:
     return str(Path(configured).expanduser().resolve()) if configured else sys.executable
 
 
-def _start(args: list[str], folder: Path, log_path: Path, deadline: float) -> int:
+def _start(args: list[str], folder: Path, log_path: Path, deadline: float,
+           interpreter: str | None = None) -> int:
     """在限定时限与工作目录内启动训练入口并落盘日志。"""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("Worker 实验时限已用尽")
     with log_path.open("wb") as log:
-        result = subprocess.run([_interpreter(), "-I", "-X", "utf8", *args], env=_environment(), cwd=folder,
+        result = subprocess.run([interpreter or _interpreter(), "-I", "-X", "utf8", *args],
+                                env=_environment(), cwd=folder,
                                 stdout=log, stderr=subprocess.STDOUT, timeout=remaining)
     return result.returncode
 
@@ -407,7 +409,8 @@ def _review_custom_source(steps: list[dict], source: str, chat, deadline: float)
 
 
 def train(directory: Path, spec: dict, manifest: dict, profile: dict, chat, deadline: float,
-          pilot: Path | None, max_repairs: int, container: WorkerContainer | None) -> None:
+          pilot: Path | None, max_repairs: int, container: WorkerContainer | None,
+          environment_options: dict | None = None) -> None:
     """执行每个臂的源码，失败时保留原始代码和日志供模型修复。"""
     if not chat and pilot is None:
         raise GeneratedWorkerError("通用 Worker 需要共享 LLM 接口")
@@ -415,8 +418,12 @@ def train(directory: Path, spec: dict, manifest: dict, profile: dict, chat, dead
     code_dir = directory / "code"
     attempts = code_dir / "attempts"
     attempts.mkdir()
-    packages = spec["generated_plan"].get("packages", [])
-    check = """
+    spec_packages = spec["generated_plan"].get("packages", [])
+    options = environment_options or {}
+    interpreter = None
+    if container:
+        packages = spec_packages
+        check = """
 import importlib.metadata as metadata
 import importlib.util
 import json
@@ -428,12 +435,24 @@ versions = {name: {dist: metadata.version(dist) for dist in distributions.get(na
             for name in names if name not in missing}
 print(json.dumps({"python": sys.version.split()[0], "versions": versions, "missing": missing}))
 """
-    log = code_dir / "dependencies.log"
-    status = (container.run(["-c", check, *packages], log, deadline) if container
-              else _start(["-c", check, *packages], directory, log, deadline))
-    if status:
-        raise GeneratedWorkerError("无法读取训练环境 · " + _tail(log).strip())
-    environment = json.loads(log.read_text(encoding="utf-8"))
+        log = code_dir / "dependencies.log"
+        status = container.run(["-c", check, *packages], log, deadline)
+        if status:
+            raise GeneratedWorkerError("无法读取训练环境 · " + _tail(log).strip())
+        environment = json.loads(log.read_text(encoding="utf-8"))
+    else:
+        from .worker_environment import prepare_worker_environment
+
+        preferred = options.get("preferred_interpreter")
+        if pilot and not preferred:
+            pilot_environment = pilot / "code/worker_environment.json"
+            if pilot_environment.is_file():
+                preferred = read_json(pilot_environment).get("interpreter")
+        environment, interpreter = prepare_worker_environment(
+            spec, deadline, offline=bool(options.get("offline")),
+            preferred_interpreter=preferred,
+        )
+        packages = environment.get("imports") or spec_packages
     if environment["missing"]:
         raise GeneratedWorkerError("训练环境缺少依赖 · " + ", ".join(environment["missing"]))
     if container:
@@ -524,7 +543,7 @@ print(json.dumps({"python": sys.version.split()[0], "versions": versions, "missi
                 status["source"] = "CHECKED"
                 write_json_atomic(progress_path, progress)
                 for cell in cells:
-                    _train_cell(cell, version, spec, manifest, attempt, deadline, container)
+                    _train_cell(cell, version, spec, manifest, attempt, deadline, container, interpreter)
             except (GeneratedWorkerError, SyntaxError) as exc:
                 if status["source"] == "CHECKED":
                     status["execution"] = "FAILED"
@@ -557,7 +576,7 @@ print(json.dumps({"python": sys.version.split()[0], "versions": versions, "missi
 
 
 def _train_cell(cell: Path, source: Path, spec: dict, manifest: dict, attempt: int, deadline: float,
-                container: WorkerContainer | None) -> None:
+                container: WorkerContainer | None, interpreter: str | None = None) -> None:
     """启动实际训练并由控制器生成源码、输入和预测的绑定记录。"""
     folder = cell / "worker"
     generated = folder / "generated_experiment.py"
@@ -578,7 +597,7 @@ def _train_cell(cell: Path, source: Path, spec: dict, manifest: dict, attempt: i
     if container:
         status = _train_in_container(container, folder, runner, log, deadline)
     else:
-        status = _start([str(runner), str(folder)], folder, log, deadline)
+        status = _start([str(runner), str(folder)], folder, log, deadline, interpreter)
     if status or not output.is_file():
         raise GeneratedWorkerError(_tail(log) or f"训练进程退出码 {status}")
     try:

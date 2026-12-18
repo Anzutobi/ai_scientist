@@ -57,7 +57,7 @@ dataset.source 可用支持平台的公开直达 HTTPS 文件、builtin:<登记�
 内置数据由加载器生成 CSV，使用 format=csv、target=target，按已登记的真实字段写入输入列，可省略 features。
 input:dataset 仅在 task_dataset_input 存在时使用，沿用其 format，目标列由用户背景或已知数据结构确定。
 本地 legacy 引用 local:相对路径须来自用户背景的明确声明。公开镜像须对应同一版本。不将目标别名或泄漏标签的列列为 features。
-assets 每项含 name、source，可选 revision、sha256、license；使用明确文件链接提供权重、tokenizer 等。packages 为 Python 导入名列表，例如发行包 scikit-learn 的导入名是 sklearn。
+assets 每项含 name、source，可选 revision、sha256、license；使用明确文件链接提供权重、tokenizer 等。packages 为 Worker 实际 import 的模块名，例如发行包 scikit-learn 的导入名是 sklearn。需要新安装依赖或固定版本时在 environment.requirements 写 PEP 508 约束（如 ctgan>=0.10、torch>=2.0）；系统优先复用已有环境，必要时才在统一目录创建独立虚拟环境并冻结版本。
 compute_requirements 用 cpu_cores、memory_gb、disk_gb、gpu(none/optional/required) 和 wall_seconds 声明预计资源需求；程序按任务资源预算核定是否值得尝试。
 metrics 为指标名到定义的映射，含 recipe、direction，可附 description。内置分类 accuracy、macro_f1、balanced_accuracy；class_precision 和 class_recall 需要指定编码正类 positive_label。回归 mae/rmse；结构化 exact_match；聚类 ari/nmi/silhouette。
 内置指标由系统样例核验；不要为内置指标提供 checks。selection_stability_jaccard 要求各组按同一训练子采样方案报告特征集合，由评分器计算两两 Jaccard。
@@ -138,6 +138,23 @@ def resource_budget_problems(requirements: dict | None, budget: dict | None) -> 
     if (isinstance(wall_seconds, (int, float)) and not isinstance(wall_seconds, bool)
             and isinstance(wall_minutes, (int, float)) and wall_seconds > wall_minutes * 60):
         problems.append(f"预计训练时间 {wall_seconds:g} 秒超过预算 {wall_minutes:g} 分钟")
+    return problems
+
+
+def runtime_capacity_problems(requirements: dict | None, capacity: dict | None = None) -> list[str]:
+    """核对当前宿主实际可提供的 CPU、内存、磁盘和 GPU，防止规划超出运行条件。"""
+    if not isinstance(requirements, dict) or not requirements:
+        return []
+    available = capacity or runtime_capacity()
+    problems = []
+    for key, cap_key, label in (("cpu_cores", "cpu_cores", "CPU"), ("memory_gb", "memory_gb", "内存"),
+                                ("disk_gb", "disk_free_gb", "磁盘")):
+        value = requirements.get(key)
+        if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and value > available.get(cap_key, 0)):
+            problems.append(f"{label}需求 {value:g} 超过运行环境可用 {available.get(cap_key, 0):g}")
+    if requirements.get("gpu") == "required" and int(available.get("gpu_count", 0)) < 1:
+        problems.append("实验需要 GPU，但当前运行环境未检测到可用 GPU")
     return problems
 
 

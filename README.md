@@ -89,7 +89,7 @@ Iris 示例对比 KNN 与随机森林、标准化逻辑回归。Diabetes 示例�
 python -m scientist_core demo generated
 ~~~
 
-`demo pretrained` 演示公开小型 BERT 权重的冻结对照与微调，要求训练解释器安装 PyTorch、Transformers 和 safetensors。聚类与其他自定义方法使用通用 Python 后端。先按[通用 Worker 运行环境](docs/10-first-workflow.md#通用-worker-运行环境)准备含所需依赖的本地 Docker 镜像。
+`demo pretrained` 演示公开小型 BERT 权重的冻结对照与微调，要求训练解释器安装 PyTorch、Transformers 和 safetensors。聚类与其他自定义方法使用通用 Python 后端。本地执行模式会优先复用满足依赖要求的已有环境，缺失依赖时在项目统一的 `environments/` 中准备并冻结虚拟环境；使用 Docker 执行模式时仍需先按[通用 Worker 运行环境](docs/10-first-workflow.md#通用-worker-运行环境)准备含所需依赖的本地镜像。
 
 ~~~powershell
 $env:SCIENTIST_WORKER_IMAGE = "你的本地训练镜像名或 ID"
@@ -104,7 +104,7 @@ python -m scientist_core study --data "D:\我的数据\samples.csv"
 
 在研究背景补充目标列和特征含义。平台把数据副本存到这次运行的 `inputs/dataset`，任务协议用校验和标识输入，Planner 用 `input:dataset` 引用。移动完整运行目录时保留该副本，继续运行无需原文件路径。旧的 `local:相对路径` 用法仍支持，路径需由用户在背景中声明，授权目录由各自的 `SCIENTIST_RESOURCE_ROOT` 提供。
 
-新指标可以用执行器支持的评价配方或经过多组样例验证的数值公式。当前公式仅适用于逐样本公式求均值；新算法、全局统计或需要额外标签的指标须接入经过测试和登记的可信 Evaluator。通用 Worker 在只读、禁网络的容器内运行，只可读取本组输入和冻结资产。控制器保留源码、依赖版本、镜像 ID、训练日志和预测哈希。独立 Supervisor 在宿主环境核验结果。
+新指标可以用执行器支持的评价配方、经过多组样例验证的数值公式，或由科学定义、数据采集要求与 Metric Builder 组成的通用指标生命周期生成。定义通过审核后，系统按输入契约汇总观测：已有评价输入由控制器提供，新观测由 Worker 保存到 `observations/`（JSON、CSV、NumPy、Parquet），控制器据此生成带路径、摘要、分组和种子的 `observation_manifest.json`，Builder 再依据实际产物生成 Adapter 与实现。指标实现继续经过独立 Validator 和 Implementation Reviewer。通用 Worker 可编写任意数量实验组的自定义 Python 实现，确认实验复用通过核验的源码、资源和环境。控制器保留源码、依赖版本、环境摘要、训练日志和预测哈希。独立 Supervisor 在宿主环境核验结果。
 
 ### 首次配置
 
@@ -117,7 +117,7 @@ python -m scientist_core study --data "D:\我的数据\samples.csv"
 ### Planner、Worker 与 Manager 如何协作
 
 - **Planner** 从带原文位置的文献证据提出候选、设计评估条件，结合本实验的指标方向、基线、可比 benchmark 和已核验数据判断下一步。
-- **Worker** 在内置路线训练登记模型。在通用路线读取冻结的数据和资产，编写基线与候选的完整 Python 训练代码，执行并按日志修复。确认实验复用通过核验的源码、资源和依赖版本。
+- **Worker** 在内置路线训练登记模型。在通用路线读取冻结的数据和资产，按协议为任意数量的实验组编写完整 Python 训练代码，可产出新的科研观测文件并在实际失败后按日志修复。系统优先复用满足依赖要求的已有 Python 环境；确需新环境时在统一目录 `environments/` 中构建独立虚拟环境并冻结版本。确认实验复用通过核验的源码、资源和环境。
 - **Supervisor** 负责可信评价、产物核验和审计。确认实验沿用预实验的模型代码，在预留数据上重复验证。
 - **Manager** 筛选可执行候选、分配预算和维护研究树。每个 VERIFIED run 依次产生 RunAssessment 和 ResearchDecision；Manager 校验目标、证据、预算与协议，再执行当前分支续跑或结束。跨方向切换和衍生假设进入 `WAITING_HUMAN` 后才可启动。
 

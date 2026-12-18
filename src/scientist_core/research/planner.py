@@ -7,7 +7,6 @@ import math
 import re
 import unicodedata
 from difflib import SequenceMatcher
-from importlib.metadata import packages_distributions
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
@@ -29,6 +28,7 @@ from .metric_registry import (METRIC_CONSTRUCTS, approved_metric_definitions, en
 from .models import ResearchBrief
 from .resources import (GENERATED, GENERATED_CAPABILITY, generated_entry, validate_dataset_source,
                         validate_local_sources)
+from .worker_environment import normalize_import_package
 
 ChatJson = Callable[[List[Dict[str, str]]], Dict[str, Any]]
 HYPOTHESIS_VALIDATION_REPAIRS = 2
@@ -99,7 +99,9 @@ feasibility、performance_value、discovery_value 各含 0–1 的 score 和理�
 不得添加 schema 未知字段，不要给未发现的模型或数据编造链接。
 candidate_experiment_id 可以使用登记目录、python.generated.v1 或 unsupported。related_evidence_ids 只能引用输入证据 ID。
 登记 sklearn 后端用于受控表格分类或回归。需要自定义实现或聚类时使用 python.generated.v1，
-提供 generated_plan；packages 填 Python 导入名，例如 scikit-learn 的导入名为 sklearn。baseline_candidates 和 method_candidates 使用独立于执行后端的科学方法标识。
+提供 generated_plan；packages 填 Worker 会导入的 Python 模块名，例如 scikit-learn 的导入名为 sklearn。
+需要新安装依赖或固定版本时，在 generated_plan.environment.requirements 写 PEP 508 依赖，例如 ctgan>=0.10、torch>=2.0；系统会先复用满足要求的已有环境，只有必要时才在统一环境目录构建新虚拟环境并冻结版本。baseline_candidates 和 method_candidates 使用独立于执行后端的科学方法标识。
+generated_plan.compute_requirements 应声明 cpu_cores、memory_gb、disk_gb、gpu（none/optional/required）和 wall_seconds 的预计资源需求，供程序按任务预算与运行环境核对。
 若设计包含多个比较组，method_candidates 须列出全部非基线方法名，后续 groups 和 comparisons 从这些候选中登记。
 若提供了 task_dataset_input，可执行实验必须使用它。dataset_catalog 描述数据身份、别名与本机表示，experiment_catalog 描述执行器和方法。
 使用已登记的本机表示时按 dataset_catalog 中的 dataset_id 和 builtin_source 填写。数据尚待解析时，以确认过的名称或 ID 作为 ref，source 填 discover:public。
@@ -1415,7 +1417,24 @@ class ResearchPlanner:
                     not isinstance(item, str) or not item.strip() for item in packages):
                 raise PlannerError("generated_plan.packages 须为 Python 包名的字符串数组",
                                    "generated_plan.packages")
-            config["packages"] = _normalize_import_packages(packages)
+            requirements = []
+            config["packages"] = _normalize_import_packages(packages, requirements)
+            environment = config.get("environment")
+            if environment is not None and not isinstance(environment, dict):
+                raise PlannerError("generated_plan.environment 须为对象", "generated_plan.environment")
+            environment = dict(environment or {})
+            declared = environment.get("requirements", [])
+            if not isinstance(declared, list) or any(
+                    not isinstance(item, str) or not item.strip() for item in declared):
+                raise PlannerError("environment.requirements 须为依赖声明字符串数组",
+                                   "generated_plan.environment.requirements")
+            merged = list(dict.fromkeys([*declared, *requirements]))
+            if merged:
+                environment["requirements"] = merged
+            if environment:
+                config["environment"] = environment
+            else:
+                config.pop("environment", None)
             validate_artifact("generated_plan", config, source="Planner resources")
             validate_dataset_source(config["dataset"], brief.dataset_format, pending=True)
             validate_local_sources(config, brief.background)
@@ -2703,29 +2722,14 @@ def _normalize_endpoints(hypothesis: dict, registered: list[str], primary: str) 
     }
 
 
-def _normalize_import_packages(packages: list[str]) -> list[str]:
-    """把模型给出的发行包名映射到 Worker 实际执行的 Python 导入名。"""
-    modules_by_distribution = {
-        distribution.lower().replace("_", "-"): module
-        for module, names in packages_distributions().items()
-        for distribution in names
-    }
-    known_imports = {
-        "beautifulsoup4": "bs4", "imbalanced-learn": "imblearn", "pillow": "PIL",
-        "pyyaml": "yaml", "scikit-learn": "sklearn", "sentence-transformers": "sentence_transformers",
-    }
+def _normalize_import_packages(packages: list[str], requirements: list[str] | None = None) -> list[str]:
+    """把发行包名或版本声明映射到 Worker 导入名，并收集需要安装的约束。"""
     normalized = []
     for package in packages:
-        distribution = package.lower().replace("_", "-")
-        module = modules_by_distribution.get(
-            distribution, known_imports.get(distribution, package.replace("-", "_")),
-        )
-        if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", module):
-            module = module.split(".", 1)[0]
-        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", module):
-            raise ContractError(f"依赖 {package} 没有可用的 Python 导入名")
-        normalized.append(module)
-    return list(dict.fromkeys(normalized))
+        module = normalize_import_package(package, requirements)
+        if module not in normalized:
+            normalized.append(module)
+    return normalized
 
 
 def _normalized_quote_source(text: str) -> str:
