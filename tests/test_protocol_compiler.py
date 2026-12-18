@@ -1,10 +1,75 @@
 """Protocol compiler validates design invariants and preregistered statistics."""
 from __future__ import annotations
 
+import copy
+import json
 import unittest
+from unittest.mock import Mock
+
+import pytest
+
+from scientist_core.contracts.loader import ContractError, read_json, validate_artifact
+from scientist_core.research.catalog import experiment_entry
+from scientist_core.research.models import ResearchBrief
+from scientist_core.research.planner import ResearchPlanner
+from scientist_core.research.protocol_management import ProtocolManagement
 
 from scientist_core.research.protocol_compiler import compile_protocol, default_statistical_plan, protocol_issues
 from tests.test_research_manager import experiment, plan_fixture
+
+
+@pytest.mark.parametrize("case", ["unknown_input", "unknown_operation", "mixed_leak", "scientific", "scientific_revision"])
+def test_planner_compiler_and_experiment_review(tmp_path, case):
+    """从 Planner 草案走到真实的版本审核，核对审稿调用与最终执行门禁。"""
+    spec = experiment("PILOT", [42])
+    spec["statistical_plan"] = default_statistical_plan(spec)
+    steps = [{"operation": "fit_estimator", "method": "knn", "input": ["training_fold"], "output": "model"},
+             {"operation": "predict", "method": "knn", "input": ["model", "evaluation_fold"], "output": "prediction"}]
+    spec["experimental_procedure"] = {arm: {"description": "Paired classifier", "steps": copy.deepcopy(steps)}
+                                      for arm in ("baseline", "candidate")}
+    candidate = spec["experimental_procedure"]["candidate"]["steps"]
+    if case == "unknown_input":
+        candidate[0]["input"] += ["unknown"]
+    elif case == "unknown_operation":
+        candidate.append({"operation": "unregistered_transform", "method": "transform",
+                          "input": ["prediction"], "output": "transformed"})
+    elif case == "mixed_leak":
+        candidate[0]["input"] += ["unknown", "reference_labels"]
+
+    hypothesis = plan_fixture()["hypotheses"][0]
+    brief = ResearchBrief(spec["research_question"], "ML", {}, {})
+    planner = ResearchPlanner(lambda _: copy.deepcopy(spec))
+    draft = planner.design_pilot(brief, hypothesis, "research-001", [experiment_entry("iris_knn")], "EXP001-H1", "PILOT")
+    if case == "unknown_operation":
+        with pytest.raises(ContractError):
+            validate_artifact("experiment", draft)
+    chat = Mock(return_value={"verdict": "APPROVED", "reason": "设计能回答问题。", "issues": []})
+    protocol = ProtocolManagement(tmp_path, {}, {"question": brief.research_question}, chat, "fixture")
+    protocol.charter()
+    chat.reset_mock()
+    if case == "scientific_revision":
+        chat.return_value = {"verdict": "NEEDS_REVISION", "reason": "当前对照无法回答机制问题。",
+                             "issues": [{"field": "experimental_procedure", "reason": "相同步骤无法检验处理效应。",
+                                         "action": "请登记试验处理差异。"}]}
+    record = protocol.experiment(draft, hypothesis, {}, [], [], None, [])
+    assert read_json(tmp_path / record["path"]) == record
+    if case == "mixed_leak":
+        chat.assert_not_called()
+        assert (record["integrity_status"], record["execution_status"]) == ("BLOCKED", "BLOCKED")
+        same_step = [item for item in record["rule_issues"] if item["field"].endswith("candidate.steps.0")]
+        assert {item["category"] for item in same_step} == {"integrity", "execution_finding"}
+    else:
+        chat.assert_called_once()
+        payload = json.loads(chat.call_args.args[0][-1]["content"])
+        if case.startswith("scientific"):
+            compilation = payload["context"]["protocol_compilation"]
+            assert compilation["status"] == "REVIEW"
+            expected = "APPROVED" if case == "scientific" else "NEEDS_REVISION"
+            assert (record["scientific_verdict"], record["execution_status"], record["verdict"]) == (expected, "SUPPORTED", expected)
+        else:
+            assert record["scientific_verdict"] == "APPROVED"
+            assert all(item["category"] == "execution_finding" for item in payload["machine_findings"])
+            assert (record["execution_status"], record["verdict"]) == ("BLOCKED", "NEEDS_REVISION")
 
 
 class ProtocolCompilerTests(unittest.TestCase):

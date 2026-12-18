@@ -4,6 +4,8 @@ from __future__ import annotations
 from copy import deepcopy
 import re
 
+from ..contracts.loader import load_schema
+
 ARMS = ("baseline", "candidate")
 INPUT_ROLES = {
     "training_fold": {"training"}, "training_labels": {"training"},
@@ -92,17 +94,21 @@ def bind_imputation_inputs(procedure: dict) -> dict:
     return procedure
 
 
-def procedure_problems(procedure: dict, *, registered_inputs: dict[str, set[str]] | None = None,
-                       integrity_fields: set[str] | None = None) -> list[tuple[str, str]]:
-    """核对两臂的操作流，将具体问题交回实验协议审核。"""
-    problems = []
+def procedure_findings(procedure: dict, *, registered_inputs: dict[str, set[str]] | None = None) -> list[dict]:
+    """编译步骤时逐条区分数据泄漏、执行错误和需由审稿人判断的科学问题。"""
+    findings = []
+    operations = load_schema("experiment")["definitions"]["procedure_step"]["properties"]["operation"]["enum"]
+
+    def report(field, reason, category="execution_finding"):
+        findings.append({"field": field, "reason": reason, "category": category})
+
     registered_inputs = registered_inputs or {}
     for arm in (*ARMS, *(("control",) if "control" in procedure else ())):
         path = f"experimental_procedure.{arm}"
         plan = procedure.get(arm)
         if not isinstance(plan, dict):
             if any(isinstance(procedure.get(name), dict) for name in ARMS):
-                problems.append((path, "请提供结构化的步骤及其输入输出"))
+                report(path, "请提供结构化的步骤及其输入输出")
             continue
         artifacts = dict(INPUT_ROLES)
         artifacts.update({name: set(roles) for name, roles in registered_inputs.items()})
@@ -114,47 +120,43 @@ def procedure_problems(procedure: dict, *, registered_inputs: dict[str, set[str]
         for index, step in enumerate(plan["steps"]):
             field = f"{path}.steps.{index}"
             op, inputs, output = step["operation"], step["input"], step["output"]
+            if op not in operations:
+                report(field + ".operation", f"执行器未登记操作 {op}，请映射到受支持的步骤或报告能力不足")
             outputs = [output, *step.get("additional_outputs", [])]
             weights = step.get("parameters", {}).get("ensemble_weights")
             if isinstance(weights, list) and len(weights) > 1 and all(weight == weights[0] for weight in weights):
                 if arm == "candidate" and step["method"] == "weighted_ensemble":
-                    problems.append((field, "所有成员使用相同权重，归一化后无法改变相对贡献"))
+                    report(field, "所有成员使用相同权重，归一化后无法改变相对贡献", "scientific_finding")
             if op in {"inject_label_noise", "inject_missingness", "downsample_classes"}:
-                problems.append((field, "配对数据干预必须由控制器在两臂之前统一执行"))
+                report(field, "配对数据干预必须由控制器在两臂之前统一执行")
             unknown = [name for name in inputs if name not in artifacts]
-            if unknown:
-                problems.append((field, f"输入 {', '.join(unknown)} 未由控制器或此前步骤提供"))
-                continue
-            if set(outputs) & artifacts.keys() or len(outputs) != len(set(outputs)):
-                problems.append((field, "输出名称重复或覆盖已有产物，请为每个产物使用新名称"))
-                continue
-            roles = set().union(*(artifacts[name] for name in inputs))
-            upstream = set(inputs).union(*(dependencies[name] for name in inputs))
+            known = [name for name in inputs if name in artifacts]
+            roles = set().union(*(artifacts[name] for name in known))
             phase = step.get("phase")
             definition = step.get("definition", "")
             if (phase == "training" and isinstance(definition, str)
                     and EVALUATION_SOURCE.search(definition) and TRAINING_USE.search(definition)
                     and not EXPLICIT_EXCLUSION.search(definition)):
-                problems.append((field + ".definition",
-                                 "训练机制的文字定义涉及评估折或测试集；训练、伪标签与阈值选择只能使用当前训练折数据"))
-                if integrity_fields is not None:
-                    integrity_fields.add(field + ".definition")
+                report(field + ".definition",
+                       "训练机制的文字定义涉及评估折或测试集；训练、伪标签与阈值选择只能使用当前训练折数据", "integrity")
             if "reference" in roles and op not in EVALUATOR_OPERATIONS:
-                problems.append((field, "留出集标签只供独立评分，不能供模型或预处理使用"))
-                if integrity_fields is not None:
-                    integrity_fields.add(field)
+                report(field, "留出集标签只供独立评分，不能供模型或预处理使用", "integrity")
             if (op in TRAINING_OPERATIONS or phase == "training") and roles & {"evaluation", "reference"}:
-                problems.append((field, "训练步骤只能访问训练折及由训练折得到的产物"))
-                if integrity_fields is not None:
-                    integrity_fields.add(field)
+                report(field, "训练步骤只能访问训练折及由训练折得到的产物", "integrity")
             if op in {"impute", "select_features"} and "evaluation" in roles:
                 fitted_on_training = any(
-                    "training" in artifacts[name] and "evaluation" not in artifacts[name] for name in inputs
+                    "training" in artifacts[name] and "evaluation" not in artifacts[name] for name in known
                 )
-                if not fitted_on_training:
-                    problems.append((field, "留出折只能应用训练折已拟合的插补器或选择器"))
-                    if integrity_fields is not None:
-                        integrity_fields.add(field)
+                if not fitted_on_training and not unknown:
+                    report(field, "留出折只能应用训练折已拟合的插补器或选择器", "integrity")
+            if unknown:
+                report(field, f"输入 {', '.join(unknown)} 未由控制器或此前步骤提供")
+            repeated = bool(set(outputs) & artifacts.keys() or len(outputs) != len(set(outputs)))
+            if repeated:
+                report(field, "输出名称重复或覆盖已有产物，请为每个产物使用新名称")
+            if unknown or repeated:
+                continue
+            upstream = set(inputs).union(*(dependencies[name] for name in inputs))
             if op == "fit_estimator":
                 models.add(output)
             if op == "predict" or (op == "custom" and phase == "inference"
@@ -164,7 +166,7 @@ def procedure_problems(procedure: dict, *, registered_inputs: dict[str, set[str]
                     undeclared = sorted(upstream & custom_training_outputs)
                     detail = ("若这些自定义训练产物确为模型，在生产步骤设置 parameters.produces_model=true："
                               + "、".join(undeclared)) if undeclared else "引用 fit_estimator 或自定义模型训练步骤的输出"
-                    problems.append((field + ".input", f"预测必须使用此前步骤拟合的模型。{detail}"))
+                    report(field + ".input", f"预测必须使用此前步骤拟合的模型。{detail}")
                 if "evaluation" in roles:
                     used_models.update(prediction_models)
             if op in EVALUATOR_OPERATIONS and roles == {"training"}:
@@ -182,5 +184,14 @@ def procedure_problems(procedure: dict, *, registered_inputs: dict[str, set[str]
             detail = ("未使用的模型产物：" + "、".join(unused)) if used_models else (
                 "留出折输出预测应使用 predict，或在 custom 推理步骤设置 parameters.produces_predictions=true"
             )
-            problems.append((path, f"训练的模型须用于留出折推理或训练折诊断。{detail}"))
-    return problems
+            report(path, f"训练的模型须用于留出折推理或训练折诊断。{detail}")
+    return findings
+
+
+def procedure_problems(procedure: dict, *, registered_inputs: dict[str, set[str]] | None = None,
+                       integrity_fields: set[str] | None = None) -> list[tuple[str, str]]:
+    """为只读取字段和原因的调用者保留原接口。"""
+    findings = procedure_findings(procedure, registered_inputs=registered_inputs)
+    if integrity_fields is not None:
+        integrity_fields.update(item["field"] for item in findings if item["category"] == "integrity")
+    return [(item["field"], item["reason"]) for item in findings]

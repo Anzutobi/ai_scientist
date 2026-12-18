@@ -15,6 +15,7 @@ import functools
 import hashlib
 import json
 import os
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable
@@ -100,6 +101,11 @@ def schemas_dir() -> Path:
 
 @functools.lru_cache(maxsize=None)
 def load_schema(artifact: str) -> Dict[str, Any]:
+    """草案允许提出新操作，正式清单沿用执行器登记的操作枚举。"""
+    if artifact == "experiment_draft":
+        schema = deepcopy(load_schema("experiment"))
+        schema["definitions"]["procedure_step"]["properties"]["operation"] = {"type": "string", "pattern": r"\S"}
+        return schema
     filename = SCHEMA_FILES.get(artifact)
     if filename is None:
         raise ContractError(f"unknown artifact: {artifact}")

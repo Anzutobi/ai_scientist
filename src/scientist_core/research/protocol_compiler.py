@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from .claims import coverage_issues
-from .experiment_procedure import procedure_problems
+from .experiment_procedure import procedure_findings
 from .metric_registry import endpoint_problem
 
 
@@ -69,6 +69,8 @@ def compile_protocol(spec: dict, hypothesis: dict, metric_directions: dict,
             **({"labeled_subset": {"training"}} if "labeled_subset" not in produced else {}),
             **({"labeled_subset_labels": {"training"}} if "labeled_subset_labels" not in produced else {}),
         }
+    if spec.get("executor_id") == "python.generated.v1":
+        registered_inputs.update({f"assets/{item['name']}": {"asset"} for item in generated_plan.get("assets", [])})
     steps = {arm: body["steps"] for arm, body in procedure.items() if isinstance(body, dict)}
     mechanism = []
     if steps and isinstance(plan, dict):
@@ -80,28 +82,38 @@ def compile_protocol(spec: dict, hypothesis: dict, metric_directions: dict,
     diagnostics = {arm: [d for step in sequence for d in step.get("diagnostics", [])]
                    for arm, sequence in steps.items()}
     checks = []
-    def record(name, problems, applicable):
-        """区分程序核验、失败和草案未提供该结构三种状态。"""
-        pairs = [(item["field"], item["reason"]) if isinstance(item, dict) else item for item in problems]
-        checks.append({"check": name, "status": "FAIL" if pairs else "PASS" if applicable else "NOT_APPLICABLE",
-                       "issues": [{"field": field, "reason": detail} for field, detail in pairs]})
+    def record(name, problems, applicable, category="execution_finding"):
+        """保留每条诊断的来源分类，需科学裁决的发现单独标记。"""
+        items = [{"category": category, **item} if isinstance(item, dict)
+                 else {"category": category, "field": item[0], "reason": item[1]} for item in problems]
+        status = "PASS" if applicable else "NOT_APPLICABLE"
+        if items:
+            status = "FAIL" if any(item["category"] != "scientific_finding" for item in items) else "REVIEW"
+        checks.append({"check": name, "status": status, "issues": items})
     record("primary_endpoint", [("primary_endpoint", endpoint)] if endpoint else [], hypothesis.get("primary_endpoint"))
     record("paired_design", design, spec.get("controls"))
-    integrity_fields = set()
-    record("data_lineage", procedure_problems(procedure, registered_inputs=registered_inputs,
-                                              integrity_fields=integrity_fields), steps)
-    record("mechanism", mechanism, steps and plan)
+    lineage = procedure_findings(procedure, registered_inputs=registered_inputs)
+    record("data_lineage", lineage, steps)
+    record("mechanism", mechanism, steps and plan, "scientific_finding")
     record("claim_coverage", coverage_issues(hypothesis, spec, entry) if entry else [], bool(entry))
     record("statistical_plan", statistics, plan)
-    return {"schema_version": 1, "status": "FAILED" if any(c["issues"] for c in checks) else "PASSED",
-            "checks": checks, "integrity_fields": sorted(integrity_fields),
+    statuses = {check["status"] for check in checks}
+    return {"schema_version": 2, "status": "FAILED" if "FAIL" in statuses else "REVIEW" if "REVIEW" in statuses else "PASSED",
+            "checks": checks, "integrity_fields": sorted({item["field"] for item in lineage if item["category"] == "integrity"}),
             "step_outputs": outputs, "declared_diagnostics": diagnostics,
             "registered_inputs": {name: sorted(roles) for name, roles in registered_inputs.items()}}
 
 
 def protocol_issues(compilation: dict) -> list[dict]:
-    """收集编译问题，交由协议审核按字段退修。"""
-    return [item for check in compilation["checks"] for item in check["issues"]]
+    """展平诊断；历史编译记录按当时保留的完整性字段分类。"""
+    findings = []
+    for check in compilation["checks"]:
+        for item in check["issues"]:
+            if "category" not in item:
+                category = "integrity" if item["field"] in compilation.get("integrity_fields", ()) else "execution_finding"
+                item = {**item, "category": category}
+            findings.append(item)
+    return findings
 
 
 def validate_ml_manifest(spec: dict, hypothesis: dict, previous: dict | None, entry: dict | None) -> int:
@@ -136,6 +148,10 @@ def validate_ml_manifest(spec: dict, hypothesis: dict, previous: dict | None, en
         raise PlannerError(problem, "experimental_procedure.control")
     if spec["executor_id"] == GENERATED and spec.get("generated_plan") != hypothesis.get("generated_plan"):
         raise PlannerError("generated_plan 与已审核的评价方案不一致", "generated_plan")
+    if (spec["executor_id"] == GENERATED and spec["experiment_kind"] == "PILOT"
+            and not all(isinstance(spec.get("experimental_procedure", {}).get(arm), dict)
+                        for arm in ("baseline", "candidate"))):
+        raise PlannerError("通用 Python Pilot 的两臂均须提供结构化算法步骤", "experimental_procedure")
     if problem := endpoint_problem(hypothesis, entry["metric_directions"]):
         raise PlannerError(problem, "primary_endpoint")
     endpoint = hypothesis.get("primary_endpoint")

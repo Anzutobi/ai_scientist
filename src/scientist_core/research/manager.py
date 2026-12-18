@@ -1038,7 +1038,7 @@ class ExperimentManager:
                     if feedback and feedback.get("simplification"):
                         base = {key: value for key, value in feedback["draft"].items() if key != "protocol_binding"}
                         spec = {**base, "experimental_procedure": spec.get("experimental_procedure")}
-                        validate_artifact("experiment", spec, source="简化后的 Pilot 协议")
+                        validate_artifact("experiment_draft", spec, source="简化后的 Pilot 协议")
             except (PlannerError, ContractError) as exc:
                 if revised_draft is not None:
                     self._reject_human_revision(tree, hypothesis, review, "protocol_rule", str(exc))
@@ -1097,11 +1097,12 @@ class ExperimentManager:
                     spec, hypothesis, spec.get("metric_directions", {}),
                     claim_entry=claim_entry,
                 )
-                structural_problems = [(item["field"], item["reason"])
-                                       for item in protocol_issues(compilation)]
-                if structural_problems:
-                    field, reason = structural_problems[0]
-                    raise PlannerError(reason, field)
+                findings = protocol_issues(compilation)
+                for finding in findings:
+                    if finding["category"] != "scientific_finding":
+                        raise PlannerError(finding["reason"], finding["field"])
+                if findings:
+                    raise PlannerError(f"此设计需要 Reviewer 判断：{findings[0]['reason']}", findings[0]["field"])
                 break
             problems = []
             cells = 0

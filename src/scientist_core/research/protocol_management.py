@@ -29,14 +29,14 @@ from .metric_definition import (METRIC_DEFINITION_REVIEW, METRIC_IMPLEMENTATION_
 from .metric_implementation import assert_validation_approval, verify_implementation
 from .metric_registry import (endpoint_problem, get_metric_definition, is_registered, metric_storage_key,
                               publish_metric_definition, verified_metric_source)
-from .protocol_compiler import compile_protocol
+from .protocol_compiler import compile_protocol, protocol_issues
 from .human_constraints import apply_protocol_updates, matches_update, pointer_parts
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
 from .scientific_protocol import (DesignPending, assess_mapping, load_review, manifest_mismatch,
                                   ml_capabilities, science_reference, validate_design, verify_scientific_record)
 
 RULESET = "protocol-rules-v2"
-REVIEW_PROMPT_VERSION = "protocol-review-v25"
+REVIEW_PROMPT_VERSION = "protocol-review-v26"
 METRIC_REVIEW_KINDS = {METRIC_DEFINITION_REVIEW, METRIC_IMPLEMENTATION_REVIEW}
 EXPERIMENT_STAGES = ("PILOT", "CONFIRMATION")
 EXPERIMENT_DERIVED_FIELDS = frozenset({
@@ -827,6 +827,8 @@ class ProtocolManagement:
         """为 Manager 提供可锁定的批准凭证，所有上游对象各自引用。"""
         if any(item["verdict"] != "APPROVED" for item in (charter, evaluation, record)):
             raise ContractError("协议生效需要三级审核均通过")
+        if record.get("execution_status") == "BLOCKED" or record.get("integrity_status") == "BLOCKED":
+            raise ContractError("执行清单仍有未解决的执行或完整性问题，不能生成批准凭证")
         binding = {"status": "ACTIVE", "version": record["version"], "path": record["path"],
                    "record_sha256": digest(record), "draft_sha256": record["draft_sha256"],
                    "charter_sha256": digest(charter), "evaluation_sha256": digest(evaluation),
@@ -995,12 +997,9 @@ class ProtocolManagement:
             spec, hypothesis, spec.get("metric_directions", {}),
             claim_entry=registry_entry(registry, hypothesis["hypothesis_id"]),
         )
-        for check in compilation["checks"]:
-            for item in check["issues"]:
-                finding = issue(item["field"], item["reason"], "按执行器编译诊断修订清单")
-                if item["field"] not in compilation["integrity_fields"]:
-                    finding["category"] = "execution_finding"
-                problems = [*problems, finding]
+        blockers = [{**item, "action": "按执行器编译诊断修订清单"}
+                    for item in protocol_issues(compilation) if item["category"] != "scientific_finding"]
+        problems = [*problems, *blockers]
         old = previous["spec"] if previous else {}
         amendment_request = None
         if previous:
@@ -1149,7 +1148,7 @@ class ProtocolManagement:
                                  if row["paper_id"] not in known)]
         record = self._versioned("experiment", hypothesis["hypothesis_id"], spec, evidence, problems, context,
                                  hypothesis=hypothesis)
-        if not reference and user_spec is not None and not human_review and spec.get("executor_id") != GENERATED and not problems and record["verdict"] in {"NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED"}:
+        if not reference and user_spec is not None and not human_review and spec.get("executor_id") != GENERATED and not problems and compilation["status"] == "PASSED" and record["verdict"] in {"NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED"}:
             record["suggestions"] = record.get("issues", [])
             record["issues"] = []
             record["verdict"] = "APPROVED"
@@ -1425,7 +1424,7 @@ class ProtocolManagement:
                         and (item["field"], item["reason"], item["action"])
                         == (old["field"], old["reason"], old["action"])
                     ), None)
-                if original is None or item["category"] == "platform_capability":
+                if original is None or item["category"] in {"platform_capability", "execution_finding"}:
                     accepted.append(item)
                     continue
                 if (not isinstance(follow_up, dict) or follow_up.get("previous_issue_id") != original
@@ -1569,7 +1568,8 @@ class ProtocolManagement:
             "review_input_sha256": digest({"kind": kind, "draft": draft, "charter": charter,
                                            "context": context, "evidence": evidence, "issues": problems}),
         }
-        machine = [item for item in problems if item.get("category") == "execution_finding"]
+        machine = [item for item in problems if item["category"] == "execution_finding"
+                   or (kind == "experiment" and item["category"] == "platform_capability")]
         fatal = [item for item in problems if item not in machine]
         if fatal:
             problems = fatal
@@ -1599,6 +1599,7 @@ class ProtocolManagement:
             payload["machine_findings"] = machine
         if context.get("scientific_protocol"):
             reviewer += ("\n逐项核对执行草案是否完整落实已批准科学协议，包括各组实际方法、数据、"
+            reviewer += "\n机器执行问题会阻止冻结。请独立判断科学设计，并针对这些问题说明清单如何修订。"
                          "测量、主张、采样、分析及领域细节。任何遗漏或语义改变须指出并阻止执行。")
         if kind == "charter":
             reviewer += (
@@ -1632,6 +1633,7 @@ class ProtocolManagement:
             reviewer += (
                 "\n核对 draft.experimental_procedure 规定的实际训练、比较和评价步骤，方法名称本身不能代替步骤。"
                 "approved_evaluator 与 approved_evaluation 给出已通过的指标身份和定义，split_contract 描述程序强制的划分。"
+                "\nprotocol_compilation 中的 scientific_finding 是待判断的科学问题。结合研究目标决定是否退修。"
                 "无需草案重复已经由控制器实施的步骤；仍要检查数据、对照及拟执行流程能否检验假设。"
                 "若 context.controller_data_interventions 非空，控制器按种子在各组进入 Worker 前执行同一份干预，"
                 "留存实际掩码和阈值并核对输入哈希。只审查已声明机制和参数能否回答问题，不要求重写注入代码。"

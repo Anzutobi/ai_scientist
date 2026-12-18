@@ -2105,13 +2105,9 @@ class ResearchPlanner:
                        source_plan_version="RP_v1", experiment_id=experiment_id,
                        experiment_kind=kind, research_question=brief.research_question)
         payload.pop("protocol_binding", None)
-        validate_artifact("experiment", payload, source="Planner PilotSpec")
+        validate_artifact("experiment_draft", payload, source="Planner PilotSpec")
         if kind == "PILOT" and payload.get("experimental_procedure"):
             payload["experimental_procedure"] = bind_imputation_inputs(payload["experimental_procedure"])
-        if (kind == "PILOT" and payload["executor_id"] == GENERATED
-                and not all(isinstance(payload.get("experimental_procedure", {}).get(arm), dict)
-                            for arm in ("baseline", "candidate"))):
-            raise PlannerError("通用 Python Pilot 的两臂均须提供结构化算法步骤", "experimental_procedure")
         return payload
 
     def revise_metric_definition(self, hypothesis: dict, definition: dict, request: dict) -> dict:
