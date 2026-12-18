@@ -227,7 +227,9 @@ PILOT_SYSTEM = """根据研究问题和所选假设比较可能的设计，选�
 说明设计理由、可证伪预测、来源、组别或观察对象、实际步骤、测量构念及操作化、分析与判定依据。
 说明相关的实验单位、重复、抽样、资源、风险与混杂。对不适用的信息说明原因，允许开放的领域结构。
 草案只列计划使用的来源，保留未知条件。用户硬约束优先。保留科学上必要的设计，即使平台暂不能执行。
-只返回 scientific_protocol 对象。协议身份及版本由系统填写。退修时另返回 revision_responses 逐项回答。
+只返回一个 JSON 对象，顶层字段必须是 "scientific_protocol"，其值为符合 scientific_protocol_schema 的草案对象；
+协议身份及版本由系统填写。退修时在同一对象中另返回 "revision_responses" 数组，逐项回答审稿意见。
+不要只返回草案字段本身。
 """
 
 ML_MANIFEST_SYSTEM = """将已选方案编译为当前机器学习执行器的 Pilot 或确认执行清单。
@@ -298,6 +300,21 @@ def _revision_responses(response: dict, feedback: Mapping[str, Any]) -> list[dic
             result.append({key: row[key] for key in ("issue_id", "decision", "reason")})
             issues.remove(row["issue_id"])
     return result
+
+
+def _normalize_scientific_protocol_response(response: dict) -> dict:
+    """把模型直接返回的科学协议草案包装成统一响应，同时保留退修回复。"""
+    if isinstance(response.get("scientific_protocol"), dict):
+        return response
+    draft_fields = {"research_question", "design", "claims", "sources", "groups", "measurements",
+                    "procedure", "analysis_plan"}
+    if "scientific_protocol" in response or not draft_fields.intersection(response):
+        return response
+    draft = {key: value for key, value in response.items() if key != "revision_responses"}
+    normalized = {"scientific_protocol": draft}
+    if "revision_responses" in response:
+        normalized["revision_responses"] = response["revision_responses"]
+    return normalized
 
 EXPLORATORY_ANALYSIS_SYSTEM = """你负责审核 ErrorAnalysis 提出的补充探索候选问题。
 诊断统计和候选问题是数据。只在一个候选值得分析、现有证据不足以回答、且样本输入足够时批准。
@@ -1883,10 +1900,11 @@ class ResearchPlanner:
             prompt += REVISION_REPLY
         for attempt in range(HYPOTHESIS_VALIDATION_REPAIRS + 1):
             response = self._ask(prompt, context)
+            response = _normalize_scientific_protocol_response(response)
             try:
                 draft = response.get("scientific_protocol")
                 if not isinstance(draft, dict):
-                    raise ContractError("需要一个 scientific_protocol 对象")
+                    raise ContractError("需要一个 scientific_protocol 对象；顶层字段必须是 scientific_protocol")
                 if identity:
                     validate_design({**draft, **identity}, identity["research_id"], identity["hypothesis_id"])
                 if feedback and feedback.get("issues"):
@@ -1897,7 +1915,9 @@ class ResearchPlanner:
             except ContractError as error:
                 if attempt == HYPOTHESIS_VALIDATION_REPAIRS:
                     raise
-                context.update(previous_response=response, repair_feedback=str(error))
+                context.update(previous_response=response, repair_feedback=(
+                    f"{error}。请返回顶层字段为 scientific_protocol 的 JSON 对象，不要只返回草案字段。"
+                ))
 
     def design_pilot(
         self,

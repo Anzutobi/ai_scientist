@@ -9,6 +9,7 @@ import pytest
 
 from scientist_core.contracts.loader import ContractError, read_json, write_json_atomic
 from scientist_core.research.models import ResearchBrief
+from scientist_core.research.planner import ResearchPlanner
 from scientist_core.research.protocol_management import ProtocolManagement
 from scientist_core.research.scientific_protocol import (DesignPending, assess_mapping, load_review,
                                                          manifest_mismatch, science_reference)
@@ -87,6 +88,47 @@ def test_science_review_preserves_unsupported_design(design, groups):
         write_json_atomic(root / ref["path"], changed)
         with pytest.raises(ContractError):
             load_review(root, "H1", ref, "research-001")
+
+
+def test_planner_accepts_direct_scientific_draft_and_preserves_revision_replies():
+    """模型直接返回草案对象时也能规范化为科学协议响应，并保留退修回复。"""
+    draft = design_fixture("Does scaling improve KNN?", "sklearn.iris", ["accuracy"])
+    draft["revision_responses"] = [
+        {"issue_id": "review", "decision": "adopt", "reason": "Added the requested control."}
+    ]
+    seen = []
+
+    def chat(messages):
+        seen.append(messages)
+        return copy.deepcopy(draft)
+
+    planner = ResearchPlanner(chat)
+    response = planner.design_scientific_protocol(
+        ResearchBrief("Does scaling improve KNN?", "machine-learning", {}, {}),
+        {"hypothesis_id": "H1"}, [], {"issues": [{"issue_id": "review"}]},
+        identity={"protocol_id": "research-001-H1", "research_id": "research-001",
+                  "hypothesis_id": "H1", "version": 1},
+    )
+    assert response["scientific_protocol"]["design"] == draft["design"]
+    assert planner.calls == 1
+    assert response["revision_responses"] == [
+        {"issue_id": "review", "decision": "adopt", "reason": "Added the requested control."}
+    ]
+    assert '顶层字段必须是 "scientific_protocol"' in seen[0][0]["content"]
+
+
+def test_planner_accepts_direct_scientific_draft_on_first_attempt():
+    """模型首次只返回草案字段时也能直接进入科学协议校验。"""
+    draft = design_fixture("Does scaling improve KNN?", "sklearn.iris", ["accuracy"])
+    planner = ResearchPlanner(lambda _: copy.deepcopy(draft))
+    response = planner.design_scientific_protocol(
+        ResearchBrief("Does scaling improve KNN?", "machine-learning", {}, {}),
+        {"hypothesis_id": "H1"}, [],
+        identity={"protocol_id": "research-002-H1", "research_id": "research-002",
+                  "hypothesis_id": "H1", "version": 1},
+    )
+    assert response["scientific_protocol"]["design"] == draft["design"]
+    assert planner.calls == 1
 
 
 def test_reviewer_cannot_drop_a_group_or_measurement():
