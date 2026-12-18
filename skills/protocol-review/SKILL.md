@@ -15,6 +15,8 @@ purposes: [protocol_review, pilot_review]
 
 执行可行性用 execution_assessment 登记：status 取 FEASIBLE、HIGH_COMPLEXITY、NEEDS_ENVIRONMENT、RESOURCE_BLOCKED 或 NEEDS_CLARIFICATION，并填写具体 reason 与 estimates（wall_seconds、memory_gb、disk_gb、cpu_cores、gpu 取 none/optional/required）。资源是否超过任务预算由程序根据这些数字和 task.budget 计算；高复杂度和需要准备环境不直接拒绝，缺少完成实验所必需的信息才记 NEEDS_CLARIFICATION。只有在估计超过明确预算时才由程序判 RESOURCE_BLOCKED。
 
+若设计由已登记的原生执行器执行，可额外提供旧版映射供冻结时锁定参数：groups 的值写 `{role, method_ref, configuration, source_refs}`，role 取 baseline、candidate 或 control；sources 的值写 `{role, ref}`；measurements 的值写执行指标 ID；claims 的值写局部 Claim ID（C1 等）。多个测量共享同一指标时用 shared_measurement_reasons 说明可复用口径，各主张判据可写入 claim_rules。通用 Python Worker 不需要这些固定角色映射。
+
 以草案、Charter、输入证据和已登记能力为依据。先确认研究问题、当前阶段和核心主张。逐项核对「主张 → 预测 → 观测与指标 → 对照 → 统计判据」。检查测量覆盖范围、方向、阈值、标签及采集输入。指标定义和实现的科学审查沿用独立登记流程。性能主张允许比较完整方法，特定机制主张需要能区分竞争性解释的证据。
 
 ## 数据、对照与推断

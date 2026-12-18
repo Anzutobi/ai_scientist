@@ -1613,7 +1613,10 @@ class ProtocolManagement:
                          "直接判为不可执行。复杂度高记 HIGH_COMPLEXITY，需要新依赖或环境准备记 NEEDS_ENVIRONMENT，"
                          "预算是否足够由程序按 estimates 和任务预算核定。缺失完成实验所必需的信息记 "
                          "NEEDS_CLARIFICATION。不再要求把 groups、measurements、sources、claims 映射到固定内部执行器"
-                         "角色；如提供映射仅作参考，键为草案原始 ID。科学合理仍可 APPROVED。")
+                         "角色；如提供映射仅作参考，键为草案原始 ID。若设计由已登记原生执行器执行，可继续提供旧版"
+                         " groups、measurements、sources、claims 映射，多个测量共享指标时填写 "
+                         "shared_measurement_reasons，并可按需提供 claim_rules 供冻结时锁定执行参数；"
+                         "通用 Worker 不要求这些字段。科学合理仍可 APPROVED。")
         if machine:
             payload["machine_findings"] = machine
             reviewer += "\n机器执行问题会阻止冻结。请独立判断科学设计，并针对这些问题说明清单如何修订。"

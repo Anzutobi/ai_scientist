@@ -302,6 +302,8 @@ def _candidate_interpreters(root: Path, preferred: str | None) -> list[tuple[Pat
             candidates.append((path, identifier))
     if root.is_dir():
         for directory in sorted(root.iterdir()):
+            if directory.name.startswith("."):
+                continue
             interpreter = _venv_interpreter(directory / "venv")
             if interpreter.is_file():
                 candidates.append((interpreter, directory.name))
@@ -387,6 +389,8 @@ def _write_index(root: Path) -> None:
     entries = []
     if root.is_dir():
         for directory in sorted(root.iterdir()):
+            if directory.name.startswith("."):
+                continue
             metadata = directory / "environment.json"
             if metadata.is_file():
                 try:
@@ -432,8 +436,10 @@ def _create_environment(root: Path, base_python: str, imports: list[str], requir
             raise EnvironmentUnavailable("冻结环境版本失败 · " + frozen.stderr[-800:])
         lock = frozen.stdout
         (temporary / "requirements.txt").write_text(
-            "".join(f"{item}\n" for item in list(dict.fromkeys([*requirements, *install]))), encoding="utf-8")
-        (temporary / "requirements.lock.txt").write_text(lock, encoding="utf-8")
+            "".join(f"{item}\n" for item in list(dict.fromkeys([*requirements, *install]))),
+            encoding="utf-8", newline="\n")
+        (temporary / "requirements.lock.txt").write_text(lock, encoding="utf-8", newline="\n")
+        lock_hash = sha256_file(temporary / "requirements.lock.txt")
         probe = _probe_environment(str(interpreter), imports,
                                    [Requirement(raw).name for raw in requirements], deadline)
         missing, versions = _satisfied(probe, imports, requirements, python_constraint)
@@ -444,7 +450,7 @@ def _create_environment(root: Path, base_python: str, imports: list[str], requir
             "schema_version": 1, "name": name, "created_at": now_iso(), "base_python": base_python,
             "python": probe["python"], "interpreter": str(interpreter.resolve()),
             "imports": imports, "requirements": sorted(requirements),
-            "installed": install, "lock_sha256": hashlib.sha256(lock.encode("utf-8")).hexdigest(),
+            "installed": install, "lock_sha256": lock_hash,
             "environment_digest": digest,
         }
         write_json_atomic(temporary / "environment.json", metadata)

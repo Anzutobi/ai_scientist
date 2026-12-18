@@ -75,9 +75,11 @@ python -m pip install -r requirements.txt
 python -m pip install -e .
 ```
 
-`requirements.txt` 包含本项目与 SupervisorSystem 运行时共用的 Python 依赖范围。独立开发或修改 SupervisorSystem 时，它自己的 `requirements-lock.txt` 和 `environment.yml` 才是精确锁定环境的来源。安装依赖不会安装 PyTorch、Transformers 等大型训练框架。执行自定义 Python 方法时，将协议允许使用的依赖装进训练镜像。主运行环境负责调度、准备资源和调用 Supervisor。
+`requirements.txt` 包含本项目与 SupervisorSystem 运行时共用的 Python 依赖范围。独立开发或修改 SupervisorSystem 时，它自己的 `requirements-lock.txt` 和 `environment.yml` 才是精确锁定环境的来源。安装依赖不会安装 PyTorch、Transformers 等大型训练框架。本地执行模式会先复用满足实验依赖的已有 Python 环境；确需新依赖时，在项目根目录统一的 `environments/` 中构建并冻结独立虚拟环境。使用 Docker 执行模式时再把协议允许的依赖装进训练镜像。主运行环境负责调度、准备资源和调用 Supervisor。
 
 ### 通用 Worker 运行环境
+
+`configs/runtime.yaml` 默认使用 `worker_execution: local`。系统会先探测当前项目已有环境以及 `environments/` 中已经准备好的环境；现有环境满足导入和版本要求时直接复用。只有确有缺失且任务允许安装时，才在该统一目录下新建虚拟环境，并保存 `requirements.txt`、`requirements.lock.txt`、`environment.json` 和根目录的 `index.json`，方便查看、编辑和清理。离线任务不会联网安装依赖。
 
 使用本机 Docker 的 Linux 容器模式。下面的 PowerShell 示例为 NumPy 和 SciPy 实验准备镜像，训练时使用已经准备好的本地镜像。
 
@@ -148,7 +150,7 @@ Pilot 按已冻结的数据要求运行。执行器对齐 Worker 预测与独立
 
 指标准备失败时，运行停在 `METRIC_PREPARATION_PENDING`，保留训练产物与具体原因。恢复时复用产物。缺少数值的测量保持待完成。Confirmation 冻结 Pilot 已核验的定义、计算实现和适配器，启动时再次核验。Supervisor 回执按实验单元保存实际分数、原始产物、Manifest 摘要、版本和验证等级。
 
-动态 Python 指标使用已有 Docker 执行器和 `SCIENTIST_WORKER_IMAGE`。内置指标和历史公式支持本机执行。当前可按契约采集样本 ID、预测、参考值、概率、留出特征、选择集合和训练池审计。选择集合可用于 Pilot，需补齐独立重采样来源才能用于确认性结论。
+动态 Python 指标沿用当前 Worker 执行环境（本地模式复用已有环境或 `environments/` 中冻结的虚拟环境，Docker 模式使用 `SCIENTIST_WORKER_IMAGE`）。新指标的原始观测可由 Worker 保存为 JSON、CSV、NumPy 或 Parquet 文件，经通用 Observation Manifest 进入 Builder 与 Adapter；不再限定为固定的几种内置字段。控制器仍会提供样本 ID、预测、参考值、概率、留出特征等已有评价输入。
 
 ## 5. 结果在哪里
 

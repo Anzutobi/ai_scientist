@@ -6,11 +6,12 @@
 
 新研究选定 Idea 后，Planner 先在对应候选的 `protocols/scientific-vNNN.json` 中形成科学协议和独立审查记录。
 协议的 `draft` 保存主张、来源、实验组或观察对象、测量、流程和分析，包括领域自定义信息。
-来源可以尚未取得。Reviewer 使用完整设计和领域 Skill 判定科学性，同时给出执行能力判断及逐项映射。
-在这个阶段完整性状态为 `PENDING_FREEZE`。平台无法实施的合理设计保留在此，门禁报告 `CAPABILITY_UNSUPPORTED`。
+来源可以尚未取得。Reviewer 使用完整假设（含主张、新指标需求、实验组和资源需求）与领域 Skill 判定科学性，
+并按资源可行性给出 FEASIBLE、HIGH_COMPLEXITY、NEEDS_ENVIRONMENT、RESOURCE_BLOCKED 或 NEEDS_CLARIFICATION；
+不再要求把科学组别和方法映射到固定内部角色。超出明确资源预算或缺少必要信息时保留在当前阶段并给出原因。
 
-通过能力检查后，Planner 为登记的 ML 后端生成严格执行清单。Manager 在预留训练前核对映射、
-审批版本和预算。数据准备、指标登记和 Supervisor 独立评分仍各自出具回执。
+通过科学审查后，Planner 生成开放式的实验组、比较与统计分析计划，已登记 ML 后端和通用 Python Worker 都使用同一结构。
+Manager 按实际实验组数计算训练单元、预算和组间比较，数据准备、指标登记和 Supervisor 独立评分仍各自出具回执。
 每个实际运行的 `scientific_protocol_ref` 指向科学审查记录，`protocol_binding` 绑定执行清单及其上游审批。
 没有新协议版本标记的历史研究按照原先保存的运行记录恢复。
 
