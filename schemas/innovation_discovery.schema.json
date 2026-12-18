@@ -21,7 +21,8 @@
         "type": "object", "additionalProperties": false, "required": ["status", "reason"],
         "properties": {
           "status": {"enum": ["EXPANSION_FAILED", "KNOWLEDGE_FALLBACK", "BUDGET_PAUSED", "COMPONENT_PAUSED", "NEEDS_HUMAN", "CAPABILITY_UNSUPPORTED", "SCIENTIFIC_REVIEW"]},
-          "reason": {"type": "string", "minLength": 1}
+          "reason": {"type": "string", "minLength": 1},
+          "diagnostics": {"type": "object"}
         }
       }
     },

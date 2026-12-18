@@ -529,16 +529,22 @@ def _innovation_plan(ctx, plan_dir, brief, planner, protocol, supervisor_root, e
         else:
             literature_rows = [*evidence, *enrichments]
             def expand(card):
-                """先展开完整假设，再让科学审查看到全部主张、指标与资源需求。"""
-                hypothesis = planner.expand_selected_idea(
+                """只展开完整假设；审查在假设写入恢复检查点之后进行。"""
+                return planner.expand_selected_idea(
                     brief, synthesis, literature_rows, (), selected_idea=card, research_mode=INNOVATION,
                     innovation_frame=innovation_frame, data_rules=data_rules)
-                if ctx.state.get("scientific_protocol_version"):
+
+            def review_idea(hypothesis):
+                """完整假设已持久化后再审查，避免审查失败丢失展开结果。"""
+                if not ctx.state.get("scientific_protocol_version"):
+                    return hypothesis
+                try:
                     planner.scientific_review = protocol.scientific(
                         planner, brief, hypothesis, literature_rows, [])
-                    hypothesis["scientific_protocol_ref"] = science_reference(planner.scientific_review)
+                    return {**hypothesis,
+                            "scientific_protocol_ref": science_reference(planner.scientific_review)}
+                finally:
                     planner.scientific_review = None
-                return hypothesis
 
             result = workflow.run_cards(
                 cards,
@@ -546,6 +552,7 @@ def _innovation_plan(ctx, plan_dir, brief, planner, protocol, supervisor_root, e
                                                         innovation_frame=innovation_frame, data_rules=data_rules),
                 expand,
                 source_probe, audit_candidate,
+                review_idea=review_idea,
             )
     except BudgetExhausted as error:
         result = {"status": "BUDGET_PAUSED", "reason": str(error)}

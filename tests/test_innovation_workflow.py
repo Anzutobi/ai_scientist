@@ -266,6 +266,89 @@ class InnovationWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "Idea Card 池已改变"):
             self.workflow(planner).run_cards(edited, screen, expansion, sources, audit)
 
+    def test_expansion_is_persisted_before_review_and_recovered_from_scientific_record(self):
+        """科学审查阻塞时不丢完整假设；恢复时复用展开结果而不是重新调用 Planner。"""
+        from scientist_core.research.scientific_protocol import DesignPending
+
+        cards = [{**card, "evidence_refs": ["EV_001"]} for card in optimization_cards()]
+        screening = {"assessments": [
+            {"hypothesis_id": "H1", "decision": "BLOCKED", "score": 0.2, "reason": "Blocked."},
+            {"hypothesis_id": "H2", "decision": "ELIGIBLE", "score": 0.9, "reason": "Eligible."},
+            {"hypothesis_id": "H3", "decision": "BLOCKED", "score": 0.3, "reason": "Blocked."},
+        ]}
+        screen = Mock(return_value=screening)
+        planner = ScriptedPlanner()
+        reviewed = {"done": False}
+
+        def expand(card):
+            return {**innovative_hypothesis(card["hypothesis_id"]),
+                    "research_question": card["research_problem"],
+                    "mechanism": card["proposed_mechanism"],
+                    "predictions": [card["prediction"]],
+                    "falsification_criteria": [card["falsification"]],
+                    "related_evidence_ids": card["evidence_refs"]}
+
+        def review(hypothesis):
+            if not reviewed["done"]:
+                raise DesignPending("SCIENTIFIC_REVIEW", "仍有阻断问题。",
+                                    "H2/protocols/scientific-v001.json")
+            return {**hypothesis, "scientific_protocol_ref": {
+                "path": "H2/protocols/scientific-v001.json", "version": 1,
+                "record_sha256": "a" * 64, "draft_sha256": "b" * 64}}
+
+        def source_probe(idea):
+            return idea, source_resolver()(idea)[1]
+
+        def audit(idea):
+            return {"audit": {
+                "directory": "analysis/dataset_audit/dataset-audit-H2",
+                "task_id": "dataset-audit-H2", "record_sha256": "c" * 64,
+                "artifact_receipt_sha256": "d" * 64,
+                "feasibility": {"verdict": "SUITABLE", "reason": "Dataset supports the test."}}}
+
+        first_expansion = Mock(side_effect=expand)
+        first = self.workflow(planner).run_cards(
+            cards, screen, first_expansion, Mock(side_effect=source_probe), audit, review_idea=review)
+        self.assertEqual(first["status"], "SCIENTIFIC_REVIEW")
+        workflow = self.workflow(planner)
+        self.assertEqual([idea["idea_id"] for idea in workflow.workflow["ideas"]], ["H2"])
+        self.assertTrue((self.root / "plan/hypothesis_pool.jsonl").is_file())
+        self.assertEqual(first_expansion.call_count, 1)
+
+        # 模拟旧检查点：假设只存在于科学审查记录中，workflow.ideas 为空。
+        hypothesis = expand(next(card for card in cards if card["hypothesis_id"] == "H2"))
+        workflow.workflow["ideas"] = []
+        workflow._save()
+        (self.root / "H2/protocols").mkdir(parents=True, exist_ok=True)
+        write_json_atomic(self.root / "H2/protocols/scientific-v001.json",
+                          {"context": {"hypothesis": hypothesis}})
+
+        reviewed["done"] = True
+        resumed_expansion = Mock(side_effect=AssertionError("不应重新展开已有科学审查的假设"))
+        result = workflow.run_cards(
+            cards, screen, resumed_expansion, Mock(side_effect=source_probe), audit, review_idea=review)
+        self.assertEqual(result["status"], "READY")
+        self.assertEqual(result["recommendation"]["recommended_hypothesis_id"], "H2")
+        resumed_expansion.assert_not_called()
+
+    def test_expansion_failure_remains_expansion_failure_with_scientific_protocols_enabled(self):
+        """新协议开关不应把普通假设展开失败误标为需要人工处理的组件暂停。"""
+        self.state["scientific_protocol_version"] = 1
+        cards = [{**card, "evidence_refs": ["EV_001"]} for card in optimization_cards()]
+        screening = {"assessments": [
+            {"hypothesis_id": "H1", "decision": "BLOCKED", "score": 0.2, "reason": "Blocked."},
+            {"hypothesis_id": "H2", "decision": "ELIGIBLE", "score": 0.9, "reason": "Eligible."},
+            {"hypothesis_id": "H3", "decision": "BLOCKED", "score": 0.3, "reason": "Blocked."},
+        ]}
+        planner = ScriptedPlanner()
+        workflow = self.workflow(planner)
+        workflow.run_cards(
+            cards, Mock(return_value=screening),
+            Mock(side_effect=PlannerError("候选假设未通过结构校验")),
+            Mock(), Mock(),
+        )
+        self.assertEqual(workflow.workflow["card_failures"]["H2"]["status"], "EXPANSION_FAILED")
+
     def test_resume_revision_reuses_the_completed_novelty_screen(self):
         """预算中断发生在实质修订时，从已完成的新颖性审查恢复。"""
         planner = ScriptedPlanner()

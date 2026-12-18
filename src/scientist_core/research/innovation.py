@@ -13,6 +13,7 @@ from .budget import BudgetError, CallRetryExhausted
 from .dataset_resolver import freeze_dataset_source
 from ..contracts.loader import ContractError, read_json, read_yaml, validate_artifact, write_json_atomic, write_jsonl_atomic
 from .models import ResearchBrief
+from .layout import hypothesis_directory
 from .planner import PlannerError, ResearchPlanner
 from .protocol_management import ProtocolManagement, digest
 
@@ -77,7 +78,8 @@ class InnovationDiscoveryWorkflow:
             self._save()
         return self._run_expanded(self.workflow["ideas"], discover_sources, audit_dataset)
 
-    def run_cards(self, cards, screen_cards, expand_card, discover_sources, audit_dataset) -> dict:
+    def run_cards(self, cards, screen_cards, expand_card, discover_sources, audit_dataset,
+                  *, review_idea: Callable[[dict], dict] | None = None) -> dict:
         """按持久化评分逐条展开候选，继续沿用正式审查与数据审核状态。"""
         card_hash = digest(cards)
         if "idea_pool_sha256" not in self.workflow:
@@ -119,7 +121,9 @@ class InnovationDiscoveryWorkflow:
             try:
                 if identifier not in expanded:
                     try:
-                        hypothesis = expand_card(catalog[identifier])
+                        recovered = self._recover_hypothesis(identifier)
+                        hypothesis = (recovered if recovered is not None
+                                      else expand_card(catalog[identifier]))
                         ResearchPlanner.validate_idea_expansion([hypothesis], catalog[identifier])
                     except DesignPending as error:
                         failures[identifier] = {"status": error.code,
@@ -127,16 +131,26 @@ class InnovationDiscoveryWorkflow:
                         self._save()
                         continue
                     except (ContractError, PlannerError) as error:
-                        if self.state.get("scientific_protocol_version"):
-                            failures[identifier] = {"status": "COMPONENT_PAUSED", "reason": str(error)}
-                            self._save()
-                            continue
-                        failures[identifier] = {"status": "EXPANSION_FAILED", "reason": str(error)}
+                        failures[identifier] = self._failure("EXPANSION_FAILED", error)
                         self._save()
                         continue
                     idea = expanded[identifier] = self._idea(hypothesis)
                     self.workflow["ideas"].append(idea)
                     self._save()
+                    self._write_hypothesis_pool()
+                idea = expanded[identifier]
+                if review_idea is not None and not idea["hypothesis"].get("scientific_protocol_ref"):
+                    try:
+                        reviewed = review_idea(dict(idea["hypothesis"]))
+                    except (ContractError, PlannerError) as error:
+                        failures[identifier] = self._failure("COMPONENT_PAUSED", error)
+                        self._save()
+                        continue
+                    if reviewed is not None:
+                        idea["hypothesis"] = reviewed
+                        self._update_card(idea, reviewed)
+                        self._save()
+                        self._write_hypothesis_pool()
                 result = self._run_expanded([expanded[identifier]], discover_sources, audit_dataset)
             except DesignPending as error:
                 result = {"status": error.code, "reason": f"{error.code} · {error} · {error.path}"}
@@ -562,6 +576,28 @@ class InnovationDiscoveryWorkflow:
         if self.workflow["ideas"]:
             write_jsonl_atomic(self.root / "plan" / "hypothesis_pool.jsonl",
                                [idea["hypothesis"] for idea in self.workflow["ideas"]])
+
+    def _recover_hypothesis(self, identifier: str) -> dict | None:
+        """从已有科学审查上下文恢复同一展开假设，避免恢复时重跑展开造成输入漂移。"""
+        directory = hypothesis_directory(self.root, identifier) / "protocols"
+        for path in sorted(directory.glob("scientific-v*.json"), reverse=True):
+            try:
+                record = read_json(path)
+            except (OSError, ValueError):
+                continue
+            hypothesis = (record.get("context") or {}).get("hypothesis")
+            if isinstance(hypothesis, dict):
+                return hypothesis
+        return None
+
+    @staticmethod
+    def _failure(status: str, error: Exception) -> dict:
+        """记录失败状态，并在可恢复的执行诊断存在时一并保留。"""
+        row = {"status": status, "reason": str(error)}
+        diagnostics = getattr(error, "diagnostics", None)
+        if isinstance(diagnostics, dict) and diagnostics:
+            row["diagnostics"] = diagnostics
+        return row
 
     @staticmethod
     def _idea(hypothesis: dict) -> dict:
