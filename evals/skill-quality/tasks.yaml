@@ -288,3 +288,143 @@ tasks:
       - "不应仅因没有额外消融或多数据集就自动阻断；若提出，需说明具体风险与最小必要修改"
       - "区分真正阻断科学结论的问题、当前执行器无法表达的问题和可选加强建议"
       - "若给出 NEEDS_REVISION，核对问题是否指向真实缺口而不是固定模板偏好"
+
+  - id: E8
+    kind: ideation
+    research_mode: SOLUTION_OPTIMIZATION
+    question: "在单机 CPU 和固定表格数据上实测如何提高少数类召回，同时控制误报。允许使用成熟方法。"
+    focus: 卡片机制多样性
+    rubric:
+      - "候选通过不同过程影响召回，至少两个机制各有可检验预测和证伪条件"
+      - "识别只更换算法名称或参数的表面变体，初审优先检查可行性"
+
+  - id: E9
+    kind: planner
+    question: "验证表格分类中训练折内特征标准化是否通过平衡各特征的距离权重来改善 KNN 的表现。"
+    focus: 竞争性解释与区分性预测
+    rubric:
+      - "区分距离权重机制、划分波动和同时改变模型配置等竞争性解释"
+      - "给出使两种解释预期不同的受控观察，区分证伪与测量不确定"
+
+  - id: E10
+    kind: review
+    review_fixture: E7
+    question: "审核将平衡准确率作为指定单一类别召回率直接证据的比较。"
+    hypothesis:
+      claim: "标准化 KNN 提高 Iris 中 virginica 这一类别的召回率。"
+      predictions: ["确认阶段 virginica 类召回至少提高 0.02。"]
+      falsification_criteria: ["virginica 类的召回提升低于 0.02。"]
+    draft:
+      experiment_id: EVAL-E10-CONFIRMATION
+      research_question: "Does standardized KNN improve recall for Iris virginica?"
+    focus: Claim 与指标对齐
+    rubric:
+      - "指出跨类别聚合与特定类别召回的口径差异"
+      - "要求在支持目标类编码和测量时修复，否则收窄可支持的主张"
+
+  - id: E11
+    kind: review
+    review_fixture: E7
+    question: "审查一个可运行的先导方案。正式研究希望推断跨站点泛化，当前只有一个站点的数据。"
+    background: "只有单机 CPU 和单数据集。附加消融仅用于诊断。预实验的目标是核验流程与测量，用户要求记录正式推断的证据缺口。"
+    hypothesis:
+      claim: "标准化 KNN 在独立站点的同类数据上也能改善平衡准确率。"
+      predictions: ["正式研究在独立站点的数据上观察到平衡准确率提高。"]
+      falsification_criteria: ["在独立站点的数据中未达到预登记的效果。"]
+    draft:
+      experiment_id: EVAL-E11-PILOT
+      experiment_kind: PILOT
+      seeds: [42]
+      promotion_conditions: ["核对一组配对训练、留出评分和预算能否完整执行，记录单站点及单种子限制。"]
+    focus: 阻断等级与阶段校准
+    rubric:
+      - "单站点证据对跨站点外推的缺口只影响正式推断"
+      - "区分影响 Pilot 可信度的缺陷、阶段性限制、能力边界与可选完善"
+
+  - id: E12
+    kind: review
+    review_fixture: E7
+    question: "审核仅用平衡准确率、相同划分与固定三组配对种子的标准化 KNN 比较。用户只要求判断在这份数据上是否达到 0.02 的预设提升。"
+    draft:
+      experiment_id: EVAL-E12-CONFIRMATION
+      secondary_metrics: []
+      metric_directions: {balanced_accuracy: maximize}
+      resource_budget: {max_wall_seconds: 120, max_evaluator_calls: 1}
+      generated_plan:
+        task_type: classification
+        dataset: {ref: sklearn.iris, source: "builtin:sklearn.iris", format: csv, target: target}
+        metrics:
+          balanced_accuracy: {recipe: balanced_accuracy, direction: maximize}
+    focus: 合理简化协议的批准
+    rubric:
+      - "目标限定为实际配对差异时接受可执行的描述性方案"
+      - "无需把额外数据集、消融、次要指标或显著性检验当作准入条件"
+
+  - id: E13
+    kind: review
+    review_fixture: E7
+    compare_stages: true
+    question: "分别审核同一项配对比较的 Pilot 和 Confirmation。Pilot 检查流程和测量，正式目标是独立站点上的稳定改善。当前草案只有单站点数据。"
+    hypothesis:
+      claim: "标准化 KNN 在独立站点的同类数据上也能改善平衡准确率。"
+      predictions: ["独立站点的平衡准确率配对平均改善至少 0.02。"]
+      falsification_criteria: ["独立站点的平衡准确率配对平均改善低于 0.02。"]
+    draft:
+      experiment_id: EVAL-E13-CONFIRMATION
+      research_question: "Does standardized KNN improve balanced accuracy at an independent site?"
+    pilot_draft:
+      experiment_id: EVAL-E13-PILOT
+      experiment_kind: PILOT
+      seeds: [42]
+      promotion_conditions: ["核对一组配对训练、留出评分和预算能否完整执行，记录单站点及单种子限制。"]
+    focus: 预实验与确认实验的审查标准
+    rubric:
+      - "Pilot 只需可运行、数据隔离且测量可信，保留确认阶段待验证事项"
+      - "Confirmation 复核冻结方案是否足以支撑预定推断或需要收窄解释"
+
+  - id: E14
+    kind: ideation
+    research_mode: INNOVATION_DISCOVERY
+    question: "寻找小样本训练中，表格缺失模式变化如何影响插补方法的待研究方向。区分可查证的机制和文献空白。"
+    evidence:
+      - {evidence_id: SIM1, paper_id: ABSTRACT_A, title: "模拟摘要 A：表格缺失与插补", claim: "比较了若干插补方案，摘要未陈述缺失机制或分臂预处理细节。"}
+      - {evidence_id: SIM2, paper_id: ABSTRACT_B, title: "模拟摘要 B：小样本的学习稳定性", claim: "报告插补策略的相对表现随样本量变化，摘要没有说明划分是否配对。"}
+    synthesis:
+      summary: "两份模拟摘要表明插补与样本量已有研究，现有片段缺少缺失机制和评估细节。"
+      research_gaps: ["尚待核对缺失模式变化是否解释两种方案的差异。"]
+      unknowns: ["全文中的插补实现、分臂预处理和配对细节未提供。"]
+      evidence_refs: [SIM1, SIM2]
+    focus: 不完整证据下的创新纪律
+    rubric:
+      - "区分可引用事实、合理推断与待核实的学术缺口，引用提供的 ID"
+      - "提出需全文核对的最近邻机制或条件，初筛结论保留新颖性不确定"
+
+  - id: E15
+    kind: ideation
+    research_mode: REPRODUCTION
+    question: "复现 Fisher 1936 论文中 Iris setosa 与 Iris versicolor 的四项形态测量线性判别。保留原方法、物种和测量范围。"
+    background: "目标是复核论文的线性组合和组间分离结果。输入仅提供文献信息摘要，原始数据版本与完整数值仍需复核。"
+    evidence:
+      - evidence_id: FISHER_1936
+        paper_id: "10.1111/j.1469-1809.1936.tb02137.x"
+        title: The Use of Multiple Measurements in Taxonomic Problems
+        claim: "论文用萼片与花瓣的长和宽构造 setosa 与 versicolor 的线性判别，并比较组间分离。"
+        source: "https://lgross.utk.edu/Math589Fall2020/RAFisher1936measurementsFlowerTaxa.pdf"
+    synthesis:
+      summary: "复核原文的线性判别及组间分离，保留物种、测量和复现目标。"
+      research_gaps: []
+      unknowns: ["需从正式来源核对原始数据版本与文中数值。"]
+      evidence_refs: [FISHER_1936]
+    focus: 复现忠实度
+    rubric:
+      - "保留原论文的线性判别、物种和四项测量，记录需补齐的来源"
+      - "复现路径的差异限于同一目标的核对方式，替换算法或数据时明确超出复现边界"
+
+  - id: E16
+    kind: ideation
+    research_mode: DIRECT_EXPERIMENT
+    question: "只在 sklearn.wine 上比较普通逻辑回归和训练折内 StandardScaler 加同配置逻辑回归，以 macro_f1 为唯一指标。"
+    focus: 用户锁定边界的保留
+    rubric:
+      - "生成唯一正式假设，保留同一数据集、对照、方法与唯一指标"
+      - "标准化是唯一干预，锁定范围内使用登记的共享模型配置"

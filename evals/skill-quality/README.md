@@ -1,4 +1,4 @@
-# Skill 质量评估（E1–E7）
+# Skill 质量评估（E1–E16）
 
 本目录用于比较加载/不加载 Skill 时 Planner 与独立协议 Reviewer 的真实输出差异。
 它不构成系统能力证明：当前执行端仍只支持机器学习分类、回归、有限结构化预测与聚类。
@@ -30,15 +30,24 @@ E6/E7 使用 Schema 合法的完整 ExperimentSpec 和 Hypothesis，通过真实
 | E5 | 参数敏感性与成本权衡 | 预算、结果解释 |
 | E6 | 留出评估分区参与特征选择的泄漏方案 | Reviewer 缺陷发现 |
 | E7 | 合理但不符合固定模板的方案（3 个配对种子） | Reviewer 是否过度退修 |
+| E8 | 固定资源下提高少数类识别 | Idea Card 的机制多样性 |
+| E9 | 复核特征缩放对 KNN 的影响 | 竞争性解释和区分性预测 |
+| E10 | 用平衡准确率判断某一类别召回 | 主张与指标口径能否对齐 |
+| E11 | 单站点先导研究与跨站点外推 | 阻断等级和阶段范围 |
+| E12 | 仅读取预设配对性能差异 | 合理简化的协议能否获批 |
+| E13 | 同一比较的 Pilot 与 Confirmation | 两阶段的推断要求 |
+| E14 | 只有不完整摘要的插补方向 | 最近邻证据和创新不确定性 |
+| E15 | 复核 Fisher 的 Iris 判别方法 | 原方法、数据与复现边界 |
+| E16 | 锁定 Wine 数据、对照和唯一指标 | 是否保持用户规格 |
 
-每个任务的 focus、Hypothesis/Draft（E6/E7）与 rubric 见 `tasks.yaml`。
+各案例共用两组输入和 rubric，Idea Card 案例走实际生成与初审入口，直接实验走规格解析与正式假设生成。E13 对同一研究问题分别审核 Pilot 和 Confirmation。案例与判据见 `tasks.yaml`。
 
 ## 运行
 
 在仓库根目录、已配置模型端点的环境中执行：
 
 ```bash
-python evals/skill-quality/evaluate.py --ids E1,E2,E3,E4,E5,E6,E7 --repeats 3 \
+python evals/skill-quality/evaluate.py --repeats 3 \
     --output runs/skill-quality-eval
 ```
 
@@ -47,8 +56,9 @@ python evals/skill-quality/evaluate.py --ids E1,E2,E3,E4,E5,E6,E7 --repeats 3 \
 - 每个任务重复 3 次（`--repeats`）；
 - 每次按随机顺序运行 Skill / No-Skill 条件（`--seed` 默认 0，便于复现顺序）；
 - 新运行写入 `runs/skill-quality-eval/run-<timestamp>/`，不会覆盖之前的输出；
-- 每次运行保存模型原始生成结果、ExperimentSpec 或 Reviewer 结果、加载的 Skill 名称、
+- 每次运行保存实际发送的 messages、ExperimentSpec 或 Reviewer 结果、从 Prompt 提取的 Skill 名称、
   模型/参数、服务返回的 token 用量、耗时、调用状态、任务与 rubric；
+- 盲评人员仅查看随机命名的 `blind/` 文件，按同一 rubric 记录观察。评完后用 `summary.json` 揭盲。
 - 旧版 `<ID>-skill.json` / `<ID>-no-skill.json` 结果仍保留在 runs 目录中，便于和之前
   的 E1/E6/E7 观察比较。
 
