@@ -138,6 +138,14 @@ def _receipt(root: Path, state: Mapping, claim: Mapping, plan: Mapping, index: i
         return None, "评价器缺少实现哈希"
     statistical = result.get("confirmation_analysis")
     artifacts = [sha256_file(manifest_path)]
+    if ref := spec.get("scientific_protocol_ref"):
+        from .scientific_protocol import load_review
+
+        try:
+            load_review(root, claim["hypothesis_id"], ref, state["run_id"])
+        except (ContractError, OSError, KeyError, ValueError):
+            return None, "科学协议版本或审批记录无法核验"
+        artifacts.append(sha256_file(root / ref["path"]))
     resources = directory / "resources" / "manifest.json"
     if resources.is_file():
         artifacts.append(sha256_file(resources))
@@ -266,6 +274,11 @@ def _plan_evidence(root: Path, state: Mapping, tree: Mapping, hypothesis: Mappin
                    plan: Mapping, index: int, registry_version: int, registry_sha: str,
                    contract_sha: str, mode: str = CLAIM_MODE_REQUIRED) -> dict:
     """判定单个测量计划的状态并生成回执。"""
+    if "observation_id" in plan:
+        return {"plan_index": index, "observation_id": plan["observation_id"],
+                "evidence_tier": claim["evidence_tier"], "decision_scope": claim["decision_scope"],
+                "status": "NOT_EXECUTED", "status_reason": "该观测尚无独立核验的执行回执",
+                "outcome": "NONE", "receipt": None}
     stage = plan["required_stage"]
     record = {"plan_index": index, "metric": plan["metric"], "required_stage": stage,
               "evidence_tier": claim["evidence_tier"], "decision_scope": claim["decision_scope"],

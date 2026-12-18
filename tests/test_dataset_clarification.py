@@ -115,6 +115,21 @@ def test_plan_pauses_for_dataset_clarification_instead_of_knowledge_fallback(tmp
     assert "是否允许使用" in gate.checks[0].detail
 
 
+def test_selected_source_blocked_before_audit_can_be_clarified(tmp_path):
+    """来源已选、审计前才报告歧义时，恢复对应候选并保留已完成的评审。"""
+    _write_run(tmp_path)
+    path = tmp_path / "plan/innovation_discovery.json"
+    workflow = read_json(path)
+    workflow["ideas"][0].update(status="DATA_BLOCKED", audit_failure="AMBIGUOUS")
+    write_json_atomic(path, workflow)
+    question = clarification_for_fallback(tmp_path, "AMBIGUOUS")
+    assert "H1" in question["idea_ids"]
+    apply_dataset_answer(tmp_path, {"decision": "confirm"})
+    restored = read_json(path)["ideas"][0]
+    assert restored["status"] == "FEASIBLE"
+    assert "audit_failure" not in restored
+
+
 def test_cli_dialog_confirms_pending_dataset(tmp_path, monkeypatch):
     """交互确认草稿后，CLI 保存答案而不必重新输入任务。"""
     from scientist_core import study_cli

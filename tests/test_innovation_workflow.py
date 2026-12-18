@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from scientist_core.contracts.loader import now_iso, read_json, sha256_file, validate_artifact, write_json_atomic
+from scientist_core.research.budget import BudgetExhausted
 from scientist_core.research.dataset_audit import (
     DataAnalysisError, load_innovation_dataset_audit, research_data_fit,
     prepare_innovation_dataset,
@@ -32,7 +33,7 @@ from scientist_core.stages.base import StageContext
 from scientist_core.stages.research_plan import ResearchPlanStage
 from scientist_core.contracts.loader import write_jsonl_atomic
 import time
-from tests.test_research_planner import hypothesis
+from tests.test_research_planner import hypothesis, optimization_cards
 
 
 def innovative_hypothesis(identifier: str) -> dict:
@@ -201,6 +202,87 @@ class InnovationWorkflowTests(unittest.TestCase):
         """绑定测试中的可恢复状态机和检索替身。"""
         return InnovationDiscoveryWorkflow(self.root, self.state, self.task, self.brief, planner, NoveltySearch(),
                                            self.evidence, [], self.synthesis)
+
+    def test_scored_cards_resume_after_expansion_and_try_backup_after_component_failure(self):
+        """保留已展开的卡片和复审历史，再按分数选择后备方向。"""
+        from scientist_core.analysis.service import DataAnalysisComponentError
+
+        cards = [{**card, "evidence_refs": ["EV_001"]} for card in optimization_cards()]
+        screening = {"assessments": [
+            {"hypothesis_id": "H1", "decision": "ELIGIBLE", "score": 0.7, "reason": "Feasible backup path."},
+            {"hypothesis_id": "H2", "decision": "ELIGIBLE", "score": 0.9, "reason": "Best available test."},
+            {"hypothesis_id": "H3", "decision": "ELIGIBLE", "score": 0.8, "reason": "Second-ranked test."},
+        ]}
+        screen = Mock(return_value=screening)
+        planner = ScriptedPlanner()
+
+        def expand(card):
+            identifier = card["hypothesis_id"]
+            if identifier == "H3":
+                raise PlannerError("完整候选经有限修订后仍违反契约")
+            return {**innovative_hypothesis(identifier),
+                    "research_question": card["research_problem"], "mechanism": card["proposed_mechanism"],
+                    "predictions": [card["prediction"]], "falsification_criteria": [card["falsification"]],
+                    "related_evidence_ids": card["evidence_refs"]}
+
+        expansion = Mock(side_effect=expand)
+
+        def discover(idea):
+            return idea, source_resolver()({"hypothesis_id": "H2"})[1]
+
+        def audit(idea):
+            if idea["hypothesis_id"] == "H2":
+                if first_attempt:
+                    raise BudgetExhausted("研究时间预算已耗尽")
+                raise DataAnalysisComponentError("数据审计组件暂时无法完成任务")
+            return {"audit": {"directory": "H1/preflight/analysis/dataset_audit/dataset-audit-H1",
+                              "task_id": "dataset-audit-H1", "record_sha256": "a" * 64,
+                              "artifact_receipt_sha256": "b" * 64,
+                              "feasibility": {"verdict": "SUITABLE", "reason": "Dataset supports the test."}}}
+
+        sources = Mock(side_effect=discover)
+        first_attempt = True
+        workflow = self.workflow(planner)
+        paused = workflow.run_cards(cards, screen, expansion, sources, audit)
+        self.assertEqual(paused["status"], "BUDGET_PAUSED")
+        self.assertEqual([call.args[0]["hypothesis_id"] for call in expansion.call_args_list], ["H2"])
+        self.assertEqual(planner.reviews, {"H2": 1})
+        first_attempt = False
+        workflow = self.workflow(planner)
+        result = workflow.run_cards(cards, screen, expansion, sources, audit)
+        self.assertEqual(result["status"], "READY")
+        self.assertEqual(result["recommendation"]["recommended_hypothesis_id"], "H1")
+        self.assertEqual([item["hypothesis_id"] for item in result["hypotheses"]], ["H1"])
+        self.assertEqual([call.args[0]["hypothesis_id"] for call in expansion.call_args_list], ["H2", "H3", "H1"])
+        self.assertEqual([call.args[0]["hypothesis_id"] for call in sources.call_args_list], ["H2", "H1"])
+        self.assertEqual(planner.reviews, {"H2": 1, "H1": 2})
+        self.assertEqual(workflow.workflow["card_failures"]["H2"]["status"], "COMPONENT_PAUSED")
+        self.assertEqual(workflow.workflow["card_failures"]["H3"]["status"], "EXPANSION_FAILED")
+        screen.assert_called_once()
+        self.assertEqual(self.workflow(planner).run_cards(cards, screen, expansion, sources, audit), result)
+        self.assertEqual(expansion.call_count, 3)
+        edited = [{**cards[0], "research_problem": cards[0]["research_problem"] + " 已更改"}, *cards[1:]]
+        from scientist_core.contracts.loader import ContractError
+        with self.assertRaisesRegex(ContractError, "Idea Card 池已改变"):
+            self.workflow(planner).run_cards(edited, screen, expansion, sources, audit)
+
+    def test_resume_revision_reuses_the_completed_novelty_screen(self):
+        """预算中断发生在实质修订时，从已完成的新颖性审查恢复。"""
+        planner = ScriptedPlanner()
+        revise = planner.revise_innovation_idea
+        planner.revise_innovation_idea = Mock(side_effect=BudgetExhausted("研究时间预算已耗尽"))
+        hypotheses = [innovative_hypothesis(f"H{i}") for i in range(1, 4)]
+        workflow = self.workflow(planner)
+        with self.assertRaises(BudgetExhausted):
+            workflow.run(hypotheses, source_resolver(no_sources=True), Mock())
+        checkpoint = read_json(self.root / "plan/innovation_discovery.json")["ideas"][0]
+        self.assertEqual(checkpoint["pending_novelty_review"]["decision"], "REVISE")
+        planner.revise_innovation_idea = revise
+        resumed = self.workflow(planner)
+        resumed.run(hypotheses, source_resolver(no_sources=True), Mock())
+        self.assertEqual(planner.reviews["H1"], 2)
+        self.assertEqual(resumed.workflow["ideas"][0]["revision_count"], 1)
+        self.assertNotIn("pending_novelty_review", resumed.workflow["ideas"][0])
 
     def test_source_fallback_reason_lists_candidate_failure_details(self):
         """数据源回退原因须保留候选编号、约束状态和具体解析失败。"""
@@ -658,7 +740,7 @@ class InnovationWorkflowTests(unittest.TestCase):
         workflow.workflow["ideas"] = [workflow._idea(item) for item in ideas]
         search = Search()
         workflow.protocol = search
-        self.assertIsNone(workflow._review_ideas())
+        self.assertIsNone(workflow._review_ideas(workflow.workflow["ideas"]))
         states = {item["idea_id"]: item for item in workflow.workflow["ideas"]}
         self.assertEqual(states["H1"]["status"], "PASS")
         self.assertEqual(states["H1"]["revision_count"], 1)
@@ -702,7 +784,7 @@ class InnovationWorkflowTests(unittest.TestCase):
         search = EmptySearch()
         workflow.protocol = search
         workflow.workflow["ideas"] = [workflow._idea(innovative_hypothesis(f"H{i}")) for i in range(1, 4)]
-        self.assertIsNone(workflow._review_ideas())
+        self.assertIsNone(workflow._review_ideas(workflow.workflow["ideas"]))
         self.assertEqual(search.calls, 18)
         self.assertTrue(all(idea["status"] == "PROVISIONAL_PASS" for idea in workflow.workflow["ideas"]))
         self.assertTrue(all(idea["novelty_reviews"][0]["decision"] == "INSUFFICIENT_EVIDENCE"
@@ -719,7 +801,7 @@ class InnovationWorkflowTests(unittest.TestCase):
         planner = NoMaterialRevisionPlanner()
         workflow = self.workflow(planner)
         workflow.workflow["ideas"] = [workflow._idea(innovative_hypothesis(f"H{i}")) for i in range(1, 4)]
-        reason = workflow._review_ideas()
+        reason = workflow._review_ideas(workflow.workflow["ideas"])
         first = next(item for item in workflow.workflow["ideas"] if item["idea_id"] == "H1")
         self.assertIsNone(reason)
         self.assertIn("H1", workflow.workflow["unresolved_idea_ids"])
@@ -1004,6 +1086,14 @@ class DatasetReadinessTests(unittest.TestCase):
 class InnovationPlanStageTests(unittest.TestCase):
     def test_plan_freezes_one_idea_only_after_source_probe_and_data_audit(self):
         """PLAN 只把完成来源探测和数据审核的首选 Idea 交给 EXP。"""
+        self._run_plan(legacy=False)
+
+    def test_legacy_plan_reuses_complete_candidate_pool(self):
+        """旧版完整创新候选池恢复时仍保留原有多候选审查。"""
+        self._run_plan(legacy=True)
+
+    def _run_plan(self, *, legacy):
+        """覆盖同一正式 PLAN 入口上两种候选来源和审计顺序。"""
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "literature").mkdir()
@@ -1029,8 +1119,16 @@ class InnovationPlanStageTests(unittest.TestCase):
                 idea["related_evidence_ids"] = ["EV_001"]
                 idea["generated_plan"]["dataset"].update(source="discover:public")
                 hypotheses.append(idea)
+            cards = [{**card, "evidence_refs": ["EV_001"]} for card in optimization_cards("EV_001")]
+            events = []
+            if legacy:
+                write_jsonl_atomic(root / "plan/hypothesis_pool.jsonl", hypotheses)
+                write_json_atomic(root / "plan/research_mode.json",
+                                  {"mode": INNOVATION, "reason": "已保存的创新研究模式。"})
 
             class Planner:
+                validate_idea_cards = staticmethod(ResearchPlanner.validate_idea_cards)
+
                 def __init__(self, _chat=None):
                     pass
 
@@ -1042,8 +1140,31 @@ class InnovationPlanStageTests(unittest.TestCase):
                             "research_gaps": ["The mechanism is untested."], "unknowns": [],
                             "evidence_refs": ["EV_001"]}
 
-                def generate_innovative_ideas(self, *_args, innovation_frame=None):
-                    return hypotheses
+                def generate_innovative_ideas(self, *_args, **_kwargs):
+                    raise AssertionError("All new innovation work starts from cards")
+
+                def generate_idea_cards(self, *_args, research_mode, innovation_frame, **_kwargs):
+                    assert research_mode == INNOVATION and innovation_frame["candidate_gaps"]
+                    events.append("cards")
+                    return cards
+
+                def screen_innovation_cards(self, _brief, _synthesis, _rows, received, **_kwargs):
+                    assert received == cards
+                    events.append("screen")
+                    return {"assessments": [
+                        {"hypothesis_id": "H1", "decision": "BLOCKED", "score": 0.2, "reason": "Low feasibility."},
+                        {"hypothesis_id": "H2", "decision": "ELIGIBLE", "score": 0.9, "reason": "Strong evidence."},
+                        {"hypothesis_id": "H3", "decision": "ELIGIBLE", "score": 0.7, "reason": "Feasible alternate."},
+                    ]}
+
+                def expand_selected_idea(self, *_args, selected_idea, **_kwargs):
+                    identifier = selected_idea["hypothesis_id"]
+                    events.append(f"expand-{identifier}")
+                    idea = next(x for x in hypotheses if x["hypothesis_id"] == identifier)
+                    return {**idea, "research_question": selected_idea["research_problem"],
+                            "mechanism": selected_idea["proposed_mechanism"],
+                            "predictions": [selected_idea["prediction"]],
+                            "falsification_criteria": [selected_idea["falsification"]]}
 
                 def review_innovation_novelty(self, *_args):
                     return {"decision": "ACCEPT", "similarity_score": 0.1,
@@ -1091,6 +1212,7 @@ class InnovationPlanStageTests(unittest.TestCase):
                                                                     "reason": "The labels are balanced."}}
 
             def write_audit(run_root, idea, *_args, **_kwargs):
+                events.append(f"audit-{idea['hypothesis_id']}")
                 write_json_atomic(run_root / "resources/manifest.json", {
                     "files": [{"path": "dataset", "source": dataset_source["url"],
                                "sha256": dataset_source["sha256"], "bytes": dataset_source["size_bytes"]}],
@@ -1119,9 +1241,16 @@ class InnovationPlanStageTests(unittest.TestCase):
             self.assertEqual(frame["research_question"], task["question"])
             self.assertEqual(frame["evidence_refs"], ["EV_001"])
             self.assertEqual(read_json(root / "plan/recommendation.json")["recommended_hypothesis_id"], "H2")
-            self.assertEqual(plan["hypotheses"][1]["candidate_experiment_id"], GENERATED)
             self.assertEqual([item["hypothesis_id"] for item in plan["hypotheses"]
-                              if item["candidate_experiment_id"] == GENERATED], ["H1", "H2", "H3"])
+                              if item["candidate_experiment_id"] == GENERATED],
+                             ["H1", "H2", "H3"] if legacy else ["H2"])
+            workflow = read_json(root / "plan/innovation_discovery.json")
+            self.assertEqual(events, ["audit-H2"] if legacy else ["cards", "screen", "expand-H2", "audit-H2"])
+            if not legacy:
+                self.assertEqual({row["hypothesis_id"] for row in workflow["card_screen"]["assessments"]},
+                                 {"H1", "H2", "H3"})
+                self.assertTrue(workflow["ideas"][0]["novelty_reviews"])
+                self.assertIn("plan/idea_pool.jsonl", gate.artifacts)
             self.assertTrue((root / "plan/innovation.md").is_file())
 
 

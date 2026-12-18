@@ -4,6 +4,34 @@
 
 ## 1. 目标与边界
 
+新研究选定 Idea 后，Planner 先在对应候选的 `protocols/scientific-vNNN.json` 中形成科学协议和独立审查记录。
+协议的 `draft` 保存主张、来源、实验组或观察对象、测量、流程和分析，包括领域自定义信息。
+来源可以尚未取得。Reviewer 使用完整设计和领域 Skill 判定科学性，同时给出执行能力判断及逐项映射。
+在这个阶段完整性状态为 `PENDING_FREEZE`。平台无法实施的合理设计保留在此，门禁报告 `CAPABILITY_UNSUPPORTED`。
+
+通过能力检查后，Planner 为登记的 ML 后端生成严格执行清单。Manager 在预留训练前核对映射、
+审批版本和预算。数据准备、指标登记和 Supervisor 独立评分仍各自出具回执。
+每个实际运行的 `scientific_protocol_ref` 指向科学审查记录，`protocol_binding` 绑定执行清单及其上游审批。
+没有新协议版本标记的历史研究按照原先保存的运行记录恢复。
+
+科学草案在 PLAN 等待人工意见时，可用 `study --resume 运行目录 --protocol-answers 答复.json` 提交。
+答复包含 `hypothesis_id`、该版审核记录内的 `record_sha256` 和自然语言 `feedback`。
+Planner 依据意见提出新版本，Reviewer 复审。已冻结的运行继续使用原版本。
+
+### 产物与实现位置
+
+| 产物或能力 | 职责与文件 |
+|---|---|
+| 研究计划与假设 | `research_plan.schema.json` 汇集候选与研究身份。`hypothesis.schema.json` 保存入选假设、ML 适配信息及科学审核引用。`plan.schema.json` 供历史 PLAN 流程读取。 |
+| 科学设计 | `schemas/scientific_protocol.schema.json`、`research/scientific_protocol.py`、`research/planner.py`。计划来源与测量、实验组、流程、判据和领域信息随版本保存。 |
+| 科学审查 | `research/protocol_management.py`、`schemas/protocol_issue.schema.json`、`research/human_review.py`。审核可覆盖整份设计，意见沿用稳定 ID，版本保存逐项回复与解决依据。 |
+| 执行与核验 | `research/protocol_compiler.py`、`research/manager.py`、`research/experiment_procedure.py`、`research/execution.py`。严格 ML 清单用 `experiment.schema.json`，生成式 Worker 资源用 `generated_plan.schema.json`，结果核验与产物引用用 `experiment_dossier.schema.json`。 |
+| 主张与测量 | `research/claims.py`、`research/claim_evidence.py`、`schemas/claim_plan.schema.json`、`schemas/claim_evidence.schema.json`。开放观测可保存自己的构念和操作化，结果状态依赖有效回执。 |
+| 启动、分流与恢复 | `orchestrator.py`、`study_cli.py`、`stages/research_plan.py`、`research/innovation.py`、`schemas/innovation_discovery.schema.json`、`research/dataset_constraints.py`、`research/dataset_clarification.py`、`contracts/loader.py`。 |
+| 指引和验证 | `skills/experiment-design/SKILL.md`、`skills/protocol-review/SKILL.md`、`tests/test_scientific_protocol.py`、`tests/test_research_cli.py`、`tests/test_research_intent.py`、`tests/test_dataset_clarification.py`。 |
+
+表中 Python 模块均位于 `src/scientist_core/`，Schema 位于 `schemas/`。
+
 **目标**：把研究问题 + 文献证据，变成一个**可证伪、可执行、预算内**的实验方案，并在执行前冻结。
 
 **不做什么**：
@@ -153,7 +181,7 @@ experimental_design / useful_methods / limitations`，写入
 
 **4.4 研究流程 PLAN（当前 `study`）**
 
-研究 PLAN 使用 `ResearchPlanStage`、`ResearchPlanner` 和现有 Schema 写入 `research_mode.json`、文献综合、假设池和 ResearchPlan。创新模式另用 `InnovationDiscoveryWorkflow` 控制 novelty revisions、feasibility、Top-3 source probe、精确来源冻结与正式 DatasetAudit。实验 protocol 由 EXP 的 Manager/Planner 设计，经 ProtocolManagement 审核后写入 run，不在 PLAN 提前伪造审批状态。非创新已有 `study` 任务恢复会沿用已有 ResearchPlan，不重跑下载或审计。
+研究 PLAN 保存研究模式、文献综合、候选池和正式 ResearchPlan。方案优化、普通实验验证及论文复现先生成 Idea Card，按模式初审并展开首选。创新模式从 Innovation Frame 生成卡片并评分，`InnovationDiscoveryWorkflow` 每次只展开一张合格卡片，随后执行新颖性审查、可行性评估、来源验证和数据审计。新颖性审查最多允许两次实质修订。候选失败后按初审排名继续。直接实验沿用用户已锁定的比较。实验协议由 EXP 的 Manager 和 Planner 设计，经 ProtocolManagement 审核后写入 run。恢复已有研究时复用持久化计划和相应检查点。
 
 **4.5 当前实验假设契约**
 

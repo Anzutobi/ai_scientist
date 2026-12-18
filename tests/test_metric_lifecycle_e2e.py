@@ -10,7 +10,7 @@ from scientist_core.contracts.loader import now_iso, read_json, sha256_file, wri
 from scientist_core.research.execution import SupervisorAdapter
 from scientist_core.research.manager import ExperimentManager
 from scientist_core.research.metric_implementation import REVIEW_DIMENSIONS
-from scientist_core.research.metric_registry import executable_metric_bindings
+from scientist_core.research.metric_registry import approved_metric_definitions, executable_metric_bindings
 from scientist_core.research.metric_workflow import MetricUnavailable, require_confirmation_metrics
 from scientist_core.research.models import ResearchBrief
 from scientist_core.research.planner import ResearchPlanner
@@ -34,11 +34,14 @@ def compute_metric(inputs):
 """
 
 
-@pytest.mark.parametrize("revision", [None, "reuse", "missing", "limit", "research_defined"])
+@pytest.mark.parametrize("revision", [None, "reuse", "missing", "limit", "research_defined", "long_metric_id"])
 def test_new_metric_resumes_pilot_and_freezes_confirmation(tmp_path, monkeypatch, revision):
     """训练一次，等待计算，再由同一批 Pilot 产物准备正式实验。"""
     research_defined = revision == "research_defined"
     metric = "study_weighted_agreement" if research_defined else METRIC
+    if revision == "long_metric_id":
+        metric = "matthews_corrcoef_" + "held_out_classification_agreement_" * 9 + "score"
+        revision = None
     code = (
         "def compute_metric(inputs):\n"
         "    pairs = list(zip(inputs['true_labels'], inputs['predicted_labels'], strict=True))\n"
@@ -232,6 +235,7 @@ def test_new_metric_resumes_pilot_and_freezes_confirmation(tmp_path, monkeypatch
     assert runs[1]["spec"]["metric_bindings"] == ready
     assert runs[1]["result"]["metrics"][f"candidate_{metric}"] == 1.0
     assert executable_metric_bindings(metric, "1.1" if revision else "1.0") == ready[metric]
+    assert metric in {definition["metric_id"] for definition in approved_metric_definitions()}
     assert roles.index("METRIC_DEFINITION_REVIEW") < roles.index("BUILDER") < roles.index("VALIDATOR")
     assert roles.index("VALIDATOR") < roles.index("METRIC_IMPLEMENTATION_REVIEW")
     snapshot = read_json(root / "research/claim_evidence.json")

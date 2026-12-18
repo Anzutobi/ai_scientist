@@ -15,9 +15,14 @@ Use this procedure only when PLAN routes the task to `INNOVATION_DISCOVERY`.
 - Store that question on every Idea. A substantive revision may refine it, and each novelty-search round must query the current revised question.
 - Separate the target population/task, phenomenon to improve or explain, and practical constraints.
 - Derive candidate gaps only from supplied evidence. Label unsupported possibilities as unknowns.
-- Generate three to five candidate ideas with distinct mechanisms, predictions, falsification criteria,
-  feasible baselines, and a data plan. Do not call a new model name, dataset, metric, or parameter value
-  an innovation by itself.
+
+## Explore evidence-grounded directions
+
+- Start with an unresolved observation. Look for conflicting results, trade-offs, or the conditions under which a widely used method fails. Distinguish a genuine boundary from differences in data or measurement.
+- Ask what changed in available data, task conditions, or resources. A result under new conditions matters when those conditions alter the prediction or reveal a limitation of the closest work.
+- Consider a transferable mechanism from a nearby field and state the assumptions required for transfer. Compare it with the simplest explanation and the least complex test of the proposed difference.
+- Distinguish reported findings with evidence identifiers, hypotheses inferred from them, and gaps awaiting verification. A sparse abstract leaves an unknown. A method combination, renamed model, different dataset, or parameter change needs a substantive, testable distinction from the nearest work.
+- Use the current Idea Card contract for brief directions and relevant frame evidence. Card screening identifies directions worth following up. Formal novelty decisions require the nearest-work evidence review.
 
 ## Search for the closest work
 
@@ -61,5 +66,6 @@ task is explicitly designed and reported as transductive learning.
 ## Workflow boundaries
 
 The PLAN state machine owns search rounds, full-text read limits, revision counts, and status transitions.
+Substantive novelty revisions may occur up to twice under the existing workflow.
 Evidence insufficiency is separate from a negative novelty finding. Only candidates that pass novelty
 screening proceed to feasibility and data discovery. Data downloads and audits remain downstream gates.

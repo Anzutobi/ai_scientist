@@ -15,7 +15,7 @@ from ..capabilities.sufficiency import evaluate
 from ..contracts.loader import (ContractError, now_iso, read_json, validate_artifact,
                                 write_json_atomic, write_jsonl_atomic)
 from ..analysis.service import DataAnalysisError
-from ..research.budget import BudgetError, ResearchChat, remaining_seconds
+from ..research.budget import BudgetError, BudgetExhausted, CallRetryExhausted, ResearchChat, remaining_seconds
 from ..research.catalog import CATALOG
 from ..research.claims import CLAIM_MODE_REQUIRED, validate_hypothesis_claim_contract
 from ..research.dataset_catalog import DATASETS
@@ -28,16 +28,19 @@ from ..research.execution import ExecutionError, SupervisorAdapter
 from ..research.innovation import InnovationDiscoveryWorkflow, WORKFLOW_PATH
 from ..research.resources import GENERATED
 from ..research.intent import (DATA_EXPLORATION, DIRECT_EXPERIMENT, EXPERIMENTAL, EXPLORATORY,
-                               INNOVATION, KNOWLEDGE, MODE_PATH, SOLUTION_OPTIMIZATION,
+                               INNOVATION, KNOWLEDGE, MODE_PATH, REPRODUCTION, SOLUTION_OPTIMIZATION,
                                select_research_mode)
 from ..research.knowledge import REPORT_PATH, save_knowledge_report
 from ..research.layout import hypothesis_directory
 from ..research.models import ResearchBrief
 from ..research.planner import PlannerError, ResearchPlanner
-from ..research.protocol_management import ProtocolManagement
+from ..research.protocol_management import ProtocolManagement, digest
+from ..research.scientific_protocol import DesignPending
 from .base import Check, GateResult, StageContext
 from .plan import (_build_deep_read_request, _build_request, _read_deep_reads,
                    _read_json_if_exists, _read_jsonl, _remaining_slots)
+
+CARD_SELECTION_MODES = {SOLUTION_OPTIMIZATION, EXPERIMENTAL, REPRODUCTION}
 
 
 class ResearchPlanStage:
@@ -70,6 +73,7 @@ class ResearchPlanStage:
             return GateResult(checks=[Check("RESEARCH-MODE", False, detail=str(exc))])
         if decision["mode"] == INNOVATION and (plan_dir / "research_plan.v1.json").is_file():
             return _completed_innovation_plan(ctx, plan_dir)
+        scientific = bool(ctx.state.get("scientific_protocol_version"))
         if decision["mode"] in {EXPLORATORY, DATA_EXPLORATION}:
             _clear_request(plan_dir)
             return GateResult(
@@ -77,12 +81,15 @@ class ResearchPlanStage:
                               detail="此任务需要数据探索。当前入口支持知识综合和受控实验，请单独提交这两类问题。")],
                 artifacts=[MODE_PATH], wait_for_human=True,
             )
-        optimization = decision["mode"] == SOLUTION_OPTIMIZATION
+        mode = decision["mode"]
+        optimization = mode == SOLUTION_OPTIMIZATION
         idea_path = plan_dir / "idea_pool.jsonl"
         hypothesis_path = plan_dir / "hypothesis_pool.jsonl"
         plan_path = plan_dir / "research_plan.v1.json"
-        resume_ideas = optimization and idea_path.is_file()
-        idea_workflow = resume_ideas or (optimization and not (hypothesis_path.exists() or plan_path.exists()))
+        resume_ideas = mode in CARD_SELECTION_MODES | {INNOVATION} and idea_path.is_file()
+        legacy_plan = not resume_ideas and (hypothesis_path.is_file() or plan_path.is_file()
+                                            or (ctx.run_dir / WORKFLOW_PATH).is_file())
+        select_from_cards = mode in CARD_SELECTION_MODES and not legacy_plan
         idea_artifacts = []
         budget = ctx.task["budget"]
         deep_reads = _read_deep_reads(literature / "deep_read_index.json")
@@ -144,7 +151,8 @@ class ResearchPlanStage:
                 raw_task = "\n".join(str(ctx.task.get(key, "")) for key in ("question", "background"))
                 explicit_source = ctx.task.get("dataset_input") or re.search(r"(?:https://|local:)[^\s]+", raw_task)
                 can_discover = missing == {"datasets"}
-                if not evidence or not (explicit_source or can_discover):
+                has_basis = explicit_source or can_discover or (scientific and enrichments)
+                if not evidence or not has_basis:
                     _clear_request(plan_dir)
                     result = _blocked(plan_dir, summary, missing)
                     result.artifacts.append(MODE_PATH)
@@ -190,29 +198,42 @@ class ResearchPlanStage:
                 innovation_frame = _load_innovation_frame(
                     planner, brief, synthesis, [*evidence, *enrichments], plan_dir,
                 )
-                hypotheses = _load_innovative_ideas(
-                    planner, brief, synthesis, [*evidence, *enrichments], plan_dir,
-                    innovation_frame=innovation_frame,
-                )
                 if protocol is None:
                     raise PlannerError("创新研究缺少研究 Charter 和数据审核协议管理器")
+                if legacy_plan:
+                    hypotheses = _load_innovative_ideas(brief, [*evidence, *enrichments], plan_dir,
+                                                         innovation_frame=innovation_frame)
+                    cards = None
+                else:
+                    cards = _load_idea_cards(
+                        planner, brief, synthesis, [*evidence, *enrichments], (), data_rules, idea_path,
+                        research_mode=INNOVATION, innovation_frame=innovation_frame,
+                    )
+                    idea_artifacts.append("plan/idea_pool.jsonl")
+                    hypotheses = []
                 return _innovation_plan(ctx, plan_dir, brief, planner, protocol, self.supervisor_root,
-                                        evidence, enrichments, synthesis, hypotheses, innovation_frame)
-            direct_experiment = decision["mode"] in {DIRECT_EXPERIMENT, EXPERIMENTAL}
+                                        evidence, enrichments, synthesis, hypotheses, innovation_frame,
+                                        cards=cards, data_rules=data_rules)
+            direct_experiment = mode == DIRECT_EXPERIMENT or (mode == EXPERIMENTAL and legacy_plan)
+            if scientific and not select_from_cards and not legacy_plan:
+                seed = {"hypothesis_id": "H1", "research_problem": brief.research_question}
+                planner.scientific_review = protocol.scientific(
+                    planner, brief, seed, [*evidence, *enrichments], experiment_catalog)
+                direct_experiment = True
             direct_spec = (_load_direct_experiment_spec(plan_dir, task=ctx.task)
                            if direct_experiment and (plan_dir / "user_experiment_spec.json").is_file()
                            else planner.resolve_direct_experiment(brief, experiment_catalog) if direct_experiment else None)
             literature_rows = [*evidence, *enrichments]
             recommendation_path = plan_dir / "recommendation.json"
             selected_idea = None
-            if idea_workflow:
+            if select_from_cards:
                 ideas = _load_idea_cards(planner, brief, synthesis, literature_rows, experiment_catalog,
-                                         data_rules, idea_path)
+                                         data_rules, idea_path, research_mode=mode)
                 idea_artifacts.append("plan/idea_pool.jsonl")
                 recommendation = _load_idea_review(planner, brief, synthesis, literature_rows, experiment_catalog,
-                                                   ideas, data_rules, recommendation_path)
+                                                   ideas, data_rules, recommendation_path, research_mode=mode)
                 idea_artifacts.append("plan/recommendation.json")
-                _write_idea_cards_markdown(plan_dir / "hypotheses.md", ideas, recommendation)
+                _write_idea_cards_markdown(plan_dir / "hypotheses.md", ideas, recommendation, research_mode=mode)
                 idea_artifacts.append("plan/hypotheses.md")
                 if recommendation["status"] == "NO_FEASIBLE_IDEA":
                     blockers = " / ".join(
@@ -223,12 +244,15 @@ class ResearchPlanStage:
                                       artifacts=[MODE_PATH, *idea_artifacts], wait_for_human=True)
                 selected_id = recommendation["recommended_hypothesis_id"]
                 selected_idea = next(idea for idea in ideas if idea["hypothesis_id"] == selected_id)
+                if scientific and not plan_path.exists():
+                    planner.scientific_review = protocol.scientific(
+                        planner, brief, selected_idea, literature_rows, experiment_catalog)
             hypotheses = _load_hypotheses(
                 planner, brief, synthesis, literature_rows, plan_dir,
                 direct_experiment=direct_experiment, direct_spec=direct_spec,
-                require_claims=idea_workflow or not plan_path.is_file(),
+                require_claims=select_from_cards or not plan_path.is_file(),
                 experiment_catalog=experiment_catalog, solution_optimization=optimization,
-                selected_idea=selected_idea,
+                selected_idea=selected_idea, research_mode=mode, data_rules=data_rules,
             )
             if direct_experiment and not (plan_dir / "user_experiment_spec.json").exists():
                 _write_user_experiment_spec(plan_dir, ctx.task, hypotheses[0], direct_spec)
@@ -242,7 +266,7 @@ class ResearchPlanStage:
                 "created_at": now_iso(),
             }
             validate_artifact("research_plan", plan)
-            if not idea_workflow:
+            if not select_from_cards:
                 recommendation = (read_json(recommendation_path) if recommendation_path.exists()
                                   else ({"recommended_hypothesis_id": hypotheses[0]["hypothesis_id"],
                                          "reason": "直接实验按用户锁定的单一比较执行，不在 PLAN 阶段改换研究目标。",
@@ -256,7 +280,7 @@ class ResearchPlanStage:
                     write_json_atomic(recommendation_path, recommendation)
             if not plan_path.exists():
                 write_json_atomic(plan_path, plan)
-            if not idea_workflow:
+            if not select_from_cards:
                 _write_hypotheses_markdown(plan_dir / "hypotheses.md", hypotheses, recommendation,
                                            optimization=optimization)
             return GateResult(checks=[
@@ -267,9 +291,12 @@ class ResearchPlanStage:
             ], artifacts=[
                 MODE_PATH, "plan/literature_enrichment.json", "plan/literature_synthesis.json", "plan/research_plan.v1.json",
                 "plan/recommendation.json", "plan/hypothesis_pool.jsonl", "plan/hypotheses.md",
-                *(["plan/idea_pool.jsonl"] if idea_workflow else []),
+                *(["plan/idea_pool.jsonl"] if select_from_cards else []),
                 *(["plan/dataset_sources.json"] if sources else []),
             ])
+        except DesignPending as exc:
+            return GateResult(checks=[Check(exc.code, False, detail=str(exc))],
+                              artifacts=[MODE_PATH, *idea_artifacts, exc.path], wait_for_human=True)
         except (BudgetError, PlannerError, ContractError, DataAnalysisError, ExecutionError,
                 OSError, ValueError) as exc:
             diagnostics = getattr(exc, "diagnostics", None)
@@ -281,7 +308,7 @@ class ResearchPlanStage:
                     **diagnostics,
                     "created_at": now_iso(),
                 })
-            if idea_workflow and hypothesis_path.is_file():
+            if select_from_cards and hypothesis_path.is_file():
                 idea_artifacts.append("plan/hypothesis_pool.jsonl")
             return GateResult(checks=[Check("RESEARCH-PLAN", False, detail=str(exc))],
                               artifacts=[MODE_PATH, *idea_artifacts] if idea_artifacts else [])
@@ -403,12 +430,18 @@ def _load_innovation_frame(planner, brief, synthesis, evidence, plan_dir):
     return frame
 
 
-def _load_innovative_ideas(planner, brief, synthesis, evidence, plan_dir, *, innovation_frame=None):
-    """加载或生成创新 Idea，并验证每项都能进入受控通用执行器。"""
+def _load_innovative_ideas(brief, evidence, plan_dir, *, innovation_frame=None):
+    """恢复旧版完整创新假设池，兼容已保存状态中的复审和来源结果。"""
     path = plan_dir / "hypothesis_pool.jsonl"
-    hypotheses = (_read_jsonl(path) if path.exists()
-                  else planner.generate_innovative_ideas(brief, synthesis, evidence,
-                                                         innovation_frame=innovation_frame))
+    checkpoint = plan_dir / "innovation_discovery.json"
+    if checkpoint.is_file():
+        saved = read_json(checkpoint)
+        validate_artifact("innovation_discovery", saved)
+        if "idea_pool_sha256" in saved:
+            raise ContractError("恢复创新工作流需要原始 idea_pool.jsonl")
+        # 已完成的来源探测可能已将某些假设标记为不可执行，直接恢复其状态。
+        return [row["hypothesis"] for row in saved["ideas"]]
+    hypotheses = _read_jsonl(path)
     if not 3 <= len(hypotheses) <= 5:
         raise PlannerError("创新探索需要 3–5 条候选 Idea")
     valid_ids = {row.get("evidence_id") or row.get("paper_id") for row in evidence}
@@ -424,8 +457,6 @@ def _load_innovative_ideas(planner, brief, synthesis, evidence, plan_dir, *, inn
             raise PlannerError(f"{idea.get('hypothesis_id')} 缺少创新执行能力或有效文献引文 · {detail}")
     if len({idea["hypothesis_id"] for idea in hypotheses}) != len(hypotheses):
         raise PlannerError("创新候选的 hypothesis_id 不得重复")
-    if not path.exists():
-        write_jsonl_atomic(path, hypotheses)
     return hypotheses
 
 
@@ -453,10 +484,13 @@ def _previous_plan_validation_feedback(ctx: StageContext) -> str | None:
 
 
 def _innovation_plan(ctx, plan_dir, brief, planner, protocol, supervisor_root, evidence, enrichments,
-                     synthesis, hypotheses, innovation_frame=None):
+                     synthesis, hypotheses, innovation_frame=None, *, cards=None, data_rules=()):
     """按创新状态机完成新颖性、数据来源、质量审计后才交给 EXP 设计 Pilot。"""
     constraints = ctx.task.get("constraints", {})
     byte_limit = int(float(constraints.get("max_dataset_gb", 1)) * 10**9)
+    artifacts = [MODE_PATH, "plan/innovation_frame.json"]
+    if cards is not None:
+        artifacts.append("plan/idea_pool.jsonl")
     try:
         supervisor = SupervisorAdapter(
             supervisor_root, input_run=ctx.run_dir, offline=bool(constraints.get("offline")),
@@ -468,7 +502,9 @@ def _innovation_plan(ctx, plan_dir, brief, planner, protocol, supervisor_root, e
         )
         def audit_candidate(idea):
             """首选保留原有产物位置，后备候选使用自己的冻结目录。"""
-            rejected = any(card["status"] == "DATA_BLOCKED" for card in workflow.workflow["ideas"])
+            expanded = workflow.workflow["ideas"]
+            rejected = ((cards is not None and idea["hypothesis_id"] != expanded[0]["idea_id"])
+                        or any(card["status"] == "DATA_BLOCKED" for card in expanded))
             root = (hypothesis_directory(ctx.run_dir, idea["hypothesis_id"]) / "preflight"
                     if rejected else ctx.run_dir)
             return prepare_innovation_dataset(
@@ -477,37 +513,75 @@ def _innovation_plan(ctx, plan_dir, brief, planner, protocol, supervisor_root, e
                 offline=bool(constraints.get("offline")), research_root=ctx.run_dir,
             )
 
-        result = workflow.run(hypotheses, lambda idea: _discover_innovation_sources(ctx, idea, evidence, synthesis),
-                              audit_candidate)
+        def source_probe(idea):
+            """沿用冻结数据约束与来源探测结果。"""
+            return _discover_innovation_sources(ctx, idea, evidence, synthesis)
+
+        if cards is None:
+            result = workflow.run(hypotheses, source_probe, audit_candidate)
+        else:
+            literature_rows = [*evidence, *enrichments]
+            def expand(card):
+                """先审科学设计，再展开与已选执行器相关的技术细节。"""
+                if ctx.state.get("scientific_protocol_version"):
+                    planner.scientific_review = protocol.scientific(planner, brief, card, literature_rows, [])
+                return planner.expand_selected_idea(
+                    brief, synthesis, literature_rows, (), selected_idea=card, research_mode=INNOVATION,
+                    innovation_frame=innovation_frame, data_rules=data_rules)
+
+            result = workflow.run_cards(
+                cards,
+                lambda: planner.screen_innovation_cards(brief, synthesis, literature_rows, cards,
+                                                        innovation_frame=innovation_frame, data_rules=data_rules),
+                expand,
+                source_probe, audit_candidate,
+            )
+    except BudgetExhausted as error:
+        result = {"status": "BUDGET_PAUSED", "reason": str(error)}
+    except CallRetryExhausted as error:
+        result = {"status": "COMPONENT_PAUSED", "reason": str(error)}
     except (DataAnalysisError, ExecutionError, OSError) as error:
         return GateResult(
             checks=[Check("INNOVATION-DATA-AUDIT", False, detail=str(error))],
-            artifacts=[MODE_PATH, WORKFLOW_PATH, "resources/manifest.json"], wait_for_human=True,
+            artifacts=artifacts + [relative for relative in (WORKFLOW_PATH, "resources/manifest.json")
+                                   if (ctx.run_dir / relative).is_file()], wait_for_human=True,
         )
+    for relative in (WORKFLOW_PATH, "plan/hypothesis_pool.jsonl"):
+        if (ctx.run_dir / relative).is_file():
+            artifacts.append(relative)
+    if WORKFLOW_PATH in artifacts:
+        _write_innovation_markdown(plan_dir / "innovation.md", read_json(ctx.run_dir / WORKFLOW_PATH))
+        artifacts.append("plan/innovation.md")
+    if ctx.state.get("scientific_protocol_version"):
+        artifacts.extend(path.relative_to(ctx.run_dir).as_posix()
+                         for path in sorted(ctx.run_dir.glob("H*/protocols/scientific-v*.json")))
+    if result["status"] in {"CAPABILITY_UNSUPPORTED", "SCIENTIFIC_REVIEW"}:
+        return GateResult(checks=[Check(result["status"], False, detail=result["reason"])],
+                          artifacts=artifacts, wait_for_human=True)
     if result["status"] == "BUDGET_PAUSED":
         return GateResult(checks=[Check("INNOVATION-BUDGET", False, detail=result["reason"])],
-                          artifacts=[MODE_PATH, WORKFLOW_PATH], wait_for_human=True)
+                          artifacts=artifacts, wait_for_human=True)
     if result["status"] == "COMPONENT_PAUSED":
         # 组件失败保留检查点：恢复时复用已完成的检索、审查和候选，不重跑实验前流程。
         return GateResult(checks=[Check("INNOVATION-COMPONENT-PAUSED", False, detail=result["reason"])],
-                          artifacts=[MODE_PATH, WORKFLOW_PATH, "plan/hypothesis_pool.jsonl",
-                                     "plan/innovation_frame.json"], wait_for_human=True)
+                          artifacts=artifacts, wait_for_human=True)
     if result["status"] == "NEEDS_HUMAN":
         return GateResult(
             checks=[Check("INNOVATION-NOVELTY-SEARCH", False, detail=result["reason"])],
-            artifacts=[MODE_PATH, "plan/innovation_frame.json", WORKFLOW_PATH,
-                       "plan/hypothesis_pool.jsonl"], wait_for_human=True,
+            artifacts=artifacts, wait_for_human=True,
         )
     if result["status"] == "KNOWLEDGE_FALLBACK":
         clarification = clarification_for_fallback(ctx.run_dir, result["reason"])
         if clarification is not None:
             return GateResult(
                 checks=[Check("DATASET-AMBIGUITY", False, detail=clarification["question"])],
-                artifacts=[MODE_PATH, WORKFLOW_PATH, "plan/dataset_constraints.json",
+                artifacts=[*artifacts, "plan/dataset_constraints.json",
                            "plan/dataset_sources.json", "plan/dataset_clarification.json"],
                 wait_for_human=True,
             )
-        return _innovation_knowledge_fallback(ctx, plan_dir, brief, evidence, enrichments, result["reason"])
+        fallback = _innovation_knowledge_fallback(ctx, plan_dir, brief, evidence, enrichments, result["reason"])
+        fallback.artifacts = list(dict.fromkeys([*fallback.artifacts, *artifacts]))
+        return fallback
 
     for hypothesis in result["hypotheses"]:
         validate_hypothesis_claim_contract(hypothesis, source="innovation research plan")
@@ -524,7 +598,8 @@ def _innovation_plan(ctx, plan_dir, brief, planner, protocol, supervisor_root, e
     write_json_atomic(plan_dir / "research_plan.v1.json", plan)
     _write_hypotheses_markdown(plan_dir / "hypotheses.md", result["hypotheses"], recommendation)
     workflow = read_json(plan_dir / "innovation_discovery.json")
-    _write_innovation_markdown(plan_dir / "innovation.md", workflow)
+    interrupted = [f"{identifier} · {row['reason']}" for identifier, row in workflow.get("card_failures", {}).items()
+                   if row["status"] in {"BUDGET_PAUSED", "COMPONENT_PAUSED", "NEEDS_HUMAN"}]
     selected_id = recommendation["recommended_hypothesis_id"]
     manifest, audit_dir = _selected_audit_paths(ctx.run_dir, selected_id)
     source_path = plan_dir / "dataset_sources.json"
@@ -544,11 +619,12 @@ def _innovation_plan(ctx, plan_dir, brief, planner, protocol, supervisor_root, e
                 Check("RESEARCH-PLAN-REFERENCES", True),
                 Check("RESEARCH-ENRICHMENT-COVERAGE", not bool(
                     {"methods", "baselines", "datasets", "metrics"} &
-                    set(enrichment_summary(enrichments)["missing_fields"])), "warn")],
-        artifacts=[MODE_PATH, "plan/literature_enrichment.json", "plan/literature_synthesis.json",
-                   "plan/innovation_frame.json", "plan/innovation_discovery.json", "plan/innovation.md",
+                    set(enrichment_summary(enrichments)["missing_fields"])), "warn"),
+                *([Check("INNOVATION-CANDIDATE-PAUSED", False, "warn", "；".join(interrupted))]
+                  if interrupted else [])],
+        artifacts=[*artifacts, "plan/literature_enrichment.json", "plan/literature_synthesis.json",
                    "plan/dataset_sources.json",
-                   "plan/research_plan.v1.json", "plan/recommendation.json", "plan/hypothesis_pool.jsonl",
+                   "plan/research_plan.v1.json", "plan/recommendation.json",
                    "plan/hypotheses.md", manifest, audit_dir],
     )
 
@@ -630,6 +706,8 @@ def _completed_innovation_plan(ctx, plan_dir):
         recommendation = read_json(plan_dir / "recommendation.json")
         validate_artifact("innovation_discovery", workflow)
         validate_artifact("research_plan", plan)
+        if "idea_pool_sha256" in workflow and digest(_read_jsonl(plan_dir / "idea_pool.jsonl")) != workflow["idea_pool_sha256"]:
+            raise ContractError("创新工作流绑定的 Idea Card 池缺失或已改变")
         _validate_recommendation(recommendation, plan["hypotheses"], plan["literature_synthesis"])
         selected = next(item for item in plan["hypotheses"]
                         if item["hypothesis_id"] == recommendation["recommended_hypothesis_id"])
@@ -641,14 +719,22 @@ def _completed_innovation_plan(ctx, plan_dir):
     return GateResult(
         checks=[Check("INNOVATION-DISCOVERY", True, detail="复用已审核的创新方向和数据快照")],
         artifacts=[MODE_PATH, WORKFLOW_PATH, "plan/research_plan.v1.json", "plan/recommendation.json",
-                   "plan/hypothesis_pool.jsonl", manifest, audit_dir],
+                   "plan/hypothesis_pool.jsonl", manifest, audit_dir,
+                   *(["plan/idea_pool.jsonl"] if "idea_pool_sha256" in workflow else [])],
     )
 
 
 def _write_innovation_markdown(path: Path, workflow: dict) -> None:
     """生成 Idea 状态、修订次数、可行性和最终选题的简短审查摘要。"""
-    lines = ["# 创新 Idea 筛查", "", "| Idea | 当前研究问题 | 新颖性审查 | 修订 | 可行性 | 数据源 | 状态 |",
-             "|---|---|---:|---:|---:|---:|---|"]
+    lines = ["# 创新 Idea 筛查"]
+    for row in sorted(workflow.get("card_screen", {}).get("assessments", []), key=lambda row: -row["score"]):
+        identifier = row["hypothesis_id"]
+        lines.append(f"- {identifier} · {row['score']:.2f} · {row['decision']} · {row['reason']}")
+        failure = workflow["card_failures"].get(identifier)
+        if failure:
+            lines.append(f"  - {failure['status']} · {failure['reason']}")
+    lines.extend(["", "| Idea | 当前研究问题 | 新颖性审查 | 修订 | 可行性 | 数据源 | 状态 |",
+                  "|---|---|---:|---:|---:|---:|---|"])
     for idea in workflow["ideas"]:
         feasibility = idea.get("feasibility")
         score = f"{feasibility['score']:.2f}" if feasibility else "—"
@@ -713,23 +799,26 @@ def _load_synthesis(planner, brief, evidence, enrichments, plan_dir):
     return result
 
 
-def _load_idea_cards(planner, brief, synthesis, evidence, catalog, data_rules, path):
+def _load_idea_cards(planner, brief, synthesis, evidence, catalog, data_rules, path, *, research_mode,
+                     innovation_frame=None):
     """恢复已保存的卡片，或在初审开始前原子保存本轮卡片。"""
     saved = path.is_file()
     ideas = (_read_jsonl(path) if saved else
-             planner.generate_idea_cards(brief, synthesis, evidence, catalog, data_rules=data_rules))
-    ResearchPlanner.validate_idea_cards(ideas, evidence)
+             planner.generate_idea_cards(brief, synthesis, evidence, catalog, data_rules=data_rules,
+                                         research_mode=research_mode, innovation_frame=innovation_frame))
+    ResearchPlanner.validate_idea_cards(ideas, evidence, research_mode=research_mode)
     if not saved:
         write_jsonl_atomic(path, ideas)
     return ideas
 
 
-def _load_idea_review(planner, brief, synthesis, evidence, catalog, ideas, data_rules, path):
+def _load_idea_review(planner, brief, synthesis, evidence, catalog, ideas, data_rules, path, *, research_mode):
     """恢复已核对的推荐，展开失败时保留初审结果。"""
     saved = path.is_file()
     review = (read_json(path) if saved else
-              planner.review_idea_cards(brief, synthesis, evidence, catalog, ideas, data_rules=data_rules))
-    ResearchPlanner.validate_idea_review(review, ideas, evidence)
+              planner.review_idea_cards(brief, synthesis, evidence, catalog, ideas, data_rules=data_rules,
+                                        research_mode=research_mode))
+    ResearchPlanner.validate_idea_review(review, ideas, evidence, research_mode=research_mode)
     if not saved:
         write_json_atomic(path, review)
     return review
@@ -737,18 +826,19 @@ def _load_idea_review(planner, brief, synthesis, evidence, catalog, ideas, data_
 
 def _load_hypotheses(planner, brief, synthesis, evidence, plan_dir, *, direct_experiment=False,
                      direct_spec=None, require_claims=True, experiment_catalog=CATALOG,
-                     solution_optimization=False, selected_idea=None):
+                     solution_optimization=False, selected_idea=None, research_mode=None, data_rules=()):
     """核对假设契约并保存初始候选，兼容已有完整计划和假设池。"""
     path = plan_dir / "hypothesis_pool.jsonl"
     plan_path = plan_dir / "research_plan.v1.json"
     # Manager 可能已将衍生假设加入池，已完成 PLAN 使用冻结的初始假设。
-    if solution_optimization and plan_path.is_file() and (selected_idea is not None or not path.exists()):
+    if plan_path.is_file() and (selected_idea is not None or (solution_optimization and not path.exists())):
         hypotheses = read_json(plan_path)["hypotheses"]
     elif path.exists():
         hypotheses = _read_jsonl(path)
     elif selected_idea is not None:
         hypotheses = [planner.expand_selected_idea(
             brief, synthesis, evidence, experiment_catalog, selected_idea=selected_idea,
+            research_mode=research_mode, data_rules=data_rules,
         )]
     else:
         kwargs = {"direct_experiment": direct_experiment, "direct_spec": direct_spec}
@@ -927,13 +1017,17 @@ def _write_hypotheses_markdown(path: Path, hypotheses: List[dict], recommendatio
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
-def _write_idea_cards_markdown(path: Path, ideas: list[dict], review: dict) -> None:
+def _write_idea_cards_markdown(path: Path, ideas: list[dict], review: dict, *, research_mode: str) -> None:
     """在现有假设说明中展示初审依据，包括所有方向被阻断的情况。"""
     assessments = {row["hypothesis_id"]: row for row in review["idea_assessments"]}
     selected = review["recommended_hypothesis_id"]
     outcome = f"选中 {selected}" if selected else review["status"]
-    lines = ["# 优化方向初审", "", f"**{outcome}**",
-             "", review["reason"], "", "成功概率和性能价值是初审估计。"]
+    optimization = research_mode == SOLUTION_OPTIMIZATION
+    title = {SOLUTION_OPTIMIZATION: "优化方向初审", EXPERIMENTAL: "实验验证路径初审",
+             REPRODUCTION: "论文复现路径初审"}[research_mode]
+    lines = [f"# {title}", "", f"**{outcome}**", "", review["reason"]]
+    if optimization:
+        lines.extend(["", "成功概率和性能价值是初审估计。"])
     if review["risks"]:
         lines.extend(["", "- 推荐风险 · " + "、".join(review["risks"])])
     for idea in ideas:
@@ -950,7 +1044,7 @@ def _write_idea_cards_markdown(path: Path, ideas: list[dict], review: dict) -> N
         ])
         if assessment["blocking_issues"]:
             lines.append("- 阻断问题 · " + "、".join(assessment["blocking_issues"]))
-        else:
+        elif optimization:
             lines.append(f"- 成功概率 {assessment['success_probability']:.2f} · "
                          f"性能价值 {assessment['performance_value']:.2f} · 成本 {assessment['cost_level']}")
         if assessment["risks"]:

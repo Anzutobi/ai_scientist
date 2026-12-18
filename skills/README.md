@@ -52,12 +52,14 @@ purposes: [hypothesis, experiment_design, protocol_review]
 
 | 名称 | 职责 | 主要接入点 |
 |---|---|---|
-| `experiment-design` | 跨领域通用科研实验设计：从主张反推实验、对照、变量、指标、统计、预算 | Planner 假设生成与实验设计、协议审稿 |
-| `machine-learning-experiment-design` | 机器学习实验设计的领域补充：数据隔离、泄漏、基线公平性、指标与统计适用条件 | 与通用 Skill 一起在机器学习任务中加载 |
+| `experiment-design` | 区分假设、机制与证据，从主张反推对照、测量、统计和预算 | 正式假设展开、实验设计和审查 |
+| `machine-learning-experiment-design` | 检查泄漏、比较公平性、归因、伪重复和泛化范围 | 与通用设计指导一同用于 ML 领域 |
+| `research-ideation` | 构思轻量卡片并按研究模式初审 | PLAN 的 `idea_generation` 和 `idea_review` |
+| `protocol-review` | 核查协议科学性、可执行性和退修范围 | EXP 的 `pilot_review` 和 `protocol_review` |
 | `pilot-experiment` | 预实验设计与结果续跑判断 | Planner 的 Pilot 设计/评估、协议审稿 |
 | `paper-method-extraction` | 从论文全文中抽取方法、基线、数据集、指标、实验设计与局限 | Deep Read |
 | `literature-review` | 文献检索、证据抽取与 gap 分析 | LIT 的 query planner / claim extraction |
-| `innovation-discovery` | 创新探索的问题框定、定向检索、新颖性判断与修订 | PLAN 创新发现 |
+| `innovation-discovery` | 从文献识别可检验的边界与矛盾，开展最近邻比较和实质修订 | Planner 的专用 `INNOVATION_GUIDANCE` |
 | `experiment-execution` | 实验执行与记录 | 执行阶段 |
 | `error-analysis` | 误差诊断与归因 | DIAG |
 | `paper-writing` | 证据约束写作 | WRITE |
@@ -67,9 +69,9 @@ Deep Read 属于论文方法与设计抽取，注入 `paper-method-extraction`�
 `experiment-design`。Skill 中推荐的方法只有在当前 Worker、Evaluator、数据格式和环境
 支持时才可执行；添加新领域 Skill 只扩展知识层面，不代表执行端已具备该领域能力。
 
-阶段边界：`pilot-experiment` 只用于 Pilot 设计、Pilot 审稿和 Pilot 结果分析/续跑决策；
-Confirmation 的设计、审稿与普通评估只加载通用实验设计与匹配的领域 Skill。
-结果分析和 ResearchDecision 从现有上下文的 `domain` 获取领域；无法确定领域时仅加载通用指导。
+优化、创新、实验验证和复现共用 `research-ideation`，分别按性能目标、文献证据、指定主张与复现忠实度判断。创新卡片生成和初筛同时加载 `innovation-discovery`，通过独立的最近邻证据审查判定新颖性。直接实验按用户锁定的规格进入正式假设设计。展开和常规假设共用 `experiment-design`，领域匹配时叠加 ML 指导。
+
+独立实验协议审查通过 `protocol-review` 校准阻断范围。Pilot 审查叠加 `pilot-experiment`，该 Skill 同时服务于 Pilot 设计和核验后的续跑判断。Charter、评价和指标登记使用各自的审查提示。每次调用默认注入预算为 12000 字符，创新专用指导与通用指导共同占用本次预算。
 
 ## 命令
 
@@ -89,6 +91,13 @@ py -m scientist_core skills show literature-review
 ## 与 Supervisor-Skills 的差异
 
 - 正文以中文为主，只保留英文的 `name` 与 YAML 字段名；
-- 只借鉴结构（frontmatter、when-to-use、capability check、anti-pattern、handoff），科研方法来自本项目的证据与实践；
+- 借鉴结构（frontmatter、when-to-use、capability check、anti-pattern、handoff），方法指导按本项目能力和证据边界改写；
 - 以 `docs/` 与 `schemas/` 为契约权威；Skill 中的字段或门禁若与契约冲突，以契约为准并同步技能；
 - 只借鉴结构，未复制 Supervisor-Skills 的正文，不沿用其 CC BY-NC-SA 许可。
+
+## 方法参考
+
+- 对立解释、区分性预测、测量操作化和分析计划用于通用及 ML 实验设计。 [KalarisLabs hypothesis-generation](https://github.com/KalarisLabs/research-agent-skills/blob/main/skills/hypothesis-generation/SKILL.md)
+- 实验单位、伪重复、配对对照和分组用于 ML 实验设计。 [KalarisLabs experimental-design](https://github.com/KalarisLabs/research-agent-skills/blob/main/skills/experimental-design/SKILL.md)
+- 问题优先、矛盾和失效边界、条件变化、跨领域迁移与简单性用于创新和构思指导。 [KalarisLabs brainstorming-research-ideas](https://github.com/KalarisLabs/research-agent-skills/blob/main/skills/brainstorming-research-ideas/SKILL.md)
+- 主张与证据对齐、方法与统计审查、结论范围和可执行意见用于协议审查。 [K-Dense-AI peer-review](https://github.com/K-Dense-AI/scientific-agent-skills/blob/main/skills/peer-review/SKILL.md)

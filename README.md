@@ -163,11 +163,13 @@ python -m scientist_core study --data "D:\我的数据\samples.csv"
 task.yaml → LIT
              → PLAN intent routing
                 ├─ KNOWLEDGE_SYNTHESIS → literature-only report
-                ├─ INNOVATION_DISCOVERY → Idea → Novelty (≤2 revisions) → Feasibility
-                │                        → Top-3 source probe → freeze exact source
-                │                        → download/audit → Planner suitability → EXP
+                ├─ INNOVATION_DISCOVERY → Innovation Frame → 2–4 张 Idea Card → 评分
+                │                        → 展开当前首选 → 新颖性审查（最多两次实质修订）
+                │                        → 可行性 → 来源验证 → 数据审计 → EXP
                 ├─ SOLUTION_OPTIMIZATION → 2–4 张 Idea Card → 可行性初审 → 展开首选 → EXP
-                ├─ REPRODUCTION / DIRECT_EXPERIMENT → ordinary evidence-gated PLAN → EXP
+                ├─ EXPERIMENTAL_VALIDATION → Idea Card → 验证路径初审 → 展开首选 → EXP
+                ├─ REPRODUCTION → 1–4 张 Idea Card → 复现初审 → 展开与忠实性审核 → EXP
+                ├─ DIRECT_EXPERIMENT → 冻结用户指定的单一比较 → EXP
                 └─ DATA_EXPLORATION → explicit human-input gate
 
 EXP → reserve approved protocol → Worker → Supervisor VERIFIED
@@ -185,6 +187,8 @@ budget/component/supervision stop → resumable or approval-gated checkpoint
 优化任务在 `plan/idea_pool.jsonl` 保存轻量方向，在 `plan/recommendation.json` 保存初审和推荐。`FEASIBLE` 优先于 `CONDITIONAL`，同档由 Reviewer 综合预计收益、成本和风险。全部受阻时以 `NO_FEASIBLE_IDEA` 暂停在 PLAN，具体原因见 `plan/hypotheses.md`。
 
 首选方向展开并通过完整假设与科学主张校验后写入 `plan/hypothesis_pool.jsonl`，接着核验数据源并保存正式计划。恢复时复用已有检查点。已有完整假设或计划的旧任务继续沿用之前的产物。EXP 的 Pilot 与独立确认基于实际运行的候选，卡片初审分数只用于规划。
+
+实验验证和论文复现沿用卡片池与推荐路径，初审分别检查原验证目标或复现忠实性，以及实验能否执行。创新任务把初审评分、已展开候选、审查和失败原因写入 `plan/innovation_discovery.json`，并以哈希关联卡片池。最高分候选失败后再展开下一张合格卡片，完成独立新颖性审查、来源验证及数据审计后，才将获选假设写入正式计划。
 
 ---
 

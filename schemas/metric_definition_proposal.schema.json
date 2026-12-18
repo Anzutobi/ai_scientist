@@ -28,7 +28,7 @@
     },
     "metric_id": {
       "type": "string",
-      "pattern": "^[a-z][a-z0-9_]{0,35}$"
+      "pattern": "^[a-z][a-z0-9_]*$"
     },
     "version": {
       "type": "string",

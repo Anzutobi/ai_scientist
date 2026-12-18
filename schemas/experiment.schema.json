@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://example.local/ai_scientist/experiment.schema.json",
-  "title": "ExperimentSpec",
+  "title": "Execution Manifest for registered ML executors",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -11,6 +11,11 @@
     "promotion_conditions", "stop_conditions", "source_plan_version"
   ],
   "properties": {
+    "scientific_protocol_ref": {"type": "object", "additionalProperties": false,
+      "required": ["path", "version", "record_sha256", "draft_sha256"], "properties": {
+        "path": {"type": "string"}, "version": {"type": "integer", "minimum": 1},
+        "record_sha256": {"$ref": "#/definitions/sha256"}, "draft_sha256": {"$ref": "#/definitions/sha256"}
+      }},
     "metric_definition_hashes": {"type": "object", "additionalProperties": {"type": "string", "pattern": "^[a-f0-9]{64}$"}},
     "metric_bindings": {"type": "object", "additionalProperties": {"type": "array", "minItems": 1, "items": {"type": "object"}}},
     "protocol_binding": {

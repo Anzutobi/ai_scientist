@@ -14,8 +14,9 @@ from scientist_core import orchestrator
 from scientist_core.cli import build_parser
 from scientist_core.study_cli import _interview
 from scientist_core.contracts.loader import load_task, read_json, write_json_atomic, write_jsonl_atomic
-from scientist_core.research.intent import (DIRECT_EXPERIMENT, EXPERIMENTAL, EXPLORATORY, INNOVATION, KNOWLEDGE,
-                                             REPRODUCTION, SOLUTION_OPTIMIZATION, select_research_mode)
+from scientist_core.research.intent import (DATA_EXPLORATION, DIRECT_EXPERIMENT, EXPERIMENTAL, EXPLORATORY,
+                                             INNOVATION, KNOWLEDGE, REPRODUCTION, SOLUTION_OPTIMIZATION,
+                                             select_research_mode)
 from scientist_core.research.models import ResearchBrief
 from scientist_core.stages.base import GateResult, StageContext, derive_verdict
 from scientist_core.stages.registry import build_registry
@@ -92,6 +93,7 @@ class ResearchIntentTests(unittest.TestCase):
                 for gate in ("03_exp", "04_diag"):
                     self.assertEqual(read_json(root / "gates" / f"{gate}.json")["verdict"], "SKIPPED_NOT_REQUIRED")
                 self.assertFalse((root / "plan/hypothesis_pool.jsonl").exists())
+                self.assertFalse((root / "plan/idea_pool.jsonl").exists())
                 self.assertFalse((root / "research/protocols").exists())
                 self.assertFalse((root / "research/tree.json").exists())
                 mode = read_json(root / "plan/research_mode.json")
@@ -198,6 +200,12 @@ class ResearchIntentTests(unittest.TestCase):
     def optimization_response(self, messages, *, blocked=False):
         """为优化测试提供三个卡片、一次独立初审和唯一展开结果。"""
         system, payload = messages[0]["content"], json.loads(messages[-1]["content"])
+        if "scientific_protocol_schema" in payload:
+            from tests.test_scientific_protocol import design_fixture
+            return {"scientific_protocol": design_fixture(payload["research_question"], "sklearn.wine", ["macro_f1"])}
+        if payload.get("protocol_review_kind") == "scientific":
+            from tests.test_scientific_protocol import review_fixture
+            return review_fixture(payload["draft"], "sklearn.wine.v1")
         if "研究意图判断模式" in system:
             return {"mode": SOLUTION_OPTIMIZATION, "reason": "用户要求实测并比较已有方法。"}
         if "protocol_review_kind" in payload:
@@ -289,7 +297,10 @@ class ResearchIntentTests(unittest.TestCase):
         self.assertEqual(plan["claim_contract"], CLAIM_MODE_REQUIRED)
         ideas = StageContext(run, {}, {}).read_jsonl("plan", "idea_pool.jsonl")
         self.assertEqual(ideas, optimization_cards(self.reference))
-        self.assertEqual(plan["hypotheses"], [optimization_expansion(ideas[1])])
+        from scientist_core.research.scientific_protocol import science_reference
+        science = read_json(run / "H2/protocols/scientific-v001.json")
+        reference = science_reference(science)
+        self.assertEqual(plan["hypotheses"], [{**optimization_expansion(ideas[1]), "scientific_protocol_ref": reference}])
         self.assertEqual(StageContext(run, {}, {}).read_jsonl("plan", "hypothesis_pool.jsonl"), plan["hypotheses"])
         self.assertEqual(self.optimization_calls(), ["idea_card_schema", "idea_review_schema", "selected_idea"])
         self.assertFalse((run / "plan/innovation_discovery.json").exists())
@@ -301,12 +312,36 @@ class ResearchIntentTests(unittest.TestCase):
         self.assertEqual([(node["hypothesis_id"], node["spec"]["experiment_kind"]) for node in tree["nodes"]
                           if node.get("spec")], [("H2", "PILOT"), ("H2", "CONFIRMATION")])
         self.assertTrue(all("protocol_binding" in node["spec"] for node in tree["nodes"] if node.get("spec")))
+        self.assertTrue(all(node["spec"]["scientific_protocol_ref"] == reference
+                            for node in tree["nodes"] if node.get("spec")))
         self.assertTrue(all(node["status"] == "VERIFIED" for node in tree["nodes"] if node.get("spec")))
         report = overview_path(run, state).read_text(encoding="utf-8")
         self.assertIn("进入确认的候选 · H2", report)
         self.assertNotIn("领先候选", report)
         self.assertIn("独立确认 · 当前范围内获得支持", report)
         self.assertNotIn("新颖性审查淘汰", report)
+
+    def test_approved_unsupported_design_stays_at_plan(self):
+        """从研究入口保存无法适配的科学方案，保留意图与版本。"""
+        def respond(messages):
+            payload = json.loads(messages[-1]["content"])
+            if payload.get("protocol_review_kind") == "scientific":
+                return {"verdict": "APPROVED", "reason": "队列观察适合研究问题。", "issues": [],
+                        "execution_assessment": {"status": "UNSUPPORTED", "reason": "无独立队列执行器"}}
+            return self.optimization_response(messages)
+
+        self.chat.config = SimpleNamespace(model="protocol-test")
+        self.chat.side_effect = respond
+        run = self.run_dir("比较多个独立队列在不同观察条件下的表现。")
+        state = orchestrator.run(run, self.registry, research=True)
+        self.assertEqual(state["status"], "WAITING_HUMAN")
+        self.assertEqual(read_json(run / "gates/02_plan.json")["checks"][0]["id"], "CAPABILITY_UNSUPPORTED")
+        review = read_json(run / "H2/protocols/scientific-v001.json")
+        self.assertEqual(review["scientific_verdict"], "APPROVED")
+        self.assertEqual(review["execution_status"], "UNSUPPORTED")
+        self.assertTrue(review["claim_registry"]["hypotheses"][0]["claims"])
+        self.assertFalse((run / "plan/hypothesis_pool.jsonl").exists())
+        self.registry["EXP"].run.assert_not_called()
 
     def test_optimization_resumes_each_checkpoint_without_repeating_completed_calls(self):
         """在每个检查点之后注入一次中断并比较恢复前后的只读产物。"""
@@ -398,6 +433,131 @@ class ResearchIntentTests(unittest.TestCase):
         self.assertEqual(self.optimization_calls(), ["idea_card_schema", "idea_review_schema"])
         self.registry["EXP"].run.assert_not_called()
 
+    def test_experimental_validation_uses_cards_and_keeps_the_locked_dataset(self):
+        """普通验证只选择检验路径，并在卡片与展开中沿用同一冻结数据约束。"""
+        self._assert_card_review_route(EXPERIMENTAL)
+
+    def test_reproduction_accepts_one_card_and_repairs_method_drift(self):
+        """复现单卡经忠实性退修后才能形成正式假设。"""
+        self._assert_card_review_route(REPRODUCTION)
+
+    def _assert_card_review_route(self, mode):
+        """通过 PLAN 入口检查验证与复现的初审、展开和恢复行为。"""
+        from scientist_core.research.claims import validate_hypothesis_claim_contract
+        from scientist_core.research.dataset_constraints import parse_dataset_constraints
+
+        reproduction = mode == REPRODUCTION
+        question = ("复现《Scale and generalization》用标准化逻辑回归获得的结果，必须使用 sklearn.wine。"
+                    if reproduction else "请实际检验特征尺度差异是否会降低分类泛化，必须使用 sklearn.wine。")
+        root = self.run_dir(question)
+        task = load_task(root / "task.yaml")
+        task["constraints"]["offline"] = True
+        task["background"] = "固定 sklearn.wine 数据，验证路径由系统设计。"
+        state = read_json(root / "state.json")
+        ctx = StageContext(root, task, {**state, "workflow": "research"})
+        cards = optimization_cards(self.reference)[:2]
+        selected = cards[1]
+        for card in cards:
+            card.update(research_problem=selected["research_problem"], evidence_refs=[self.reference],
+                        data_requirements="必须使用 sklearn.wine 的原始特征和目标列。")
+        cards[0].update(proposed_mechanism=selected["proposed_mechanism"],
+                        approach_outline="使用重复分层交叉验证观测原始和标准化方案的配对差异。",
+                        prediction=selected["prediction"], falsification=selected["falsification"])
+        review = optimization_review(reference=self.reference)
+        review["idea_assessments"] = [
+            {key: val for key, val in item.items()
+             if key not in {"success_probability", "performance_value", "cost_level"}}
+            for item in review["idea_assessments"][:2]
+        ]
+        if reproduction:
+            cards = [selected]
+            selected["research_problem"] = "复现《Scale and generalization》在 Wine 上的宏平均 F1 结果。"
+            selected["evidence_refs"] = ["paper-1"]
+            review["idea_assessments"] = [review["idea_assessments"][1]]
+            review["evidence_refs"] = ["paper-1"]
+        contexts = []
+        reviewed_methods = []
+        reviewed_predictions = []
+        validation_prediction = "在独立留出集上，标准化方案的宏平均 F1 将高于未标准化对照。"
+
+        def respond(messages):
+            """通过模型边界提供验证初审和符合 Claim Contract 的单一展开。"""
+            system, payload = messages[0]["content"], json.loads(messages[-1]["content"])
+            if "研究意图判断模式" in system:
+                return {"mode": mode, "reason": "用户锁定研究目标和源数据。"}
+            if "protocol_review_kind" in payload:
+                return {"verdict": "APPROVED", "reason": "协议使用配对留出与登记评价器。",
+                        "issues": [], "evidence_refs": []}
+            if "文献综合模式" in system:
+                return {"summary": "特征尺度与泛化的关系仍需对照验证。", "evidence_refs": [self.reference]}
+            if "idea_card_schema" in payload:
+                contexts.append(payload)
+                return {"ideas": cards}
+            if "idea_review_schema" in payload:
+                contexts.append(payload)
+                return review
+            if "hypothesis_fidelity_review" in payload:
+                if not reproduction:
+                    self.assertIn("predictions", payload["review_fields"])
+                    reviewed_predictions.append(payload["hypothesis_fidelity_review"]["predictions"])
+                    return {"faithful": True, "reason": "按同一个验证目标执行对照。"}
+                methods = payload["hypothesis_fidelity_review"]["method_candidates"]
+                reviewed_methods.append(methods)
+                return {"faithful": len(reviewed_methods) > 1,
+                        "reason": "首轮方法改成了 RBF SVM。" if len(reviewed_methods) == 1 else "保留原标准化逻辑回归。"}
+            if "selected_idea" in payload:
+                contexts.append(payload)
+                item = optimization_expansion(payload["selected_idea"])
+                if not reproduction:
+                    item["predictions"] = [validation_prediction]
+                if reproduction and not reviewed_methods:
+                    # 用目录中另一种已登记方法测试科学忠实性门禁。
+                    from scientist_core.research.catalog import experiment_entry
+                    methods = experiment_entry("sklearn.wine.v1")["method_refs"]
+                    item["method_candidates"] = [next(method for method in methods if method not in
+                                                      {*item["baseline_candidates"], *item["method_candidates"]})]
+                return {"hypotheses": [item]}
+            raise AssertionError(system[:200])
+
+        self.chat.config = SimpleNamespace(model="validation-test")
+        self.chat.side_effect = respond
+        write_jsonl_atomic(root / "literature/paper_evidence.jsonl", [{
+            "paper_id": "paper-1", "title": "Scale and generalization", "source_url": "https://example.org/paper",
+            "fulltext_status": "ok", "extraction_status": "FULLTEXT_EXTRACTED",
+            "fields": {**{key: [{"value": value, "quote": f"The manuscript evaluates {value} with the same split.",
+                              "locator": "section:Experiments", "evidence_level": "FULLTEXT_QUOTED"}]
+                       for key, value in (("methods", "standardization"), ("baselines", "raw features"),
+                                          ("datasets", "Wine"), ("metrics", "macro F1"))},
+                       "experimental_design": [], "reported_results": [], "limitations": []},
+            "unknown_fields": ["experimental_design", "reported_results", "limitations"],
+        }])
+        with (patch("scientist_core.stages.research_plan.parse_dataset_constraints",
+                    side_effect=lambda task, *_: parse_dataset_constraints(task)),
+              patch("scientist_core.research.planner.ResearchPlanner.resolve_direct_experiment") as direct):
+            for _ in range(2):
+                gate = self.registry["PLAN"].run(ctx)
+                self.assertNotEqual(derive_verdict(gate.checks), "FAIL", gate.checks)
+        direct.assert_not_called()
+        self.assertEqual(len(contexts), 4 if reproduction else 3)
+        frozen_rules = ctx.read_json("plan", "dataset_constraints.json")["rules"]
+        self.assertTrue(frozen_rules)
+        for payload in contexts:
+            self.assertEqual(payload["research_mode"], mode)
+            self.assertEqual(payload["dataset_rules"], frozen_rules)
+        hypothesis, = ctx.read_json("plan", "research_plan.v1.json")["hypotheses"]
+        self.assertEqual(hypothesis["hypothesis_id"], selected["hypothesis_id"])
+        self.assertEqual(hypothesis["research_question"], selected["research_problem"])
+        self.assertEqual(hypothesis["dataset_candidates"], ["sklearn.wine"])
+        validate_hypothesis_claim_contract(hypothesis)
+        if reproduction:
+            self.assertEqual(len(reviewed_methods), 2)
+            self.assertNotEqual(reviewed_methods[0], reviewed_methods[1])
+            self.assertEqual(hypothesis["method_candidates"], reviewed_methods[1])
+        else:
+            self.assertEqual(reviewed_predictions, [[validation_prediction]])
+            self.assertEqual(hypothesis["predictions"], [validation_prediction])
+        self.assertFalse((root / "plan/user_experiment_spec.json").exists())
+
     def test_optimization_keeps_legacy_plan_or_hypothesis_pool(self):
         """旧优化任务只有正式计划或完整假设池时，沿用既有假设和推荐。"""
         from scientist_core.contracts.loader import now_iso
@@ -475,14 +635,19 @@ class ResearchIntentTests(unittest.TestCase):
         self.assertEqual(read_json(root / "plan/research_mode.json"), mode)
 
     def test_unavailable_exploration_does_not_schedule_an_experiment(self):
-        self.mode_response = {"mode": EXPLORATORY, "reason": "用户希望检查数据质量。"}
-        root = self.run_dir("请先检查这份数据能否用于实验")
-        state = orchestrator.run(root, self.registry, research=True)
-        self.assertEqual(state["status"], "WAITING_HUMAN")
-        self.assertEqual(read_json(root / "plan/research_mode.json")["mode"], "EXPLORATORY_ANALYSIS")
+        """当前和旧版的数据探索路由均停在人工输入门禁。"""
+        for mode in (DATA_EXPLORATION, EXPLORATORY):
+            with self.subTest(mode=mode):
+                self.chat.reset_mock()
+                self.mode_response = {"mode": mode, "reason": "用户希望检查数据质量。"}
+                root = self.run_dir("请先检查这份数据能否用于实验")
+                state = orchestrator.run(root, self.registry, research=True)
+                self.assertEqual(state["status"], "WAITING_HUMAN")
+                self.assertEqual(read_json(root / "plan/research_mode.json")["mode"], mode)
+                self.assertFalse((root / "plan/idea_pool.jsonl").exists())
+                self.assertEqual(self.chat.call_count, 1)
+                self.assertEqual(len(self.intent_calls()), 1)
         self.registry["EXP"].run.assert_not_called()
-        self.assertEqual(self.chat.call_count, 1)
-        self.assertEqual(len(self.intent_calls()), 1)
 
     def test_unknown_reference_stops_report_delivery(self):
         root = self.run_dir("What is the difference between K-means and KNN?")

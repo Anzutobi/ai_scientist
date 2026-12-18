@@ -197,7 +197,7 @@ class IdeaCardTests(unittest.TestCase):
         validate_artifact("hypothesis", result)
         invalid_fields = [
             ("hypothesis_id", "H1"), ("research_question", "改成另一个研究问题，偏离已选方向。"),
-            ("mechanism", self.ideas[0]["proposed_mechanism"]), ("predictions", [self.ideas[0]["prediction"]]),
+            ("mechanism", self.ideas[0]["proposed_mechanism"]),
             ("falsification_criteria", [self.ideas[0]["falsification"]]), ("related_evidence_ids", ["paper-1"]),
             ("candidate_experiment_id", "not.registered"), ("scientific_claims", []), ("metric_candidates", []),
         ]
@@ -206,6 +206,57 @@ class IdeaCardTests(unittest.TestCase):
                 expand([{**complete, field: value}])
         with self.assertRaisesRegex(PlannerError, "唯一一份完整假设"):
             expand([complete, optimization_expansion(self.ideas[0])])
+
+    def test_expansion_accepts_semantic_prediction_repair(self):
+        """验证模型语义审查拒绝反转预测，允许保留原义的拆分与改写。"""
+        selected = self.ideas[1]
+        selected["prediction"] = "标准化后，独立留出数据的宏平均 F1 将升高，并且跨划分波动会减小。"
+        reversed_prediction = ["标准化将使独立留出集上的宏平均 F1 下降。"]
+        equivalent_predictions = [
+            "使用标准化的方案在独立留出集上取得更高的宏平均 F1。",
+            "标准化方案在重复划分之间的表现波动更小。",
+        ]
+        drafts = iter([reversed_prediction, equivalent_predictions])
+        reviewed = []
+
+        def respond(messages):
+            payload = json.loads(messages[-1]["content"])
+            if "hypothesis_fidelity_review" in payload:
+                predictions = payload["hypothesis_fidelity_review"]["predictions"]
+                self.assertEqual(payload["selected_idea"]["prediction"], selected["prediction"])
+                reviewed.append(predictions)
+                if predictions == reversed_prediction:
+                    return {"faithful": False, "field_path": "predictions", "reason": "宏平均 F1 的方向反转。"}
+                return {"faithful": True, "reason": "两个预期均已保留。"}
+            if reviewed:
+                self.assertIn("方向反转", payload["format_feedback"])
+                self.assertEqual(payload["validation_field_path"], "predictions")
+            return {"hypotheses": [{**optimization_expansion(selected), "predictions": next(drafts)}]}
+
+        result = ResearchPlanner(respond).expand_selected_idea(
+            self.brief, self.synthesis, self.evidence, self.catalog, selected_idea=selected,
+        )
+        self.assertEqual(reviewed, [reversed_prediction, equivalent_predictions])
+        self.assertEqual(result["predictions"], equivalent_predictions)
+        ResearchPlanner.validate_idea_expansion([result], selected)
+
+    def test_innovation_card_screen_blocks_unknown_evidence_and_duplicate_mechanisms(self):
+        """初筛的程序校验只拦截有问题的卡片，保留综合分更高的有效候选。"""
+        ideas = optimization_cards()
+        for idea in ideas:
+            idea["evidence_refs"] = ["EV_001"]
+        ideas[0]["evidence_refs"].append("unknown-reference")
+        ideas[2]["proposed_mechanism"] = ideas[1]["proposed_mechanism"] + "。"
+        assessment = {"assessments": [
+            {"hypothesis_id": idea["hypothesis_id"], "decision": "ELIGIBLE", "score": score,
+             "reason": "可执行性和预期信息价值已初步评估。"}
+            for idea, score in zip(ideas, (0.95, 0.9, 0.7))
+        ]}
+        frame = {"candidate_gaps": [{"evidence_refs": ["EV_001"]}]}
+        planner = ResearchPlanner(lambda _: assessment)
+        screen = planner.screen_innovation_cards(self.brief, self.synthesis, self.evidence, ideas,
+                                                innovation_frame=frame)
+        self.assertEqual([row["decision"] for row in screen["assessments"]], ["BLOCKED", "ELIGIBLE", "BLOCKED"])
 
 
 def forecasting_hypothesis(

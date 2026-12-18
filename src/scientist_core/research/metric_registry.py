@@ -147,11 +147,19 @@ def _directory() -> Path:
                 Path(__file__).resolve().parents[3] / "runs/.metric-registry")
 
 
-def _file(name: str) -> Path:
-    """限制文件名到契约接受的指标名。"""
-    if not re.fullmatch(r"[a-z][a-z0-9_]{0,35}", name):
+def metric_storage_key(name: str) -> str:
+    """为登记和审查文件派生短路径名，并保留历史指标的文件名。"""
+    if not re.fullmatch(r"[a-z][a-z0-9_]*", name):
         raise ValueError("指标名不符合注册表约束")
-    return _directory() / f"metric-{name}.json"
+    if len(name) <= 36:
+        return name
+    # 连字符在逻辑指标 ID 中不可用，因此短路径键与历史名称不重叠。
+    return "long-" + hashlib.sha256(name.encode("ascii")).hexdigest()[:32]
+
+
+def _file(name: str) -> Path:
+    """定位历史配方登记文件。"""
+    return _directory() / f"metric-{metric_storage_key(name)}.json"
 
 
 def _digest(value: dict) -> str:
@@ -178,7 +186,10 @@ def registered_metrics() -> dict:
     """向 Planner 提供可复用的指标名和所需的不可变引用。"""
     refs = {}
     for path in sorted(_directory().glob("metric-*.json")):
-        name = path.stem.removeprefix("metric-")
+        key = path.stem.removeprefix("metric-")
+        name = read_json(path)["snapshot"]["name"] if key.startswith("long-") else key
+        if _file(name) != path:
+            raise ValueError(f"登记指标 {name} 与存储路径不符")
         record = _read(name)
         refs[name] = {"recipe": "registered", "registration_sha256": record["registration_sha256"]}
     return refs
@@ -266,10 +277,9 @@ def _publish_immutable(path: Path, record: dict, hash_key: str) -> None:
 
 def _definition_file(metric_id: str, version: str) -> Path:
     """将版本化 Definition 与历史公式文件放在同一共享目录的不同位置。"""
-    _file(metric_id)
     if not re.fullmatch(r"[0-9]{1,5}\.[0-9]{1,5}(\.[0-9]{1,5})?", version):
         raise ValueError("指标定义版本无效")
-    return _directory() / "definitions" / metric_id / f"{version}.json"
+    return _directory() / "definitions" / metric_storage_key(metric_id) / f"{version}.json"
 
 
 def get_metric_definition(metric_id: str, version: str) -> dict | None:
@@ -295,8 +305,14 @@ def get_metric_definition(metric_id: str, version: str) -> dict | None:
 
 def approved_metric_definitions() -> list[dict]:
     """向 Planner 提供已审核定义的内容，供判断构念、原始输入及适用条件。"""
-    return [get_metric_definition(path.parent.name, path.stem)["snapshot"]
-            for path in sorted((_directory() / "definitions").glob("*/*.json"))]
+    definitions = []
+    for path in sorted((_directory() / "definitions").glob("*/*.json")):
+        key = path.parent.name
+        metric_id = read_json(path)["snapshot"]["metric_id"] if key.startswith("long-") else key
+        if _definition_file(metric_id, path.stem) != path:
+            raise ValueError(f"指标定义 {metric_id} 与存储路径不符")
+        definitions.append(get_metric_definition(metric_id, path.stem)["snapshot"])
+    return definitions
 
 
 def publish_metric_definition(review: dict) -> dict:
@@ -358,10 +374,10 @@ def publish_executable_metric(review: dict) -> dict:
         identity = snapshot[f"{kind}_id"]
         version = snapshot["version"]
         content_hash = _digest(snapshot)
-        if not re.fullmatch(r"[a-z][a-z0-9_]{0,35}", identity) or not re.fullmatch(r"[0-9a-f.]{1,40}", version):
+        if not re.fullmatch(r"[0-9a-f.]{1,40}", version):
             raise ValueError("指标实现或适配器的版本引用无效")
         bindings[kind] = {"id": identity, "version": version, "sha256": content_hash}
-        object_path = directory / kind / identity / f"{version}.json"
+        object_path = directory / kind / metric_storage_key(identity) / f"{version}.json"
         _publish_immutable(object_path, {
             "snapshot": snapshot, "sha256": content_hash, "created_at": now_iso(),
             "initial_implementation_review_sha256": review["record_sha256"],
@@ -402,10 +418,9 @@ def load_executable_metric(binding: dict) -> dict:
     loaded = {"definition": definition_record["snapshot"]}
     for kind in ("implementation", "adapter"):
         ref = binding[kind]
-        if (not re.fullmatch(r"[a-z][a-z0-9_]{0,35}", ref["id"])
-                or not re.fullmatch(r"[0-9a-f.]{1,40}", ref["version"])):
+        if not re.fullmatch(r"[0-9a-f.]{1,40}", ref["version"]):
             raise ValueError("指标实现或适配器引用无效")
-        item = read_json(directory / kind / ref["id"] / f"{ref['version']}.json")
+        item = read_json(directory / kind / metric_storage_key(ref["id"]) / f"{ref['version']}.json")
         if item["sha256"] != ref["sha256"] or _digest(item["snapshot"]) != ref["sha256"]:
             raise ValueError(f"指标 {kind} 对象摘要不匹配")
         loaded[kind] = item["snapshot"]

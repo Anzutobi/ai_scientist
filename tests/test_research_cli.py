@@ -78,7 +78,14 @@ def model_response(messages, config):
                         "section": "Results"}],
         }
     elif "研究意图判断模式" in system:
-        response = {"mode": "EXPERIMENTAL_VALIDATION", "reason": "比较 Iris 分类的实测准确率。"}
+        response = {"mode": "DIRECT_EXPERIMENT", "reason": "数据、KNN 标准化干预与比较指标均已指定。"}
+    elif "scientific_protocol_schema" in value:
+        from tests.test_scientific_protocol import design_fixture
+        response = {"scientific_protocol": design_fixture(value["research_question"], "sklearn.iris",
+                                                          ["accuracy", "macro_f1"])}
+    elif value.get("protocol_review_kind") == "scientific":
+        from tests.test_scientific_protocol import review_fixture
+        response = review_fixture(value["draft"], "sklearn.iris.v1")
     elif "allowed_fields" in value:
         response = {"dataset_ref": "sklearn.iris", "executor_id": "sklearn.iris.v1",
                     "baseline_method_ref": "classification.knn",

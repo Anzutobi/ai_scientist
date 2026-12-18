@@ -39,12 +39,16 @@
     },
     "plan_evidence": {
       "type": "object",
+      "oneOf": [{"required": ["metric", "required_stage"], "not": {"required": ["observation_id"]}},
+                {"required": ["observation_id"], "not": {"required": ["metric"]},
+                 "properties": {"status": {"const": "NOT_EXECUTED"}, "receipt": {"type": "null"}}}],
       "additionalProperties": false,
-      "required": ["plan_index", "metric", "required_stage", "evidence_tier", "decision_scope",
+      "required": ["plan_index", "evidence_tier", "decision_scope",
                    "status", "receipt"],
       "properties": {
         "plan_index": {"type": "integer", "minimum": 0},
         "metric": {"type": "string", "minLength": 1},
+        "observation_id": {"type": "string", "minLength": 1},
         "required_stage": {"enum": ["PILOT", "CONFIRMATION"]},
         "evidence_tier": {"enum": ["PILOT", "CONFIRMATORY", "EXPLORATORY"]},
         "decision_scope": {"enum": ["FEASIBILITY_ONLY", "REGISTERED_SCIENTIFIC_CLAIM", "EXPLORATORY_ONLY"]},

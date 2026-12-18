@@ -79,7 +79,7 @@ def clarification_for_fallback(root: Path, fallback_reason: str) -> dict | None:
     sources = read_json(sources_path)
     ambiguous = []
     for idea in workflow.get("ideas", []):
-        if idea.get("status") != "SOURCE_SEARCHED":
+        if idea.get("status") not in {"SOURCE_SEARCHED", "DATA_BLOCKED"}:
             continue
         record = sources.get(idea.get("idea_id")) or {}
         request = record.get("request") or {}
@@ -177,7 +177,7 @@ def _normalize_answer(answer: object, recommended: dict | None) -> dict:
     raise ContractError("数据源确认答复须包含 decision: confirm/decline/custom，或 text")
 
 
-def _reset_source_discovery(root: Path) -> None:
+def _reset_source_discovery(root: Path, idea_ids: list[str]) -> None:
     """用户确认数据源后只回退数据源发现，不重跑新颖性和可行性审查。"""
     workflow_path = Path(root) / WORKFLOW_PATH
     if not workflow_path.is_file():
@@ -186,12 +186,13 @@ def _reset_source_discovery(root: Path) -> None:
     validate_artifact("innovation_discovery", workflow, source=WORKFLOW_PATH)
     reset_ids = []
     for idea in workflow.get("ideas", []):
-        if idea.get("status") != "SOURCE_SEARCHED":
+        if idea["idea_id"] not in idea_ids or idea.get("status") not in {"SOURCE_SEARCHED", "DATA_BLOCKED"}:
             continue
         feasibility = idea.get("feasibility") or {}
         if feasibility.get("decision") != "FEASIBLE":
             continue
         idea["status"] = "FEASIBLE"
+        idea.pop("audit_failure", None)
         idea["dataset_sources"] = []
         idea["data_sources_found"] = 0
         idea["selected_dataset_source_id"] = None
@@ -208,6 +209,8 @@ def _reset_source_discovery(root: Path) -> None:
     workflow["phase"] = "DATA_DISCOVERY"
     workflow.pop("fallback_reason", None)
     workflow.pop("selection", None)
+    for identifier in reset_ids:
+        workflow.get("card_failures", {}).pop(identifier, None)
     validate_artifact("innovation_discovery", workflow, source=WORKFLOW_PATH)
     write_json_atomic(workflow_path, workflow)
     write_jsonl_atomic(Path(root) / "plan" / "hypothesis_pool.jsonl",
@@ -248,7 +251,7 @@ def apply_dataset_answer(root: Path, answer: object) -> dict:
             "confirmed_at": now_iso(),
         }
         write_json_atomic(snapshot_path, snapshot)
-        _reset_source_discovery(Path(root))
+        _reset_source_discovery(Path(root), clarification["idea_ids"])
     answer_payload = {**normalized, **resolved}
     return _save_clarification(Path(root), {
         **clarification,

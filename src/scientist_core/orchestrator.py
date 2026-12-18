@@ -179,6 +179,8 @@ def run(
     if research or state.get("workflow") == "research":
         if not research or ("workflow" not in state and state["stage"] != "LIT"):
             raise OrchestratorError("研究模式须从新 run 开始，并在恢复时继续使用 --research")
+        if "workflow" not in state:
+            state["scientific_protocol_version"] = 1
         state["workflow"] = "research"
         save_state(run_dir, state)
 
@@ -407,6 +409,11 @@ def validate_artifacts(run_dir: Path) -> Dict[str, int]:
             counts[name] = 1
         else:
             counts[name] = validate_jsonl(path, name)
+    for path in run_dir.glob("H*/protocols/scientific-v*.json"):
+        from .research.scientific_protocol import verify_scientific_record
+
+        verify_scientific_record(read_json(path), load_state(run_dir)["run_id"], path.parent.parent.name)
+        counts["scientific_protocol"] = counts.get("scientific_protocol", 0) + 1
     for analysis_path in _run_artifacts(run_dir, "analysis/analysis.json"):
         validate_artifact("analysis_report", read_json(analysis_path), source=analysis_path.relative_to(run_dir).as_posix())
         counts["analysis_report"] = counts.get("analysis_report", 0) + 1

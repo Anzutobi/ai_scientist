@@ -215,6 +215,8 @@ def parse_dataset_constraints(task: dict, chat=None) -> dict:
             "alternative（inaccessible 或 unsuitable）、alternative_domain、alternative_modality、alternative_license、"
             "query、offline、no_paid_apis、ambiguity。query、领域和模态使用原文片段。开放许可用 open。"
             "优先/条件尝试用 prefer_identity。存在无法确定作用域的要求请用 ambiguity。"
+            "区分数据源与数据使用。排除某些特征、样本清洗和折内处理属于数据审计与实验设计，"
+            "单凭这些要求不得登记为数据源歧义或排除整个数据集。"
             "文献、背景链接或示例不构成数据约束。没有约束时返回空列表。"
         )
         messages = [

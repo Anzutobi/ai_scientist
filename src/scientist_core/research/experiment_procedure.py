@@ -92,7 +92,8 @@ def bind_imputation_inputs(procedure: dict) -> dict:
     return procedure
 
 
-def procedure_problems(procedure: dict, *, registered_inputs: dict[str, set[str]] | None = None) -> list[tuple[str, str]]:
+def procedure_problems(procedure: dict, *, registered_inputs: dict[str, set[str]] | None = None,
+                       integrity_fields: set[str] | None = None) -> list[tuple[str, str]]:
     """核对两臂的操作流，将具体问题交回实验协议审核。"""
     problems = []
     registered_inputs = registered_inputs or {}
@@ -136,16 +137,24 @@ def procedure_problems(procedure: dict, *, registered_inputs: dict[str, set[str]
                     and not EXPLICIT_EXCLUSION.search(definition)):
                 problems.append((field + ".definition",
                                  "训练机制的文字定义涉及评估折或测试集；训练、伪标签与阈值选择只能使用当前训练折数据"))
+                if integrity_fields is not None:
+                    integrity_fields.add(field + ".definition")
             if "reference" in roles and op not in EVALUATOR_OPERATIONS:
                 problems.append((field, "留出集标签只供独立评分，不能供模型或预处理使用"))
+                if integrity_fields is not None:
+                    integrity_fields.add(field)
             if (op in TRAINING_OPERATIONS or phase == "training") and roles & {"evaluation", "reference"}:
                 problems.append((field, "训练步骤只能访问训练折及由训练折得到的产物"))
+                if integrity_fields is not None:
+                    integrity_fields.add(field)
             if op in {"impute", "select_features"} and "evaluation" in roles:
                 fitted_on_training = any(
                     "training" in artifacts[name] and "evaluation" not in artifacts[name] for name in inputs
                 )
                 if not fitted_on_training:
                     problems.append((field, "留出折只能应用训练折已拟合的插补器或选择器"))
+                    if integrity_fields is not None:
+                        integrity_fields.add(field)
             if op == "fit_estimator":
                 models.add(output)
             if op == "predict" or (op == "custom" and phase == "inference"

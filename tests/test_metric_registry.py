@@ -94,6 +94,13 @@ class MetricRegistrationTests(unittest.TestCase):
                 verified_metric_source("sensitivity", {**definition, "positive_label": 0}, "classification", evidence)
             with self.assertRaisesRegex(ValueError, "版本"):
                 expand_registered_metrics({"task_type": "regression", "metrics": refs})
+            long_id = "sensitivity_" + "classification_recall_" * 13 + "score"
+            publish_metric(long_id, definition, "classification", source, "b" * 64)
+            refs = registered_metrics()
+            self.assertIn(long_id, refs)
+            self.assertEqual(verified_metric_source(long_id, definition, "classification", []), source)
+            self.assertEqual(expand_registered_metrics({"task_type": "classification", "metrics": refs})
+                             ["metrics"][long_id], definition)
 
     def test_registered_metric_snapshot_includes_immutable_measurement_contract(self):
         """已注册自定义指标的输入契约进入不可变快照并参与注册摘要。"""

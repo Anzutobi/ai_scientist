@@ -11,7 +11,20 @@
     "source_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
     "phase": {"enum": ["IDEA_GENERATION", "NOVELTY_REVIEW", "FEASIBILITY", "DATA_DISCOVERY",
       "IDEA_SELECTION", "DATA_AUDIT", "READY", "KNOWLEDGE_FALLBACK", "NEEDS_HUMAN", "COMPONENT_PAUSED"]},
-    "ideas": {"type": "array", "minItems": 3, "maxItems": 5, "items": {"$ref": "#/definitions/idea"}},
+    "ideas": {"type": "array", "maxItems": 5, "items": {"$ref": "#/definitions/idea"}},
+    "idea_pool_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "card_screen": {"$ref": "#/definitions/card_screen"},
+    "card_failures": {
+      "type": "object",
+      "propertyNames": {"pattern": "^H[1-9][0-9]*$"},
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false, "required": ["status", "reason"],
+        "properties": {
+          "status": {"enum": ["EXPANSION_FAILED", "KNOWLEDGE_FALLBACK", "BUDGET_PAUSED", "COMPONENT_PAUSED", "NEEDS_HUMAN", "CAPABILITY_UNSUPPORTED", "SCIENTIFIC_REVIEW"]},
+          "reason": {"type": "string", "minLength": 1}
+        }
+      }
+    },
     "selection": {"$ref": "#/definitions/selection"},
     "dataset_audit": {"$ref": "#/definitions/dataset_audit"},
     "unresolved_idea_ids": {"type": "array", "items": {"type": "string", "pattern": "^H[1-9][0-9]*$"}},
@@ -20,7 +33,28 @@
     "fallback_reason": {"type": "string", "minLength": 8},
     "needs_human_reason": {"type": "string", "minLength": 8}
   },
+  "if": {"required": ["idea_pool_sha256"]},
+  "then": {"required": ["card_screen", "card_failures"], "properties": {"ideas": {"maxItems": 4}}},
+  "else": {"properties": {"ideas": {"minItems": 3}}},
   "definitions": {
+    "card_screen": {
+      "type": "object", "additionalProperties": false, "required": ["assessments"],
+      "properties": {
+        "assessments": {
+          "type": "array", "minItems": 2, "maxItems": 4,
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["hypothesis_id", "decision", "score", "reason"],
+            "properties": {
+              "hypothesis_id": {"type": "string", "pattern": "^H[1-9][0-9]*$"},
+              "decision": {"enum": ["ELIGIBLE", "BLOCKED"]},
+              "score": {"type": "number", "minimum": 0, "maximum": 1},
+              "reason": {"type": "string", "pattern": "\\S"}
+            }
+          }
+        }
+      }
+    },
     "idea": {
       "type": "object",
       "additionalProperties": false,
@@ -43,6 +77,8 @@
         "revision_count": {"type": "integer", "minimum": 0, "maximum": 2},
         "evidence_research_retries": {"type": "integer", "minimum": 0, "maximum": 2},
         "novelty_reviews": {"type": "array", "items": {"$ref": "#/definitions/novelty_review"}},
+        "pending_novelty_review": {"$ref": "#/definitions/novelty_review"},
+        "pending_hypothesis_revision": {"type": "object"},
         "feasibility": {"$ref": "#/definitions/feasibility"},
         "dataset_sources": {"type": "array", "items": {"$ref": "#/definitions/dataset_source"}},
         "audit_failure": {"type": "string"},

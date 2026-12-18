@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://example.local/ai_scientist/idea_card.schema.json",
-  "title": "Optimization Idea Card",
+  "title": "Research Idea Card",
   "type": "object",
   "additionalProperties": false,
   "required": ["hypothesis_id", "research_problem", "proposed_mechanism", "approach_outline",

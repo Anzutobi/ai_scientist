@@ -277,6 +277,25 @@ def default_claim_aggregation(claims: Iterable[Mapping]) -> dict:
     return {"type": "all_required_claims", "required_claim_ids": identifiers}
 
 
+def scientific_claim_registry(draft: dict, frozen_at: str) -> dict:
+    """科学审查时登记开放观测，执行时另行绑定可核验的测量实现。"""
+    claims = []
+    hid = draft["hypothesis_id"]
+    for index, source in enumerate(draft["claims"], start=1):
+        plans = [{"observation_id": row["id"], "name": row["name"], "construct": row["construct"],
+                  "operationalization": row["operationalization"], "required_for_claim": True,
+                  "observation": row} for row in draft["measurements"] if source["id"] in row["claim_refs"]]
+        claims.append({"claim_id": f"{hid}-C{index}", "hypothesis_id": hid, "scientific_claim_id": source["id"],
+                       "statement": source["statement"], "kind": "observation", "evidence_kind": "observation",
+                       "evidence_tier": source.get("evidence_tier", "EXPLORATORY"),
+                       "decision_scope": source.get("decision_scope", "EXPLORATORY_ONLY"),
+                       "provenance": "PLANNER", "evidence_eligibility": "NEW_CONTRACT",
+                       "measurement_plans": plans, "aggregation_rule": {"type": "all_required_evidence",
+                           "required_plan_indexes": list(range(len(plans)))}})
+    return build_registry(draft["research_id"], [{"hypothesis_id": hid, "claims": claims}],
+                          version=draft["version"], frozen_at=frozen_at)
+
+
 def normalize_legacy(hypothesis: Mapping, historical_status: str | None = None) -> list[dict]:
     """从旧假设派生只用于历史兼容的 Claim，不把它当成新契约证据。
 
@@ -749,6 +768,10 @@ def coverage_issues(hypothesis: Mapping, spec: Mapping, entry: Mapping) -> list[
     for claim in entry.get("claims", []):
         claim_id = str(claim.get("claim_id"))
         if claim.get("legacy_unstructured"):
+            continue
+        if any("observation_id" in p for p in claim.get("measurement_plans", [])):
+            issues.append({"field": f"claims.{claim_id}.measurement_plans",
+                           "reason": "CAPABILITY_UNSUPPORTED · 当前 ML 评分器无法核验此科学观测"})
             continue
         if claim["evidence_kind"] != "metric":
             if claim["decision_scope"] != "EXPLORATORY_ONLY":

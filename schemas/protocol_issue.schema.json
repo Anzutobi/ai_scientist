@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "type": "object",
-  "required": ["issue_id", "category", "field", "reason", "action", "severity", "blocking_scope"],
+  "required": ["issue_id", "category", "reason", "action", "severity", "blocking_scope"],
   "properties": {
     "issue_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,79}$"},
     "category": {"type": "string", "minLength": 1},

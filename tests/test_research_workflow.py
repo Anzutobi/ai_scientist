@@ -35,7 +35,7 @@ class StubPlanner:
         self.value = plan_fixture()
 
     def classify_intent(self, brief):
-        return {"mode": "EXPERIMENTAL_VALIDATION", "reason": "Measure the effect of scaling on classification."}
+        return {"mode": "DIRECT_EXPERIMENT", "reason": "The task specifies the KNN scaling comparison."}
 
     def synthesize_literature(self, brief, evidence, enrichments):
         return self.value["literature_synthesis"]
@@ -113,7 +113,7 @@ class WorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="ai-scientist-workflow-") as directory:
             root = Path(directory)
             task = {
-                "question": "Does standardization change KNN classification accuracy?",
+                "question": "On Iris, compare standardized KNN with raw KNN using classification accuracy.",
                 "domain": "machine-learning",
                 "budget": {
                     "max_llm_calls": 20, "max_tool_calls": 100, "max_wall_minutes": 100,
@@ -165,6 +165,10 @@ class WorkflowTests(unittest.TestCase):
                     read_json(root / "plan" / "research_plan.v1.json")["claim_contract"],
                     "REQUIRED",
                 )
+                self.assertFalse((plan_dir / "idea_pool.jsonl").exists())
+                spec = read_json(plan_dir / "user_experiment_spec.json")
+                self.assertEqual(spec["research_question"], task["question"])
+                self.assertEqual(len(read_json(plan_dir / "research_plan.v1.json")["hypotheses"]), 1)
 
             manager = ExperimentManager(
                 root, stage_ctx.state, task, FakePlanner(), FakeSupervisor(),

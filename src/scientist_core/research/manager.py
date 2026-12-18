@@ -17,6 +17,7 @@ from ..contracts.loader import (ContractError, load_schema, now_iso, read_json, 
 from ..supervisor.analysis_artifact_gate import read_approved_analysis
 from .budget import BudgetError, BudgetExhausted, CallRetryExhausted, remaining_seconds
 from .catalog import experiment_entry
+from .scientific_protocol import DesignPending, load_review, science_reference
 from .claim_evidence import evaluate_tree, write_snapshot
 from .claims import (CLAIM_MODE_LEGACY, CLAIM_MODE_NOT_APPLICABLE, CLAIM_MODE_REQUIRED,
                      compile_scientific_claims, ensure_frozen_registry,
@@ -24,7 +25,7 @@ from .claims import (CLAIM_MODE_LEGACY, CLAIM_MODE_NOT_APPLICABLE, CLAIM_MODE_RE
                      load_research_plan_contract, resolve_research_plan_contract,
                      validate_hypothesis_claim_contract)
 from .execution import ExecutionError, SupervisorAdapter
-from .experiment_procedure import experiment_arms, indicator_control_problem
+from .experiment_procedure import experiment_arms
 from .generated_worker import preflight_interventions
 from .human_review import review_form_session, review_record
 from .human_constraints import matches_update
@@ -38,7 +39,7 @@ from .intent import INNOVATION, SOLUTION_OPTIMIZATION, load_research_mode
 from .layout import experiment_directory, hypothesis_directory
 from .literature_refs import benchmark_rows
 from .metric_definition import validate_metric_discovery
-from .metric_registry import endpoint_problem, get_metric_definition
+from .metric_registry import get_metric_definition
 from .metric_workflow import (MetricDefinitionRevision, MetricUnavailable, approved_definitions, lifecycle_metrics,
                               require_confirmation_metrics, required_observations)
 from .models import ResearchBrief
@@ -47,7 +48,7 @@ from .policy import (DecisionPolicy, PlannerRecommendationPolicy, TransitionErro
 from .planner import PlannerError, ResearchPlanner
 from .protocol_management import (ProtocolChangeRequested, ProtocolManagement, digest, field_value, issue,
                                  identify_issue, normalize_change_request)
-from .protocol_compiler import compile_protocol, default_statistical_plan, protocol_issues
+from .protocol_compiler import compile_protocol, default_statistical_plan, protocol_issues, validate_ml_manifest
 from .report import write_report
 from .resources import GENERATED, generated_entry
 from .structural_revision import escalation_reason, unsupported_operations
@@ -867,6 +868,24 @@ class ExperimentManager:
     def _reserve(self, tree: dict, hypothesis: dict, kind: str, previous: dict | None) -> dict | None:
         """验证 Pilot 或确认实验，原子预留配对训练单元。"""
         claim_entry = self._required_claim_entry(hypothesis, "协议预留")
+        scientific = None
+        if self.state.get("scientific_protocol_version") or hypothesis.get("scientific_protocol_ref"):
+            ref = hypothesis.get("scientific_protocol_ref")
+            if not self.protocol:
+                raise ContractError("新研究需要独立科学审核")
+            if hypothesis.get("origin") == "FAILURE_DERIVED" and (not ref or
+                    not ref["path"].startswith(hypothesis["hypothesis_id"] + "/")):
+                try:
+                    record = self.protocol.scientific(self.planner, self.brief, _hypothesis_for_planner(hypothesis),
+                                                      self._benchmark_evidence(hypothesis), [self._entry(hypothesis)])
+                except DesignPending as exc:
+                    self._mark_protocol_blocked(tree, hypothesis, {"verdict": "HUMAN_REVIEW_REQUIRED",
+                                                "reason": f"{exc.code} · {exc} · {exc.path}"})
+                    return None
+                ref = hypothesis["scientific_protocol_ref"] = science_reference(record)
+            if not ref:
+                raise ContractError("研究计划缺少已审核的科学协议引用")
+            scientific = load_review(self.root, hypothesis["hypothesis_id"], ref, tree["research_id"])
         audit_statistics = None
         review = hypothesis.get("protocol_review") or {}
         human_review = self._human_revision_context(hypothesis)
@@ -983,6 +1002,8 @@ class ExperimentManager:
         while True:
             options = {"previous_assessment": previous and previous.get("assessment"),
                        "benchmark_evidence": evidence, "dataset_audit": dataset_audit}
+            if scientific:
+                options["scientific_review"] = scientific
             if comparison_pilot is not None:
                 options["comparison_pilot"] = comparison_pilot
             revision_responses = []
@@ -1050,6 +1071,8 @@ class ExperimentManager:
                     })
                     return None
                 continue
+            if scientific:
+                spec["scientific_protocol_ref"] = science_reference(scientific)
             if lifecycle_metrics(spec):
                 try:
                     required_observations(spec)
@@ -1085,8 +1108,11 @@ class ExperimentManager:
             try:
                 cells = self._validate_spec(spec, hypothesis, previous)
             except (ValueError, KeyError, PlannerError) as exc:
-                problems.append(issue(getattr(exc, "field_path", None) or "experiment", str(exc),
-                                      "按当前假设、配对约束和已审评价规范修订"))
+                field = getattr(exc, "field_path", None) or "experiment"
+                finding = issue(field, str(exc), "按已登记能力和已审科学设计修订执行清单")
+                if field not in {"hypothesis_id", "dataset_ref", "generated_plan"}:
+                    finding["category"] = "execution_finding"
+                problems.append(finding)
             if (not problems and (cells > remaining_cells
                                   or spec["resource_budget"]["max_wall_seconds"]
                                   > remaining_seconds(self.state, self.task))):
@@ -1602,92 +1628,10 @@ class ExperimentManager:
                               hypothesis["related_evidence_ids"], metric_refs=refs)
 
     def _validate_spec(self, spec: dict, hypothesis: dict, previous: dict | None) -> int:
-        """核对本次假设冻结的数据、方法、划分和评价口径。"""
-        entry = self._entry(hypothesis)
-        if not entry:
-            raise PlannerError("当前假设没有可执行的登记资源", "executor_id")
-        if spec["executor_id"] != hypothesis["candidate_experiment_id"]:
-            raise PlannerError("实验方案更改了假设登记的执行器", "executor_id")
-        for field in ("dataset_ref", "split_ref", "baseline_ref", "evaluator_ref"):
-            if spec[field] != entry[field]:
-                raise PlannerError(f"{field} 与登记资源不一致", field)
-        if spec["method_ref"] not in entry["method_refs"]:
-            raise PlannerError("method_ref 与登记资源不一致", "method_ref")
-        if spec.get("task_type", entry["task_type"]) != entry["task_type"]:
-            raise PlannerError("任务类型与登记资源不一致", "task_type")
-        if spec["dataset_ref"] not in hypothesis.get("dataset_candidates", []):
-            raise PlannerError("数据集未列入假设候选", "dataset_ref")
-        if spec["baseline_ref"] not in hypothesis.get("baseline_candidates", []):
-            raise PlannerError("基线未列入假设候选", "baseline_ref")
-        control = spec.get("control_ref")
-        control_steps = spec.get("experimental_procedure", {}).get("control")
-        if (bool(control) != bool(control_steps) or control and (
-                spec["executor_id"] != GENERATED or control not in hypothesis["baseline_candidates"]
-                or control in {spec["baseline_ref"], spec["method_ref"]} or not isinstance(control_steps, dict))):
-            raise PlannerError("额外对照须使用独立登记方法及结构化步骤", "control_ref")
-        if control and (problem := indicator_control_problem(control, control_steps)):
-            raise PlannerError(problem, "experimental_procedure.control")
-        if spec["executor_id"] == GENERATED and spec.get("generated_plan") != hypothesis.get("generated_plan"):
-            raise PlannerError("generated_plan 与已审核的评价方案不一致", "generated_plan")
-        if problem := endpoint_problem(hypothesis, entry["metric_directions"]):
-            raise PlannerError(problem, "primary_endpoint")
-        endpoint = hypothesis.get("primary_endpoint")
-        if endpoint and (spec.get("primary_endpoint") != endpoint or spec["primary_metric"] != endpoint["metric"]
-                         or spec["secondary_metrics"] != hypothesis.get("secondary_endpoints", spec["secondary_metrics"])):
-            raise PlannerError("实验须沿用假设登记的主要终点与辅助终点", "primary_endpoint")
-        metrics = [spec["primary_metric"], *spec["secondary_metrics"]]
-        seeds = spec["seeds"]
-        policy = spec["resource_budget"]
-        confirmation = spec["experiment_kind"] == "CONFIRMATION"
-        if policy["max_wall_seconds"] < entry["minimum_wall_seconds"]:
-            raise PlannerError("实验时间低于执行器的最低运行要求", "resource_budget.max_wall_seconds")
-        for metric in metrics:
-            if spec.get("metric_directions", entry["metric_directions"]).get(metric) != entry["metric_directions"].get(metric):
-                raise PlannerError(f"{metric} 的方向与登记定义不一致", f"metric_directions.{metric}")
-            if metric not in entry["metrics"]:
-                field = "primary_metric" if metric == spec["primary_metric"] else "secondary_metrics"
-                raise PlannerError(f"{metric} 未由登记评价器支持", field)
-            if metric not in hypothesis["metric_candidates"]:
-                field = "primary_metric" if metric == spec["primary_metric"] else "secondary_metrics"
-                raise PlannerError(f"{metric} 未列入假设评价候选", field)
-        if spec["method_ref"] not in hypothesis.get("method_candidates", []):
-            raise PlannerError("候选方法未列入假设", "method_ref")
-        if len(set(metrics)) != len(metrics):
-            raise PlannerError("主要指标和次要指标不能重复", "secondary_metrics")
-        if len(set(seeds)) != len(seeds) or any(not 0 <= seed < 2**32 for seed in seeds):
-            raise PlannerError("随机种子必须唯一且为无符号 32 位整数", "seeds")
-        confirmation_plan = spec.get("confirmation_plan")
-        if confirmation_plan:
-            submission = (hypothesis.get("protocol_review") or {}).get("human_submission") or {}
-            authorized = submission.get("confirmation_plan")
-            definition = spec.get("generated_plan", {}).get("metrics", {}).get(spec["primary_metric"], {})
-            if (not confirmation or confirmation_plan != authorized or spec.get("task_type") != "classification"
-                    or definition.get("recipe") != "class_recall"
-                    or definition.get("positive_label") != confirmation_plan["positive_label"]
-                    or spec.get("generated_plan", {}).get("data_interventions")
-                    or len(seeds) != confirmation_plan["paired_splits"]):
-                raise PlannerError("确认计划须符合人工登记的配对次数、少数类编码与适用条件", "confirmation_plan")
-        elif not (3 <= len(seeds) <= 5 if confirmation else len(seeds) == 1):
-            raise PlannerError("Pilot 需要一个种子，默认确认需要三至五个种子", "seeds")
-        if policy["max_evaluator_calls"] != len(metrics):
-            raise PlannerError("评价器调用数必须等于指标数", "resource_budget.max_evaluator_calls")
-        for key in ("same_data_split", "paired_seed"):
-            if spec["controls"].get(key) is not True:
-                raise PlannerError(f"配对实验必须启用 {key}", f"controls.{key}")
-        if confirmation:
-            pilot = previous["spec"]
-            comparable = ("dataset_ref", "split_ref", "baseline_ref", "evaluator_ref",
-                          "method_ref", "primary_metric", "secondary_metrics", "min_effect",
-                          "promotion_conditions", "benchmark_context", "generated_plan", "pilot_sample_fraction",
-                          "experimental_procedure", "pilot_feasibility", "control_ref")
-            for field in comparable:
-                if confirmation_plan and field == "promotion_conditions":
-                    continue
-                if spec.get(field) != pilot.get(field):
-                    raise PlannerError("确认实验必须沿用 Pilot 的方法、数据与指标", field)
-            if seeds[0] != pilot["seeds"][0]:
-                raise PlannerError("确认实验首个种子必须沿用 Pilot", "seeds")
-        return len(list(experiment_pairs(spec))) * len(experiment_arms(spec))
+        """核对归属后将严格的运行结构校验交给已登记的 ML 执行器。"""
+        if spec["hypothesis_id"] != hypothesis["hypothesis_id"]:
+            raise PlannerError("执行协议的假设身份不一致", "hypothesis_id")
+        return validate_ml_manifest(spec, hypothesis, previous, self._entry(hypothesis))
 
     def _revise_failed_metric(self, tree: dict, hypothesis: dict, node: dict) -> None:
         """在未公开评分时有界修订定义，旧 Pilot 保留为原始产物来源。"""

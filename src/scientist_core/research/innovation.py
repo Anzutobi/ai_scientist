@@ -1,5 +1,6 @@
 """在 PLAN 阶段持久化创新创意审查、排序和数据审核状态。"""
 from __future__ import annotations
+from .scientific_protocol import DesignPending, science_reference
 
 import hashlib
 import re
@@ -8,8 +9,9 @@ from pathlib import Path
 from typing import Callable, Iterable, Mapping
 
 from ..analysis.service import DataAnalysisComponentError, DataAnalysisError
+from .budget import BudgetError, CallRetryExhausted
 from .dataset_resolver import freeze_dataset_source
-from ..contracts.loader import read_json, read_yaml, validate_artifact, write_json_atomic, write_jsonl_atomic
+from ..contracts.loader import ContractError, read_json, read_yaml, validate_artifact, write_json_atomic, write_jsonl_atomic
 from .models import ResearchBrief
 from .planner import PlannerError, ResearchPlanner
 from .protocol_management import ProtocolManagement, digest
@@ -69,12 +71,96 @@ class InnovationDiscoveryWorkflow:
 
     def run(self, hypotheses: list[dict], discover_sources: Callable[[dict], tuple[dict, list[dict]]],
             audit_dataset: Callable[[dict], dict]) -> dict:
-        """依序执行新颖性、可行性、来源探测、方向冻结和数据质量审核。"""
+        """从旧任务的完整假设池继续原有多候选评审。"""
         if not self.workflow["ideas"]:
             self.workflow["ideas"] = [self._idea(item) for item in hypotheses]
             self._save()
+        return self._run_expanded(self.workflow["ideas"], discover_sources, audit_dataset)
+
+    def run_cards(self, cards, screen_cards, expand_card, discover_sources, audit_dataset) -> dict:
+        """按持久化评分逐条展开候选，继续沿用正式审查与数据审核状态。"""
+        card_hash = digest(cards)
+        if "idea_pool_sha256" not in self.workflow:
+            screening = screen_cards()
+            ResearchPlanner.validate_innovation_card_screen(screening, cards)
+            self.workflow.update(idea_pool_sha256=card_hash, card_screen=screening, card_failures={})
+            self._save()
+        elif self.workflow["idea_pool_sha256"] != card_hash:
+            raise ContractError("创新工作流绑定的 Idea Card 池已改变")
+        screening = self.workflow["card_screen"]
+        ResearchPlanner.validate_innovation_card_screen(screening, cards)
+        catalog = {card["hypothesis_id"]: card for card in cards}
+        expanded = {idea["idea_id"]: idea for idea in self.workflow["ideas"]}
+        failures = self.workflow["card_failures"]
+        ranked = sorted((row for row in screening["assessments"] if row["decision"] == "ELIGIBLE"),
+                        key=lambda row: (-row["score"], row["hypothesis_id"]))
+        eligible = [row["hypothesis_id"] for row in ranked]
+        if len(expanded) != len(self.workflow["ideas"]) or not (expanded.keys() | failures.keys()) <= set(eligible):
+            raise ContractError("创新检查点包含未通过初审或重复的候选 ID")
+        for identifier, idea in expanded.items():
+            if idea["hypothesis"].get("hypothesis_id") != identifier:
+                raise ContractError("创新假设与初审卡片 ID 不一致")
+        self._write_hypothesis_pool()
+        if self.workflow["phase"] == "READY":
+            return self._run_expanded(list(expanded.values()), discover_sources, audit_dataset)
+
+        pause_states = ("BUDGET_PAUSED", "COMPONENT_PAUSED", "SCIENTIFIC_REVIEW", "NEEDS_HUMAN", "CAPABILITY_UNSUPPORTED")
+        candidates = ([identifier for identifier in eligible if identifier not in failures]
+                      or [identifier for identifier in eligible if failures[identifier]["status"] in pause_states])
+        for identifier in candidates:
+            selection = self.workflow.get("selection")
+            if selection and selection["hypothesis_id"] != identifier:
+                expanded[selection["hypothesis_id"]]["status"] = "DATA_READY"
+                self.workflow.pop("selection")
+                self.workflow.pop("dataset_audit", None)
+                self.workflow.pop("needs_human_reason", None)
+                self.workflow["phase"] = "IDEA_GENERATION"
+                self._save()
+            try:
+                if identifier not in expanded:
+                    try:
+                        hypothesis = expand_card(catalog[identifier])
+                        ResearchPlanner.validate_idea_expansion([hypothesis], catalog[identifier])
+                    except DesignPending as error:
+                        failures[identifier] = {"status": error.code,
+                                                "reason": f"{error.code} · {error} · {error.path}"}
+                        self._save()
+                        continue
+                    except (ContractError, PlannerError) as error:
+                        if self.state.get("scientific_protocol_version"):
+                            failures[identifier] = {"status": "COMPONENT_PAUSED", "reason": str(error)}
+                            self._save()
+                            continue
+                        failures[identifier] = {"status": "EXPANSION_FAILED", "reason": str(error)}
+                        self._save()
+                        continue
+                    idea = expanded[identifier] = self._idea(hypothesis)
+                    self.workflow["ideas"].append(idea)
+                    self._save()
+                result = self._run_expanded([expanded[identifier]], discover_sources, audit_dataset)
+            except DesignPending as error:
+                result = {"status": error.code, "reason": f"{error.code} · {error} · {error.path}"}
+            except CallRetryExhausted as error:
+                result = {"status": "COMPONENT_PAUSED", "reason": str(error)}
+            except BudgetError as error:
+                # 全局额度不足时后备卡片也需要等待同一额度。
+                return {"status": "BUDGET_PAUSED", "reason": str(error)}
+            if result["status"] == "READY":
+                return result
+            failures[identifier] = result
+            self._save()
+        for status in pause_states:
+            pending = [(identifier, failures[identifier]["reason"]) for identifier in eligible
+                       if failures[identifier]["status"] == status]
+            if pending:
+                return {"status": status, "reason": "；".join(f"{identifier} · {reason}" for identifier, reason in pending)}
+        reasons = "；".join(f"{identifier} · {failures[identifier]['reason']}" for identifier in eligible)
+        return self._fallback(reasons or "所有创意卡片均未通过创新初审")
+
+    def _run_expanded(self, ideas, discover_sources, audit_dataset) -> dict:
+        """在本次启用的完整假设上执行正式评审、选源和审计。"""
         migrated_uncertainty = False
-        for idea in self.workflow["ideas"]:
+        for idea in ideas:
             idea.setdefault("selected_dataset_source_id", None)
             if idea["status"] == "INSUFFICIENT_EVIDENCE" and self.workflow["phase"] != "READY":
                 idea["status"] = "PROVISIONAL_PASS"
@@ -88,12 +174,12 @@ class InnovationDiscoveryWorkflow:
         if migrated_uncertainty:
             self._save()
         if self.workflow["phase"] == "READY" and self.workflow.get("selection"):
-            selected = next((idea for idea in self.workflow["ideas"]
+            selected = next((idea for idea in ideas
                              if idea["idea_id"] == self.workflow["selection"]["hypothesis_id"]), None)
             if selected is None:
                 raise PlannerError("已冻结的创新 Idea 不在状态记录中")
             return self._ready_plan(selected)
-        for idea in self.workflow["ideas"]:
+        for idea in ideas:
             check = idea.get("feasibility") or {}
             cost = check.get("expected_cost", {})
             if (idea["status"] == "INFEASIBLE" and check.get("budget_only")
@@ -102,27 +188,27 @@ class InnovationDiscoveryWorkflow:
                 idea["status"] = check["decision"] = "FEASIBLE"
                 check.pop("budget_only")
                 self._save()
-        needs_human = self._review_ideas()
+        needs_human = self._review_ideas(ideas)
         if needs_human:
             return {"status": "NEEDS_HUMAN", "reason": needs_human}
         eligible_states = {"NOVELTY_ACCEPTED", "PASS", "PROVISIONAL_PASS", "FEASIBLE", "DATA_READY", "SOURCE_SEARCHED",
                            "SELECTED", "UNSELECTED"}
-        if not any(idea["status"] in eligible_states for idea in self.workflow["ideas"]):
-            if any((idea.get("feasibility") or {}).get("budget_only") for idea in self.workflow["ideas"]):
+        if not any(idea["status"] in eligible_states for idea in ideas):
+            if any((idea.get("feasibility") or {}).get("budget_only") for idea in ideas):
                 return {"status": "BUDGET_PAUSED", "reason": "可行候选预计超出研究额度，等待追加预算"}
             return self._fallback("没有创意通过当前证据下的新颖性初筛")
 
-        self._assess_feasibility([idea for idea in self.workflow["ideas"]
+        self._assess_feasibility([idea for idea in ideas
                                   if idea["status"] in {"NOVELTY_ACCEPTED", "PASS", "PROVISIONAL_PASS"}])
         source_candidates = {"FEASIBLE", "DATA_READY", "SOURCE_SEARCHED"}
-        if (not any(idea["status"] in source_candidates for idea in self.workflow["ideas"])
+        if (not any(idea["status"] in source_candidates for idea in ideas)
                 and not self.workflow.get("selection")):
-            if any((idea.get("feasibility") or {}).get("budget_only") for idea in self.workflow["ideas"]):
+            if any((idea.get("feasibility") or {}).get("budget_only") for idea in ideas):
                 return {"status": "BUDGET_PAUSED", "reason": "可行候选预计超出研究额度，等待追加预算"}
             return self._fallback("通过新颖性初筛的创意均不适合当前实验预算或执行能力")
 
-        if (not self.workflow.get("selection") or any(idea["status"] == "FEASIBLE" for idea in self.workflow["ideas"])):
-            ranked = sorted([idea for idea in self.workflow["ideas"]
+        if (not self.workflow.get("selection") or any(idea["status"] == "FEASIBLE" for idea in ideas)):
+            ranked = sorted([idea for idea in ideas
                              if idea["status"] in {"FEASIBLE", "DATA_READY", "SOURCE_SEARCHED"}],
                             key=self._ranking_key)
             self.workflow["phase"] = "DATA_DISCOVERY"
@@ -152,7 +238,7 @@ class InnovationDiscoveryWorkflow:
             self._select_idea(available)
         if self.workflow["phase"] == "NEEDS_HUMAN":
             return {"status": "NEEDS_HUMAN", "reason": self.workflow["needs_human_reason"]}
-        selected = next((idea for idea in self.workflow["ideas"]
+        selected = next((idea for idea in ideas
                          if idea["idea_id"] == self.workflow["selection"]["hypothesis_id"]), None)
         if selected is None:
             raise PlannerError("已冻结的创新 Idea 不在状态记录中")
@@ -195,29 +281,35 @@ class InnovationDiscoveryWorkflow:
             selected.update(status="DATA_BLOCKED", audit_failure=failure)
             self.workflow.pop("dataset_audit", None)
             self.workflow.pop("selection")
-            for idea in self.workflow["ideas"]:
+            for idea in ideas:
                 if idea["status"] == "UNSELECTED":
                     idea["status"] = "DATA_READY" if idea["data_sources_found"] else "FEASIBLE"
             self._save()
-            if any(idea["status"] in {"DATA_READY", "FEASIBLE"} for idea in self.workflow["ideas"]):
-                return self.run(hypotheses, discover_sources, audit_dataset)
+            if any(idea["status"] in {"DATA_READY", "FEASIBLE"} for idea in ideas):
+                return self._run_expanded(ideas, discover_sources, audit_dataset)
             return self._fallback("通过可行性筛查的候选均缺少适用的数据 · " + failure)
         self.workflow["phase"] = "READY"
+        self.workflow.pop("fallback_reason", None)
+        self.workflow.pop("needs_human_reason", None)
+        self.workflow.get("card_failures", {}).pop(selected["idea_id"], None)
         self._save()
         return self._ready_plan(selected)
 
-    def _review_ideas(self) -> str | None:
+    def _review_ideas(self, ideas: list[dict]) -> str | None:
         """逐篇筛查证据、必要时深读，并仅为实质修订消耗最多两次额度。"""
-        if any(idea["status"] in {"GENERATED", "REVISING"} for idea in self.workflow["ideas"]):
+        if any(idea["status"] in {"GENERATED", "REVISING"} for idea in ideas):
             self.workflow["phase"] = "NOVELTY_REVIEW"
             self._save()
-        for idea in self.workflow["ideas"]:
+        for idea in ideas:
             while idea["status"] in {"GENERATED", "REVISING"}:
                 hypothesis = idea["hypothesis"]
                 iteration = len(idea["novelty_reviews"]) + 1
                 supplementary = any(item.get("supplementary_search") for item in idea["novelty_reviews"])
-                screening = self._screen_idea_novelty(hypothesis, iteration, supplementary=supplementary)
-                record = {"iteration": iteration, **screening}
+                record = idea.get("pending_novelty_review")
+                if record is None:
+                    record = {"iteration": iteration,
+                              **self._screen_idea_novelty(hypothesis, iteration, supplementary=supplementary)}
+                screening = record
                 idea["novelty_score"] = (max(0.0, min(1.0, 1.0 - screening["similarity_score"]))
                                          if screening["evidence_status"] == "SUFFICIENT" else None)
                 known_works = {work.get("paper_id") for work in idea["related_works"]}
@@ -239,10 +331,7 @@ class InnovationDiscoveryWorkflow:
                                           ("core_mechanism", "task_setting", "contribution"))]
                     retry = int(idea.get("evidence_research_retries", 0))
                     if relevant and not unresolved_relevant and retry < 2:
-                        refreshed = self.planner.revise_innovation_idea(
-                            self.brief, hypothesis, screening,
-                            [*screening["related_works"], *self.evidence],
-                        )
+                        refreshed = self._revise_after_checkpoint(idea, record)
                         changed = _substantive_revision_fields(hypothesis, refreshed)
                         if not changed:
                             idea["evidence_research_retries"] = retry + 1
@@ -279,9 +368,7 @@ class InnovationDiscoveryWorkflow:
                         self._save()
                         break
                     else:
-                        revised = self.planner.revise_innovation_idea(
-                            self.brief, hypothesis, screening, [*screening["related_works"], *self.evidence],
-                        )
+                        revised = self._revise_after_checkpoint(idea, record)
                         changed = _substantive_revision_fields(hypothesis, revised)
                         record["revision_reason"] = screening["comments"]
                         record["changed_elements"] = changed
@@ -311,9 +398,33 @@ class InnovationDiscoveryWorkflow:
                       if idea.get("status") == "PROVISIONAL_PASS" and idea.get("novelty_reviews")
                       and idea["novelty_reviews"][-1].get("decision") == "INSUFFICIENT_EVIDENCE"]
         if unresolved:
+            if "idea_pool_sha256" in self.workflow:
+                unresolved = list(dict.fromkeys([*self.workflow.get("unresolved_idea_ids", []), *unresolved]))
             self.workflow["unresolved_idea_ids"] = unresolved
             self._save()
         return None
+
+    def _revise_after_checkpoint(self, idea: dict, record: dict) -> dict:
+        """先保存已完成的新颖性审查，避免修订中断后重跑文献检索。"""
+        if "pending_novelty_review" not in idea:
+            idea["pending_novelty_review"] = record
+            self._save()
+        evidence = [*record["related_works"], *self.evidence]
+        revised = idea.get("pending_hypothesis_revision")
+        if revised is None:
+            revised = self.planner.revise_innovation_idea(self.brief, idea["hypothesis"], record, evidence)
+        if ref := idea["hypothesis"].get("scientific_protocol_ref"):
+            if _substantive_revision_fields(idea["hypothesis"], revised):
+                revised = {k: v for k, v in revised.items() if k != "scientific_protocol_ref"}
+                idea["pending_hypothesis_revision"] = revised
+                self._save()
+                approved = self.protocol.scientific(self.planner, self.brief, revised, evidence, [], amends=ref)
+                revised = {**revised, "scientific_protocol_ref": science_reference(approved)}
+                idea.pop("pending_hypothesis_revision")
+            else:
+                revised["scientific_protocol_ref"] = ref
+        idea.pop("pending_novelty_review")
+        return revised
 
     def _screen_idea_novelty(self, hypothesis: dict, iteration: int, *, supplementary: bool) -> dict:
         """收集多条互补查询、筛选相关论文，并在机制证据缺失时深读近邻工作。"""
@@ -353,7 +464,7 @@ class InnovationDiscoveryWorkflow:
             self._save()
             return
         selected_source_id = selection["selected_dataset_source_id"]
-        for idea in self.workflow["ideas"]:
+        for idea in available:
             if idea["idea_id"] == selection["recommended_hypothesis_id"]:
                 idea["status"] = "SELECTED"
                 selected_source = next((item for item in idea["dataset_sources"]
@@ -383,6 +494,8 @@ class InnovationDiscoveryWorkflow:
         """保留已通过可行性和来源筛查的后备方向，数据审计由调度时完成。"""
         hypotheses = []
         for idea in self.workflow["ideas"]:
+            if "idea_pool_sha256" in self.workflow and idea is not selected:
+                continue
             hypothesis = dict(idea["hypothesis"])
             hypothesis["novelty_status"] = _hypothesis_novelty_status(idea)
             source_id = idea.get("selected_dataset_source_id")
@@ -446,8 +559,9 @@ class InnovationDiscoveryWorkflow:
 
     def _write_hypothesis_pool(self) -> None:
         """将创新复审后的完整 Idea 同步到 Manager 使用的标准假设池。"""
-        write_jsonl_atomic(self.root / "plan" / "hypothesis_pool.jsonl",
-                           [idea["hypothesis"] for idea in self.workflow["ideas"]])
+        if self.workflow["ideas"]:
+            write_jsonl_atomic(self.root / "plan" / "hypothesis_pool.jsonl",
+                               [idea["hypothesis"] for idea in self.workflow["ideas"]])
 
     @staticmethod
     def _idea(hypothesis: dict) -> dict:

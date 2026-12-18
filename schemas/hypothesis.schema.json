@@ -11,6 +11,7 @@
     "performance_value", "discovery_value", "candidate_experiment_id"
   ],
   "properties": {
+    "scientific_protocol_ref": {"type": "object", "required": ["path", "version", "record_sha256", "draft_sha256"]},
     "generated_plan": {"type": "object"},
     "hypothesis_id": {"type": "string", "pattern": "^H[1-9][0-9]*(?:-R[1-9][0-9]*)*$"},
     "parent_hypothesis_id": {"type": "string", "pattern": "^H[1-9][0-9]*(?:-R[1-9][0-9]*)*$"},
@@ -60,7 +61,7 @@
         "properties": {
           "claim_id": {"type": "string", "pattern": "^C[1-9][0-9]*$"},
           "statement": {"type": "string", "minLength": 12},
-          "metric": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,48}$"},
+          "metric": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
           "direction": {"enum": ["maximize", "minimize"]},
           "required_stage": {"enum": ["PILOT", "CONFIRMATION"]},
           "role": {"enum": ["primary", "secondary", "guardrail"]},

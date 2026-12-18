@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -15,6 +17,7 @@ from scientist_core.capabilities.deep_read import deep_read  # noqa: E402
 from scientist_core.capabilities.query_planner import plan_query  # noqa: E402
 from scientist_core.capabilities.search import Paper  # noqa: E402
 from scientist_core.capabilities.skills import (  # noqa: E402
+    DEFAULT_SKILL_BUDGET,
     list_skills,
     load_skill,
     resolve_skills,
@@ -24,9 +27,11 @@ from scientist_core.capabilities.skills import (  # noqa: E402
     skills_dir,
 )
 from scientist_core.contracts.loader import ContractError  # noqa: E402
+from scientist_core.research.intent import DIRECT_EXPERIMENT, EXPERIMENTAL, INNOVATION, REPRODUCTION, SOLUTION_OPTIMIZATION
 from scientist_core.research.models import ResearchBrief  # noqa: E402
-from scientist_core.research.planner import ResearchPlanner  # noqa: E402
+from scientist_core.research.planner import PlannerError, ResearchPlanner  # noqa: E402
 from scientist_core.research.protocol_management import (  # noqa: E402
+    METRIC_DEFINITION_REVIEW, METRIC_IMPLEMENTATION_REVIEW,
     ProtocolManagement,
     _measurement_context_notes,
 )
@@ -59,6 +64,69 @@ def make_paper() -> Paper:
 
 
 class SkillLoaderTest(unittest.TestCase):
+    def assert_prompt_skills(self, system, expected):
+        """核对模型收到的完整 Skill 块及总预算。"""
+        names = re.findall(r"^## Loaded skill: (.+)$", system, re.MULTILINE)
+        self.assertCountEqual(names, expected)
+        self.assertNotIn("超出字符预算", system)
+        total = 0
+        for name in names:
+            skill = load_skill(name)
+            self.assertIn(skill.body, system)
+            total += len(f"\n\n## Loaded skill: {name}\n{skill.description}\n\n") + len(skill.body)
+        self.assertLessEqual(total, DEFAULT_SKILL_BUDGET)
+
+    def test_idea_and_expansion_prompts_follow_the_actual_research_mode(self):
+        """在模型边界捕获各自主模式的构思、初审和展开请求。"""
+        from tests.test_research_planner import optimization_cards
+
+        calls = []
+
+        def capture(messages):
+            calls.append((messages[0]["content"], json.loads(messages[-1]["content"])))
+            raise _StopPrompt()
+
+        planner = ResearchPlanner(chat_json=capture)
+        brief = ResearchBrief("改进小样本分类模型的泛化表现。", "machine-learning", {}, {})
+        ideas = optimization_cards()
+        frame = {"candidate_gaps": []}
+        for mode in (SOLUTION_OPTIMIZATION, INNOVATION, EXPERIMENTAL, REPRODUCTION):
+            with self.subTest(mode=mode):
+                card_skills = ["research-ideation"]
+                if mode == INNOVATION:
+                    card_skills.append("innovation-discovery")
+                with self.assertRaises(PlannerError):
+                    planner.generate_idea_cards(brief, {}, [], [], research_mode=mode, innovation_frame=frame)
+                prompt, payload = calls.pop()
+                self.assert_prompt_skills(prompt, card_skills)
+                self.assertEqual(payload["research_mode"], mode)
+                self.assertNotIn("generated_plan_schema", payload)
+
+                with self.assertRaises(PlannerError):
+                    if mode == INNOVATION:
+                        planner.screen_innovation_cards(brief, {}, [], ideas, innovation_frame=frame)
+                    else:
+                        planner.review_idea_cards(brief, {}, [], [], ideas, research_mode=mode)
+                prompt, payload = calls.pop()
+                self.assert_prompt_skills(prompt, card_skills)
+                self.assertEqual(payload["research_mode"], mode)
+
+                with self.assertRaises(PlannerError):
+                    planner.expand_selected_idea(brief, {}, [], [], selected_idea=ideas[0],
+                                                 research_mode=mode, innovation_frame=frame)
+                prompt, payload = calls.pop()
+                expected = ["experiment-design", "machine-learning-experiment-design"]
+                if mode == INNOVATION:
+                    expected.append("innovation-discovery")
+                self.assert_prompt_skills(prompt, expected)
+                self.assertEqual(payload["selected_idea"], ideas[0])
+        with self.assertRaises(PlannerError):
+            planner.generate_hypotheses(brief, {}, [], [], direct_experiment=True, research_mode=DIRECT_EXPERIMENT)
+        prompt, payload = calls.pop()
+        self.assert_prompt_skills(prompt, ["experiment-design", "machine-learning-experiment-design"])
+        self.assertIn("只返回一个假设", prompt)
+        self.assertNotIn("idea_card_schema", payload)
+
     def test_skills_directory_and_list(self) -> None:
         root = skills_dir()
         self.assertIsNotNone(root)
@@ -257,9 +325,8 @@ class SkillLoaderTest(unittest.TestCase):
             with patch.object(protocol, "_ask", side_effect=fake_ask):
                 with self.assertRaises(_StopPrompt):
                     protocol._review("experiment", {"experiment_kind": "PILOT"}, {}, [], [], {})
-        self.assertIn("Loaded skill: experiment-design", captured["system"])
-        self.assertIn("Loaded skill: machine-learning-experiment-design", captured["system"])
-        self.assertIn("Loaded skill: pilot-experiment", captured["system"])
+        self.assert_prompt_skills(captured["system"], ["experiment-design", "machine-learning-experiment-design",
+                                                      "pilot-experiment", "protocol-review"])
 
     def test_confirmation_review_does_not_load_pilot_skill(self) -> None:
         """Confirmation 审稿不加载只针对 Pilot 的 Skill。"""
@@ -277,9 +344,19 @@ class SkillLoaderTest(unittest.TestCase):
             with patch.object(protocol, "_ask", side_effect=fake_ask):
                 with self.assertRaises(_StopPrompt):
                     protocol._review("experiment", {"experiment_kind": "CONFIRMATION"}, {}, [], [], {})
-        self.assertIn("Loaded skill: experiment-design", captured["system"])
-        self.assertIn("Loaded skill: machine-learning-experiment-design", captured["system"])
-        self.assertNotIn("Loaded skill: pilot-experiment", captured["system"])
+        self.assert_prompt_skills(captured["system"], ["experiment-design", "machine-learning-experiment-design",
+                                                      "protocol-review"])
+
+    def test_non_experiment_reviews_omit_protocol_skill(self) -> None:
+        """Charter、评价与指标审核继续使用各自的专用审查提示。"""
+        with TemporaryDirectory() as temporary:
+            protocol = ProtocolManagement(Path(temporary), {}, {"domain": "machine-learning"},
+                                          lambda messages: {}, "fixture")
+            for kind in ("charter", "evaluation", METRIC_DEFINITION_REVIEW, METRIC_IMPLEMENTATION_REVIEW):
+                with self.subTest(kind=kind), patch.object(protocol, "_ask", side_effect=_StopPrompt) as ask:
+                    with self.assertRaises(_StopPrompt):
+                        protocol._review(kind, {}, {}, [], [], {})
+                    self.assert_prompt_skills(ask.call_args.kwargs["system_prompt"], [])
 
     def test_analysis_receives_domain_skill_and_confirmation_omits_pilot_skill(self) -> None:
         """结果分析从 research_context.domain 获取领域 Skill；Confirmation 不加载 Pilot 指导。"""

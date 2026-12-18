@@ -11,11 +11,11 @@ from .protocol_management import digest, field_value, identify_issue
 
 
 @contextmanager
-def review_form_session(root: Path):
+def review_form_session(root: Path, *, lock_path: Path | None = None):
     """互斥保存表单和推进研究树，进程退出时由系统释放文件锁。"""
-    folder = root / "research"
-    folder.mkdir(parents=True, exist_ok=True)
-    with (folder / "human_review.lock").open("a+b") as handle:
+    path = lock_path or root / "research" / "human_review.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as handle:
         try:
             if os.name == "nt":
                 import msvcrt

@@ -1,4 +1,4 @@
-"""在协议审核和冻结前，对通用实验设计执行确定性编译检查。"""
+"""为已登记的配对 ML 执行器编译执行清单并检查数据流。"""
 from __future__ import annotations
 
 from typing import Any
@@ -87,15 +87,111 @@ def compile_protocol(spec: dict, hypothesis: dict, metric_directions: dict,
                        "issues": [{"field": field, "reason": detail} for field, detail in pairs]})
     record("primary_endpoint", [("primary_endpoint", endpoint)] if endpoint else [], hypothesis.get("primary_endpoint"))
     record("paired_design", design, spec.get("controls"))
-    record("data_lineage", procedure_problems(procedure, registered_inputs=registered_inputs), steps)
+    integrity_fields = set()
+    record("data_lineage", procedure_problems(procedure, registered_inputs=registered_inputs,
+                                              integrity_fields=integrity_fields), steps)
     record("mechanism", mechanism, steps and plan)
     record("claim_coverage", coverage_issues(hypothesis, spec, entry) if entry else [], bool(entry))
     record("statistical_plan", statistics, plan)
     return {"schema_version": 1, "status": "FAILED" if any(c["issues"] for c in checks) else "PASSED",
-            "checks": checks, "step_outputs": outputs, "declared_diagnostics": diagnostics,
+            "checks": checks, "integrity_fields": sorted(integrity_fields),
+            "step_outputs": outputs, "declared_diagnostics": diagnostics,
             "registered_inputs": {name: sorted(roles) for name, roles in registered_inputs.items()}}
 
 
 def protocol_issues(compilation: dict) -> list[dict]:
     """收集编译问题，交由协议审核按字段退修。"""
     return [item for check in compilation["checks"] for item in check["issues"]]
+
+
+def validate_ml_manifest(spec: dict, hypothesis: dict, previous: dict | None, entry: dict | None) -> int:
+    """在 Manager 预留预算前验证登记 ML 后端的配对、方法、统计和资源契约。"""
+    from .backends import GENERATED
+    from .data_intervention import experiment_pairs
+    from .experiment_procedure import experiment_arms, indicator_control_problem
+    from .planner import PlannerError
+
+    if not entry:
+        raise PlannerError("当前假设没有可执行的登记资源", "executor_id")
+    if spec["executor_id"] != hypothesis["candidate_experiment_id"]:
+        raise PlannerError("实验方案更改了假设登记的执行器", "executor_id")
+    for field in ("dataset_ref", "split_ref", "baseline_ref", "evaluator_ref"):
+        if spec[field] != entry[field]:
+            raise PlannerError(f"{field} 与登记资源不一致", field)
+    if spec["method_ref"] not in entry["method_refs"]:
+        raise PlannerError("method_ref 与登记资源不一致", "method_ref")
+    if spec.get("task_type", entry["task_type"]) != entry["task_type"]:
+        raise PlannerError("任务类型与登记资源不一致", "task_type")
+    if spec["dataset_ref"] not in hypothesis.get("dataset_candidates", []):
+        raise PlannerError("数据集未列入假设候选", "dataset_ref")
+    if spec["baseline_ref"] not in hypothesis.get("baseline_candidates", []):
+        raise PlannerError("基线未列入假设候选", "baseline_ref")
+    control = spec.get("control_ref")
+    control_steps = spec.get("experimental_procedure", {}).get("control")
+    if (bool(control) != bool(control_steps) or control and (
+            spec["executor_id"] != GENERATED or control not in hypothesis["baseline_candidates"]
+            or control in {spec["baseline_ref"], spec["method_ref"]} or not isinstance(control_steps, dict))):
+        raise PlannerError("额外对照须使用独立登记方法及结构化步骤", "control_ref")
+    if control and (problem := indicator_control_problem(control, control_steps)):
+        raise PlannerError(problem, "experimental_procedure.control")
+    if spec["executor_id"] == GENERATED and spec.get("generated_plan") != hypothesis.get("generated_plan"):
+        raise PlannerError("generated_plan 与已审核的评价方案不一致", "generated_plan")
+    if problem := endpoint_problem(hypothesis, entry["metric_directions"]):
+        raise PlannerError(problem, "primary_endpoint")
+    endpoint = hypothesis.get("primary_endpoint")
+    if endpoint and (spec.get("primary_endpoint") != endpoint or spec["primary_metric"] != endpoint["metric"]
+                     or spec["secondary_metrics"] != hypothesis.get("secondary_endpoints", spec["secondary_metrics"])):
+        raise PlannerError("实验须沿用假设登记的主要终点与辅助终点", "primary_endpoint")
+    metrics = [spec["primary_metric"], *spec["secondary_metrics"]]
+    seeds = spec["seeds"]
+    policy = spec["resource_budget"]
+    confirmation = spec["experiment_kind"] == "CONFIRMATION"
+    if policy["max_wall_seconds"] < entry["minimum_wall_seconds"]:
+        raise PlannerError("实验时间低于执行器的最低运行要求", "resource_budget.max_wall_seconds")
+    for metric in metrics:
+        if spec.get("metric_directions", entry["metric_directions"]).get(metric) != entry["metric_directions"].get(metric):
+            raise PlannerError(f"{metric} 的方向与登记定义不一致", f"metric_directions.{metric}")
+        if metric not in entry["metrics"]:
+            field = "primary_metric" if metric == spec["primary_metric"] else "secondary_metrics"
+            raise PlannerError(f"{metric} 未由登记评价器支持", field)
+        if metric not in hypothesis["metric_candidates"]:
+            field = "primary_metric" if metric == spec["primary_metric"] else "secondary_metrics"
+            raise PlannerError(f"{metric} 未列入假设评价候选", field)
+    if spec["method_ref"] not in hypothesis.get("method_candidates", []):
+        raise PlannerError("候选方法未列入假设", "method_ref")
+    if len(set(metrics)) != len(metrics):
+        raise PlannerError("主要指标和次要指标不能重复", "secondary_metrics")
+    if len(set(seeds)) != len(seeds) or any(not 0 <= seed < 2**32 for seed in seeds):
+        raise PlannerError("随机种子必须唯一且为无符号 32 位整数", "seeds")
+    confirmation_plan = spec.get("confirmation_plan")
+    if confirmation_plan:
+        submission = (hypothesis.get("protocol_review") or {}).get("human_submission") or {}
+        authorized = submission.get("confirmation_plan")
+        definition = spec.get("generated_plan", {}).get("metrics", {}).get(spec["primary_metric"], {})
+        if (not confirmation or confirmation_plan != authorized or spec.get("task_type") != "classification"
+                or definition.get("recipe") != "class_recall"
+                or definition.get("positive_label") != confirmation_plan["positive_label"]
+                or spec.get("generated_plan", {}).get("data_interventions")
+                or len(seeds) != confirmation_plan["paired_splits"]):
+            raise PlannerError("确认计划须符合人工登记的配对次数、少数类编码与适用条件", "confirmation_plan")
+    elif not (3 <= len(seeds) <= 5 if confirmation else len(seeds) == 1):
+        raise PlannerError("Pilot 需要一个种子，默认确认需要三至五个种子", "seeds")
+    if policy["max_evaluator_calls"] != len(metrics):
+        raise PlannerError("评价器调用数必须等于指标数", "resource_budget.max_evaluator_calls")
+    for key in ("same_data_split", "paired_seed"):
+        if spec["controls"].get(key) is not True:
+            raise PlannerError(f"配对实验必须启用 {key}", f"controls.{key}")
+    if confirmation:
+        pilot = previous["spec"]
+        comparable = ("dataset_ref", "split_ref", "baseline_ref", "evaluator_ref",
+                      "method_ref", "primary_metric", "secondary_metrics", "min_effect",
+                      "promotion_conditions", "benchmark_context", "generated_plan", "pilot_sample_fraction",
+                      "experimental_procedure", "pilot_feasibility", "control_ref")
+        for field in comparable:
+            if confirmation_plan and field == "promotion_conditions":
+                continue
+            if spec.get(field) != pilot.get(field):
+                raise PlannerError("确认实验必须沿用 Pilot 的方法、数据与指标", field)
+        if seeds[0] != pilot["seeds"][0]:
+            raise PlannerError("确认实验首个种子必须沿用 Pilot", "seeds")
+    return len(list(experiment_pairs(spec))) * len(experiment_arms(spec))

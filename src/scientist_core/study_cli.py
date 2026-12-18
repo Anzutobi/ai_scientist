@@ -85,6 +85,10 @@ def start(existing: Path | None = None, *, data: Path | None = None,
             elif dataset_answer is not None:
                 raise ContractError("当前研究没有等待确认的数据源歧义")
             tree_path = run_dir / "research" / "tree.json"
+            if protocol_answers and state.get("stage") == "PLAN" and state.get("status") == "WAITING_HUMAN":
+                from .research.scientific_protocol import submit_scientific_feedback
+
+                submit_scientific_feedback(run_dir, read_json(protocol_answers))
             if tree_path.is_file() and read_json(tree_path).get("status") == "SUPERVISION_BLOCKED":
                 if decision != "supervision-reviewed":
                     print("Supervisor/Protocol 产物曾触发完整性或策略阻断。请先复核并修复相关文件，然后明确使用 --decision supervision-reviewed。")
@@ -202,6 +206,7 @@ def _interview(data: Path | None = None, *, from_knowledge: Path | None = None) 
         run_dir = orchestrator.create_run(source, runs_root, dataset_snapshot=snapshot)
     state = orchestrator.load_state(run_dir)
     state["workflow"] = "research"
+    state["scientific_protocol_version"] = 1
     if origin:
         literature = run_dir / "literature"
         literature.mkdir()
@@ -303,10 +308,10 @@ def _budget_request(run_dir: Path, state: dict) -> tuple[str, dict] | None:
     # Manager 已按推荐顺序排列，本轮只申请一个可恢复方向的缺口。
     candidate = next(iter(candidates), {})
     expected = candidate.get("expected_cost", {})
-    if innovation_budget:
+    if innovation_budget and (run_dir / "plan/innovation_discovery.json").is_file():
         ideas = read_json(run_dir / "plan/innovation_discovery.json")["ideas"]
-        expected = next(idea["feasibility"]["expected_cost"] for idea in ideas
-                        if (idea.get("feasibility") or {}).get("budget_only"))
+        expected = next((idea["feasibility"]["expected_cost"] for idea in ideas
+                         if (idea.get("feasibility") or {}).get("budget_only")), expected)
     required_minutes = max(expected.get("wall_minutes", 0), candidate.get("required_seconds", 0) / 60)
     if minutes_left <= 0 and not required_minutes:
         # 全局超时但尚未选题时，只请求一段和本次初始时限相同的执行窗口。

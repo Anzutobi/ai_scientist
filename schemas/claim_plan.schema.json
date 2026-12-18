@@ -48,9 +48,10 @@
       "properties": {
         "claim_id": {"type": "string", "pattern": "^(?:H[1-9][0-9]*(?:-R[1-9][0-9]*)*-C[1-9][0-9]*|LEGACY_[A-Z0-9_]+)$"},
         "hypothesis_id": {"type": "string", "pattern": "^H[1-9][0-9]*(?:-R[1-9][0-9]*)*$"},
-        "statement": {"type": "string", "minLength": 12},
-        "kind": {"enum": ["metric", "mechanistic", "qualitative"]},
-        "evidence_kind": {"enum": ["metric", "ablation", "control", "human_review"]},
+        "statement": {"type": "string", "minLength": 1},
+        "kind": {"enum": ["metric", "mechanistic", "qualitative", "observation"]},
+        "scientific_claim_id": {"type": "string", "minLength": 1},
+        "evidence_kind": {"enum": ["metric", "ablation", "control", "human_review", "observation"]},
         "evidence_tier": {"enum": ["PILOT", "CONFIRMATORY", "EXPLORATORY"]},
         "decision_scope": {"enum": ["FEASIBILITY_ONLY", "REGISTERED_SCIENTIFIC_CLAIM", "EXPLORATORY_ONLY"]},
         "provenance": {"enum": ["PLANNER", "HUMAN_MIGRATION", "LEGACY_DERIVED"]},
@@ -82,12 +83,26 @@
       ]
     },
     "measurement_plan": {
+      "oneOf": [{"$ref": "#/definitions/ml_measurement"}, {"$ref": "#/definitions/observation"}]
+    },
+    "observation": {
+      "type": "object",
+      "required": ["observation_id", "name", "construct", "operationalization", "required_for_claim"],
+      "not": {"required": ["metric"]},
+      "properties": {
+        "observation_id": {"type": "string", "minLength": 1}, "name": {"type": "string", "minLength": 1},
+        "construct": {"type": "string", "minLength": 1},
+        "operationalization": {"type": ["string", "array", "object"]},
+        "required_for_claim": {"type": "boolean"}
+      }
+    },
+    "ml_measurement": {
       "type": "object",
       "additionalProperties": false,
       "required": ["metric", "role", "required_for_claim", "required_stage", "analysis_unit",
                    "input_source", "input_producer", "aggregation", "decision_rule"],
       "properties": {
-        "metric": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,48}$"},
+        "metric": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
         "role": {"enum": ["primary", "secondary", "mechanistic_secondary", "guardrail"]},
         "required_for_claim": {"type": "boolean"},
         "required_stage": {"enum": ["PILOT", "CONFIRMATION"]},
@@ -120,7 +135,7 @@
       "properties": {
         "type": {"enum": ["confirmation_threshold", "min_effect", "significance",
                           "descriptive", "feasibility_threshold"]},
-        "metric": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,48}$"},
+        "metric": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
         "direction": {"enum": ["maximize", "minimize"]},
         "minimum_effect": {"type": "number"},
         "minimum_value": {"type": "number"},
