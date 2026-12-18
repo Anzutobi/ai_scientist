@@ -133,7 +133,8 @@ IDEA_REVIEW_SYSTEM = """你是 Research Planner 的 Idea Card 初审模式。完
 明确硬性阻断为 INFEASIBLE，列明 blocking_issues，成功概率和性能价值为 null。缺少具体下载地址属于待查证。
 能解决的未决条件为 CONDITIONAL，没有明显阻断为 FEASIBLE。这两档的 blocking_issues 必须留空，待确认条件写入理由或风险。
 再评估通过门禁的卡片，填写 0–1 的主观成功概率与性能价值、成本档和风险，考虑机制依据、收益、验证难度与风险。
-优先从 FEASIBLE 中选出综合最优的一张。仅在没有 FEASIBLE 时考虑 CONDITIONAL。
+优先从 FEASIBLE 中选出综合最优的一张，仅在没有 FEASIBLE 时考虑 CONDITIONAL。
+同一可行性档内按 成功概率×性能价值 更高、成本档更低、成功概率更高、性能价值更高的顺序选择；程序按同一规则校验推荐 ID。
 全部不可行则返回 NO_FEASIBLE_IDEA 和 null 推荐 ID。选中时返回 SELECTED，解释所选方案的取舍。
 引文限于输入证据。只返回符合 idea_review_schema 的对象，逐张评估，使用原有 ID。
 """
@@ -565,10 +566,12 @@ class ResearchPlanner:
         for row in sorted(result["assessments"], key=lambda row: (-row["score"], row["hypothesis_id"])):
             card = cards[row["hypothesis_id"]]
             refs = set(card["evidence_refs"])
-            mechanism = _idea_text_key(card["proposed_mechanism"])
+            mechanism = card["proposed_mechanism"]
             if not refs <= valid_refs or not refs & gap_refs:
                 row.update(decision="BLOCKED", reason="卡片未引用可核验的研究 Gap，或包含未知文献引用")
-            elif not mechanism or any(_same_idea_text(mechanism, prior) for prior in mechanisms):
+            elif not _idea_text_key(mechanism) or any(
+                _idea_duplicate_level(mechanism, prior) == "DEFINITE" for prior in mechanisms
+            ):
                 row.update(decision="BLOCKED", reason="核心机制为空或与排名更高的卡片重复")
             if row["decision"] == "ELIGIBLE":
                 mechanisms.append(mechanism)
@@ -634,9 +637,11 @@ class ResearchPlanner:
                 raise ContractError(f"{identifier} 引用了未知文献证据")
             if research_mode != SOLUTION_OPTIMIZATION and not idea["evidence_refs"]:
                 raise ContractError(f"{identifier} 须引用现有文献证据")
-            mechanism = _idea_text_key(idea[distinct_field])
-            if not mechanism or any(_same_idea_text(mechanism, prior) for prior in mechanisms):
-                raise ContractError(f"{identifier} 的 {distinct_field} 为空或与其他 Idea 重复")
+            mechanism = idea[distinct_field]
+            if not _idea_text_key(mechanism) or any(
+                _idea_duplicate_level(mechanism, prior) == "DEFINITE" for prior in mechanisms
+            ):
+                raise ContractError(f"{identifier} 的 {distinct_field} 为空或与其他 Idea 核心机制重复")
             mechanisms.append(mechanism)
 
     @staticmethod
@@ -667,12 +672,24 @@ class ResearchPlanner:
             ):
                 raise ContractError(f"{row['hypothesis_id']} 通过可行性时须提供有效分数和成本档，阻断问题留空")
         selected = review["recommended_hypothesis_id"]
-        eligible = next((status for status in ("FEASIBLE", "CONDITIONAL") if status in by_id.values()), None)
-        if eligible is None:
-            if review["status"] != "NO_FEASIBLE_IDEA" or selected is not None:
-                raise ContractError("全部 Idea 不可行时须返回 NO_FEASIBLE_IDEA")
-        elif review["status"] != "SELECTED" or by_id.get(selected) != eligible:
-            raise ContractError("推荐 ID 必须来自候选池中可行性最高的一档")
+        if optimization:
+            best = _best_optimization_idea_id(assessments)
+            if best is None:
+                if review["status"] != "NO_FEASIBLE_IDEA" or selected is not None:
+                    raise ContractError("全部 Idea 不可行时须返回 NO_FEASIBLE_IDEA")
+            elif review["status"] != "SELECTED" or selected != best:
+                raise ContractError(
+                    "推荐 ID 必须符合确定性排序规则：优先 FEASIBLE，同档按成功概率×性能价值、"
+                    f"成本档、成功概率、性能价值排序；期望 {best}，收到 {selected}"
+                )
+        else:
+            eligible = next((status for status in ("FEASIBLE", "CONDITIONAL")
+                             if status in by_id.values()), None)
+            if eligible is None:
+                if review["status"] != "NO_FEASIBLE_IDEA" or selected is not None:
+                    raise ContractError("全部 Idea 不可行时须返回 NO_FEASIBLE_IDEA")
+            elif review["status"] != "SELECTED" or by_id.get(selected) != eligible:
+                raise ContractError("推荐 ID 必须来自候选池中可行性最高的一档")
 
     def expand_selected_idea(self, brief: ResearchBrief, synthesis: Mapping[str, Any],
                              evidence: list[dict], experiment_catalog: Iterable[Mapping[str, Any]], *,
@@ -704,6 +721,17 @@ class ResearchPlanner:
                 raise PlannerError(f"Idea 展开必须保留所选卡片的 {field}", field)
         if set(item["related_evidence_ids"]) != set(selected_idea["evidence_refs"]):
             raise PlannerError("Idea 展开必须保留所选卡片的证据引用", "related_evidence_ids")
+        if not item.get("predictions"):
+            raise PlannerError("Idea 展开须给出至少一条可观察预测", "predictions")
+        for field in ("dataset_candidates", "baseline_candidates", "method_candidates", "metric_candidates"):
+            value = item.get(field)
+            if not isinstance(value, list) or not value:
+                raise PlannerError(f"Idea 展开须给出可执行的 {field}", field)
+        executor = item.get("candidate_experiment_id")
+        if not isinstance(executor, str) or not executor.strip():
+            raise PlannerError("Idea 展开须指定可执行实验", "candidate_experiment_id")
+        if executor == GENERATED and not isinstance(item.get("generated_plan"), dict):
+            raise PlannerError("通用实验展开须给出 generated_plan", "generated_plan")
 
     @staticmethod
     def _validate_expanded_executor(candidate: dict, catalog: list[dict]) -> None:
@@ -1652,6 +1680,7 @@ class ResearchPlanner:
     def select_innovation_idea(
         self, hypotheses: Iterable[Mapping[str, Any]], sources: Mapping[str, Any], budget: Mapping[str, Any],
         *, brief: ResearchBrief | None = None,
+        screen_scores: Mapping[str, float] | None = None,
     ) -> dict:
         """从可行 Idea 与其可访问来源中同时冻结唯一方向和精确文件版本。"""
         eligible = [dict(item) for item in hypotheses if item.get("hypothesis_id") in sources]
@@ -1666,6 +1695,10 @@ class ResearchPlanner:
         source_ids = {idea_id: ids for idea_id, ids in source_ids.items() if ids}
         if not source_ids:
             raise PlannerError("可行 Idea 缺少带稳定 ID 的可访问数据源")
+        ranked = sorted(
+            [item for item in eligible if item["hypothesis_id"] in source_ids],
+            key=lambda item: _innovation_selection_rank_key(item, screen_scores),
+        )
         prompt = (
             INNOVATION_GUIDANCE + "\n从已通过新颖性初筛与预算可行性审核且数据源可访问的 Idea 中"
             "同时选定一个 Idea 和它的具体 DatasetSourceCandidate。"
@@ -1709,17 +1742,11 @@ class ResearchPlanner:
                         "risks": [], "evidence_refs": [], "selection_source": "score_fallback",
                         "fallback_reason": fallback_reason, "selected_idea_id": None,
                         "task_constraint_check": "failed"}
-            ranked = sorted(
+            fallback_ranked = sorted(
                 allowed,
-                key=lambda item: (
-                    float(item.get("discovery_value", {}).get("score", 0)),
-                    float(item.get("feasibility", {}).get("score", 0)),
-                    float(item.get("performance_value", {}).get("score", 0)),
-                    str(item.get("hypothesis_id", "")),
-                ),
-                reverse=True,
+                key=lambda item: _innovation_selection_rank_key(item, screen_scores),
             )
-            selected_idea = ranked[0]
+            selected_idea = fallback_ranked[0]
             selected = selected_idea["hypothesis_id"]
             source_id = sorted(source_ids[selected])[0]
             reason = "两次候选 ID 校验失败后，仅在通过任务约束检查的 Idea 中按登记分数排序。"
@@ -1728,6 +1755,17 @@ class ResearchPlanner:
                     "selected_dataset_source_id": source_id, "risks": risks, "evidence_refs": [],
                     "selection_source": "score_fallback", "fallback_reason": fallback_reason,
                     "selected_idea_id": selected, "task_constraint_check": "passed"}
+        if ranked and selected != ranked[0]["hypothesis_id"]:
+            previous = selected
+            selected = ranked[0]["hypothesis_id"]
+            if source_id not in source_ids[selected]:
+                source_id = sorted(source_ids[selected])[0]
+            correction = (
+                f"程序按创新初审 ELIGIBLE 评分与可行性排序纠偏为 {selected}（原推荐 {previous}）；"
+                "同分时依次比较发现价值、可行性、性能价值、预计耗时与 ID。"
+            )
+            reason = (reason.rstrip("。") + "；" + correction) if reason else correction
+            risks = [*risks, "选题由程序按确定性评分排序纠偏，报告中会注明。"]
         return {"recommended_hypothesis_id": selected, "reason": reason.strip(),
                 "selected_dataset_source_id": source_id, "risks": risks, "evidence_refs": [],
                 "selection_source": "planner", "selected_idea_id": selected}
@@ -2533,14 +2571,112 @@ class ResearchPlanner:
         return response
 
 
+_IDEA_COST_RANK = {"LOW": 0, "MEDIUM": 1, "HIGH": 2}
+_IDEA_TOKEN_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "into", "using", "use",
+    "based", "via", "method", "methods", "model", "models", "data", "dataset",
+    "datasets", "result", "results", "performance", "improve", "improves",
+})
+
+
 def _idea_text_key(text: str) -> str:
     """去掉卡片表述中的格式差异，供候选重复检查使用。"""
     return "".join(char for char in unicodedata.normalize("NFKC", text).casefold() if char.isalnum())
 
 
+def _idea_token_stem(word: str) -> str:
+    """极简英文词形归一，避免 folds/fold、fitting/fit 被当作不同关键词。"""
+    for suffix in ("ing", "ed", "es", "s"):
+        if suffix == "s" and word.endswith("ss"):
+            continue
+        if len(word) > len(suffix) + 2 and word.endswith(suffix):
+            stem = word[: -len(suffix)]
+            if suffix in {"ing", "ed"} and len(stem) >= 2 and stem[-1] == stem[-2]:
+                stem = stem[:-1]
+            return stem
+    return word
+
+
+def _idea_tokens(text: str) -> set[str]:
+    """轻量关键词集合：英文词 + 中文二元组，补充核心机制重复检查。"""
+    normalized = unicodedata.normalize("NFKC", str(text)).casefold()
+    tokens: set[str] = set()
+    for word in re.findall(r"[a-z0-9]+", normalized):
+        if len(word) >= 3 and word not in _IDEA_TOKEN_STOPWORDS:
+            tokens.add(_idea_token_stem(word))
+    for chunk in re.findall(r"[\u4e00-\u9fff]+", normalized):
+        if len(chunk) == 1:
+            tokens.add(chunk)
+        else:
+            tokens.update(chunk[index:index + 2] for index in range(len(chunk) - 1))
+    return tokens
+
+
+def _idea_duplicate_level(left: str, right: str) -> str | None:
+    """返回核心机制文本的重复等级：DEFINITE / SUSPECTED / None。
+
+    只比较 mechanism / approach 字段，不比较 dataset、模型名或超参数。
+    确定重复用于拦截；疑似重复留给 LLM/人工 Review 判断。
+    """
+    left_key, right_key = _idea_text_key(left), _idea_text_key(right)
+    if not left_key or not right_key:
+        return None
+    if left_key == right_key:
+        return "DEFINITE"
+    if min(len(left_key), len(right_key)) >= 24 and SequenceMatcher(None, left_key, right_key).ratio() >= 0.92:
+        return "DEFINITE"
+    left_tokens, right_tokens = _idea_tokens(left), _idea_tokens(right)
+    if not left_tokens or not right_tokens:
+        return None
+    shared = len(left_tokens & right_tokens)
+    union = len(left_tokens | right_tokens)
+    jaccard = shared / union if union else 0.0
+    overlap = shared / min(len(left_tokens), len(right_tokens))
+    if shared >= 6 and jaccard >= 0.70:
+        return "DEFINITE"
+    if shared >= 4 and (jaccard >= 0.45 or overlap >= 0.75):
+        return "SUSPECTED"
+    return None
+
+
 def _same_idea_text(left: str, right: str) -> bool:
-    """拦截完全相同或只有少量字词改动的候选设计。"""
-    return left == right or (min(len(left), len(right)) >= 24 and SequenceMatcher(None, left, right).ratio() >= 0.92)
+    """兼容旧调用：只把确定重复视为同一候选。"""
+    return _idea_duplicate_level(left, right) == "DEFINITE"
+
+
+def _idea_assessment_rank_key(row: Mapping[str, Any]) -> tuple:
+    """优化类初审的确定性排序：成功概率×性能价值 > 成本档 > 成功概率 > 性能价值 > ID。"""
+    success = float(row.get("success_probability") or 0.0)
+    value = float(row.get("performance_value") or 0.0)
+    cost = _IDEA_COST_RANK.get(str(row.get("cost_level") or ""), 3)
+    return (-(success * value), cost, -success, -value, str(row.get("hypothesis_id") or ""))
+
+
+def _best_optimization_idea_id(assessments: Iterable[Mapping[str, Any]]) -> str | None:
+    """先取最高可行性档（FEASIBLE > CONDITIONAL），档内按确定性排序取最优。"""
+    rows = [row for row in assessments if isinstance(row, Mapping)]
+    tier = next((status for status in ("FEASIBLE", "CONDITIONAL")
+                 if any(row.get("feasibility_status") == status for row in rows)), None)
+    if tier is None:
+        return None
+    pool = [row for row in rows if row.get("feasibility_status") == tier]
+    return str(sorted(pool, key=_idea_assessment_rank_key)[0]["hypothesis_id"])
+
+
+def _innovation_selection_rank_key(
+    item: Mapping[str, Any], screen_scores: Mapping[str, float] | None = None,
+) -> tuple:
+    """创新选题排序：ELIGIBLE 评分 > 发现价值 > 可行性 > 性能价值 > 成本 > ID。"""
+    identifier = str(item.get("hypothesis_id", ""))
+    screen = float((screen_scores or {}).get(identifier, 0.0))
+    return (
+        -screen,
+        -float((item.get("discovery_value") or {}).get("score", 0)),
+        -float((item.get("feasibility") or {}).get("score", 0)),
+        -float((item.get("performance_value") or {}).get("score", 0)),
+        float((item.get("expected_cost") or {}).get("wall_minutes", 0)),
+        identifier,
+    )
 
 
 def _evidence_ids(rows: Iterable[Mapping[str, Any]]) -> set[str]:

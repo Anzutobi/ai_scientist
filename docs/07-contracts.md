@@ -8,7 +8,7 @@
 
 - **输入快照**：`task.yaml` 冻结研究问题和初始预算。恢复时用户追加预算写入 `research/budget_amendments.json`，其中含原始 task SHA-256、CLI 用户确认值和时间，不改写 `task.yaml`。
 - **ResearchMode**：PLAN 依据结构化 Planner 路由进入知识综合、创新发现、复现、直接验证或数据探索。`plan/research_mode.json` 恢复时复用。
-- **InnovationDiscovery**：`plan/innovation_discovery.json` 通过 Schema 校验，合并 3–5 个 IdeaCard、NoveltyReviewRecord 版本、Feasibility、确切 DatasetSourceCandidate ID 和最终选择。每轮 `REVISE` 上限为两次；来源探测只对 Top-3 可行 Idea 进行；未被选中 Idea 不下载。
+- **InnovationDiscovery**：`plan/innovation_discovery.json` 通过 Schema 校验，合并 2–4 张 IdeaCard（旧版完整 3–5 条候选池兼容）、NoveltyReviewRecord 版本、Feasibility、确切 DatasetSourceCandidate ID 和最终选择。每轮 `REVISE` 上限为两次；未被选中 Idea 不下载。
 - **数据源冻结**：`plan/dataset_sources.json` 记录匿名 HTTPS HEAD 可达性、平台版本、size/hash/license 和稳定来源 ID。`resources/manifest.json` 绑定选中的具体 URL/版本/许可/hash/size。DA Worker 数据统计、ProtocolManagement approval、Supervisor ArtifactGate receipt 和 Planner 适用性状态绑定同一个数据 SHA-256。
 - **Hypothesis / Experiment**：初始假设为 `H1`。派生 ID 使用 `^H[1-9][0-9]*(?:-R[1-9][0-9]*)*$`，且需 `parent_hypothesis_id`、`origin`、`derived_from`、novelty/feasibility 状态和 revision count。派生候选完整通过新颖性、可行性、预算、来源门禁并获用户批准后才追加为 `QUEUED`，父假设不被修改。
 - **AnalysisReport**：`analysis/analysis.json` 在 VERIFIED run 后由确定性 ErrorAnalysis 生成。仅有单一事实、统计、证据位置及限制，不做科学路线决策。当前旧 stats/JSONL 会在 ArtifactGate 迁移兼容期间保留。

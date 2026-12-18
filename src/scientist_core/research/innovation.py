@@ -3,6 +3,7 @@ from __future__ import annotations
 from .scientific_protocol import DesignPending, science_reference
 
 import hashlib
+import inspect
 import re
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -455,8 +456,21 @@ class InnovationDiscoveryWorkflow:
         if self.workflow.get("selection"):
             return
         sources = {idea["idea_id"]: idea["dataset_sources"] for idea in available}
+        card_screen = self.workflow.get("card_screen") or {}
+        screen_scores = {
+            row["hypothesis_id"]: float(row["score"])
+            for row in card_screen.get("assessments", [])
+            if isinstance(row, dict) and row.get("decision") == "ELIGIBLE"
+            and isinstance(row.get("score"), (int, float))
+        }
+        kwargs = {"brief": self.brief}
+        try:
+            if "screen_scores" in inspect.signature(self.planner.select_innovation_idea).parameters:
+                kwargs["screen_scores"] = screen_scores
+        except (TypeError, ValueError):
+            pass
         selection = self.planner.select_innovation_idea(
-            [idea["hypothesis"] for idea in available], sources, self.brief.budget, brief=self.brief,
+            [idea["hypothesis"] for idea in available], sources, self.brief.budget, **kwargs,
         )
         if selection.get("recommended_hypothesis_id") is None:
             self.workflow["phase"] = "NEEDS_HUMAN"
