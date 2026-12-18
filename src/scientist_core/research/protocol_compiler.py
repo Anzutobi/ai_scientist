@@ -4,28 +4,65 @@ from __future__ import annotations
 from typing import Any
 
 from .claims import coverage_issues
-from .experiment_procedure import procedure_findings
+from .experiment_procedure import (experiment_arms, experiment_comparisons, experiment_groups,
+                                   primary_comparison, procedure_findings)
 from .metric_registry import endpoint_problem
 
 
 def default_statistical_plan(spec: dict) -> dict:
-    """旧 Planner 省略计划时，提交可供独立审稿人修订的默认配对设计。"""
+    """Planner 省略计划时生成默认配对设计；动态清单逐项登记所有组间比较。"""
+    if spec.get("groups") and spec.get("comparisons"):
+        comparisons = [
+            {"comparison_id": item["comparison_id"], "reference_group": item["reference_group"],
+             "target_group": item["target_group"], "test": "paired_t_test"}
+            for item in experiment_comparisons(spec)
+        ]
+        return {"comparisons": comparisons, "alternative": "two-sided", "alpha": 0.05,
+                "confidence_level": 0.95, "effect_size": "cohen_dz",
+                "multiplicity_correction": "holm" if len(comparisons) > 1 or spec.get("secondary_metrics") else "none"}
     return {"analysis_unit": "paired_seed", "test": "paired_t_test", "alternative": "two-sided",
             "alpha": 0.05, "confidence_level": 0.95, "effect_size": "cohen_dz",
             "multiplicity_correction": "holm" if spec.get("secondary_metrics") else "none"}
 
 
-def validate_statistical_plan(plan: Any) -> list[tuple[str, str]]:
-    """核验统计计划是否明确描述可由当前分析引擎执行的配对设计。"""
+def validate_statistical_plan(plan: Any, spec: dict | None = None) -> list[tuple[str, str]]:
+    """核验统计计划与实验组间比较一致，且可由当前分析引擎执行。"""
     if not isinstance(plan, dict):
         return [("statistical_plan", "确认实验须在结果产生前登记统计分析计划")]
     from jsonschema import Draft7Validator
     from ..contracts.loader import load_schema
 
-    schema = load_schema("experiment")["properties"]["statistical_plan"]
-    errors = Draft7Validator(schema).iter_errors(plan)
-    return [(".".join(["statistical_plan", *map(str, error.path)]), error.message)
-            for error in errors]
+    full = load_schema("experiment")
+    schema = full["properties"]["statistical_plan"]
+    validator = Draft7Validator({"definitions": full["definitions"], **schema})
+    errors = list(validator.iter_errors(plan))
+    problems = [(".".join(["statistical_plan", *map(str, error.path)]), error.message) for error in errors]
+    if problems or not isinstance(spec, dict):
+        return problems
+    groups = experiment_arms(spec)
+    comparisons = experiment_comparisons(spec)
+    if "comparisons" in plan:
+        planned = plan["comparisons"]
+        ids = [row["comparison_id"] for row in planned]
+        if len(ids) != len(set(ids)):
+            problems.append(("statistical_plan.comparisons", "统计比较 ID 不能重复"))
+        expected = {row["comparison_id"]: row for row in comparisons}
+        if set(ids) != set(expected):
+            problems.append(("statistical_plan.comparisons", "统计比较须覆盖实验登记的全部组间比较"))
+        for row in planned:
+            target = expected.get(row["comparison_id"])
+            if target and (row["reference_group"], row["target_group"]) != (
+                    target["reference_group"], target["target_group"]):
+                problems.append((f"statistical_plan.comparisons.{row['comparison_id']}",
+                                 "统计比较的参考组或目标组与实验清单不一致"))
+            if row["reference_group"] not in groups or row["target_group"] not in groups:
+                problems.append((f"statistical_plan.comparisons.{row['comparison_id']}",
+                                 "统计比较引用了未登记的实验组"))
+    elif spec.get("comparisons"):
+        problems.append(("statistical_plan", "动态实验须逐一登记组间比较的统计检验"))
+    elif plan.get("comparator") == "control" and "control" not in groups:
+        problems.append(("statistical_plan.comparator", "比较对象须在实验组中登记"))
+    return problems
 
 
 def compile_protocol(spec: dict, hypothesis: dict, metric_directions: dict,
@@ -43,11 +80,12 @@ def compile_protocol(spec: dict, hypothesis: dict, metric_directions: dict,
             if spec["controls"].get(key) is not True:
                 design.append((f"controls.{key}", "当前执行器按同一划分和种子配对比较"))
     plan = spec.get("statistical_plan")
-    statistics = (validate_statistical_plan(plan)
+    statistics = (validate_statistical_plan(plan, spec)
                   if spec.get("experiment_kind") == "CONFIRMATION" or "statistical_plan" in spec else [])
-    if isinstance(plan, dict) and plan.get("comparator") == "control" and not spec.get("control_ref"):
-        statistics.append(("statistical_plan.comparator", "比较对象须在实验组中登记"))
     procedure = spec.get("experimental_procedure", {})
+    methods = experiment_arms(spec)
+    if methods and procedure and set(procedure) != set(methods):
+        design.append(("experimental_procedure", "实验步骤须与 groups 中的每个 group_id 一一对应"))
     generated_plan = spec.get("generated_plan", {})
     registered_inputs = {}
     if (spec.get("executor_id") == "python.generated.v1"
@@ -74,10 +112,11 @@ def compile_protocol(spec: dict, hypothesis: dict, metric_directions: dict,
     steps = {arm: body["steps"] for arm, body in procedure.items() if isinstance(body, dict)}
     mechanism = []
     if steps and isinstance(plan, dict):
-        comparator = plan.get("comparator", "baseline")
-        if "candidate" in steps and comparator in steps and steps["candidate"] == steps[comparator]:
-            mechanism.append(("experimental_procedure.candidate.steps",
-                              "候选与所选对照的执行步骤完全相同，请标明待检验的操作差异"))
+        for comparison in experiment_comparisons(spec):
+            reference, target = comparison["reference_group"], comparison["target_group"]
+            if target in steps and reference in steps and steps[target] == steps[reference]:
+                mechanism.append((f"experimental_procedure.{target}.steps",
+                                  "目标组与参考组的执行步骤完全相同，请标明待检验的操作差异"))
     outputs = {arm: [step["output"] for step in sequence] for arm, sequence in steps.items()}
     diagnostics = {arm: [d for step in sequence for d in step.get("diagnostics", [])]
                    for arm, sequence in steps.items()}
@@ -120,38 +159,66 @@ def validate_ml_manifest(spec: dict, hypothesis: dict, previous: dict | None, en
     """在 Manager 预留预算前验证登记 ML 后端的配对、方法、统计和资源契约。"""
     from .backends import GENERATED
     from .data_intervention import experiment_pairs
-    from .experiment_procedure import experiment_arms, indicator_control_problem
+    from .experiment_procedure import indicator_control_problem
     from .planner import PlannerError
 
     if not entry:
         raise PlannerError("当前假设没有可执行的登记资源", "executor_id")
     if spec["executor_id"] != hypothesis["candidate_experiment_id"]:
         raise PlannerError("实验方案更改了假设登记的执行器", "executor_id")
-    for field in ("dataset_ref", "split_ref", "baseline_ref", "evaluator_ref"):
+    groups = experiment_groups(spec)
+    methods = experiment_arms(spec)
+    comparisons = experiment_comparisons(spec)
+    if len(groups) < 2 or len(methods) != len(groups) or any(not item.get("method") for item in groups):
+        raise PlannerError("实验须登记至少两个不同的方法组", "groups")
+    if len(set(methods.values())) != len(methods):
+        raise PlannerError("实验组方法不能重复", "groups")
+    primary = primary_comparison(spec)
+    if not primary or primary["reference_group"] == primary["target_group"]:
+        raise PlannerError("实验须登记参考组与目标组不同的主比较", "comparisons")
+    for field in ("dataset_ref", "split_ref", "evaluator_ref"):
         if spec[field] != entry[field]:
             raise PlannerError(f"{field} 与登记资源不一致", field)
-    if spec["method_ref"] not in entry["method_refs"]:
-        raise PlannerError("method_ref 与登记资源不一致", "method_ref")
     if spec.get("task_type", entry["task_type"]) != entry["task_type"]:
         raise PlannerError("任务类型与登记资源不一致", "task_type")
     if spec["dataset_ref"] not in hypothesis.get("dataset_candidates", []):
         raise PlannerError("数据集未列入假设候选", "dataset_ref")
-    if spec["baseline_ref"] not in hypothesis.get("baseline_candidates", []):
-        raise PlannerError("基线未列入假设候选", "baseline_ref")
+    allowed_methods = {entry["baseline_ref"], *entry["method_refs"]}
+    if spec["executor_id"] == GENERATED:
+        allowed_methods.update(hypothesis.get("baseline_candidates", []))
+    if not set(methods.values()) <= allowed_methods:
+        raise PlannerError("实验组方法未在登记资源中", "groups")
+    for comparison in comparisons:
+        reference, target = comparison["reference_group"], comparison["target_group"]
+        if reference not in methods or target not in methods or reference == target:
+            raise PlannerError("比较须引用两个不同的已登记实验组", "comparisons")
+    if spec["executor_id"] != GENERATED and methods[primary["reference_group"]] != entry["baseline_ref"]:
+        raise PlannerError("主比较的参考组须使用登记基线", "comparisons")
+    if methods[primary["target_group"]] not in entry["method_refs"]:
+        raise PlannerError("主比较的目标方法未在登记资源中", "comparisons")
+    target_methods = {methods[item["target_group"]] for item in comparisons}
+    if not target_methods <= set(hypothesis.get("method_candidates", [])):
+        raise PlannerError("目标组方法未列入假设", "method_candidates")
+    if methods[primary["reference_group"]] not in hypothesis.get("baseline_candidates", []):
+        raise PlannerError("参考组方法未列入假设基线", "baseline_candidates")
+    for field, expected in (("baseline_ref", methods[primary["reference_group"]]),
+                            ("method_ref", methods[primary["target_group"]])):
+        if field in spec and spec[field] != expected:
+            raise PlannerError("旧执行器别名字段与主比较不一致", field)
     control = spec.get("control_ref")
     control_steps = spec.get("experimental_procedure", {}).get("control")
-    if (bool(control) != bool(control_steps) or control and (
-            spec["executor_id"] != GENERATED or control not in hypothesis["baseline_candidates"]
-            or control in {spec["baseline_ref"], spec["method_ref"]} or not isinstance(control_steps, dict))):
+    if control and (spec["executor_id"] != GENERATED or control not in hypothesis["baseline_candidates"]
+                    or control in target_methods or methods.get("control") != control
+                    or not isinstance(control_steps, dict)):
         raise PlannerError("额外对照须使用独立登记方法及结构化步骤", "control_ref")
     if control and (problem := indicator_control_problem(control, control_steps)):
         raise PlannerError(problem, "experimental_procedure.control")
     if spec["executor_id"] == GENERATED and spec.get("generated_plan") != hypothesis.get("generated_plan"):
         raise PlannerError("generated_plan 与已审核的评价方案不一致", "generated_plan")
     if (spec["executor_id"] == GENERATED and spec["experiment_kind"] == "PILOT"
-            and not all(isinstance(spec.get("experimental_procedure", {}).get(arm), dict)
-                        for arm in ("baseline", "candidate"))):
-        raise PlannerError("通用 Python Pilot 的两臂均须提供结构化算法步骤", "experimental_procedure")
+            and not all(isinstance(spec.get("experimental_procedure", {}).get(group), dict)
+                        for group in methods)):
+        raise PlannerError("通用 Python Pilot 的每个实验组均须提供结构化算法步骤", "experimental_procedure")
     if problem := endpoint_problem(hypothesis, entry["metric_directions"]):
         raise PlannerError(problem, "primary_endpoint")
     endpoint = hypothesis.get("primary_endpoint")
@@ -173,8 +240,6 @@ def validate_ml_manifest(spec: dict, hypothesis: dict, previous: dict | None, en
         if metric not in hypothesis["metric_candidates"]:
             field = "primary_metric" if metric == spec["primary_metric"] else "secondary_metrics"
             raise PlannerError(f"{metric} 未列入假设评价候选", field)
-    if spec["method_ref"] not in hypothesis.get("method_candidates", []):
-        raise PlannerError("候选方法未列入假设", "method_ref")
     if len(set(metrics)) != len(metrics):
         raise PlannerError("主要指标和次要指标不能重复", "secondary_metrics")
     if len(set(seeds)) != len(seeds) or any(not 0 <= seed < 2**32 for seed in seeds):
@@ -199,10 +264,10 @@ def validate_ml_manifest(spec: dict, hypothesis: dict, previous: dict | None, en
             raise PlannerError(f"配对实验必须启用 {key}", f"controls.{key}")
     if confirmation:
         pilot = previous["spec"]
-        comparable = ("dataset_ref", "split_ref", "baseline_ref", "evaluator_ref",
-                      "method_ref", "primary_metric", "secondary_metrics", "min_effect",
+        comparable = ("dataset_ref", "split_ref", "evaluator_ref",
+                      "baseline_ref", "method_ref", "primary_metric", "secondary_metrics", "min_effect",
                       "promotion_conditions", "benchmark_context", "generated_plan", "pilot_sample_fraction",
-                      "experimental_procedure", "pilot_feasibility", "control_ref")
+                      "experimental_procedure", "pilot_feasibility", "control_ref", "groups", "comparisons")
         for field in comparable:
             if confirmation_plan and field == "promotion_conditions":
                 continue

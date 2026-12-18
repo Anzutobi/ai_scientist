@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from ..contracts.loader import now_iso, read_json, sha256_file, validate_artifact, write_json_atomic
+from .experiment_procedure import primary_comparison
 
 
 def build_experiment_dossier(run_directory: Path, node: dict, *, analysis_ref: dict | None,
@@ -34,8 +35,13 @@ def build_experiment_dossier(run_directory: Path, node: dict, *, analysis_ref: d
         }
         if spec.get("control_ref"):
             experiment_summary["control_ref"] = spec["control_ref"]
+        if spec.get("groups"):
+            experiment_summary["groups"] = spec["groups"]
+        if spec.get("comparisons"):
+            experiment_summary["comparisons"] = spec["comparisons"]
+        reference_group = primary_comparison(spec).get("reference_group", "baseline")
         counts = {str(cell["seed"]): cell["sample_counts"] for cell in result.get("cells", [])
-                  if cell["arm"] == "baseline" and "sample_counts" in cell}
+                  if cell["arm"] == reference_group and "sample_counts" in cell}
         if counts:
             experiment_summary["sample_counts_by_seed"] = counts
     dataset_audit = _dataset_audit_reference(run_directory)

@@ -21,6 +21,12 @@ class StatisticalAnalysisEngine:
         plan = verified.statistical_plan
         if plan is not None and validate_statistical_plan(plan):
             raise ValueError("统计计划未通过协议编译，拒绝执行推断分析")
+        if plan and "comparisons" in plan:
+            return self._analyze_comparisons(verified, plan)
+        return self._analyze_legacy(verified, plan)
+
+    def _analyze_legacy(self, verified: AnalysisInput, plan: dict | None) -> dict:
+        """执行旧版单一对照统计计划，保留既有分析产物结构。"""
         pilot = verified.experiment_kind == "PILOT"
         descriptive = pilot or bool(verified.condition_indexes) or bool(plan and plan["test"] == "descriptive_only")
         metrics: dict[str, Any] = {}
@@ -99,6 +105,108 @@ class StatisticalAnalysisEngine:
                                  "descriptive_by_condition" if verified.condition_indexes else
                                  "descriptive_only" if descriptive else
                                  "preregistered" if plan else "diagnostic_only",
+            },
+            "metrics": metrics, "limitations": limitations, "generated_at": now_iso(),
+        }
+
+    def _analyze_comparisons(self, verified: AnalysisInput, plan: dict) -> dict:
+        """按登记的每个组间比较分析多组实验，并统一校正所有比较的 p 值。"""
+        pilot = verified.experiment_kind == "PILOT"
+        alpha = float(plan["alpha"])
+        alternative = plan["alternative"]
+        confidence_level = float(plan["confidence_level"])
+        planned = {row["comparison_id"]: row for row in plan["comparisons"]}
+        roles = {row["comparison_id"]: row.get("role") for row in verified.comparisons}
+        primary_id = next((identifier for identifier, role in roles.items() if role == "primary"),
+                          next(iter(planned), None))
+        metrics: dict[str, Any] = {}
+        p_values: list[float | None] = []
+        pending: list[tuple[str, str, dict]] = []
+        for name in verified.metrics:
+            values = verified.paired_values[name]
+            direction = 1.0 if verified.directions[name] == "maximize" else -1.0
+            records = {}
+            for comparison_id, row in planned.items():
+                reference, target = row["reference_group"], row["target_group"]
+                baseline, candidate = values[reference], values[target]
+                differences = [right - left for left, right in zip(baseline, candidate)]
+                improvements = [direction * value for value in differences]
+                test_name = row["test"]
+                comparison_alternative = row.get("alternative", alternative)
+                descriptive = pilot or bool(verified.condition_indexes) or test_name == "descriptive_only"
+                test = ({"test": "not_run_descriptive_only", "n": len(improvements),
+                         "mean_diff": mean(improvements), "p_value": None, "ci95": None,
+                         "effect_size": None, "usable": False,
+                         "reason": "Descriptive analysis of the paired outcomes. No inferential test was run."}
+                        if descriptive else _run_test(test_name, improvements, alpha,
+                                                      comparison_alternative, confidence_level))
+                p_value = test["p_value"] if test["usable"] else None
+                p_values.append(p_value)
+                record = {
+                    "comparison_id": comparison_id, "role": roles.get(comparison_id),
+                    "reference_group": reference, "target_group": target,
+                    "reference": describe(baseline), "target": describe(candidate),
+                    "paired_delta": describe(differences), "paired_improvement": describe(improvements),
+                    "paired_by_seed": [
+                        {"seed": seed, "reference_group": reference, "target_group": target,
+                         "reference": left, "target": right, "improvement": gain,
+                         **({"condition_index": verified.condition_indexes[index]}
+                            if verified.condition_indexes else {})}
+                        for index, (seed, left, right, gain) in enumerate(
+                            zip(verified.seeds, baseline, candidate, improvements))],
+                    "test": test, "p_value": p_value, "p_adjusted": None,
+                    "confidence_interval": test.get("confidence_interval"),
+                    "direction_consistency": sum(value > 0 for value in improvements) / len(improvements),
+                    "ci95": test.get("ci95") if test["usable"] else None,
+                    "effect_size": test.get("effect_size") if test["usable"] else None,
+                    "sensitivity_leave_one_seed_out": (_sensitivity(improvements) if not descriptive
+                                                        else _sensitivity([])),
+                }
+                records[comparison_id] = record
+                pending.append((name, comparison_id, record))
+            primary = records.get(primary_id) or next(iter(records.values()))
+            metrics[name] = {
+                **primary,
+                "comparisons": records,
+                "baseline": primary["reference"], "candidate": primary["target"],
+            }
+        correction = plan["multiplicity_correction"]
+        adjusted, used = adjust_pvalues(p_values, correction)
+        for (name, comparison_id, record), value in zip(pending, adjusted):
+            if record["p_value"] is not None:
+                record["p_adjusted"] = value
+                if comparison_id == primary_id:
+                    metrics[name]["p_adjusted"] = value
+        limitations = []
+        if len(set(verified.seeds)) < 2:
+            limitations.append("Fewer than two paired seeds prevent an uncertainty interval and a seed-level significance test.")
+        if verified.condition_indexes:
+            limitations.append("Pooled metrics are descriptive; consult the condition-level Supervisor summaries.")
+        elif not pilot:
+            limitations.append("Few seeds and a potentially shared holdout limit inference; seed-level intervals do not measure population generalization.")
+        return {
+            "schema_version": 1, "run_id": verified.run_id, "research_id": verified.research_id,
+            "hypothesis_id": verified.hypothesis_id, "experiment_id": verified.experiment_id,
+            "experiment_kind": verified.experiment_kind, "primary_metric": verified.primary_metric,
+            "seed_count": len(set(verified.seeds)), "sample_level_available": verified.sample_level_available,
+            "features_available": any(cell.features is not None for cell in verified.candidate_samples),
+            "analysis_plan": {
+                **plan,
+                "comparator": (planned[primary_id]["reference_group"]
+                               if primary_id in planned else
+                               next(iter(next(iter(verified.paired_values.values()), {})), "")),
+                "primary_comparison_id": primary_id,
+                "test": "descriptive_only" if pilot or verified.condition_indexes else None,
+                "analysis_unit": "paired_seed",
+                "alternative": alternative,
+                "fallback": None,
+                "alpha": None if pilot or verified.condition_indexes else alpha,
+                "confidence_level": confidence_level,
+                "p_adjustment": used,
+                "preregistered": True,
+                "interpretation": "feasibility_signal_only" if pilot else
+                                 "descriptive_by_condition" if verified.condition_indexes else
+                                 "preregistered_multi_group",
             },
             "metrics": metrics, "limitations": limitations, "generated_at": now_iso(),
         }

@@ -8,6 +8,7 @@ from pathlib import Path
 
 from ..contracts.loader import read_json, read_yaml
 from .intent import KNOWLEDGE, SOLUTION_OPTIMIZATION, load_research_mode
+from .experiment_procedure import primary_comparison
 from .policy import optimization_candidates, optimization_confirmation
 from .knowledge import MARKDOWN_PATH, REPORT_PATH, load_knowledge_report
 from .layout import GROUPED_LAYOUT, experiment_directory, filesystem_path, hypothesis_directory, overview_path
@@ -433,7 +434,7 @@ def _experiment(lines: list[str], directory: Path, report: Path, node: dict, hea
         lines.append(f"- 停止原因 · {_text(node['error'])}")
     progress = _optional_json(directory / "worker_progress.json")
     for arm, status in progress.items():
-        label = "基线" if arm == "baseline" else "候选"
+        label = {"baseline": "基线", "candidate": "候选"}.get(arm, f"组 {arm}")
         lines.append(f"- {label} Worker · 源码 {status['source']} · 执行 {status['execution']}")
     implementation = _optional_json(directory / "worker_implementation.json")
     if implementation:
@@ -444,8 +445,11 @@ def _experiment(lines: list[str], directory: Path, report: Path, node: dict, hea
         lines.append(f"- Worker 交付 · {backend} · {WORKER_SOURCE.get(provider, '模型构造代码')}　"
                      f"[模型构造与参数]({link}/worker_implementation.json)　[训练记录与预测]({link}/)")
         arms = implementation.get("arms", {})
-        baseline = arms.get("baseline", {}).get("parameters", {}).get("estimator", spec["baseline_ref"])
-        candidate = arms.get("candidate", {}).get("parameters", {}).get("estimator", spec["method_ref"])
+        primary = primary_comparison(spec)
+        reference_group = primary.get("reference_group", "baseline")
+        target_group = primary.get("target_group", "candidate")
+        baseline = arms.get(reference_group, {}).get("parameters", {}).get("estimator", spec["baseline_ref"])
+        candidate = arms.get(target_group, {}).get("parameters", {}).get("estimator", spec["method_ref"])
         lines.append(f"- 已提交模型构造 · 基线 {_text(baseline)}，候选 {_text(candidate)}")
     if spec.get("generated_plan"):
         assets = directory / "resources/manifest.json"

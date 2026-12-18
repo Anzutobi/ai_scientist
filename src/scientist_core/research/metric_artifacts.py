@@ -42,7 +42,9 @@ def artifact_schema_id(manifest: dict) -> str:
 
 def write_cell_metric_manifest(cell: Path, spec: dict, split: dict, payload: dict) -> dict:
     """由 Executor 在预测与参考值对齐后声明实际记录下来的观测。"""
-    method = read_json(cell / "worker" / "experiment_spec.json")["method_ref"]
+    cell_spec = read_json(cell / "worker" / "experiment_spec.json")
+    method = cell_spec["method_ref"]
+    group = cell_spec.get("group_id") or cell.name.rsplit("-", 1)[-1]
     fields = {}
     for name, semantic in OBSERVATION_FIELDS.items():
         if name in payload and type(payload[name]) in JSON_TYPES:
@@ -56,7 +58,7 @@ def write_cell_metric_manifest(cell: Path, spec: dict, split: dict, payload: dic
         "row_count": len(split["evaluation_ids"]), "fields": fields, "producer": "SupervisorAdapter",
         "provenance": {
             "experiment_id": spec["experiment_id"], "dataset_split": split["kind"],
-            "seed": split["seed"], "arm": cell.name.rsplit("-", 1)[-1], "method": method,
+            "seed": split["seed"], "arm": group, "method": method,
             "split_sha256": sha256_file(cell / "split.json"),
         },
     }

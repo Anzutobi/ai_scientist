@@ -9,6 +9,7 @@ from typing import Callable
 from ..contracts.loader import sha256_file, write_json_atomic
 from .backends import ExecutionBackend
 from .catalog import build_method_source, model_config
+from .experiment_procedure import experiment_arms, experiment_comparisons, primary_comparison
 from .protocol_management import ProtocolChangeRequested
 
 PARAMETER_OPTIONS = {
@@ -26,14 +27,15 @@ PARAMETER_OPTIONS = {
 }
 
 
-PROMPT = """你是科学实验 Worker。根据研究问题、冻结假设、数据集说明和 method_ref，生成 baseline 与 candidate 两组 sklearn 模型构造代码。
-输出两个 Python 单赋值语句，变量必须名为 model。若绑定协议确实无法执行，可只返回
+PROMPT = """你是科学实验 Worker。根据研究问题、冻结假设、数据集说明和各组 method_ref，为每个实验组生成 sklearn 模型构造代码。
+返回 JSON 对象，键为每个实验组的 group_id，值为一条 Python 单赋值语句，变量必须名为 model。若绑定协议确实无法执行，可只返回
 {"protocol_change":{"reason":"具体原因","field_path":"resource_budget.max_wall_seconds","proposed_value":240}}。
 允许直接构造 ExperimentSpec 已指定的 estimator，或使用
-make_pipeline(StandardScaler(), estimator)。沿用 baseline_template 的基线参数，候选参数只能从 candidate_parameter_options 中选择。
+ make_pipeline(StandardScaler(), estimator)。参考组沿用登记的默认参数；其他组参数只能从该组的 parameter_options 中选择，
+若与参考组只比较标准化则参数必须与参考组一致。
 模型族必须与 method_ref 中的模型族、任务类型和是否标准化一致。
 代码不得 import、访问文件/网络、生成函数或循环、修改数据拆分、指标、模型方法 ID 或评价器。
-只返回 JSON：{"baseline": "model = ...", "candidate": "model = ..."}。
+只返回 JSON：{"<group_id>": "model = ...", ...}。
 """
 
 
@@ -61,12 +63,18 @@ def _preprocessing_only(baseline: dict, candidate: dict) -> bool:
 
 def check_registered_parameters(spec: dict, role: str, declared: dict) -> None:
     """在冻结和实现时核对明确指定的参数与 Worker 实际支持的选择。"""
-    baseline = model_config(spec["baseline_ref"])
-    candidate = model_config(spec["method_ref"])
-    config = baseline if role == "baseline" else candidate
-    method = spec["baseline_ref"] if role == "baseline" else spec["method_ref"]
+    methods = experiment_arms(spec)
+    if role not in methods:
+        raise WorkerError(f"未登记的实验组：{role}")
+    reference_group = primary_comparison(spec).get("reference_group", "baseline")
+    baseline_group = reference_group if reference_group in methods else next(iter(methods))
+    baseline = model_config(methods[baseline_group])
+    method = methods[role]
+    config = model_config(method)
     params = _validate_parameters(method, config, declared)
-    if (role == "baseline" or _preprocessing_only(baseline, candidate)) and params != config["params"]:
+    fixed = role == baseline_group or role in {item["reference_group"]
+                                               for item in experiment_comparisons(spec)}
+    if (fixed or _preprocessing_only(baseline, config)) and params != config["params"]:
         raise WorkerError("登记的基线或仅比较标准化的方案要求固定模型参数")
     if "random_state" in declared and any(seed != declared["random_state"] for seed in spec["seeds"]):
         raise WorkerError("模型随机种子由每次配对实验的 seed 指定")
@@ -75,32 +83,51 @@ def check_registered_parameters(spec: dict, role: str, declared: dict) -> None:
 def prepare_implementation(directory: Path, spec: dict, chat: Callable | None = None,
                            frozen_sources: dict[str, str] | None = None, *, locked_parameters: dict | None = None) -> None:
     """生成并解析两组源码，在写入前核对已审科学协议锁定的参数。"""
-    refs = {"baseline": spec["baseline_ref"], "candidate": spec["method_ref"]}
+    refs = experiment_arms(spec)
+    if not refs:
+        raise WorkerError("实验方案缺少可实现的实验组")
+    comparisons = experiment_comparisons(spec)
+    primary = primary_comparison(spec)
+    reference_group = primary.get("reference_group", "baseline")
+    target_group = primary.get("target_group", "candidate")
+    reference_group = reference_group if reference_group in refs else next(iter(refs))
+    target_group = target_group if target_group in refs else next((group for group in refs
+                                                                  if group != reference_group), reference_group)
+    reference_groups = {item["reference_group"] for item in comparisons}
     locked_parameters = locked_parameters or {}
     for arm, parameters in locked_parameters.items():
         check_registered_parameters(spec, arm, parameters)
     sources = {arm: build_method_source(ref, locked_parameters.get(arm)) for arm, ref in refs.items()}
-    task_type = spec.get("task_type", model_config(refs["baseline"])["task_type"])
-    baseline, candidate = (model_config(refs[arm]) for arm in ("baseline", "candidate"))
-    preprocessing_only = _preprocessing_only(baseline, candidate)
+    task_type = spec.get("task_type", model_config(refs[reference_group])["task_type"])
+    baseline = model_config(refs[reference_group])
+    def preprocessing_only(group: str) -> bool:
+        return group in refs and _preprocessing_only(baseline, model_config(refs[group]))
     provider = "registered_template"
     if frozen_sources is not None:
         sources = frozen_sources
         provider = "pilot_snapshot"
     elif chat is not None:
         response = chat([
-            {"role": "system", "content": PROMPT},
-            {"role": "user", "content": json.dumps({
-                "experiment": spec,
-                "task_type": task_type,
-                "baseline_method": refs["baseline"], "candidate_method": refs["candidate"],
-                "baseline_ref": refs["baseline"], "baseline_template": sources["baseline"],
-                "method_ref": refs["candidate"], "candidate_template": sources["candidate"],
-                "candidate_parameter_options": {} if preprocessing_only else {
-                    k: v for k, v in parameter_options(refs["candidate"]).items()
-                    if k not in locked_parameters.get("candidate", {})},
-                "locked_parameters": locked_parameters,
-            }, ensure_ascii=False)},
+                {"role": "system", "content": PROMPT},
+                {"role": "user", "content": json.dumps({
+                    "experiment": spec,
+                    "task_type": task_type,
+                    "groups": [
+                        {"group_id": group, "method": method, "template": sources[group],
+                         "parameter_options": {} if group in reference_groups or preprocessing_only(group) else {
+                             k: v for k, v in parameter_options(method).items()
+                             if k not in locked_parameters.get(group, {})}}
+                        for group, method in refs.items()
+                    ],
+                    "reference_group": reference_group, "target_group": target_group,
+                    "baseline_method": refs[reference_group], "candidate_method": refs[target_group],
+                    "baseline_ref": refs[reference_group], "baseline_template": sources[reference_group],
+                    "method_ref": refs[target_group], "candidate_template": sources[target_group],
+                    "candidate_parameter_options": {} if preprocessing_only(target_group) else {
+                        k: v for k, v in parameter_options(refs[target_group]).items()
+                        if k not in locked_parameters.get(target_group, {})},
+                    "locked_parameters": locked_parameters,
+                }, ensure_ascii=False)},
         ])
         change = response.get("protocol_change") if isinstance(response, dict) else None
         if (spec.get("protocol_binding") and isinstance(change, dict)
@@ -112,7 +139,7 @@ def prepare_implementation(directory: Path, spec: dict, chat: Callable | None = 
                 "proposed_value": change["proposed_value"], "requested_by": "worker",
             })
         if not isinstance(response, dict) or set(response) != set(refs):
-            raise WorkerError("Worker must return baseline and candidate code")
+            raise WorkerError("Worker must return code for every experiment group")
         sources = response
         provider = "model"
 
@@ -120,10 +147,11 @@ def prepare_implementation(directory: Path, spec: dict, chat: Callable | None = 
     for arm, parameters in locked_parameters.items():
         if any(compiled[arm]["params"].get(key) != value for key, value in parameters.items()):
             raise WorkerError(f"{arm} 的实现改变了科学协议锁定的参数")
-    if compiled["baseline"]["params"] != baseline["params"]:
+    if compiled[reference_group]["params"] != baseline["params"]:
         raise WorkerError("Worker 改动了登记基线")
-    if preprocessing_only and compiled["candidate"]["params"] != baseline["params"]:
-        raise WorkerError("仅比较标准化时，两组模型参数必须一致")
+    for group in refs:
+        if preprocessing_only(group) and compiled[group]["params"] != baseline["params"]:
+            raise WorkerError("仅比较标准化时，两组模型参数必须一致")
     implementation_dir = directory / "code"
     implementation_dir.mkdir(parents=True, exist_ok=True)
     arms = {}

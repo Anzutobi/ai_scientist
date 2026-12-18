@@ -14,7 +14,8 @@ from scientist_core.research.models import ResearchBrief
 from scientist_core.research.planner import ResearchPlanner
 from scientist_core.research.protocol_management import ProtocolManagement
 
-from scientist_core.research.protocol_compiler import compile_protocol, default_statistical_plan, protocol_issues
+from scientist_core.research.protocol_compiler import (compile_protocol, default_statistical_plan,
+                                                       protocol_issues, validate_statistical_plan)
 from tests.test_research_manager import experiment, plan_fixture
 
 
@@ -187,3 +188,37 @@ class ProtocolCompilerTests(unittest.TestCase):
         self.assertNotIn("unlabeled_pool", compiled["registered_inputs"])
         lineage = next(item for item in compiled["checks"] if item["check"] == "data_lineage")
         self.assertEqual(lineage["status"], "PASS")
+
+
+def test_dynamic_groups_and_per_comparison_statistical_plan():
+    """四组实验可登记三项比较，统计计划逐项绑定且默认计划不退回两臂结构。"""
+    spec = experiment("PILOT", [42])
+    spec.pop("baseline_ref", None)
+    spec.pop("method_ref", None)
+    spec["groups"] = [
+        {"group_id": "G0", "description": "基线", "method": "baseline"},
+        {"group_id": "G1", "description": "增强 A", "method": "augmentation_A"},
+        {"group_id": "G2", "description": "增强 B", "method": "augmentation_B"},
+        {"group_id": "G3", "description": "组合增强", "method": "combined"},
+    ]
+    spec["comparisons"] = [
+        {"comparison_id": "C1", "reference_group": "G0", "target_group": "G1", "role": "primary"},
+        {"comparison_id": "C2", "reference_group": "G0", "target_group": "G2", "role": "secondary"},
+        {"comparison_id": "C3", "reference_group": "G0", "target_group": "G3", "role": "secondary"},
+    ]
+    validate_artifact("experiment", spec)
+    spec["statistical_plan"] = {
+        "comparisons": [
+            {"comparison_id": row["comparison_id"], "reference_group": row["reference_group"],
+             "target_group": row["target_group"], "test": "paired_t_test"}
+            for row in spec["comparisons"]
+        ],
+        "alternative": "two-sided", "alpha": 0.05, "confidence_level": 0.95,
+        "effect_size": "cohen_dz", "multiplicity_correction": "holm",
+    }
+    validate_artifact("experiment", spec)
+    assert validate_statistical_plan(spec["statistical_plan"], spec) == []
+    incomplete = {**spec["statistical_plan"], "comparisons": spec["statistical_plan"]["comparisons"][:2]}
+    assert validate_statistical_plan(incomplete, spec)
+    default = default_statistical_plan(spec)
+    assert [row["comparison_id"] for row in default["comparisons"]] == ["C1", "C2", "C3"]

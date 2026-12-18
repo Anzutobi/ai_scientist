@@ -11,6 +11,7 @@ from typing import Any, Mapping
 
 from ..contracts.loader import read_json, sha256_file
 from ..research.data_intervention import experiment_pairs
+from ..research.experiment_procedure import experiment_arms, experiment_comparisons, primary_comparison
 from ..research.layout import filesystem_path
 
 SAMPLE_SIDECARS = ("worker/predictions.json", "evaluator/reference.json", "split.json")
@@ -32,6 +33,7 @@ class SamplePredictions:
     predictions: tuple[Any, ...]
     target_name: str
     features: tuple[Mapping[str, Any], ...] | None = None
+    group_id: str = "candidate"
 
 
 @dataclass(frozen=True)
@@ -59,6 +61,7 @@ class AnalysisInput:
     condition_indexes: tuple[int, ...] = ()
     statistical_plan: dict | None = None
     condition_definitions: dict[int, tuple[dict, ...]] | None = None
+    comparisons: tuple[dict, ...] = ()
 
     @property
     def sample_level_available(self) -> bool:
@@ -102,7 +105,10 @@ class ResearchResultAdapter:
         expected_seeds = tuple(seed for _, seed in pairs)
         multiple_conditions = len(pairs) != len(spec["seeds"])
         cells = result.get("cells")
-        arms = {"baseline", "candidate", *(("control",) if spec.get("control_ref") else ())}
+        arms = set(experiment_arms(spec))
+        if not arms:
+            # 仅含评价产物的历史/最小清单没有方法字段，按已验证单元的角色恢复两组结构。
+            arms = {cell.get("arm") for cell in cells or [] if cell.get("arm") in {"baseline", "candidate"}}
         if not isinstance(cells, list) or len(cells) != len(expected_seeds) * len(arms):
             raise ResearchResultError("Supervisor result is missing paired seed cells")
         paired: dict[tuple[int, int], dict[str, dict[str, float]]] = {pair: {} for pair in pairs}
@@ -164,19 +170,16 @@ class ResearchResultAdapter:
         if manifest.get("evaluation_ids") != evaluation_ids:
             raise ResearchResultError("run manifest evaluation IDs differ from the verified cells")
 
-        baseline_values = {metric: tuple(paired[pair]["baseline"][metric] for pair in pairs)
-                           for metric in metric_names}
-        candidate_values = {metric: tuple(paired[pair]["candidate"][metric] for pair in pairs)
-                            for metric in metric_names}
+        group_values = {
+            metric: {group: tuple(paired[pair][group][metric] for pair in pairs) for group in arms}
+            for metric in metric_names
+        }
         summary = result.get("metrics", {})
-        self._verify_summary(summary, baseline_values, candidate_values, metric_names)
-        if "control" in arms:
-            for metric in metric_names:
-                control = sum(paired[pair]["control"][metric] for pair in pairs) / len(pairs)
-                delta = sum(candidate_values[metric]) / len(pairs) - control
-                for name, expected in ((f"control_{metric}", control), (f"delta_control_{metric}", delta)):
-                    if not math.isclose(_finite(summary.get(name), name), expected, rel_tol=1e-12, abs_tol=1e-12):
-                        raise ResearchResultError(f"verified summary differs from control cells for {name}")
+        comparisons = experiment_comparisons(spec)
+        if not comparisons and arms == {"baseline", "candidate"}:
+            comparisons = [{"comparison_id": "C1", "reference_group": "baseline",
+                            "target_group": "candidate", "role": "primary"}]
+        self._verify_summary(summary, group_values, comparisons, metric_names, spec)
         directions = dict(spec.get("metric_directions", {}))
         for metric in metric_names:
             directions.setdefault(metric, "minimize" if metric in {"mae", "rmse"} else "maximize")
@@ -186,7 +189,9 @@ class ResearchResultAdapter:
         task_type = spec.get("task_type")
         if task_type is None:
             task_type = "regression" if spec.get("evaluator_ref") == "builtin.regression.v1" else "classification"
-        samples = (tuple(self._candidate_samples(directory, pairs, cell_by_pair_arm))
+        primary = primary_comparison(spec)
+        target_group = primary.get("target_group", "candidate")
+        samples = (tuple(self._candidate_samples(directory, pairs, cell_by_pair_arm, target_group))
                    if task_type in {"classification", "regression"} else ())
         result_hash = hashlib.sha256(_canonical_json(result)).hexdigest()
         manifest_hash = sha256_file(manifest_path)
@@ -206,10 +211,7 @@ class ResearchResultAdapter:
             metrics=metric_names,
             directions=directions,
             task_type=task_type,
-            paired_values={metric: {"baseline": baseline_values[metric], "candidate": candidate_values[metric],
-                                    **({"control": tuple(paired[p]["control"][metric] for p in pairs)}
-                                       if "control" in arms else {})}
-                           for metric in metric_names},
+            paired_values=group_values,
             seeds=expected_seeds,
             candidate_samples=samples,
             manifest_sha256=manifest_hash,
@@ -219,28 +221,46 @@ class ResearchResultAdapter:
             statistical_plan=(dict(spec["statistical_plan"]) if isinstance(spec.get("statistical_plan"), dict) else None),
             condition_definitions=condition_definitions if multiple_conditions else None,
             condition_indexes=tuple(condition for condition, _ in pairs) if multiple_conditions else (),
+            comparisons=tuple(comparisons),
         )
 
     @staticmethod
-    def _verify_summary(result_metrics: dict, baseline: dict, candidate: dict, metrics: tuple[str, ...]) -> None:
+    def _verify_summary(result_metrics: dict, group_values: dict, comparisons: list[dict],
+                        metrics: tuple[str, ...], spec: dict) -> None:
+        primary = primary_comparison(spec)
+        primary_id = primary.get("comparison_id")
         for metric in metrics:
-            pairs = baseline[metric], candidate[metric]
-            summaries = {
-                f"baseline_{metric}": sum(pairs[0]) / len(pairs[0]),
-                f"candidate_{metric}": sum(pairs[1]) / len(pairs[1]),
-                f"delta_{metric}": sum(b - a for a, b in zip(*pairs)) / len(pairs[0]),
-            }
-            for name, expected in summaries.items():
-                actual = _finite(result_metrics.get(name), name)
-                if not math.isclose(actual, expected, rel_tol=1e-12, abs_tol=1e-12):
-                    raise ResearchResultError(f"verified summary differs from cell values for {name}")
+            values = group_values[metric]
+            for group, rows in values.items():
+                name = f"{group}_{metric}"
+                if name in result_metrics:
+                    actual = _finite(result_metrics.get(name), name)
+                    if not math.isclose(actual, sum(rows) / len(rows), rel_tol=1e-12, abs_tol=1e-12):
+                        raise ResearchResultError(f"verified summary differs from cell values for {name}")
+            for comparison in comparisons:
+                reference, target = comparison["reference_group"], comparison["target_group"]
+                deltas = [b - a for a, b in zip(values[reference], values[target])]
+                for name in (f"delta_{comparison['comparison_id']}_{metric}",
+                             *((f"delta_{metric}",) if comparison["comparison_id"] == primary_id else ())):
+                    if name not in result_metrics:
+                        continue
+                    actual = _finite(result_metrics.get(name), name)
+                    if not math.isclose(actual, sum(deltas) / len(deltas), rel_tol=1e-12, abs_tol=1e-12):
+                        raise ResearchResultError(f"verified summary differs from cell values for {name}")
+            if "candidate" in values and "control" in values:
+                delta = sum(values["candidate"]) / len(values["candidate"]) - sum(values["control"]) / len(values["control"])
+                name = f"delta_control_{metric}"
+                if name in result_metrics and not math.isclose(
+                        _finite(result_metrics.get(name), name), delta, rel_tol=1e-12, abs_tol=1e-12):
+                    raise ResearchResultError(f"verified summary differs from control cells for {name}")
 
     @staticmethod
-    def _candidate_samples(directory: Path, pairs: tuple[tuple[int, int], ...], cells: dict) -> list[SamplePredictions]:
+    def _candidate_samples(directory: Path, pairs: tuple[tuple[int, int], ...], cells: dict,
+                           target_group: str = "candidate") -> list[SamplePredictions]:
         samples = []
         for index, (condition, seed) in enumerate(pairs, 1):
-            cell = cells[((condition, seed), "candidate")]
-            cell_id = f"cell-{index:02d}-candidate"
+            cell = cells[((condition, seed), target_group)]
+            cell_id = f"cell-{index:02d}-{target_group}"
             folder = directory / cell_id
             verified_inputs = cell["inputs"]
             if any(name not in verified_inputs or not (folder / name).is_file() for name in SAMPLE_SIDECARS):
@@ -279,6 +299,7 @@ class ResearchResultAdapter:
                 predictions=tuple(predicted),
                 target_name=target_name,
                 features=features,
+                group_id=target_group,
             ))
         return samples
 

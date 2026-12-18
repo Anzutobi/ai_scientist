@@ -2,7 +2,10 @@ import unittest
 from copy import deepcopy
 
 from scientist_core.contracts.loader import ContractError, validate_artifact
-from scientist_core.research.experiment_procedure import bind_imputation_inputs, indicator_control_problem, procedure_problems
+from scientist_core.research.experiment_procedure import (bind_imputation_inputs, ensure_experiment_aliases,
+                                                          experiment_arms, experiment_comparisons,
+                                                          experiment_groups, indicator_control_problem,
+                                                          primary_comparison, procedure_problems)
 from tests.test_research_manager import experiment
 from scientist_core.research.data_intervention import (
     apply_interventions, experiment_pairs, normalize_interventions, task_interventions,
@@ -272,3 +275,39 @@ class ProcedureTests(unittest.TestCase):
         with self.assertRaises(ContractError) as raised:
             validate_artifact("experiment", spec)
         self.assertEqual(raised.exception.field_path, "experimental_procedure.candidate.steps.1.operation")
+
+
+def test_dynamic_groups_and_comparisons_round_trip():
+    """动态清单保留任意组数，并能为旧报告补齐主比较别名。"""
+    spec = {
+        "groups": [
+            {"group_id": "G0", "description": "原始方法", "method": "baseline"},
+            {"group_id": "G1", "description": "增强 A", "method": "augmentation_A"},
+            {"group_id": "G2", "description": "增强 B", "method": "augmentation_B"},
+            {"group_id": "G3", "description": "组合增强", "method": "combined_augmentation"},
+        ],
+        "comparisons": [
+            {"comparison_id": "C1", "reference_group": "G0", "target_group": "G1", "role": "primary"},
+            {"comparison_id": "C2", "reference_group": "G0", "target_group": "G2", "role": "secondary"},
+            {"comparison_id": "C3", "reference_group": "G0", "target_group": "G3", "role": "secondary"},
+        ],
+    }
+    groups = experiment_groups(spec)
+    assert [row["group_id"] for row in groups] == ["G0", "G1", "G2", "G3"]
+    assert experiment_arms(spec) == {
+        "G0": "baseline", "G1": "augmentation_A",
+        "G2": "augmentation_B", "G3": "combined_augmentation",
+    }
+    assert primary_comparison(spec)["comparison_id"] == "C1"
+    ensure_experiment_aliases(spec)
+    assert spec["baseline_ref"] == "baseline"
+    assert spec["method_ref"] == "augmentation_A"
+
+
+def test_legacy_specs_convert_to_dynamic_groups():
+    """旧 baseline/candidate/control 清单恢复时仍得到相同组语义。"""
+    spec = {"baseline_ref": "knn.raw", "method_ref": "knn.standardized", "control_ref": "knn.distance"}
+    assert list(experiment_arms(spec)) == ["baseline", "candidate", "control"]
+    comparisons = experiment_comparisons(spec)
+    assert [(row["comparison_id"], row["reference_group"], row["target_group"]) for row in comparisons] == [
+        ("C1", "baseline", "candidate"), ("C2", "control", "candidate")]

@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from ..contracts.loader import ContractError, validate_artifact
+from .experiment_procedure import experiment_arms, primary_comparison
 from .writer import _verified_result_report, load_verified_writer_sources, report_markdown
 
 _CITATION_RE = re.compile(r"\[cite:([A-Za-z0-9_.:-]+)\]")
@@ -163,12 +164,15 @@ def _verified_results(package: dict, sources: dict[str, Any]) -> list[dict]:
 
 
 def _seed_pairs(node: dict, spec: dict) -> list[dict]:
-    """按相同 seed 读取 Supervisor 核验的 baseline/candidate 单元值，不重新计算指标。"""
+    """按相同 seed 读取 Supervisor 核验的各组单元值，并保留主比较兼容字段。"""
     metrics = [spec["primary_metric"], *spec.get("secondary_metrics", [])]
+    methods = experiment_arms(spec)
+    primary = primary_comparison(spec)
+    reference_group, target_group = primary.get("reference_group", "baseline"), primary.get("target_group", "candidate")
     groups: dict[int, dict[str, dict]] = {}
     for cell in node["result"].get("cells", []):
         arm, seed = cell.get("arm"), cell.get("seed")
-        if arm not in {"baseline", "candidate"} or type(seed) is not int:
+        if arm not in methods or type(seed) is not int:
             raise ContractError(f"Verified result has an invalid cell identity: {node['run_id']}")
         if seed in groups and arm in groups[seed]:
             raise ContractError(f"Verified result has duplicate arm/seed cell: {node['run_id']}/{seed}/{arm}")
@@ -179,13 +183,15 @@ def _seed_pairs(node: dict, spec: dict) -> list[dict]:
         ):
             raise ContractError(f"Verified result lacks finite per-cell metric values: {node['run_id']}/{seed}/{arm}")
         groups.setdefault(seed, {})[arm] = values
-    if set(groups) != set(spec.get("seeds", [])) or any(
-        set(group) != {"baseline", "candidate"} for group in groups.values()
-    ):
+    if (set(groups) != set(spec.get("seeds", []))
+            or any(set(group) != set(methods) for group in groups.values())
+            or reference_group not in methods or target_group not in methods):
         raise ContractError(f"Verified per-seed cells are incomplete or unpaired: {node['run_id']}")
     return [{"seed": seed,
-             "baseline": {metric: groups[seed]["baseline"][metric] for metric in metrics},
-             "candidate": {metric: groups[seed]["candidate"][metric] for metric in metrics}}
+             "baseline": {metric: groups[seed][reference_group][metric] for metric in metrics},
+             "candidate": {metric: groups[seed][target_group][metric] for metric in metrics},
+             "groups": {group: {metric: groups[seed][group][metric] for metric in metrics}
+                        for group in methods}}
             for seed in spec["seeds"]]
 
 

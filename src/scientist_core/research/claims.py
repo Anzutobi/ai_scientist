@@ -863,8 +863,17 @@ def coverage_issues(hypothesis: Mapping, spec: Mapping, entry: Mapping) -> list[
                                "reason": f"当前阶段 {stage} 的实验没有声明指标 {metric}"})
             if rule["type"] == "significance":
                 requirement = rule["statistical_requirement"]
-                mismatch = (frozen_statistics.get("test") != requirement["test"]
-                            or frozen_statistics.get("alternative") != requirement["alternative"]
+                planned_test, planned_alternative = frozen_statistics.get("test"), frozen_statistics.get("alternative")
+                if "comparisons" in frozen_statistics and spec.get("comparisons"):
+                    main = next((item for item in spec["comparisons"] if item.get("role") == "primary"),
+                                spec["comparisons"][0])
+                    row = next((item for item in frozen_statistics["comparisons"]
+                                if item["comparison_id"] == main["comparison_id"]), None)
+                    if row:
+                        planned_test = row["test"]
+                        planned_alternative = row.get("alternative", planned_alternative)
+                mismatch = (planned_test != requirement["test"]
+                            or planned_alternative != requirement["alternative"]
                             or abs(float(frozen_statistics.get("alpha", 0)) - float(requirement["alpha"])) > 1e-9)
                 if mismatch:
                     issues.append({"field": f"{path}.decision_rule.statistical_requirement",

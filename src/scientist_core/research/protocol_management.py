@@ -743,11 +743,11 @@ class ProtocolManagement:
                    "primary_claim": hypothesis.get("primary_claim"), "primary_endpoint": hypothesis.get("primary_endpoint"),
                    "claim": hypothesis["claim"], "predictions": hypothesis["predictions"],
                    "falsification_criteria": hypothesis["falsification_criteria"],
-                   "backend": "同一数据划分上的 baseline/candidate 配对实验，每次只运行一对方法",
+                   "backend": "同一数据划分上的多组配对实验，各组共享种子和评价器",
                    "registered_evaluator": registered.get(entry["evaluator_ref"])}
         if entry["executor_id"] == GENERATED:
             context["split_contract"] = (
-                "两臂按同一组种子配对；分类按类分层。预实验仅用开发集，确认集独立保留。"
+                "各组按同一组种子配对；分类按类分层。预实验仅用开发集，确认集独立保留。"
                 "确认重用同一确认集，每个训练种子独立训练。具体注入步骤由实验协议审查。"
             )
         if audit_statistics:
@@ -1036,7 +1036,7 @@ class ProtocolManagement:
                     "按请求中的建议值修订，或提交说明差异的新请求",
                 )]
         last_observed = observed[-1]["spec"] if observed else {}
-        guarded = {"scientific_protocol_ref", "primary_metric", "secondary_metrics", "metric_directions", "evaluator_ref", "dataset_ref", "control_ref",
+        guarded = {"scientific_protocol_ref", "primary_metric", "secondary_metrics", "metric_directions", "evaluator_ref", "dataset_ref", "control_ref", "groups", "comparisons",
                    "split_ref", "min_effect", "promotion_conditions", "stop_conditions", "generated_plan",
                    "experimental_procedure", "statistical_plan", "pilot_sample_fraction", "pilot_feasibility"}
         plan = spec.get("confirmation_plan")
@@ -1061,7 +1061,7 @@ class ProtocolManagement:
                                    ("registered_evaluator", "runtime_evaluator")
                                    if evaluation.get("context", {}).get(key)},
             "approved_evaluation_evidence_refs": evaluation.get("evidence_refs", []),
-            "backend": "执行 baseline、candidate 及可选独立对照 control，各组配对，确认沿用预实验源码及独立留出数据",
+            "backend": "执行 groups 登记的全部实验组及 comparisons 登记的组间比较，各组配对，确认沿用预实验源码及独立留出数据",
             "split_contract": (
                 "固定的确认集从训练和预实验评估中隔离。每个 seed 从开发集划出训练折及预实验留出折；"
                 "同一 seed 各实验组共享训练样本、评估样本及顺序。分类按类别分层；"
@@ -1106,7 +1106,7 @@ class ProtocolManagement:
             self._check_human_updates(hypothesis, spec, context, problems)
             if spec.get("executor_id") != GENERATED and any(
                 row["target"] == "experiment" and pointer_parts(row["path"])[0] in {
-                    "experimental_procedure", "control_ref"
+                    "experimental_procedure", "control_ref", "groups", "comparisons"
                 } for source in (human_review, context.get("experiment_human_review") or {"changed_paths": []})
                 for row in source["changed_paths"]
             ):
@@ -1668,12 +1668,12 @@ class ProtocolManagement:
         if kind == "experiment" and context.get("active_measurement_contracts"):
             reviewer += (
                 "\n当前实验实际使用的指标输入输出契约见 context.active_measurement_contracts。"
-                "其中已列出的评价器输入与计算方式由程序核验；审查两臂如何产生这些合法输入，"
+                "其中已列出的评价器输入与计算方式由程序核验；审查各组如何产生这些合法输入，"
                 "不要要求 Worker 重写已验证的评分公式。"
             )
         if kind == "experiment" and draft.get("experiment_kind") == "PILOT":
             reviewer += (
-                "Pilot 的一个随机种子、两臂共享样本和确认集隔离已由执行器强制。当前审核目的是判断"
+                "Pilot 的一个随机种子、各组共享样本和确认集隔离已由执行器强制。当前审核目的是判断"
                 "预实验能否在这些边界内有效运行。允许结果为负，也无需通过显著性检验才能运行。"
                 "列出会造成泄漏、破坏对照、无法复现所提机制或使评分无效的具体阻断项。"
                 "显著性、跨种子稳定性与功效等要求若只影响确认，blocking_scope 填 CONFIRMATION。"

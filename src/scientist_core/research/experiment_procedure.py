@@ -6,7 +6,6 @@ import re
 
 from ..contracts.loader import load_schema
 
-ARMS = ("baseline", "candidate")
 INPUT_ROLES = {
     "training_fold": {"training"}, "training_labels": {"training"},
     "evaluation_fold": {"evaluation"}, "reference_labels": {"reference"},
@@ -29,12 +28,67 @@ EXPLICIT_EXCLUSION = re.compile(
 )
 
 
-def experiment_arms(spec: dict) -> dict[str, str]:
-    """按固定顺序列出共享数据的实验组及各组登记方法。"""
-    methods = {"baseline": spec["baseline_ref"], "candidate": spec["method_ref"]}
+def experiment_groups(spec: dict) -> list[dict]:
+    """读取开放式实验组；旧清单按 baseline/candidate/control 兼容转换为同一结构。"""
+    if isinstance(spec.get("groups"), list) and spec["groups"]:
+        return [dict(group) for group in spec["groups"]]
+    groups = []
+    if spec.get("baseline_ref"):
+        groups.append({"group_id": "baseline", "description": "基线方法",
+                       "method": spec["baseline_ref"]})
+    if spec.get("method_ref"):
+        groups.append({"group_id": "candidate", "description": "候选方法",
+                       "method": spec["method_ref"]})
     if spec.get("control_ref"):
-        methods["control"] = spec["control_ref"]
-    return methods
+        groups.append({"group_id": "control", "description": "额外对照方法",
+                       "method": spec["control_ref"]})
+    return groups
+
+
+def experiment_arms(spec: dict) -> dict[str, str]:
+    """按组顺序返回 group_id 到方法的映射，供训练单元和分析动态使用。"""
+    return {group["group_id"]: group["method"] for group in experiment_groups(spec)}
+
+
+def experiment_comparisons(spec: dict) -> list[dict]:
+    """读取开放式组间比较；旧统计计划转换为共享种子/划分的默认比较。"""
+    if isinstance(spec.get("comparisons"), list) and spec["comparisons"]:
+        return [dict(item) for item in spec["comparisons"]]
+    groups = experiment_arms(spec)
+    if not groups:
+        return []
+    plan = spec.get("statistical_plan") or {}
+    reference = plan.get("comparator", "baseline")
+    if reference not in groups:
+        reference = "baseline" if "baseline" in groups else next(iter(groups))
+    targets = [group for group in groups if group != reference]
+    target = "candidate" if "candidate" in targets else (targets[0] if targets else None)
+    if target is None:
+        return []
+    comparisons = [{"comparison_id": "C1", "reference_group": reference,
+                    "target_group": target, "role": "primary"}]
+    if "control" in groups and reference != "control" and target != "control":
+        comparisons.append({"comparison_id": "C2", "reference_group": "control",
+                            "target_group": target, "role": "secondary"})
+    return comparisons
+
+
+def primary_comparison(spec: dict) -> dict:
+    """返回主比较，供旧报告和假定单一主对照的消费者兼容使用。"""
+    comparisons = experiment_comparisons(spec)
+    return next((item for item in comparisons if item.get("role") == "primary"),
+                comparisons[0] if comparisons else {})
+
+
+def ensure_experiment_aliases(spec: dict) -> dict:
+    """为新动态清单补齐旧消费者使用的第一对照别名；不改写已冻结的旧清单。"""
+    if not spec.get("groups") or not spec.get("comparisons"):
+        return spec
+    methods = experiment_arms(spec)
+    primary = primary_comparison(spec)
+    spec.setdefault("baseline_ref", methods.get(primary.get("reference_group")))
+    spec.setdefault("method_ref", methods.get(primary.get("target_group")))
+    return spec
 
 
 def indicator_control_problem(method: str, procedure: dict) -> str | None:
@@ -59,8 +113,7 @@ def indicator_control_problem(method: str, procedure: dict) -> str | None:
 def bind_imputation_inputs(procedure: dict) -> dict:
     """把明确声明了训练折拟合的插补步骤绑定到唯一的训练产物。"""
     procedure = deepcopy(procedure)
-    for arm in (*ARMS, "control"):
-        plan = procedure.get(arm)
+    for plan in procedure.values():
         if not isinstance(plan, dict):
             continue
         fitted = []
@@ -103,11 +156,11 @@ def procedure_findings(procedure: dict, *, registered_inputs: dict[str, set[str]
         findings.append({"field": field, "reason": reason, "category": category})
 
     registered_inputs = registered_inputs or {}
-    for arm in (*ARMS, *(("control",) if "control" in procedure else ())):
-        path = f"experimental_procedure.{arm}"
-        plan = procedure.get(arm)
+    structured = any(isinstance(value, dict) for value in procedure.values())
+    for group, plan in procedure.items():
+        path = f"experimental_procedure.{group}"
         if not isinstance(plan, dict):
-            if any(isinstance(procedure.get(name), dict) for name in ARMS):
+            if structured:
                 report(path, "请提供结构化的步骤及其输入输出")
             continue
         artifacts = dict(INPUT_ROLES)
@@ -125,10 +178,10 @@ def procedure_findings(procedure: dict, *, registered_inputs: dict[str, set[str]
             outputs = [output, *step.get("additional_outputs", [])]
             weights = step.get("parameters", {}).get("ensemble_weights")
             if isinstance(weights, list) and len(weights) > 1 and all(weight == weights[0] for weight in weights):
-                if arm == "candidate" and step["method"] == "weighted_ensemble":
+                if step["method"] == "weighted_ensemble":
                     report(field, "所有成员使用相同权重，归一化后无法改变相对贡献", "scientific_finding")
             if op in {"inject_label_noise", "inject_missingness", "downsample_classes"}:
-                report(field, "配对数据干预必须由控制器在两臂之前统一执行")
+                report(field, "配对数据干预必须由控制器在各组之前统一执行")
             unknown = [name for name in inputs if name not in artifacts]
             known = [name for name in inputs if name in artifacts]
             roles = set().union(*(artifacts[name] for name in known))

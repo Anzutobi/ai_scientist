@@ -18,7 +18,7 @@ import time
 from ..contracts.loader import ContractError, read_json, sha256_file, write_json_atomic
 from .backends import ExecutionBackend
 from .data_intervention import apply_interventions, experiment_pairs
-from .experiment_procedure import experiment_arms
+from .experiment_procedure import experiment_arms, experiment_comparisons
 from .generated_evaluator import AUDIT_METRICS, MAX_SILHOUETTE_ROWS, PROBABILITY_METRICS
 from .metric_workflow import required_observations
 from .worker_container import WorkerContainer
@@ -27,13 +27,13 @@ from .resources import load_rows, scale_experiment_split, split_rows
 
 DEFAULT_WORKER_REPAIRS = 5
 
-WORKER_PROMPT = """你是科研实验 Worker。针对 arm 写完整 Python 源码，只返回 JSON 对象 {"source":"..."}。如果具备 protocol_version 且锁定协议确实无法执行，可改为返回
+WORKER_PROMPT = """你是科研实验 Worker。针对指定实验组写完整 Python 源码，只返回 JSON 对象 {"source":"..."}。如果具备 protocol_version 且锁定协议确实无法执行，可改为返回
 {"protocol_change":{"reason":"具体原因","field_path":"resource_budget.max_wall_seconds","proposed_value":240} }。字段路径和建议值必须精确，等待审理。
 只能使用控制器实际传入的本折 train_rows 和 test_rows；不要重复加载原始公开数据或自行替代已冻结的外层划分。实现 predict(train_rows, test_rows, seed, resources)。train_rows 的行格式 {"features":{...},"target":...}；
 test_rows 每行就是特征字典本身，例如 test_rows[0]["feature_0"]，没有外层 features 键。返回与 test_rows 顺序一致的 Python 标量或 JSON 结构列表。分类返回整数标签，回归返回有限数值。
 步骤 input 中的 assets/文件名 对应 resources["文件名"] 给出的只读文件路径，按本组已登记的用途读取。
 涉及少数类时逐折统计当前可见训练标签并按实验步骤选类。评分器的正类可能是多数类，禁止默认少数类是 1。
-applied_data_interventions 是控制器已在两臂输入中执行的处理，不得重复运行。
+applied_data_interventions 是控制器已在各组输入中执行的处理，不得重复运行。
 聚类 train_rows 只有 features，返回每个 test_rows 样本的非负整数簇 ID。仅用训练划分拟合，采用冻结的距离。
 若 data.output_fields 非空，返回 JSON 对象，且键集合必须恰好是 predictions 加 data.output_fields。predictions 为最终预测标签。只有 data.output_fields 明确列出 probabilities 时才能返回该字段。probabilities 按编码 0..K-1 排列、每行和为一的概率矩阵，预测类别必须达到该行最大概率。禁止返回未请求的额外字段。
 当 data.audit_labeled_fraction 存在时，每个训练行有 sample_id，缺少 target 的行为唯一允许使用的无标签池。用带 target 的训练行拟合初始模型。不能使用测试行做任何训练或选阈值。
@@ -42,7 +42,7 @@ applied_data_interventions 是控制器已在两臂输入中执行的处理，�
 控制器已按 feature_scaling 准备输入，两个方法使用相同特征空间。训练声明的簇数选择规则必须在训练划分上执行。
 训练代码可自行定义训练算法、函数和类，使用标准库及声明过的已安装依赖。使用明确指定的输入特征。内部交叉验证、调参或概率校准时，把标准化、填补和特征选择放入每个内部训练折的 Pipeline。禁止下载、安装依赖、执行 shell 或读取参考标签。
 resources 是文件名到本地路径的映射。需要预训练权重或 tokenizer 时，从这些冻结文件加载，使用本地模式。
-实现本臂方法，遵守数据划分与实验条件。若设置对照和候选只改变一个因素，候选应沿用对照的其他设置。
+实现本组方法，遵守数据划分与实验条件。若与其他组只比较一个因素，应沿用参考组的其余设置。
 有结构化 steps 时按顺序落实各步骤及产物依赖。score 和 aggregate 由可信评价端执行；代码不可访问 reference_labels。
 错误反馈只用于修复工程问题。请将简短的训练步骤、损失或模型更新记录写到标准输出。"""
 
@@ -313,11 +313,13 @@ def prepare_cells(directory: Path, spec: dict, manifest: dict) -> tuple[dict, di
             split["audit_ids"] = ids
         if counts:
             split["sample_counts"] = counts
-        for arm, method in experiment_arms(spec).items():
-            cell = directory / f"cell-{index:02d}-{arm}"
+        for group, method in experiment_arms(spec).items():
+            cell = directory / f"cell-{index:02d}-{group}"
             folder = cell / "worker"
             folder.mkdir(parents=True)
-            write_json_atomic(folder / "experiment_spec.json", {"seed": seed, "method_ref": method})
+            write_json_atomic(folder / "experiment_spec.json", {
+                "seed": seed, "group_id": group, "method_ref": method,
+            })
             write_json_atomic(folder / "training_data.json", {
                 "training_rows": training_rows,
                 **({"output_fields": output_fields} if output_fields else {}),
@@ -430,8 +432,15 @@ print(json.dumps({"python": sys.version.split()[0], "versions": versions, "missi
     write_json_atomic(code_dir / "worker_environment.json", environment)
     hashes, arms, progress = {}, {}, {}
     progress_path = directory / "worker_progress.json"
-    baseline_source = ""
-    for arm, method in experiment_arms(spec).items():
+    source_by_group = {}
+    comparisons = experiment_comparisons(spec)
+    reference_groups = {item["reference_group"] for item in comparisons}
+    reference_map = {}
+    for item in comparisons:
+        reference_map.setdefault(item["target_group"], []).append(item["reference_group"])
+    ordered_groups = sorted(experiment_arms(spec).items(),
+                            key=lambda item: item[0] not in reference_groups)
+    for arm, method in ordered_groups:
         source = (pilot / "code" / f"worker_{arm}.py").read_text(encoding="utf-8") if pilot else ""
         procedure = spec.get("experimental_procedure", {}).get(arm)
         custom_steps = [step for step in procedure["steps"] if step["operation"] == "custom"] if (
@@ -448,6 +457,10 @@ print(json.dumps({"python": sys.version.split()[0], "versions": versions, "missi
         for attempt in range(1, (1 if pilot else max_repairs + 1) + 1):
             if not pilot:
                 repair_hint = _repair_hint(failures)
+                reference_code = next(
+                    (source_by_group[group] for group in reference_map.get(arm, [])
+                     if group in source_by_group), "",
+                )
                 reply = chat([
                     {"role": "system", "content": WORKER_PROMPT + repair_hint},
                     {"role": "user", "content": json.dumps({
@@ -456,7 +469,9 @@ print(json.dumps({"python": sys.version.split()[0], "versions": versions, "missi
                         "protocol_version": spec.get("protocol_binding", {}).get("version"),
                         "data": arm_profile, "packages": packages,
                         "research_question": spec["research_question"][:400],
-                        "baseline_code": baseline_source if arm == "candidate" else "",
+                        "baseline_code": reference_code,
+                        "reference_group": next((group for group in reference_map.get(arm, [])
+                                                 if group in source_by_group), None),
                         "prior_source": source, "previous_error": failures[-1] if failures else "",
                     }, ensure_ascii=False)},
                 ], timeout=deadline - time.monotonic())
@@ -513,8 +528,7 @@ print(json.dumps({"python": sys.version.split()[0], "versions": versions, "missi
             implementation = code_dir / f"worker_{arm}.py"
             implementation.write_bytes(version.read_bytes())
             hashes[arm] = sha256_file(implementation)
-            if arm == "baseline":
-                baseline_source = source
+            source_by_group[arm] = source
             arms[arm] = {"method_ref": method, "method_id": method, "implementation_ref": hashes[arm],
                          "source": f"code/{implementation.name}", "attempts": attempt}
             if source_review:

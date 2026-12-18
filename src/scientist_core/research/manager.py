@@ -1579,7 +1579,7 @@ class ExperimentManager:
         editable = {"dataset_ref", "split_ref", "baseline_ref", "method_ref", "evaluator_ref",
                     "primary_metric", "secondary_metrics", "metric_directions", "seeds", "resource_budget",
                     "controls", "min_effect", "promotion_conditions", "stop_conditions", "benchmark_context",
-                    "generated_plan", "experimental_procedure", "statistical_plan"}
+                    "generated_plan", "experimental_procedure", "statistical_plan", "groups", "comparisons"}
         if normalized["field_path"].split(".", 1)[0] not in editable:
             raise ContractError("协议变更请求定位到不可修改的协议字段")
         before = field_value(base_spec, normalized["field_path"])

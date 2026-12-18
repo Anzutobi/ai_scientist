@@ -19,7 +19,8 @@ from .scientific_protocol import science_reference, validate_design
 from .claims import compile_scientific_claims, validate_claim, validate_hypothesis_claim_contract
 from .data_intervention import normalize_interventions, task_interventions
 from .dataset_catalog import dataset_catalog
-from .experiment_procedure import bind_imputation_inputs
+from .experiment_procedure import (bind_imputation_inputs, ensure_experiment_aliases, experiment_arms,
+                                   experiment_comparisons, primary_comparison)
 from .generated_evaluator import DIRECTIONS, supported_recipes, validate_metrics
 from .intent import EXPERIMENTAL, INNOVATION, REPRODUCTION, SOLUTION_OPTIMIZATION
 from .metric_definition import validate_metric_discovery
@@ -239,28 +240,32 @@ measurements 覆盖假设的新指标需求和 data_acquisition_requirements。�
 
 ML_MANIFEST_SYSTEM = """将已选方案编译为当前机器学习执行器的 Pilot 或确认执行清单。
 有 execution_mapping 时，各组沿用 method_ref、configuration 和 source_refs；使用辅助文件的步骤 input 写 assets/文件名。
-使用输入的实验目录选择 executor_id、dataset_ref、split_ref、baseline_ref、method_ref、evaluator_ref 和指标。
+使用输入的实验目录选择 executor_id、dataset_ref、split_ref、evaluator_ref、指标和开放式实验组。
 在返回草案前，把 hypothesis.scientific_claims 中当前阶段的每一条主张映射到具体实验设计：
 其 metric 必须在 primary_metric 或 secondary_metrics 中，role=primary 的主张对应当前阶段 primary_metric，
 guardrail 不能被当作主指标；不得删除、改写或用近似指标替代 claim。
 确认实验的 statistical_plan 必须满足 claim.statistical_requirement 与判定阈值，promotion_conditions 只能解释这些预登记条件。
 如果 hypothesis.metric_gaps 中有当前无法测量的构念，不要假称本实验能验证它，也不要用代理指标补位。
-如有 protocol_feedback，从其中 draft 的上一版步骤逐项修正 issues，保留已解决的细节。注入或抽样应写明频率、对象、随机种子以及两臂是否共享同一份处理结果。保持冻结约束。
+如有 protocol_feedback，从其中 draft 的上一版步骤逐项修正 issues，保留已解决的细节。注入或抽样应写明频率、对象、随机种子以及各组是否共享同一份处理结果。保持冻结约束。
 如 protocol_feedback.simplification 为 true，保留原假设与对照，给出能运行的最小算法步骤，移除非必要分支与调参，保持拟检验的核心机制。程序仅采纳 experimental_procedure。
 python.generated.v1 的目录项来自当前假设，沿用其数据引用与算法，generated_plan 由系统注入。
 若输入含 dataset_audit，先按冻结数据的字段和质量统计设计可行的 Pilot，不得使用审计结论未批准的列或标签。class_counts_by_encoded_id 如有则按编码顺序列出类别计数。若研究少数类，应按训练频数选择增强对象，并逐项核对指定正类的指标衡量谁。
-对照组与干预组必须使用同一数据划分、评价器和配对随机种子。Pilot 只提供可行性信号，不能宣称最终证实。在首次 Pilot 草案里预登记确认实验的 statistical_plan，字段包括 analysis_unit=paired_seed、test、alternative、alpha、confidence_level、effect_size=cohen_dz 和 multiplicity_correction。可按 schema 选择配对均值、符号、符号秩检验或描述性分析。可选 comparator 指定 baseline 或 control。均值区间按配对改变量构建，greater 指朝指标更优方向。选择与假设方向和终点数量相符的计划，不得根据确认结果挑选检验。
-返回 executor_id、dataset_ref、split_ref、baseline_ref、method_ref、evaluator_ref、
+各组必须使用同一数据划分、评价器和配对随机种子。Pilot 只提供可行性信号，不能宣称最终证实。在首次 Pilot 草案里预登记确认实验的 statistical_plan，使用 comparisons 数组逐项登记每个比较的 comparison_id、reference_group、target_group 和 test，并给出 alternative、alpha、confidence_level、effect_size=cohen_dz 和 multiplicity_correction。可按 schema 选择配对均值、符号、符号秩检验或描述性分析。均值区间按配对改变量构建，greater 指朝指标更优方向。选择与假设方向和终点数量相符的计划，不得根据确认结果挑选检验。
+返回 executor_id、dataset_ref、split_ref、evaluator_ref、
 primary_metric、secondary_metrics、benchmark_context、seeds、
 resource_budget (max_wall_seconds、max_evaluator_calls，每个 cell 的评价次数等于指标数)、
-controls (same_data_split、paired_seed 为 true)、promotion_conditions、stop_conditions。
-通用 Python Pilot 的 experimental_procedure.baseline/candidate 均返回 description 和 steps。每步给出 operation、method、input（输入名数组）、output（产物名）及必要的 parameters。
-仅在假设已独立登记且本次需要第二种对照时，返回 control_ref 和 experimental_procedure.control。只有一个基线时，不要重复生成 control。所有组使用相同划分和条件。若任务要求比较简单填补、缺失指示和候选方法，两个对照使用同一分类器，各自完整实现简单填补与简单填补加指示。
+controls (same_data_split、paired_seed 为 true)、groups、comparisons、promotion_conditions、stop_conditions。
+groups 至少包含两个组，每项写 group_id、description 和 method；method 使用假设中的 baseline_candidates 或 method_candidates，
+generated 实验也可以使用假设中新定义的方法名。comparisons 逐项写 comparison_id、reference_group、target_group 和
+role（primary 或 secondary），主比较的参考组应使用基线。不要为了旧接口重复登记 control_ref。
+experimental_procedure 以 group_id 为键，为每个组返回 description 和 steps；可采用任意数量的组和自定义步骤。
+每步给出 operation、method、input（输入名数组）、output（产物名）及必要的 parameters。
+所有组使用相同划分和条件。若任务要求比较简单填补、缺失指示和候选方法，可在 groups 中登记对应组。
 如果一步产生多个供后续使用的产物，用 additional_outputs 列出其余产物名，例如子采样特征集合。diagnostics 只声明要记录的检查内容。
 控制器输入为 training_fold、training_labels、evaluation_fold；reference_labels 只供独立 score 使用。外层划分已完成，直接使用两个折。用 fit_estimator 显式产出模型，再用 predict 引用模型和留出特征。模型前的复杂操作可以用 custom，声明数学定义、phase 和诊断输出。只有自定义训练步骤直接产出模型时设置 parameters.produces_model=true，只有自定义推理步骤产出预测时设置 parameters.produces_predictions=true。
 若候选机制为集成重加权且使用固定权重，在预测步骤声明 method=weighted_ensemble 和 parameters.ensemble_weights。
-干预由 generated_plan.data_interventions 在两臂之前统一应用。输入步骤已经反映公共缺失、标签噪声或下采样，勿在单臂步骤中再次注入。
-含纯监督基线时将伪标签准确率记入分臂辅助审计，配对指标选择两臂均有定义的评分。若研究缺失或噪声，明确注入机制、比例及在哪个划分应用。Pilot 检查可行性，单种子不能检验跨种子显著性。
+干预由 generated_plan.data_interventions 在各组之前统一应用。输入步骤已经反映公共缺失、标签噪声或下采样，勿在单组步骤中再次注入。
+含纯监督基线时将伪标签准确率记入分组辅助审计，配对指标选择各组均有定义的评分。若研究缺失或噪声，明确注入机制、比例及在哪个划分应用。Pilot 检查可行性，单种子不能检验跨种子显著性。
 Pilot 恰用一个种子；确认只需返回 seeds 和 resource_budget，使用 3–5 个不同种子，首个与 Pilot 相同。
 benchmark_context 应说明基准是否与本实验的数据划分、指标及基线可比。缺少可比数值时，写明局限。
 promotion_conditions 只登记确认实验判定科学结论的标准。stop_conditions 只登记需要停止执行的工程、数据或核验条件。Pilot 的续跑可行性由独立 pilot_feasibility 字段规定，不使用效果阈值或显著性作为 Pilot 准入条件。resource_budget.max_wall_seconds 填该次运行实际需要的秒数，依据 expected_cost 与 remaining_wall_seconds，勿填整个研究的时间上限。
@@ -1884,7 +1889,7 @@ class ResearchPlanner:
             "存在明确阻断为 UNSUITABLE，证据不足为 UNCERTAIN，足以支持本次 Pilot 为 SUITABLE。"
             "只返回 JSON 对象，包含 verdict 和简短中文 reason。",
             {"question": spec["research_question"], "task_type": spec["task_type"],
-             "hypothesis_id": spec["hypothesis_id"], "methods": [spec["baseline_ref"], spec["method_ref"]],
+             "hypothesis_id": spec["hypothesis_id"], "methods": list(experiment_arms(spec).values()),
              "metrics": [spec["primary_metric"], *spec["secondary_metrics"]],
              "dataset_requirements": {key: value for key, value in spec["generated_plan"]["dataset"].items()
                                       if key in {"format", "target", "features", "max_rows"}},
@@ -1993,12 +1998,12 @@ class ResearchPlanner:
                                   for issue in procedure_issues))
         if draft is not None and (procedure_only or (protocol_feedback or {}).get("simplification")):
             existing = draft.get("experimental_procedure") or {}
-            editable_arms = list(dict.fromkeys(("baseline", "candidate", *existing)))
+            editable_arms = list(existing)
             if procedure_only and not protocol_feedback.get("simplification"):
                 fields = [item["field"] for item in procedure_issues]
-                scoped = [set(re.findall(r"experimental_procedure\.(baseline|candidate|control)\b", field))
+                scoped = [set(re.findall(r"experimental_procedure\.([A-Za-z][A-Za-z0-9_]*)\b", field))
                           for field in fields]
-                if all(scoped):
+                if all(scoped) and set().union(*scoped) <= set(existing):
                     editable_arms = sorted(set().union(*scoped))
             context["editable_procedure_arms"] = editable_arms
             response = self._ask(ML_MANIFEST_SYSTEM + retry_instruction + guidance + (
@@ -2039,7 +2044,9 @@ class ResearchPlanner:
                 ]
         if len(entries) == 1 and entries[0]["executor_id"] == GENERATED:
             entry = entries[0]
-            fixed = ("executor_id", "dataset_ref", "split_ref", "baseline_ref", "evaluator_ref")
+            group_style = bool(payload.get("groups") or payload.get("comparisons"))
+            fixed = (("executor_id", "dataset_ref", "split_ref", "evaluator_ref") if group_style
+                     else ("executor_id", "dataset_ref", "split_ref", "baseline_ref", "evaluator_ref"))
             payload.update({key: entry[key] for key in fixed})
             methods = entry["method_refs"]
             if kind == "PILOT" and not user_experiment_spec and _requires_missing_indicator_control(brief.research_question):
@@ -2049,11 +2056,16 @@ class ResearchPlanner:
                 if _imputation_method_key(payload.get("method_ref")) in baselines:
                     raise PlannerError("候选步骤把基线当作待检验方法，请实现已登记的独立候选",
                                        "method_ref")
-            if payload.get("method_ref") not in methods:
+            if group_style:
+                ensure_experiment_aliases(payload)
+                if payload.get("method_ref") not in methods:
+                    raise PlannerError("执行清单的主比较目标方法未映射到已审核的候选方法", "method_ref")
+            elif payload.get("method_ref") not in methods:
                 if scientific_review:
                     raise PlannerError("执行清单的方法未映射到已审核的候选方法", "method_ref")
                 payload["method_ref"] = methods[0]
-            if kind == "PILOT" and not user_experiment_spec and not scientific_review:
+            if (not group_style and kind == "PILOT" and not user_experiment_spec
+                    and not scientific_review):
                 self._bind_pilot_control(payload, hypothesis, brief.research_question)
             self._bind_generated_protocol(payload, entry, kind, previous)
         else:
@@ -2113,6 +2125,7 @@ class ResearchPlanner:
                        source_plan_version="RP_v1", experiment_id=experiment_id,
                        experiment_kind=kind, research_question=brief.research_question)
         payload.pop("protocol_binding", None)
+        ensure_experiment_aliases(payload)
         validate_artifact("experiment_draft", payload, source="Planner PilotSpec")
         if kind == "PILOT" and payload.get("experimental_procedure"):
             payload["experimental_procedure"] = bind_imputation_inputs(payload["experimental_procedure"])

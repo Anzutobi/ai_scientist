@@ -256,6 +256,20 @@ def _render_report(verified: AnalysisInput, statistics: dict, cases: list[dict],
         p_adjusted = "not tested" if item["p_adjusted"] is None else f"{item['p_adjusted']:.4g}"
         lines.append(f"| {metric} | {item['baseline']['mean']:.4g} | {item['candidate']['mean']:.4g} | "
                      f"{item['paired_improvement']['mean']:.4g} | {ci} | {p_value} | {p_adjusted} |")
+    comparisons = [(metric, item, comparison_id, row)
+                   for metric, item in statistics["metrics"].items()
+                   for comparison_id, row in (item.get("comparisons") or {}).items()]
+    if comparisons:
+        lines.extend([
+            "", "## Group comparisons", "",
+            "| Metric | Comparison | Reference group | Target group | Mean improvement | p | Adjusted p |",
+            "| --- | --- | --- | --- | ---: | ---: | ---: |",
+        ])
+        for metric, _, comparison_id, row in comparisons:
+            p_value = "not tested" if row["p_value"] is None else f"{row['p_value']:.4g}"
+            p_adjusted = "not tested" if row["p_adjusted"] is None else f"{row['p_adjusted']:.4g}"
+            lines.append(f"| {metric} | {comparison_id} | {row['reference_group']} | {row['target_group']} | "
+                         f"{row['paired_improvement']['mean']:.4g} | {p_value} | {p_adjusted} |")
     lines.extend(["", "## Sensitivity", ""])
     for metric, item in statistics["metrics"].items():
         sensitivity = item["sensitivity_leave_one_seed_out"]

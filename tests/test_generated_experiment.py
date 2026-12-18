@@ -233,6 +233,96 @@ class GeneratedExperimentTests(unittest.TestCase):
             self.assertIn("模型编写的完整 Python 源码", (root / "总览.md").read_text(encoding="utf-8"))
 
 
+class DynamicGroupGeneratedTests(unittest.TestCase):
+    """四条动态实验组不依赖固定角色，预算和产物按实际组数生成。"""
+
+    def test_generated_worker_executes_four_groups_and_collects_comparisons(self):
+        with TemporaryDirectory(prefix="science-groups-") as temporary:
+            root = Path(temporary).resolve()
+            inputs = root / "inputs"
+            inputs.mkdir()
+            (inputs / "public.csv").write_text(
+                "x,y\n" + "".join(f"{x},{2*x+1}\n" for x in range(40)), encoding="utf-8",
+            )
+            groups = [
+                {"group_id": "G0", "description": "均值基线", "method": "mean"},
+                {"group_id": "G1", "description": "增强 A", "method": "augmentation_A"},
+                {"group_id": "G2", "description": "增强 B", "method": "augmentation_B"},
+                {"group_id": "G3", "description": "组合增强", "method": "combined"},
+            ]
+            comparisons = [
+                {"comparison_id": "C1", "reference_group": "G0", "target_group": "G1", "role": "primary"},
+                {"comparison_id": "C2", "reference_group": "G0", "target_group": "G2", "role": "secondary"},
+                {"comparison_id": "C3", "reference_group": "G0", "target_group": "G3", "role": "secondary"},
+            ]
+            steps = [
+                {"operation": "fit_estimator", "method": "mean", "input": ["training_fold"], "output": "model"},
+                {"operation": "predict", "method": "mean", "input": ["model", "evaluation_fold"],
+                 "output": "predictions"},
+            ]
+            spec = {
+                "schema_version": 1, "experiment_id": "EXP001-H1", "hypothesis_id": "H1",
+                "experiment_kind": "PILOT", "research_question": "Does a four-group augmentation reduce error?",
+                "executor_id": GENERATED, "dataset_ref": "test.external", "split_ref": "generated-holdout-v1",
+                "evaluator_ref": "generated.metrics.v1", "task_type": "regression",
+                "primary_metric": "mae", "secondary_metrics": [], "metric_directions": {"mae": "minimize"},
+                "seeds": [42], "resource_budget": {"max_wall_seconds": 120, "max_evaluator_calls": 1},
+                "controls": {"same_data_split": True, "paired_seed": True},
+                "promotion_conditions": ["Lower paired error."], "stop_conditions": ["Stop on budget exhaustion."],
+                "source_plan_version": "RP_v1",
+                "generated_plan": {
+                    "task_type": "regression",
+                    "dataset": {"ref": "test.external", "source": "local:public.csv", "format": "csv", "target": "y"},
+                    "metrics": {"mae": {"recipe": "mae", "direction": "minimize"}},
+                },
+                "groups": groups, "comparisons": comparisons,
+                "baseline_ref": "mean", "method_ref": "augmentation_A",
+                "experimental_procedure": {row["group_id"]: {"description": row["description"], "steps": steps}
+                                           for row in groups},
+                "statistical_plan": {
+                    "comparisons": [
+                        {"comparison_id": row["comparison_id"], "reference_group": row["reference_group"],
+                         "target_group": row["target_group"], "test": "paired_t_test"}
+                        for row in comparisons
+                    ],
+                    "alternative": "two-sided", "alpha": 0.05, "confidence_level": 0.95,
+                    "effect_size": "cohen_dz", "multiplicity_correction": "holm",
+                },
+            }
+            requested = []
+
+            def worker_chat(messages, *, timeout):
+                payload = json.loads(messages[-1]["content"])
+                requested.append(payload["arm"])
+                return {"source": BASE}
+
+            adapter = SupervisorAdapter(BUNDLED_SUPERVISOR, generated_chat=worker_chat, offline=True,
+                                        trusted_generated=True, input_run=root)
+            directory = root / "2026-12-18-001-groups"
+            with patch.dict(os.environ, {"SCIENTIST_RESOURCE_ROOT": str(inputs)}):
+                result = adapter.execute("research-groups", spec, directory)
+            self.assertEqual(result["verification_status"], "VERIFIED")
+            self.assertEqual(requested, ["G0", "G1", "G2", "G3"])
+            self.assertEqual(len(result["cells"]), 4)
+            for group in ("G0", "G1", "G2", "G3"):
+                self.assertTrue((directory / f"cell-01-{group}" / "worker" / "predictions.json").is_file())
+                self.assertIn(f"{group}_mae", result["metrics"])
+            for comparison in ("C1", "C2", "C3"):
+                self.assertIn(f"delta_{comparison}_mae", result["metrics"])
+            self.assertIn("baseline_mae", result["metrics"])
+            self.assertEqual(set(read_json(directory / "worker_implementation.json")["arms"]),
+                             {"G0", "G1", "G2", "G3"})
+            self.assertEqual(adapter.collect(directory, spec), result)
+            from scientist_core.analysis.error_analysis import ErrorAnalysisService
+
+            ErrorAnalysisService().analyze(directory, {
+                "run_id": result["run_id"], "status": "VERIFIED", "spec": spec, "result": result,
+            })
+            statistics = read_json(directory / "analysis/error_analysis/stats.json")
+            self.assertEqual(set(statistics["metrics"]["mae"]["comparisons"]), {"C1", "C2", "C3"})
+            self.assertEqual(statistics["metrics"]["mae"]["comparisons"]["C3"]["target_group"], "G3")
+
+
 class GeneratedMetricTests(unittest.TestCase):
     """检查结构化指标和错误公式的评分边界。"""
 

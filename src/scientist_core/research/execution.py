@@ -27,7 +27,8 @@ from .catalog import experiment_entry, load_dataset
 from .dataset_audit import DatasetAuditGenerator
 from .generated_evaluator import AUDIT_METRICS, PROBABILITY_METRICS, validate_metrics
 from .data_intervention import experiment_pairs
-from .experiment_procedure import experiment_arms
+from .experiment_procedure import (experiment_arms, experiment_comparisons, experiment_groups,
+                                   primary_comparison)
 from .generated_worker import (DEFAULT_WORKER_REPAIRS, GeneratedWorkerError, WorkerRepairExhausted,
                                audit_evaluator_inputs, prepare_cells, train)
 from .metric_artifacts import MANIFEST_NAME, read_metric_artifact_manifest, write_cell_metric_manifest
@@ -117,10 +118,15 @@ class SupervisorAdapter:
             }}
         evaluator = self.evaluators.get(spec["evaluator_ref"])
         metrics = {spec["primary_metric"], *spec["secondary_metrics"]}
-        refs = ("dataset_ref", "split_ref", "baseline_ref", "evaluator_ref")
+        refs = ("dataset_ref", "split_ref", "evaluator_ref")
+        methods = experiment_arms(spec)
+        primary = primary_comparison(spec)
+        target_method = methods.get(primary.get("target_group")) if primary else None
         if (not entry or not evaluator
                 or any(spec[key] != entry[key] for key in refs)
-                or spec["method_ref"] not in entry["method_refs"]
+                or target_method not in entry["method_refs"]
+                or not set(methods.values()) <= {entry["baseline_ref"], *entry["method_refs"]}
+                or len(set(methods.values())) != len(methods)
                 or spec.get("task_type", entry["task_type"]) != entry["task_type"]
                 or not metrics <= set(entry["metrics"])
                 or not metrics <= set(evaluator["supported_metrics"])
@@ -142,8 +148,8 @@ class SupervisorAdapter:
             frozen = None
             if pilot_directory is not None:
                 self.collect(pilot_directory, read_json(pilot_directory / "experiment_spec.json"))
-                frozen = {arm: (pilot_directory / "code" / f"worker_{arm}.py").read_text(encoding="utf-8")
-                          for arm in ("baseline", "candidate")}
+                frozen = {group: (pilot_directory / "code" / f"worker_{group}.py").read_text(encoding="utf-8")
+                          for group in experiment_arms(spec)}
             prepare_implementation(directory, spec, implement if self.worker_chat else None, frozen,
                                    locked_parameters=locked_parameters)
         except ValueError as exc:
@@ -223,17 +229,19 @@ class SupervisorAdapter:
         config = spec.get("generated_plan")
         validate_artifact("generated_plan", config)
         metrics = [spec["primary_metric"], *spec["secondary_metrics"]]
+        methods = experiment_arms(spec)
         if (spec.get("task_type") != config["task_type"] or spec["dataset_ref"] != config["dataset"]["ref"]
                 or spec["evaluator_ref"] != "generated.metrics.v1" or spec["split_ref"] != "generated-holdout-v1"
                 or not set(metrics) <= config["metrics"].keys()
-                or len(set(metrics)) != len(metrics) or spec["baseline_ref"] == spec["method_ref"]
+                or len(set(metrics)) != len(metrics) or len(methods) < 2
+                or len(set(methods.values())) != len(methods)
                 or spec.get("metric_directions") != {key: config["metrics"][key]["direction"] for key in metrics}):
             raise ExecutionError("FAILED_POLICY", "通用实验协议与资源或指标定义不匹配")
-        methods = experiment_arms(spec)
-        control_steps = spec.get("experimental_procedure", {}).get("control")
-        if (len(set(methods.values())) != len(methods) or bool(spec.get("control_ref")) != bool(control_steps)
-                or spec.get("control_ref") and not isinstance(control_steps, dict)):
-            raise ExecutionError("FAILED_POLICY", "额外对照须绑定不同的方法及训练步骤")
+        procedure = spec.get("experimental_procedure", {})
+        if procedure and not all(isinstance(procedure.get(group), dict) for group in methods):
+            raise ExecutionError("FAILED_POLICY", "每个实验组须绑定独立的训练步骤")
+        if not experiment_comparisons(spec):
+            raise ExecutionError("FAILED_POLICY", "实验须登记组间比较")
         definitions = {key: config["metrics"][key] for key in metrics}
         dynamic = approved_definitions(spec)
         if dynamic:
@@ -247,10 +255,11 @@ class SupervisorAdapter:
             self._check_metric_revision_source(metric_revision, spec)
         if pilot:
             pilot_spec = read_json(pilot / "experiment_spec.json")
-            keys = ("generated_plan", "task_type", "dataset_ref", "baseline_ref", "method_ref",
+            keys = ("generated_plan", "task_type", "dataset_ref",
                     "primary_metric", "secondary_metrics")
-            if (any(spec[key] != pilot_spec[key] for key in keys)
-                    or spec.get("control_ref") != pilot_spec.get("control_ref")
+            if (any(spec.get(key) != pilot_spec.get(key) for key in keys)
+                    or experiment_arms(spec) != experiment_arms(pilot_spec)
+                    or experiment_comparisons(spec) != experiment_comparisons(pilot_spec)
                     or spec.get("experimental_procedure") != pilot_spec.get("experimental_procedure")):
                 raise ExecutionError("FAILED_POLICY", "确认实验更改了预实验的资源或方法")
             pilot_result = self.collect(pilot, pilot_spec)
@@ -661,6 +670,10 @@ class SupervisorAdapter:
                 raise ExecutionError("FAILED_POLICY", f"实验执行代码与快照不同：{name}")
         implementation = read_json(directory / "worker_implementation.json")
         methods = experiment_arms(spec)
+        primary = primary_comparison(spec)
+        reference_arm = (primary.get("reference_group")
+                         if primary.get("reference_group") in methods else next(iter(methods), None))
+        ordered_methods = [reference_arm, *(group for group in methods if group != reference_arm)]
         for arm, method in methods.items():
             source = directory / "code" / f"worker_{arm}.py"
             recorded = implementation.get("arms", {}).get(arm, {})
@@ -710,7 +723,8 @@ class SupervisorAdapter:
         split_keys = set()
         f1_by_arm = {arm: [] for arm in methods}
         for index, (condition, seed, interventions) in enumerate(pairs, 1):
-            for arm, method in methods.items():
+            for arm in ordered_methods:
+                method = methods[arm]
                 cell = directory / f"cell-{index:02d}-{arm}"
                 receipt = cell / "receipt.json"
                 if not (cell / "verified.json").is_file():
@@ -868,7 +882,7 @@ class SupervisorAdapter:
                             or [item["condition"] for item in split.get("interventions", [])] != interventions):
                         raise ExecutionError("FAILED_POLICY", "数据干预记录与冻结条件不一致")
                     pairing += (training["training_sha256"],)
-                if arm == "baseline":
+                if arm == reference_arm:
                     if optimization_pilot and split is not None:
                         comparison_splits.append({
                             "dataset_sha256": training["dataset_sha256"],
@@ -892,27 +906,37 @@ class SupervisorAdapter:
                               **({"condition_index": condition, "interventions": interventions} if interventions else {})})
 
         metrics = {"n_seeds": float(len(spec["seeds"]))}
+        comparisons = experiment_comparisons(spec)
+        cell_index = {(cell.get("condition_index", 1), cell["seed"], cell["arm"]): cell for cell in cells}
+        pair_keys = [(condition, seed) for condition, seed, _ in pairs]
+        primary_comparison_id = primary.get("comparison_id")
         for metric in (spec["primary_metric"], *spec["secondary_metrics"]):
-            deltas = []
-            for position in range(0, len(cells), len(methods)):
-                baseline, candidate = cells[position:position + 2]
-                deltas.append(candidate["metrics"][metric] - baseline["metrics"][metric])
-            metrics[f"baseline_{metric}"] = _mean(
-                cell["metrics"][metric] for cell in cells if cell["arm"] == "baseline"
-            )
-            metrics[f"candidate_{metric}"] = _mean(
-                cell["metrics"][metric] for cell in cells if cell["arm"] == "candidate"
-            )
-            raw_delta = _mean(deltas)
-            metrics[f"delta_{metric}"] = raw_delta
-            if "metric_directions" in spec:
-                direction = spec["metric_directions"][metric]
-                metrics[f"improvement_{metric}"] = raw_delta if direction == "maximize" else -raw_delta
-            metrics[f"delta_{metric}_sd"] = _sample_sd(deltas)
-            if "control" in methods:
-                metrics[f"control_{metric}"] = _mean(
-                    cell["metrics"][metric] for cell in cells if cell["arm"] == "control"
+            for group in methods:
+                metrics[f"{group}_{metric}"] = _mean(
+                    cell_index[(condition, seed, group)]["metrics"][metric]
+                    for condition, seed in pair_keys
                 )
+            for comparison in comparisons:
+                reference, target = comparison["reference_group"], comparison["target_group"]
+                deltas = [
+                    cell_index[(condition, seed, target)]["metrics"][metric]
+                    - cell_index[(condition, seed, reference)]["metrics"][metric]
+                    for condition, seed in pair_keys
+                ]
+                metrics[f"delta_{comparison['comparison_id']}_{metric}"] = _mean(deltas)
+                if comparison["comparison_id"] != primary_comparison_id:
+                    continue
+                raw_delta = _mean(deltas)
+                metrics[f"delta_{metric}"] = raw_delta
+                if "metric_directions" in spec:
+                    direction = spec["metric_directions"][metric]
+                    metrics[f"improvement_{metric}"] = raw_delta if direction == "maximize" else -raw_delta
+                metrics[f"delta_{metric}_sd"] = _sample_sd(deltas)
+            if primary.get("reference_group") in methods:
+                metrics.setdefault(f"baseline_{metric}", metrics[f"{primary['reference_group']}_{metric}"])
+            if primary.get("target_group") in methods:
+                metrics.setdefault(f"candidate_{metric}", metrics[f"{primary['target_group']}_{metric}"])
+            if "control" in methods and "candidate" in methods:
                 metrics[f"delta_control_{metric}"] = metrics[f"candidate_{metric}"] - metrics[f"control_{metric}"]
         result = {
             "run_id": directory.name, "verification_status": "VERIFIED", "metrics": metrics,
@@ -922,8 +946,8 @@ class SupervisorAdapter:
         if optimization_pilot and len(comparison_splits) == len(pairs):
             metric = spec["primary_metric"]
             comparison = {
-                "splits": comparison_splits, "baseline": spec["baseline_ref"],
-                "baseline_source_sha256": implementation["source_hashes"]["baseline"],
+                "splits": comparison_splits, "baseline": methods.get(reference_arm),
+                "baseline_source_sha256": implementation["source_hashes"][reference_arm],
                 "task_type": entry.get("task_type", spec.get("generated_plan", {}).get("task_type")),
                 "target": spec.get("generated_plan", {}).get("dataset", {}).get("target"),
                 "evaluator": spec["evaluator_ref"], "metric": metric,
@@ -940,16 +964,20 @@ class SupervisorAdapter:
 
             if len(split_keys) != confirmation["paired_splits"]:
                 raise ExecutionError("FAILED_POLICY", "不同种子没有生成足够的不同配对划分")
-            primary = spec["primary_metric"]
-            recall = {arm: [cell["metrics"][primary] for cell in cells if cell["arm"] == arm]
-                      for arm in ("baseline", "candidate")}
-            differences = [round(b - a, 12) for a, b in zip(recall["baseline"], recall["candidate"])]
+            metric_name = spec["primary_metric"]
+            reference_group = primary.get("reference_group", "baseline")
+            target_group = primary.get("target_group", "candidate")
+            recall = {arm: [cell["metrics"][metric_name] for cell in cells if cell["arm"] == arm]
+                      for arm in (reference_group, target_group)}
+            differences = [round(b - a, 12)
+                           for a, b in zip(recall[reference_group], recall[target_group])]
             test = signed_rank_test(differences, "greater")
-            baseline_sd = _sample_sd(f1_by_arm["baseline"])
-            candidate_sd = _sample_sd(f1_by_arm["candidate"])
+            baseline_sd = _sample_sd(f1_by_arm[reference_group])
+            candidate_sd = _sample_sd(f1_by_arm[target_group])
             relative = (baseline_sd - candidate_sd) / baseline_sd if baseline_sd else None
             p_value = test["p_value"]
             result["confirmation_analysis"] = {
+                "reference_group": reference_group, "target_group": target_group,
                 "paired_splits": len(split_keys), "shared_holdout": True, "recall_by_arm": recall,
                 "recall_differences": differences, "mean_recall_gain": _mean(differences),
                 "one_sided_wilcoxon_p": p_value, "rank_biserial": test["rank_biserial"],
@@ -963,22 +991,34 @@ class SupervisorAdapter:
             result["condition_metrics"] = []
             for condition in sorted({item[0] for item in pairs}):
                 selected = [item for item in cells if item.get("condition_index") == condition]
+                by_seed = {(item["seed"], item["arm"]): item["metrics"] for item in selected}
                 per_condition = {"condition": selected[0]["interventions"], "metrics": {}}
                 for metric in (spec["primary_metric"], *spec["secondary_metrics"]):
-                    baseline = [item["metrics"][metric] for item in selected if item["arm"] == "baseline"]
-                    candidate = [item["metrics"][metric] for item in selected if item["arm"] == "candidate"]
-                    per_condition["metrics"][metric] = {
-                        "baseline_mean": _mean(baseline), "baseline_sd": _sample_sd(baseline),
-                        "candidate_mean": _mean(candidate), "candidate_sd": _sample_sd(candidate),
-                        "paired_delta_sd": _sample_sd([b - a for a, b in zip(baseline, candidate)]),
+                    counts = {group: [item["metrics"][metric] for item in selected if item["arm"] == group]
+                              for group in methods}
+                    values = {
+                        f"{group}_mean": _mean(rows) for group, rows in counts.items()
                     }
-                    if "control" in methods:
-                        control = [item["metrics"][metric] for item in selected if item["arm"] == "control"]
-                        differences = [cand - base for cand, base in zip(candidate, control)]
-                        per_condition["metrics"][metric].update(
-                            control_mean=_mean(control), control_sd=_sample_sd(control),
-                            delta_control_mean=_mean(differences), delta_control_sd=_sample_sd(differences),
-                        )
+                    values.update({f"{group}_sd": _sample_sd(rows) for group, rows in counts.items()})
+                    seeds = sorted({item["seed"] for item in selected})
+                    for comparison in comparisons:
+                        reference, target = comparison["reference_group"], comparison["target_group"]
+                        differences = [
+                            by_seed[(seed, target)][metric] - by_seed[(seed, reference)][metric]
+                            for seed in seeds
+                        ]
+                        values[f"delta_{comparison['comparison_id']}_mean"] = _mean(differences)
+                        values[f"delta_{comparison['comparison_id']}_sd"] = _sample_sd(differences)
+                        if comparison["comparison_id"] == primary_comparison_id:
+                            values["paired_delta_sd"] = _sample_sd(differences)
+                    if "control" in methods and "candidate" in methods:
+                        differences = [
+                            by_seed[(seed, "candidate")][metric] - by_seed[(seed, "control")][metric]
+                            for seed in seeds
+                        ]
+                        values["delta_control_mean"] = _mean(differences)
+                        values["delta_control_sd"] = _sample_sd(differences)
+                    per_condition["metrics"][metric] = values
                 result["condition_metrics"].append(per_condition)
         return result
 
@@ -1088,7 +1128,7 @@ class SupervisorAdapter:
                      "kind": spec["experiment_kind"]}
             if counts:
                 split["sample_counts"] = counts
-            for arm, method in (("baseline", spec["baseline_ref"]), ("candidate", spec["method_ref"])):
+            for arm, method in experiment_arms(spec).items():
                 cell = directory / f"cell-{index:02d}-{arm}"
                 worker = cell / "worker"
                 evaluator = cell / "evaluator"
@@ -1106,7 +1146,7 @@ class SupervisorAdapter:
                         split, sort_keys=True, separators=(",", ":")
                     ).encode("utf-8")).hexdigest(),
                 }
-                cell_spec = {"method_ref": method, "seed": seed, "task_type": task_type,
+                cell_spec = {"group_id": arm, "method_ref": method, "seed": seed, "task_type": task_type,
                              "experiment_kind": spec["experiment_kind"]}
                 source = directory / "code" / f"worker_{arm}.py"
                 (worker / "generated_experiment.py").write_bytes(source.read_bytes())

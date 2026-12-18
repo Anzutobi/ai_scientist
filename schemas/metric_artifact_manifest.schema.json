@@ -31,7 +31,7 @@
         "experiment_id": {"type": "string", "minLength": 1},
         "dataset_split": {"enum": ["PILOT", "CONFIRMATION"]},
         "seed": {"type": "integer", "minimum": 0},
-        "arm": {"enum": ["baseline", "candidate", "control"]},
+        "arm": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,31}$"},
         "method": {"type": "string", "minLength": 1},
         "split_sha256": {"$ref": "#/definitions/hash"}
       }
