@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 from scientist_core.contracts.loader import ContractError, read_json, write_json_atomic
+from scientist_core.research.catalog import experiment_entry
 from scientist_core.research.models import ResearchBrief
 from scientist_core.research.planner import ResearchPlanner
 from scientist_core.research.protocol_management import ProtocolManagement
@@ -31,11 +32,15 @@ def design_fixture(question, dataset, metrics):
 
 def review_fixture(draft, executor):
     """为可执行测试返回逐项映射，供实际适配检查与冻结。"""
+    baseline, candidate = {"sklearn.iris.v1": ("classification.knn", "classification.scaled_knn"),
+                           "sklearn.wine.v1": ("classification.logistic", "classification.scaled_logistic")
+                           }.get(executor, ("original", "transformed"))
     return {"verdict": "APPROVED", "reason": "设计可检验原问题。", "issues": [],
             "execution_assessment": {"status": "SUPPORTED", "reason": "已登记配对比较。",
                 "executor_id": executor, "claims": {"effect": "C1"},
-                "sources": {"data": draft["sources"][0]["description"]},
-                "groups": {"A": "baseline", "B": "candidate"},
+                "sources": {"data": {"role": "primary_dataset", "ref": draft["sources"][0]["description"]}},
+                "groups": {"A": {"role": "baseline", "method_ref": baseline, "configuration": {}, "source_refs": ["data"]},
+                           "B": {"role": "candidate", "method_ref": candidate, "configuration": {}, "source_refs": ["data"]}},
                 "measurements": {m["id"]: m["id"] for m in draft["measurements"]}}}
 
 
@@ -137,7 +142,8 @@ def test_reviewer_cannot_drop_a_group_or_measurement():
     assessment = review_fixture(draft, "python.generated.v1")["execution_assessment"]
     supported = assess_mapping(draft, assessment, {"python.generated.v1"})
     spec = {"executor_id": "python.generated.v1", "primary_metric": "recall", "secondary_metrics": [],
-            "dataset_ref": "cohort"}
+            "dataset_ref": "cohort", "generated_plan": {"dataset": {"ref": "cohort"}},
+            "baseline_ref": "original", "method_ref": "transformed"}
     assert manifest_mismatch(spec, {"scientific_claims": [{"claim_id": "C1", "metric": "recall"}]},
                              supported, draft) == ["measurements"]
     draft["groups"].append({"id": "AB", "description": "Combined intervention"})
@@ -159,6 +165,134 @@ def test_review_keeps_science_and_machine_findings_separate(tmp_path):
                               "reason": "测试标签进入拟合"}], {})
     chat.assert_not_called()
     assert record["integrity_status"] == "BLOCKED"
+
+
+def test_source_roles_group_parameters_and_assets_at_freeze():
+    """核对辅助文件的实际挂载名、使用组、方法及参数；文献可以只参与科学审查。"""
+    executor = "python.generated.v1"
+    draft = design_fixture("How does a pretrained representation affect recall?", "cohort", ["recall"])
+    assessment = review_fixture(draft, executor)["execution_assessment"]
+    for key, role, ref in [("weights", "external_asset", "model.bin"), ("lexicon", "auxiliary_dataset", "terms.csv"),
+                           ("paper", "reference_material", "doi:example")]:
+        draft["sources"].append({"id": key, "description": ref, "role": role})
+        assessment["sources"][key] = {"role": role, "ref": ref}
+    assessment["sources"]["weights"]["revision"] = "v1"
+    assessment["groups"]["B"].update(source_refs=["data", "weights", "lexicon", "paper"],
+                                       configuration={"features": {"scale": 2}})
+    approved = assess_mapping(draft, assessment, {executor})
+    assert approved["status"] == "SUPPORTED"
+    spec = {"executor_id": executor, "primary_metric": "recall", "secondary_metrics": [], "dataset_ref": "cohort",
+            "baseline_ref": "original", "method_ref": "transformed", "generated_plan": {"dataset": {"ref": "cohort"},
+                "assets": [{"name": "model.bin", "revision": "v1"}, {"name": "terms.csv"}]},
+            "experimental_procedure": {"candidate": {"steps": [{"output": "features", "parameters": {"scale": 2},
+                 "input": ["training_fold", "assets/model.bin", "assets/terms.csv"]}]}}}
+    hypothesis = {"scientific_claims": [{"claim_id": "C1", "metric": "recall"}]}
+    assert not manifest_mismatch(spec, hypothesis, approved, draft)
+    altered = copy.deepcopy(spec)
+    altered["generated_plan"]["assets"][0]["revision"] = "v2"
+    altered["experimental_procedure"]["candidate"]["steps"][0].update(input=["training_fold"], parameters={"scale": 1})
+    altered["baseline_ref"] = "other"
+    assert set(manifest_mismatch(altered, hypothesis, approved, draft)) == {
+        "sources.weights", "groups.A.method_ref", "groups.B.configuration", "groups.B.source_refs"}
+    altered["generated_plan"]["assets"].pop()
+    assert "sources.lexicon" in manifest_mismatch(altered, hypothesis, approved, draft)
+    assert assess_mapping(draft, {**assessment, "executor_id": "sklearn.wine.v1"}, {"sklearn.wine.v1"})["status"] == "UNSUPPORTED"
+    assessment["sources"]["lexicon"]["role"] = "primary_dataset"
+    assert assess_mapping(draft, assessment, {executor})["status"] == "UNSUPPORTED"
+
+
+def test_shared_metric_preserves_separate_claim_rules_and_native_parameters():
+    """共享一次评分也能独立核对各条门槛，旧版审核继续按原有组别与数据绑定核验。"""
+    executor = "sklearn.iris.v1"
+    draft = design_fixture("Does scaling change accuracy?", "sklearn.iris", ["overall", "improvement"])
+    draft["claims"].append({"id": "larger_effect", "statement": "Gain exceeds the higher threshold."})
+    draft["measurements"][1]["claim_refs"] = ["larger_effect"]
+    assessment = review_fixture(draft, executor)["execution_assessment"]
+    assessment["groups"]["A"]["configuration"] = {"n_neighbors": 5}
+    assessment.update(measurements={"overall": "accuracy", "improvement": "accuracy"},
+                      claims={"effect": "C1", "larger_effect": "C2"})
+    assert assess_mapping(draft, assessment, {executor})["status"] == "UNSUPPORTED"
+    assessment["shared_measurement_reasons"] = {"accuracy": "Both claims use the same held-out cases and scorer."}
+    assert assess_mapping(draft, assessment, {executor})["status"] == "UNSUPPORTED"
+    assessment["claim_rules"] = {key: {"direction": "maximize", "minimum_effect": threshold}
+                                 for key, threshold in (("effect", 0.01), ("larger_effect", 0.05))}
+    approved = assess_mapping(draft, assessment, {executor})
+    assert approved["status"] == "SUPPORTED"
+    with_rules = copy.deepcopy(draft)
+    for claim in with_rules["claims"]:
+        claim["decision_rule"] = assessment["claim_rules"][claim["id"]]
+    implicit = {k: v for k, v in assessment.items() if k != "claim_rules"}
+    assert assess_mapping(with_rules, implicit, {executor})["claim_rules"] == approved["claim_rules"]
+    changed = {**implicit, "claim_rules": {"larger_effect": {"minimum_effect": 0.01}}}
+    assert assess_mapping(with_rules, changed, {executor})["status"] == "UNSUPPORTED"
+    spec = {"executor_id": executor, "primary_metric": "accuracy", "secondary_metrics": [], "dataset_ref": "sklearn.iris",
+            "baseline_ref": "classification.knn", "method_ref": "classification.scaled_knn"}
+    hypothesis = {"scientific_claims": [{"claim_id": local, "metric": "accuracy", **assessment["claim_rules"][key]}
+                                        for key, local in assessment["claims"].items()]}
+    assert not manifest_mismatch(spec, hypothesis, approved, draft)
+    hypothesis["scientific_claims"][1]["minimum_effect"] = 0.01
+    approved["groups"]["A"]["configuration"]["n_neighbors"] = 7
+    assert set(manifest_mismatch(spec, hypothesis, approved, draft)) == {"claims.C2.decision_rule", "groups.A.configuration"}
+
+
+def test_frozen_legacy_mapping_keeps_its_original_bindings():
+    draft = design_fixture("Does scaling change accuracy?", "sklearn.iris", ["accuracy"])
+    legacy = {"status": "SUPPORTED", "executor_id": "sklearn.iris.v1", "groups": {"A": "baseline", "B": "candidate"},
+              "sources": {"data": "sklearn.iris"}, "claims": {"effect": "C1"}, "measurements": {"accuracy": "accuracy"}}
+    hypothesis = {"scientific_claims": [{"claim_id": "C1", "metric": "accuracy"}]}
+    spec = {"executor_id": "sklearn.iris.v1", "primary_metric": "accuracy", "secondary_metrics": [], "dataset_ref": "sklearn.iris"}
+    assert not manifest_mismatch(spec, hypothesis, legacy, draft)
+    assert manifest_mismatch({**spec, "dataset_ref": "another"}, hypothesis, legacy, draft) == ["sources"]
+
+
+def test_reviewed_mapping_controls_experiment_freeze_and_native_worker(tmp_path):
+    """读取真正的科学审查版本；核对绑定、退修以及内置 Worker 的实际源码参数。"""
+    from scientist_core.research.worker_agent import WorkerError, prepare_implementation, source_for
+    from tests.test_research_manager import experiment, plan_fixture
+
+    executor = "sklearn.iris.v1"
+    draft = design_fixture("Does a different tree treatment improve accuracy?", "sklearn.iris", ["accuracy", "macro_f1"])
+    planner = Mock()
+    planner.design_scientific_protocol.return_value = {"scientific_protocol": draft}
+    review = review_fixture(draft, executor)
+    mapping = review["execution_assessment"]
+    mapping["claims"]["effect"] = "C3"
+    del mapping["groups"]["A"]["configuration"], mapping["groups"]["A"]["source_refs"]
+    method = "classification.decision_tree"
+    config = {"max_depth": 3}
+    mapping["groups"]["B"].update(method_ref=method, configuration=config)
+    calls = []
+
+    def reviewer(messages):
+        payload = json.loads(messages[-1]["content"])
+        calls.append(payload)
+        if payload["protocol_review_kind"] == "scientific":
+            assert "shared_measurement_reasons" in messages[0]["content"]
+            return review
+        return {"verdict": "APPROVED", "reason": "设计可检验。", "issues": []}
+
+    brief = ResearchBrief(draft["research_question"], "ML", {}, {})
+    protocol = ProtocolManagement(tmp_path, {"run_id": "research-001"}, {"question": brief.research_question}, reviewer, "fixture")
+    science = protocol.scientific(planner, brief, {"hypothesis_id": "H1"}, [], [experiment_entry(executor)])
+    ref = science_reference(science)
+    assert science["claim_registry"]["hypotheses"][0]["claims"][0]["claim_id"] == "H1-C3"
+    hypothesis = {**plan_fixture()["hypotheses"][0], "scientific_protocol_ref": ref,
+                  "scientific_claims": [{"claim_id": "C3", "metric": "accuracy"}]}
+    spec = {**experiment("PILOT", [42]), "executor_id": executor, "baseline_ref": "classification.knn",
+            "method_ref": method, "scientific_protocol_ref": ref}
+    assert protocol.experiment(spec, hypothesis, {}, [], [], None, [])["verdict"] == "APPROVED"
+    rejected = protocol.experiment({**spec, "method_ref": "classification.svc"}, hypothesis, {}, [], [], None, [])
+    assert rejected["execution_status"] == "BLOCKED"
+    assert calls[-1]["machine_findings"][0]["field"] == "groups.B.method_ref"
+    with pytest.raises(ContractError):
+        protocol.bind({"verdict": "APPROVED"}, {"verdict": "APPROVED"}, {**rejected, "verdict": "APPROVED"})
+    locked = {"candidate": config}
+    prepare_implementation(tmp_path, spec, locked_parameters=locked)
+    actual = read_json(tmp_path / "worker_implementation.json")["arms"]["candidate"]["parameters"]["params"]
+    assert actual["max_depth"] == 3
+    drift = {"baseline": source_for(spec["baseline_ref"]), "candidate": source_for(method)}
+    with pytest.raises(WorkerError, match="锁定的参数"):
+        prepare_implementation(tmp_path, spec, frozen_sources=drift, locked_parameters=locked)
 
 
 def test_protocol_wide_revision_keeps_history(tmp_path):

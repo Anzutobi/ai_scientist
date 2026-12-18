@@ -53,16 +53,36 @@ def parameter_options(method_ref: str) -> dict:
     return PARAMETER_OPTIONS.get(model_config(method_ref)["estimator"], {})
 
 
+def _preprocessing_only(baseline: dict, candidate: dict) -> bool:
+    """判断是否仅对比标准化，供清单审核与 Worker 使用同一组参数约束。"""
+    return (baseline["estimator"] == candidate["estimator"] and baseline["params"] == candidate["params"]
+            and baseline["standardize"] != candidate["standardize"])
+
+
+def check_registered_parameters(spec: dict, role: str, declared: dict) -> None:
+    """在冻结和实现时核对明确指定的参数与 Worker 实际支持的选择。"""
+    baseline = model_config(spec["baseline_ref"])
+    candidate = model_config(spec["method_ref"])
+    config = baseline if role == "baseline" else candidate
+    method = spec["baseline_ref"] if role == "baseline" else spec["method_ref"]
+    params = _validate_parameters(method, config, declared)
+    if (role == "baseline" or _preprocessing_only(baseline, candidate)) and params != config["params"]:
+        raise WorkerError("登记的基线或仅比较标准化的方案要求固定模型参数")
+    if "random_state" in declared and any(seed != declared["random_state"] for seed in spec["seeds"]):
+        raise WorkerError("模型随机种子由每次配对实验的 seed 指定")
+
+
 def prepare_implementation(directory: Path, spec: dict, chat: Callable | None = None,
-                           frozen_sources: dict[str, str] | None = None) -> None:
-    """要求模型为基线和候选设计源码，再逐组校验模型族与参数白名单。"""
+                           frozen_sources: dict[str, str] | None = None, *, locked_parameters: dict | None = None) -> None:
+    """生成并解析两组源码，在写入前核对已审科学协议锁定的参数。"""
     refs = {"baseline": spec["baseline_ref"], "candidate": spec["method_ref"]}
-    sources = {arm: source_for(ref) for arm, ref in refs.items()}
+    locked_parameters = locked_parameters or {}
+    for arm, parameters in locked_parameters.items():
+        check_registered_parameters(spec, arm, parameters)
+    sources = {arm: build_method_source(ref, locked_parameters.get(arm)) for arm, ref in refs.items()}
     task_type = spec.get("task_type", model_config(refs["baseline"])["task_type"])
     baseline, candidate = (model_config(refs[arm]) for arm in ("baseline", "candidate"))
-    preprocessing_only = (baseline["estimator"] == candidate["estimator"]
-                          and baseline["params"] == candidate["params"]
-                          and baseline["standardize"] != candidate["standardize"])
+    preprocessing_only = _preprocessing_only(baseline, candidate)
     provider = "registered_template"
     if frozen_sources is not None:
         sources = frozen_sources
@@ -76,7 +96,10 @@ def prepare_implementation(directory: Path, spec: dict, chat: Callable | None = 
                 "baseline_method": refs["baseline"], "candidate_method": refs["candidate"],
                 "baseline_ref": refs["baseline"], "baseline_template": sources["baseline"],
                 "method_ref": refs["candidate"], "candidate_template": sources["candidate"],
-                "candidate_parameter_options": {} if preprocessing_only else parameter_options(refs["candidate"]),
+                "candidate_parameter_options": {} if preprocessing_only else {
+                    k: v for k, v in parameter_options(refs["candidate"]).items()
+                    if k not in locked_parameters.get("candidate", {})},
+                "locked_parameters": locked_parameters,
             }, ensure_ascii=False)},
         ])
         change = response.get("protocol_change") if isinstance(response, dict) else None
@@ -94,6 +117,9 @@ def prepare_implementation(directory: Path, spec: dict, chat: Callable | None = 
         provider = "model"
 
     compiled = {arm: compile_source(sources[arm], ref, task_type) for arm, ref in refs.items()}
+    for arm, parameters in locked_parameters.items():
+        if any(compiled[arm]["params"].get(key) != value for key, value in parameters.items()):
+            raise WorkerError(f"{arm} 的实现改变了科学协议锁定的参数")
     if compiled["baseline"]["params"] != baseline["params"]:
         raise WorkerError("Worker 改动了登记基线")
     if preprocessing_only and compiled["candidate"]["params"] != baseline["params"]:

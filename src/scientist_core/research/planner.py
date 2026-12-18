@@ -233,6 +233,7 @@ PILOT_SYSTEM = """根据研究问题和所选假设比较可能的设计，选�
 """
 
 ML_MANIFEST_SYSTEM = """将已选方案编译为当前机器学习执行器的 Pilot 或确认执行清单。
+有 execution_mapping 时，各组沿用 method_ref、configuration 和 source_refs；使用辅助文件的步骤 input 写 assets/文件名。
 使用输入的实验目录选择 executor_id、dataset_ref、split_ref、baseline_ref、method_ref、evaluator_ref 和指标。
 在返回草案前，把 hypothesis.scientific_claims 中当前阶段的每一条主张映射到具体实验设计：
 其 metric 必须在 primary_metric 或 secondary_metrics 中，role=primary 的主张对应当前阶段 primary_metric，
@@ -886,7 +887,9 @@ class ResearchPlanner:
                     "不得通过删除预测、伪造指标或改变用户研究边界来绕过校验。"
                 )
             if self.scientific_review:
-                system_prompt += "\n按已审 scientific_protocol 和 execution_mapping 展开执行接口，保留主张 ID 映射、研究对象、组别、测量及判据。"
+                system_prompt += ("\n按已审 scientific_protocol 和 execution_mapping 展开执行接口，保留组别实际方法及配置；"
+                                  "按 sources 区分主数据和 generated_plan.assets，纯参考资料只作引用。"
+                                  "共享指标只登记一次，各科学主张按 claims 与 claim_rules 分别写入自己的判据。")
             system_prompt += skill_text
             payload = self._ask(system_prompt, context)
             raw_hypotheses = payload.get("hypotheses")

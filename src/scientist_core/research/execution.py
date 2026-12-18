@@ -94,12 +94,17 @@ class SupervisorAdapter:
         """运行配对训练，通过可信 Evaluator 和 ArtifactGate 交付结果。"""
         validate_artifact("experiment", spec)
         verify_binding(spec)
+        locked_parameters = {}
         if ref := spec.get("scientific_protocol_ref"):
             from .scientific_protocol import load_review
 
             if self.input_run is None:
-                raise ExecutionError("科学协议执行需要可核验的研究运行目录")
-            load_review(self.input_run, spec["hypothesis_id"], ref, research_id)
+                raise ExecutionError("FAILED_POLICY", "科学协议执行需要可核验的研究运行目录")
+            review = load_review(self.input_run, spec["hypothesis_id"], ref, research_id)
+            mapping = review["execution_assessment"]
+            if spec["executor_id"] != GENERATED and mapping.get("mapping_version") == 2:
+                locked_parameters = {group["role"]: group["configuration"] for group in mapping["groups"].values()
+                                     if group["configuration"]}
         backend = ExecutionBackend.for_executor(spec["executor_id"])
         if backend is ExecutionBackend.GENERATED_PYTHON:
             return self._execute_generated(research_id, spec, directory.resolve(), pilot_directory, metric_revision_directory)
@@ -139,7 +144,8 @@ class SupervisorAdapter:
                 self.collect(pilot_directory, read_json(pilot_directory / "experiment_spec.json"))
                 frozen = {arm: (pilot_directory / "code" / f"worker_{arm}.py").read_text(encoding="utf-8")
                           for arm in ("baseline", "candidate")}
-            prepare_implementation(directory, spec, implement if self.worker_chat else None, frozen)
+            prepare_implementation(directory, spec, implement if self.worker_chat else None, frozen,
+                                   locked_parameters=locked_parameters)
         except ValueError as exc:
             raise ExecutionError("FAILED_ENGINEERING", str(exc)) from exc
         self._prepare_cells(spec, directory)

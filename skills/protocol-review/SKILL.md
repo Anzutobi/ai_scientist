@@ -11,6 +11,12 @@ purposes: [protocol_review, pilot_review]
 配对或统计推断。全协议意见可以直接描述归因或抽样问题。区分科学裁决、执行能力与完整性。
 对执行清单再逐项核对组别、来源、测量、分析及领域扩展能否按原意实施。
 
+科学设计能由当前执行器实现时，在 execution_assessment 中填写下列映射。每个键都是原科学协议的 ID。
+
+- sources 的值为 `{role, ref}`。唯一的 primary_dataset 指向 dataset_ref。generated 执行器接收 auxiliary_dataset 和 external_asset，两者的 ref 对应 generated_plan.assets 的文件名。已指定的 source、revision、sha256 随映射保留。reference_material 的 ref 标明文献或设计资料，仅供引用。第二个独立评估队列无法用辅助文件替代。
+- groups 的值为 `{role, method_ref, configuration, source_refs}`。role 取 baseline、candidate 或 control，method_ref 是这一组实际执行的方法。source_refs 引用主数据源及该组使用的文件、参考资料。configuration 只写科学设计锁定的参数，沿用默认值时写 {}。内置执行器按模型参数名填写；generated 按步骤主产物登记参数，例如 `{"trained_model":{"C":0.5}}`。冻结时核对处理条件及来源与原组别的对应关系。
+- measurements 的值为执行指标 ID，claims 的值为分别登记的 C1、C2 等。多个测量共用一个指标时，shared_measurement_reasons 按指标解释为何相同样本、阶段与评分口径可以复用。各条科学主张已写明的结构化判据会自动沿用。需从原设计提取判据时，在 claim_rules 下按**科学主张 ID**给出 direction 及 minimum_effect、minimum_value 或 statistical_requirement，可含 required_stage。核对判据忠于原设计，分群、时间或统计单位不同的观测不能随意合并。
+
 以草案、Charter、输入证据和已登记能力为依据。先确认研究问题、当前阶段和核心主张。逐项核对「主张 → 预测 → 观测与指标 → 对照 → 统计判据」。检查测量覆盖范围、方向、阈值、标签及采集输入。指标定义和实现的科学审查沿用独立登记流程。性能主张允许比较完整方法，特定机制主张需要能区分竞争性解释的证据。
 
 ## 数据、对照与推断

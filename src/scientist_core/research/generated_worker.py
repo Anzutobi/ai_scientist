@@ -31,6 +31,7 @@ WORKER_PROMPT = """你是科研实验 Worker。针对 arm 写完整 Python 源�
 {"protocol_change":{"reason":"具体原因","field_path":"resource_budget.max_wall_seconds","proposed_value":240} }。字段路径和建议值必须精确，等待审理。
 只能使用控制器实际传入的本折 train_rows 和 test_rows；不要重复加载原始公开数据或自行替代已冻结的外层划分。实现 predict(train_rows, test_rows, seed, resources)。train_rows 的行格式 {"features":{...},"target":...}；
 test_rows 每行就是特征字典本身，例如 test_rows[0]["feature_0"]，没有外层 features 键。返回与 test_rows 顺序一致的 Python 标量或 JSON 结构列表。分类返回整数标签，回归返回有限数值。
+步骤 input 中的 assets/文件名 对应 resources["文件名"] 给出的只读文件路径，按本组已登记的用途读取。
 涉及少数类时逐折统计当前可见训练标签并按实验步骤选类。评分器的正类可能是多数类，禁止默认少数类是 1。
 applied_data_interventions 是控制器已在两臂输入中执行的处理，不得重复运行。
 聚类 train_rows 只有 features，返回每个 test_rows 样本的非负整数簇 ID。仅用训练划分拟合，采用冻结的距离。

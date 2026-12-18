@@ -277,7 +277,7 @@ def default_claim_aggregation(claims: Iterable[Mapping]) -> dict:
     return {"type": "all_required_claims", "required_claim_ids": identifiers}
 
 
-def scientific_claim_registry(draft: dict, frozen_at: str) -> dict:
+def scientific_claim_registry(draft: dict, frozen_at: str, claim_ids: dict | None = None) -> dict:
     """科学审查时登记开放观测，执行时另行绑定可核验的测量实现。"""
     claims = []
     hid = draft["hypothesis_id"]
@@ -285,7 +285,8 @@ def scientific_claim_registry(draft: dict, frozen_at: str) -> dict:
         plans = [{"observation_id": row["id"], "name": row["name"], "construct": row["construct"],
                   "operationalization": row["operationalization"], "required_for_claim": True,
                   "observation": row} for row in draft["measurements"] if source["id"] in row["claim_refs"]]
-        claims.append({"claim_id": f"{hid}-C{index}", "hypothesis_id": hid, "scientific_claim_id": source["id"],
+        local_id = claim_ids[source["id"]] if claim_ids is not None else f"C{index}"
+        claims.append({"claim_id": f"{hid}-{local_id}", "hypothesis_id": hid, "scientific_claim_id": source["id"],
                        "statement": source["statement"], "kind": "observation", "evidence_kind": "observation",
                        "evidence_tier": source.get("evidence_tier", "EXPLORATORY"),
                        "decision_scope": source.get("decision_scope", "EXPLORATORY_ONLY"),

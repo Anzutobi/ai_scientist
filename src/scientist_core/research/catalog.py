@@ -85,10 +85,10 @@ def model_config(method_ref: str) -> dict:
     return {**config, "standardize": bool(config.get("standardize"))}
 
 
-def build_method_source(method_ref: str) -> str:
-    """将登记方法序列化为默认构造表达式。"""
+def build_method_source(method_ref: str, parameters: dict | None = None) -> str:
+    """把登记方法和已核验的配置写入 Worker 构造模板。"""
     config = model_config(method_ref)
-    params = dict(config["params"])
+    params = {**config["params"], **(parameters or {})}
     arguments = ", ".join(f"{key}={value!r}" for key, value in params.items())
     expression = f"{config['estimator']}({arguments})"
     if config.get("standardize"):

@@ -26,6 +26,7 @@ triggers:
 PLAN 从问题和主张出发形成科学协议。根据实验单位、采样与推断目标选取比较、重复或观察方式。
 单组描述、多个干预、纵向观察或定性材料均可有适切的设计。说明来源未知之处及后续核实方法。
 EXP 按已审设计生成与执行器匹配的 ExperimentSpec。ProtocolManagement 独立审查，Supervisor 核验执行、评价和产物。
+有 execution_mapping 时，按原科学组别绑定实际方法和已约定的配置。把辅助数据和外部资源登记为 assets，在使用文件的组别步骤 input 中写 assets/文件名。保留每条 Claim 的判据，共享的指标只登记一次。
 Claim Evidence 用核验结果判断预登记主张。字段、步骤、允许的操作和门禁以 Schema、Protocol
 Compiler 与审稿反馈为准；不得虚构当前 Worker 不支持的步骤、接口或产物。
 
