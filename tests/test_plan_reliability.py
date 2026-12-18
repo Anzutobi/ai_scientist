@@ -3,9 +3,13 @@
 
 from __future__ import annotations
 
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -13,6 +17,7 @@ sys.path.insert(0, str(ROOT))
 
 from scientist_core.contracts.loader import ContractError, validate_artifact
 from scientist_core.research.catalog import CATALOG
+from scientist_core.research.innovation import screen_innovation_novelty
 from scientist_core.research.intent import EXPERIMENTAL
 from scientist_core.research.models import ResearchBrief
 from scientist_core.research.planner import (
@@ -21,6 +26,7 @@ from scientist_core.research.planner import (
     _best_optimization_idea_id,
     _idea_duplicate_level,
 )
+from scientist_core.research.protocol_management import ProtocolManagement
 from scientist_core.research.resources import GENERATED
 from tests.test_research_planner import (
     optimization_cards,
@@ -279,6 +285,184 @@ class PlanMinimalMockFlowTests(unittest.TestCase):
         validate_artifact("hypothesis", result)
         self.assertEqual(result["hypothesis_id"], "H2")
         self.assertEqual(planner.calls, 3)
+
+
+ABSTRACT = "The method uses calibrated confidence for tabular classification."
+
+
+def _relevance_item(identifier: str, relevance: str = "HIGH") -> dict:
+    return {
+        "paper_id": identifier,
+        "relevance": relevance,
+        "reason": "The paper compares a nearby mechanism and task setting.",
+        "core_mechanism": {"value": "Calibrated confidence", "quote": "uses calibrated confidence",
+                           "source": "abstract", "quote_verified": True},
+        "task_setting": None,
+        "contribution": None,
+        "limitations": None,
+        "full_text_needed": True,
+    }
+
+
+def _relevance_brief() -> ResearchBrief:
+    return ResearchBrief("提高小样本表格分类的表现。", "machine-learning", {"max_wall_minutes": 20}, {})
+
+
+def _relevance_hypothesis() -> dict:
+    return {"hypothesis_id": "H1", "claim": "Calibrated confidence improves tabular classification.",
+            "mechanism": "Use calibration to filter noisy labels."}
+
+
+class RelevanceCoverageTests(unittest.TestCase):
+    def test_partial_coverage_retries_only_missing_papers_with_explicit_ids(self):
+        papers = [{"paper_id": "P1", "title": "One", "abstract": ABSTRACT},
+                  {"paper_id": "P2", "title": "Two", "abstract": ABSTRACT}]
+        responses = iter([
+            {"paper_assessments": [_relevance_item("P1")]},
+            {"paper_assessments": [_relevance_item("P2")]},
+        ])
+        payloads = []
+
+        def respond(messages):
+            payloads.append(json.loads(messages[-1]["content"]))
+            return next(responses)
+
+        planner = ResearchPlanner(respond)
+        result = planner.assess_innovation_evidence(
+            _relevance_brief(), _relevance_hypothesis(), papers,
+        )
+        self.assertEqual(planner.calls, 2)
+        self.assertEqual(payloads[1]["missing_paper_ids"], ["P2"])
+        self.assertEqual([paper["paper_id"] for paper in payloads[1]["papers"]], ["P2"])
+        self.assertEqual({row["paper_id"] for row in result}, {"P1", "P2"})
+
+    def test_unresolved_paper_after_targeted_retry_is_degraded_not_hard_failure(self):
+        papers = [{"paper_id": "P1", "title": "One", "abstract": ABSTRACT},
+                  {"paper_id": "P2", "title": "Two", "abstract": ABSTRACT}]
+        responses = iter([
+            {"paper_assessments": [_relevance_item("P1")]},
+            {"paper_assessments": []},
+        ])
+        planner = ResearchPlanner(lambda _: next(responses))
+        result = planner.assess_innovation_evidence(
+            _relevance_brief(), _relevance_hypothesis(), papers,
+        )
+        self.assertEqual(planner.calls, 2)
+        by_id = {row["paper_id"]: row for row in result}
+        self.assertIsNotNone(by_id["P1"]["core_mechanism"])
+        self.assertEqual(by_id["P2"]["relevance"], "MEDIUM")
+        self.assertIsNone(by_id["P2"]["core_mechanism"])
+        self.assertTrue(by_id["P2"]["full_text_needed"])
+        self.assertIn("未覆盖", by_id["P2"]["reason"])
+
+
+class PlanningOverheadTests(unittest.TestCase):
+    def test_screen_skips_full_text_call_when_deep_read_already_filled_fields(self):
+        class Protocol:
+            def search_related_works(self, query):
+                return {"status": "FOUND", "query": query}, [{
+                    "paper_id": "P1", "title": "Related method", "abstract": ABSTRACT,
+                    "source_url": "https://example.org/paper",
+                }]
+
+            def deep_read_related_works(self, papers, *, limit=2):
+                paper = papers[0]
+                return [{**paper, "deep_read_status": "ok",
+                         "full_text_sections": [{"name": "Method", "text": "Full method text."}],
+                         "full_text_fields": {
+                             "methods": [{"value": "Calibrated confidence", "quote": "uses calibrated confidence",
+                                          "locator": "section:Method", "evidence_level": "FULLTEXT_QUOTED"}],
+                             "datasets": [{"value": "Tabular classification", "quote": "tabular classification",
+                                           "locator": "section:Experiments", "evidence_level": "FULLTEXT_QUOTED"}],
+                             "reported_results": [{"value": "Improved confidence calibration",
+                                                   "quote": "improves confidence calibration",
+                                                   "locator": "section:Results", "evidence_level": "FULLTEXT_QUOTED"}],
+                         }}]
+
+        class Planner:
+            def __init__(self):
+                self.full_text_calls = 0
+
+            def plan_innovation_search_queries(self, brief, hypothesis, *, supplementary=False):
+                return ["query one", "query two", "query three"]
+
+            def assess_innovation_evidence(self, brief, hypothesis, papers):
+                return [{"paper_id": paper["paper_id"], "relevance": "HIGH",
+                         "reason": "The work covers a nearby mechanism and task.",
+                         "core_mechanism": None, "task_setting": None, "contribution": None,
+                         "limitations": None, "full_text_needed": True} for paper in papers]
+
+            def assess_innovation_full_text(self, brief, hypothesis, papers):
+                self.full_text_calls += 1
+                raise AssertionError("deep-read fields already cover all required novelty fields")
+
+            def review_innovation_novelty(self, brief, hypothesis, references, evidence, synthesis,
+                                          iteration, *, queries=(), paper_assessments=(),
+                                          evidence_status="INSUFFICIENT"):
+                self.status = evidence_status
+                return {"decision": "PROVISIONAL_PASS", "similarity_score": 0.2,
+                        "comments": "The known work does not cover the specified mechanism.",
+                        "evidence_refs": [], "evidence_status": evidence_status,
+                        "paper_assessments": list(paper_assessments),
+                        "comparison": {"closest_work": ["P1"],
+                                       "mechanism_overlap": "The methods share broad calibration.",
+                                       "problem_solved": "The prior work addresses calibration.",
+                                       "research_gap": "A tabular selection gap remains.",
+                                       "difference_is_only_combination": False,
+                                       "no_meaningful_gap": False,
+                                       "distinguishing_experiment": "Compare selection thresholds.",
+                                       "reasoning": "The mechanism differs in how labels are filtered."}}
+
+        planner = Planner()
+        result = screen_innovation_novelty(
+            _relevance_brief(), _relevance_hypothesis(), planner, Protocol(), [], {}, 1,
+        )
+        self.assertEqual(planner.full_text_calls, 0)
+        self.assertEqual(planner.status, "SUFFICIENT")
+        self.assertEqual(result["decision"], "PROVISIONAL_PASS")
+
+    def test_protocol_caches_repeated_related_work_search_and_deep_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            protocol = ProtocolManagement(Path(tmp), {"run_id": "run-1"}, {}, lambda _: {}, "model")
+            paper = SimpleNamespace(
+                title="Related Method", url="https://example.org/paper", doi="10.1/x",
+                source="openalex", year=2024, venue="Venue", publication_type="article",
+                html_url="https://example.org/html", pdf_url="", abstract="Short abstract.",
+            )
+            search_result = SimpleNamespace(sources=("openalex",), errors={}, papers=[paper])
+            with patch("scientist_core.research.protocol_management.remaining_seconds", return_value=60), \
+                 patch("scientist_core.research.protocol_management.search_all",
+                       return_value=search_result) as search:
+                first = protocol.search_related_works("minority stability selection")
+                second = protocol.search_related_works("  minority   stability selection ")
+            self.assertEqual(search.call_count, 1)
+            self.assertEqual(second[1][0]["paper_id"], first[1][0]["paper_id"])
+            first[1].clear()
+            self.assertEqual(len(second[1]), 1)
+
+            record = SimpleNamespace(
+                paper_key="doi:10.1/x", title="Related Method", url="https://example.org/paper",
+                status="ok", provider="llm", methods=["Calibrated confidence"], baselines=[],
+                datasets=["Tabular classification"], metrics=[], reported_results=[],
+                experimental_design=[], useful_methods=[], limitations=[],
+                sections=[{"name": "Method", "text": "Full method text."}], error=None,
+                field_evidence=[{"field": "methods", "value": "Calibrated confidence",
+                                 "quote": "uses calibrated confidence", "locator": "section:Method"}],
+                fulltext_url="https://example.org/fulltext",
+            )
+            with patch("scientist_core.research.protocol_management.remaining_seconds", return_value=60), \
+                 patch("scientist_core.research.protocol_management.deep_read",
+                       return_value=record) as reader:
+                first_rows = protocol.deep_read_related_works(
+                    [{"paper_id": "review-1", "title": "Related Method", "doi": "10.1/x"}],
+                )
+                second_rows = protocol.deep_read_related_works(
+                    [{"paper_id": "review-2", "title": "Related Method", "doi": "10.1/x"}],
+                )
+            self.assertEqual(reader.call_count, 1)
+            self.assertEqual(first_rows[0]["paper_id"], "review-1")
+            self.assertEqual(second_rows[0]["paper_id"], "review-2")
+            self.assertEqual(second_rows[0]["deep_read_status"], "ok")
 
 
 if __name__ == "__main__":

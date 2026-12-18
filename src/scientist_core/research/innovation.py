@@ -779,12 +779,21 @@ def screen_innovation_novelty(
                                           **({"locator": fact["locator"]} if fact.get("locator") else {})}
     full_text_assessor = getattr(planner, "assess_innovation_full_text", None)
     if fulltext_records and callable(full_text_assessor):
-        for item in full_text_assessor(brief, hypothesis, fulltext_records):
-            assessment = next((row for row in assessments if row.get("paper_id") == item.get("paper_id")), None)
-            if assessment is not None:
-                for field in ("core_mechanism", "task_setting", "contribution", "limitations"):
-                    if item.get(field) and not assessment.get(field):
-                        assessment[field] = item[field]
+        required_fields = ("core_mechanism", "task_setting", "contribution")
+        incomplete = []
+        for record in fulltext_records:
+            assessment = next((row for row in assessments
+                               if row.get("paper_id") == record.get("paper_id")), None)
+            if (assessment is not None and record.get("full_text_sections")
+                    and any(not assessment.get(field) for field in required_fields)):
+                incomplete.append(record)
+        if incomplete:
+            for item in full_text_assessor(brief, hypothesis, incomplete):
+                assessment = next((row for row in assessments if row.get("paper_id") == item.get("paper_id")), None)
+                if assessment is not None:
+                    for field in ("core_mechanism", "task_setting", "contribution", "limitations"):
+                        if item.get(field) and not assessment.get(field):
+                            assessment[field] = item[field]
     relevant = [item for item in assessments if item.get("relevance") in {"HIGH", "MEDIUM"}]
     comparison_ready = [item for item in relevant if all(item.get(field) for field in
                         ("core_mechanism", "task_setting", "contribution"))]

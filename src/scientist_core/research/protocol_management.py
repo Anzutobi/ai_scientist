@@ -1,6 +1,7 @@
 """协议硬规则、独立审稿与版本记录。由 Manager 决定哪个已审版本生效。"""
 from __future__ import annotations
 
+from copy import deepcopy
 import hashlib
 import time
 import json
@@ -312,6 +313,8 @@ class ProtocolManagement:
         """绑定任务上下文，审核与 Planner 共用模型费用和时间预算。"""
         self.root, self.state, self.task, self.chat, self.model = root, state, task, chat, model
         self.charter_path = root / "research" / "protocols" / "charter-v001.json"
+        self._search_cache: dict[str, tuple[dict, list[dict]]] = {}
+        self._deep_read_cache: dict[str, dict] = {}
 
     def scientific(self, planner, brief, hypothesis, evidence, entries, *, amends=None) -> dict:
         """PLAN 先保存科学设计并独立审查，技术映射失败时保留原稿。"""
@@ -1913,12 +1916,26 @@ class ProtocolManagement:
 
     def search_related_works(self, query: str) -> tuple[dict, list[dict]]:
         """为创新创意复用 OpenAlex、arXiv 和 Crossref 的限量学术检索。"""
-        return self._search(query)
+        key = " ".join(str(query).split()).casefold()
+        cached = self._search_cache.get(key)
+        if cached is not None:
+            return deepcopy(cached)
+        result = self._search(query)
+        if result[0].get("status") in {"FOUND", "NO_RESULTS"}:
+            self._search_cache[key] = deepcopy(result)
+        return result
 
     def deep_read_related_works(self, papers: list[dict], *, limit: int = 2) -> list[dict]:
         """按新颖性证据缺口深读最相关论文，并只返回全文原句核验后的字段证据。"""
         results = []
+        cache_fields = ("deep_read_status", "deep_read_provider", "deep_read_url", "deep_read_error",
+                        "full_text_sections", "full_text_fields", "full_text_unknown_fields")
         for paper in papers[:max(0, min(limit, 2))]:
+            key = _related_work_cache_key(paper)
+            cached = self._deep_read_cache.get(key) if key else None
+            if cached is not None:
+                results.append({**paper, **deepcopy(cached)})
+                continue
             remaining = remaining_seconds(self.state, self.task)
             if remaining < 5:
                 break
@@ -1934,11 +1951,26 @@ class ProtocolManagement:
                 chat=self.chat, use_llm=True, timeout=min(30, remaining / 4),
             )
             enriched = build_paper_evidence(record)
-            results.append({**paper, "deep_read_status": record.status,
-                            "deep_read_provider": record.provider,
-                            "deep_read_url": record.fulltext_url,
-                            "deep_read_error": record.error,
-                            "full_text_sections": record.sections,
-                            "full_text_fields": enriched["fields"],
-                            "full_text_unknown_fields": enriched["unknown_fields"]})
+            row = {**paper, "deep_read_status": record.status,
+                   "deep_read_provider": record.provider,
+                   "deep_read_url": record.fulltext_url,
+                   "deep_read_error": record.error,
+                   "full_text_sections": record.sections,
+                   "full_text_fields": enriched["fields"],
+                   "full_text_unknown_fields": enriched["unknown_fields"]}
+            if record.status == "ok" and key:
+                self._deep_read_cache[key] = {field: deepcopy(row[field]) for field in cache_fields}
+            results.append(row)
         return results
+
+
+def _related_work_cache_key(paper: Mapping) -> str:
+    """用 DOI、标题或来源 URL 识别同一篇近邻论文，避免重复深读。"""
+    doi = str(paper.get("doi") or "").strip().casefold()
+    if doi:
+        return f"doi:{doi}"
+    title = " ".join(re.findall(r"[^\W_]+", str(paper.get("title") or "").casefold(), flags=re.UNICODE))
+    if title:
+        return f"title:{title}"
+    url = str(paper.get("source_url") or paper.get("url") or "").strip()
+    return f"url:{url}" if url else ""

@@ -1140,9 +1140,69 @@ class ResearchPlanner:
         rows = [dict(row) for row in papers]
         if not rows:
             return []
+        by_id = {row.get("paper_id"): row for row in rows}
+        fields = ("core_mechanism", "task_setting", "contribution", "limitations")
+
+        def paper_payload(paper: Mapping[str, Any]) -> dict:
+            return ({key: paper.get(key) for key in
+                     ("paper_id", "source_evidence_id", "title", "year", "venue", "abstract", "source", "url")}
+                    | {"verified_full_text_fields": paper.get("verified_full_text_fields", {})})
+
+        def normalize(values: Any) -> tuple[list[dict], set[str]]:
+            if not isinstance(values, list):
+                return [], set()
+            normalized, invalid, seen = [], set(), set()
+            for item in values:
+                if not isinstance(item, dict) or item.get("paper_id") not in by_id:
+                    continue
+                paper_id = item["paper_id"]
+                if paper_id in seen:
+                    continue
+                if (item.get("relevance") not in {"HIGH", "MEDIUM", "LOW"}
+                        or not isinstance(item.get("reason"), str) or len(item["reason"].strip()) < 8
+                        or type(item.get("full_text_needed")) is not bool):
+                    invalid.add(paper_id)
+                    continue
+                seen.add(paper_id)
+                paper = by_id[paper_id]
+                abstract = _normalized_quote_source(str(paper.get("abstract") or ""))
+                paper_fields = {}
+                for field in fields:
+                    declared = item.get(field)
+                    if not isinstance(declared, dict):
+                        paper_fields[field] = None
+                        continue
+                    value, quote = declared.get("value"), declared.get("quote")
+                    abstract_quote = (isinstance(quote, str) and len(quote.strip()) >= 12
+                                      and _normalized_quote_source(quote) in abstract)
+                    prior_full_text = (paper.get("verified_full_text_fields") or {}).get(field)
+                    full_text_quote = (
+                        isinstance(quote, str) and isinstance(prior_full_text, list)
+                        and any(isinstance(prior, Mapping)
+                                and _normalized_quote_source(quote) == _normalized_quote_source(
+                                    str(prior.get("quote", "")))
+                                for prior in prior_full_text)
+                    )
+                    if (not isinstance(value, str) or len(value.strip()) < 1
+                            or not isinstance(quote, str) or len(quote.strip()) < 12
+                            or not (abstract_quote or full_text_quote)):
+                        paper_fields[field] = None
+                        continue
+                    paper_fields[field] = {"value": value.strip(), "quote": quote.strip(),
+                                           "source": "abstract" if abstract_quote else "full_text",
+                                           "quote_verified": True}
+                normalized.append({"paper_id": paper_id,
+                                   "source_evidence_id": paper.get("source_evidence_id"),
+                                   "relevance": item["relevance"],
+                                   "reason": item["reason"].strip(), **paper_fields,
+                                   "full_text_needed": item["full_text_needed"]})
+            return normalized, invalid
+
         result = self._ask(
             INNOVATION_GUIDANCE + "\n逐篇评估检索结果与 Idea 的相关性。HIGH 表示可能覆盖核心机制或相同任务，"
             "MEDIUM 表示相邻机制/设定值得核对，LOW 表示只有宽泛主题词重合。"
+            "每篇输入论文必须且只能返回一条 paper_assessments，不得省略、合并或改换 paper_id；"
+            "即使摘要为空或信息不足，也要返回 LOW 或 MEDIUM 并说明理由。"
             "只使用每篇提供的标题、摘要、元数据和 verified_full_text_fields。抽取 core_mechanism、task_setting、"
             "contribution、limitations 时，每个非空字段都必须附带对应来源的逐字 quote；"
             "全文字段的 quote 必须逐字匹配 verified_full_text_fields 中同字段的 quote。"
@@ -1151,56 +1211,53 @@ class ResearchPlanner:
             "不根据标题猜论文贡献。只返回 paper_assessments 数组，每项含 paper_id、relevance、reason、"
             "core_mechanism、task_setting、contribution、limitations、full_text_needed。",
             {"research_question": brief.research_question, "idea": dict(hypothesis),
-             "papers": [{key: row.get(key) for key in
-                         ("paper_id", "source_evidence_id", "title", "year", "venue", "abstract", "source", "url")}
-                        | {"verified_full_text_fields": row.get("verified_full_text_fields", {})}
-                        for row in rows]},
+             "papers": [paper_payload(row) for row in rows]},
         )
-        assessments = result.get("paper_assessments")
-        by_id = {row.get("paper_id"): row for row in rows}
-        if not isinstance(assessments, list):
-            raise PlannerError("相关性审核缺少 paper_assessments 数组")
-        normalized = []
-        seen = set()
-        for item in assessments:
-            if (not isinstance(item, dict) or item.get("paper_id") not in by_id
-                    or item["paper_id"] in seen
-                    or item.get("relevance") not in {"HIGH", "MEDIUM", "LOW"}
-                    or not isinstance(item.get("reason"), str) or len(item["reason"].strip()) < 8
-                    or type(item.get("full_text_needed")) is not bool):
+        raw = result.get("paper_assessments")
+        response_error = None
+        if not isinstance(raw, list):
+            response_error = "上一轮响应缺少 paper_assessments 数组"
+            raw = []
+        normalized, invalid_ids = normalize(raw)
+        covered = {item["paper_id"] for item in normalized}
+        missing_ids = [paper_id for paper_id in by_id if paper_id not in covered]
+        if missing_ids:
+            feedback = ("；无效条目论文：" + ", ".join(sorted(str(item) for item in invalid_ids))
+                        if invalid_ids else "")
+            retry_result = self._ask(
+                INNOVATION_GUIDANCE + "\n上一轮相关性评估未覆盖以下论文："
+                + ", ".join(str(pid) for pid in missing_ids) + "。"
+                "本轮只评估 missing_paper_ids 中列出的论文，每篇必须且只能返回一条有效评估；"
+                "paper_id 必须原样返回，不得省略、合并或改换。即使摘要为空或信息不足，"
+                "也要返回 LOW 或 MEDIUM 并说明理由。抽取 core_mechanism、task_setting、contribution、"
+                "limitations 时，每个非空字段必须附带对应摘要或 verified_full_text_fields 的逐字 quote；"
+                "无来源支持设为 null，full_text_needed 为布尔值。"
+                + (response_error or ("上一轮已覆盖论文：" + ", ".join(sorted(str(pid) for pid in covered)) + feedback)),
+                {"research_question": brief.research_question, "idea": dict(hypothesis),
+                 "missing_paper_ids": [str(pid) for pid in missing_ids],
+                 "already_covered_paper_ids": sorted(str(pid) for pid in covered),
+                 "invalid_paper_ids": sorted(str(pid) for pid in invalid_ids),
+                 "papers": [paper_payload(by_id[paper_id]) for paper_id in missing_ids]},
+            )
+            retry_assessments = retry_result.get("paper_assessments")
+            if isinstance(retry_assessments, list):
+                retry_normalized, _ = normalize(retry_assessments)
+                for item in retry_normalized:
+                    if item["paper_id"] not in covered:
+                        normalized.append(item)
+                        covered.add(item["paper_id"])
+        for paper_id, paper in by_id.items():
+            if paper_id in covered:
                 continue
-            seen.add(item["paper_id"])
-            paper = by_id[item["paper_id"]]
-            abstract = _normalized_quote_source(str(paper.get("abstract") or ""))
-            fields = {}
-            for field in ("core_mechanism", "task_setting", "contribution", "limitations"):
-                declared = item.get(field)
-                if not isinstance(declared, dict):
-                    fields[field] = None
-                    continue
-                value, quote = declared.get("value"), declared.get("quote")
-                abstract_quote = (isinstance(quote, str) and len(quote.strip()) >= 12
-                                  and _normalized_quote_source(quote) in abstract)
-                prior_full_text = next((row.get("verified_full_text_fields", {}).get(field)
-                                        for row in [paper] if row.get("verified_full_text_fields", {}).get(field)), None)
-                full_text_quote = (isinstance(quote, str) and isinstance(prior_full_text, list)
-                                   and any(_normalized_quote_source(quote) == _normalized_quote_source(
-                                       item.get("quote", "")) for item in prior_full_text))
-                if (not isinstance(value, str) or len(value.strip()) < 1
-                        or not isinstance(quote, str) or len(quote.strip()) < 12
-                        or not (abstract_quote or full_text_quote)):
-                    fields[field] = None
-                    continue
-                fields[field] = {"value": value.strip(), "quote": quote.strip(),
-                                 "source": "abstract" if abstract_quote else "full_text",
-                                 "quote_verified": True}
-            normalized.append({"paper_id": item["paper_id"],
+            # 重试后仍无法核验的论文不再让整个 PLAN 硬失败，但明确标为待核实，
+            # 不假定为低相关，也不允许其结果单独支撑重复裁定。
+            normalized.append({"paper_id": paper_id,
                                "source_evidence_id": paper.get("source_evidence_id"),
-                               "relevance": item["relevance"],
-                               "reason": item["reason"].strip(), **fields,
-                               "full_text_needed": item["full_text_needed"]})
-        if {item["paper_id"] for item in normalized} != {row.get("paper_id") for row in rows}:
-            raise PlannerError("相关性检查未覆盖全部检索论文，不能据此进行新颖性裁定")
+                               "relevance": "MEDIUM",
+                               "reason": "相关性评估重试后仍未覆盖该论文，已保留为待核实项，不能据此判断重复。",
+                               "core_mechanism": None, "task_setting": None,
+                               "contribution": None, "limitations": None,
+                               "full_text_needed": True})
         return normalized
 
     def assess_innovation_full_text(
