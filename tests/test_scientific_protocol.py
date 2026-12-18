@@ -327,3 +327,79 @@ def test_protocol_wide_revision_keeps_history(tmp_path):
     final = read_json(tmp_path / "H1/protocols/scientific-v002.json")
     assert final["resolutions"][0]["issue_id"] == "sampling"
     assert read_json(tmp_path / "H1/protocols/scientific-v001.json")["scientific_verdict"] == "NEEDS_REVISION"
+
+
+def test_resource_feasibility_accepts_many_groups_without_role_mapping():
+    """四组和未登记方法不再因固定角色或目录缺失而被拒绝。"""
+    draft = design_fixture("Does a combined augmentation improve recall?", "sklearn.iris", ["recall"])
+    draft["groups"].extend([
+        {"id": "C", "description": "Augmentation A"},
+        {"id": "D", "description": "Combined augmentation"},
+    ])
+    assessment = {"status": "FEASIBLE", "reason": "四组共享同一划分，Worker 可自行实现两种增强。",
+                  "estimates": {"wall_seconds": 120, "memory_gb": 2, "disk_gb": 1,
+                                "cpu_cores": 2, "gpu": "none"}}
+    budget = {"max_cpu_cores": 4, "max_memory_gb": 8, "max_disk_gb": 20, "max_gpu_count": 0}
+    approved = assess_mapping(draft, assessment, {"python.generated.v1"}, budget=budget)
+    assert approved["status"] == "FEASIBLE"
+    for status in ("HIGH_COMPLEXITY", "NEEDS_ENVIRONMENT"):
+        assert assess_mapping(draft, {**assessment, "status": status},
+                              {"python.generated.v1"}, budget=budget)["status"] == status
+
+
+def test_resource_budget_is_computed_by_program():
+    """预算超限由程序按资源数字判定，复杂度判断本身不阻断。"""
+    draft = design_fixture("How much memory does the experiment need?", "sklearn.iris", ["accuracy"])
+    assessment = {"status": "FEASIBLE", "reason": "实现简单。",
+                  "estimates": {"wall_seconds": 60, "memory_gb": 16, "disk_gb": 1,
+                                "cpu_cores": 2, "gpu": "none"}}
+    budget = {"max_cpu_cores": 4, "max_memory_gb": 8, "max_disk_gb": 20, "max_gpu_count": 0}
+    blocked = assess_mapping(draft, assessment, {"python.generated.v1"}, budget=budget)
+    assert blocked["status"] == "RESOURCE_BLOCKED"
+    assert "内存" in blocked["reason"]
+    within = {**assessment, "estimates": {**assessment["estimates"], "memory_gb": 4}}
+    assert assess_mapping(draft, within, {"python.generated.v1"}, budget=budget)["status"] == "FEASIBLE"
+    missing = {"status": "FEASIBLE", "reason": "尚未估算。"}
+    assert assess_mapping(draft, missing, {"python.generated.v1"}, budget=budget)["status"] == "NEEDS_CLARIFICATION"
+    downgraded = assess_mapping(draft, {**within, "status": "RESOURCE_BLOCKED"},
+                                {"python.generated.v1"}, budget=budget)
+    assert downgraded["status"] == "HIGH_COMPLEXITY"
+
+
+def test_scientific_review_receives_complete_hypothesis_and_resource_status(tmp_path):
+    """科学审查依据完整假设，无需固定执行角色映射也能生成 Claim Registry。"""
+    draft = design_fixture("What is the model weight norm after training?", "sklearn.iris", ["model_weight_norm"])
+    draft["groups"].append({"id": "C", "description": "Second augmentation"})
+    planner = Mock()
+    planner.design_scientific_protocol.return_value = {"scientific_protocol": draft}
+    seen = []
+
+    def reviewer(messages):
+        payload = json.loads(messages[-1]["content"])
+        seen.append(payload)
+        return {"verdict": "APPROVED", "reason": "资源足以尝试四组实验。", "issues": [],
+                "execution_assessment": {
+                    "status": "FEASIBLE", "reason": "Worker 可生成实现并保存权重张量。",
+                    "estimates": {"wall_seconds": 180, "memory_gb": 2, "disk_gb": 2,
+                                  "cpu_cores": 2, "gpu": "none"}}}
+
+    hypothesis = {
+        "hypothesis_id": "H1",
+        "scientific_claims": [{"claim_id": "C1", "metric": "model_weight_norm", "direction": "maximize",
+                               "required_stage": "CONFIRMATION", "minimum_effect": 0.01}],
+        "metric_needs": [{"need_id": "model_weight_norm_need", "construct": "模型参数规模"}],
+        "metric_definition_proposals": [{"metric_id": "model_weight_norm",
+                                         "data_acquisition_requirements": [{"observation": "model_parameters"}]}],
+        "generated_plan": {"compute_requirements": {"wall_seconds": 180, "memory_gb": 2, "disk_gb": 2,
+                                                    "cpu_cores": 2, "gpu": "none"}},
+    }
+    brief = ResearchBrief(draft["research_question"], "ML",
+                          {"max_cpu_cores": 4, "max_memory_gb": 8, "max_disk_gb": 20, "max_gpu_count": 0}, {})
+    protocol = ProtocolManagement(tmp_path, {"run_id": "research-001"},
+                                  {"question": brief.research_question, "budget": {}, "constraints": {}},
+                                  reviewer, "fixture")
+    record = protocol.scientific(planner, brief, hypothesis, [], [])
+    assert record["execution_status"] == "FEASIBLE"
+    assert record["execution_assessment"]["estimates"]["memory_gb"] == 2
+    assert seen[-1]["context"]["hypothesis"]["metric_definition_proposals"][0]["metric_id"] == "model_weight_norm"
+    assert record["claim_registry"]["hypotheses"][0]["claims"][0]["claim_id"] == "H1-C1"

@@ -35,7 +35,7 @@ from ..research.layout import hypothesis_directory
 from ..research.models import ResearchBrief
 from ..research.planner import PlannerError, ResearchPlanner
 from ..research.protocol_management import ProtocolManagement, digest
-from ..research.scientific_protocol import DesignPending
+from ..research.scientific_protocol import DesignPending, science_reference
 from .base import Check, GateResult, StageContext
 from .plan import (_build_deep_read_request, _build_request, _read_deep_reads,
                    _read_json_if_exists, _read_jsonl, _remaining_slots)
@@ -87,8 +87,10 @@ class ResearchPlanStage:
         hypothesis_path = plan_dir / "hypothesis_pool.jsonl"
         plan_path = plan_dir / "research_plan.v1.json"
         resume_ideas = mode in CARD_SELECTION_MODES | {INNOVATION} and idea_path.is_file()
-        legacy_plan = not resume_ideas and (hypothesis_path.is_file() or plan_path.is_file()
-                                            or (ctx.run_dir / WORKFLOW_PATH).is_file())
+        # 科学协议版本下，仅存在假设池且尚未冻结研究计划时是等待科学审查的检查点，不是旧版计划。
+        legacy_plan = not resume_ideas and (
+            plan_path.is_file() or (ctx.run_dir / WORKFLOW_PATH).is_file()
+            or (hypothesis_path.is_file() and not scientific))
         select_from_cards = mode in CARD_SELECTION_MODES and not legacy_plan
         idea_artifacts = []
         budget = ctx.task["budget"]
@@ -214,12 +216,9 @@ class ResearchPlanStage:
                 return _innovation_plan(ctx, plan_dir, brief, planner, protocol, self.supervisor_root,
                                         evidence, enrichments, synthesis, hypotheses, innovation_frame,
                                         cards=cards, data_rules=data_rules)
-            direct_experiment = mode == DIRECT_EXPERIMENT or (mode == EXPERIMENTAL and legacy_plan)
-            if scientific and not select_from_cards and not legacy_plan:
-                seed = {"hypothesis_id": "H1", "research_problem": brief.research_question}
-                planner.scientific_review = protocol.scientific(
-                    planner, brief, seed, [*evidence, *enrichments], experiment_catalog)
-                direct_experiment = True
+            fresh_scientific = scientific and not legacy_plan
+            direct_experiment = (mode == DIRECT_EXPERIMENT or (mode == EXPERIMENTAL and legacy_plan)
+                                 or (fresh_scientific and not select_from_cards))
             direct_spec = (_load_direct_experiment_spec(plan_dir, task=ctx.task)
                            if direct_experiment and (plan_dir / "user_experiment_spec.json").is_file()
                            else planner.resolve_direct_experiment(brief, experiment_catalog) if direct_experiment else None)
@@ -244,9 +243,6 @@ class ResearchPlanStage:
                                       artifacts=[MODE_PATH, *idea_artifacts], wait_for_human=True)
                 selected_id = recommendation["recommended_hypothesis_id"]
                 selected_idea = next(idea for idea in ideas if idea["hypothesis_id"] == selected_id)
-                if scientific and not plan_path.exists():
-                    planner.scientific_review = protocol.scientific(
-                        planner, brief, selected_idea, literature_rows, experiment_catalog)
             hypotheses = _load_hypotheses(
                 planner, brief, synthesis, literature_rows, plan_dir,
                 direct_experiment=direct_experiment, direct_spec=direct_spec,
@@ -254,6 +250,17 @@ class ResearchPlanStage:
                 experiment_catalog=experiment_catalog, solution_optimization=optimization,
                 selected_idea=selected_idea, research_mode=mode, data_rules=data_rules,
             )
+            # 科学审查必须在完整 Hypothesis 展开之后进行，Reviewer 才能看到全部主张、指标与资源需求。
+            if fresh_scientific and not plan_path.exists():
+                for hypothesis in hypotheses:
+                    if hypothesis.get("scientific_protocol_ref"):
+                        continue
+                    planner.scientific_review = protocol.scientific(
+                        planner, brief, hypothesis, literature_rows, experiment_catalog)
+                    hypothesis["scientific_protocol_ref"] = science_reference(planner.scientific_review)
+                planner.scientific_review = None
+                if hypothesis_path.is_file():
+                    write_jsonl_atomic(hypothesis_path, hypotheses)
             if direct_experiment and not (plan_dir / "user_experiment_spec.json").exists():
                 _write_user_experiment_spec(plan_dir, ctx.task, hypotheses[0], direct_spec)
             sources = {}
@@ -522,12 +529,16 @@ def _innovation_plan(ctx, plan_dir, brief, planner, protocol, supervisor_root, e
         else:
             literature_rows = [*evidence, *enrichments]
             def expand(card):
-                """先审科学设计，再展开与已选执行器相关的技术细节。"""
-                if ctx.state.get("scientific_protocol_version"):
-                    planner.scientific_review = protocol.scientific(planner, brief, card, literature_rows, [])
-                return planner.expand_selected_idea(
+                """先展开完整假设，再让科学审查看到全部主张、指标与资源需求。"""
+                hypothesis = planner.expand_selected_idea(
                     brief, synthesis, literature_rows, (), selected_idea=card, research_mode=INNOVATION,
                     innovation_frame=innovation_frame, data_rules=data_rules)
+                if ctx.state.get("scientific_protocol_version"):
+                    planner.scientific_review = protocol.scientific(
+                        planner, brief, hypothesis, literature_rows, [])
+                    hypothesis["scientific_protocol_ref"] = science_reference(planner.scientific_review)
+                    planner.scientific_review = None
+                return hypothesis
 
             result = workflow.run_cards(
                 cards,

@@ -9,6 +9,11 @@ from .catalog import CATALOG
 from .claims import digest
 from .layout import hypothesis_directory
 
+# 执行可行性状态：只有预算超限或缺失必要信息阻断，复杂度和环境准备需求不直接拒绝。
+EXECUTION_STATUSES = ("FEASIBLE", "HIGH_COMPLEXITY", "NEEDS_ENVIRONMENT", "RESOURCE_BLOCKED",
+                      "NEEDS_CLARIFICATION")
+RUNNABLE_EXECUTION_STATUSES = {"SUPPORTED", "FEASIBLE", "HIGH_COMPLEXITY", "NEEDS_ENVIRONMENT"}
+
 
 class DesignPending(RuntimeError):
     """PLAN 保留科学审查或执行能力尚未满足的候选。"""
@@ -34,15 +39,32 @@ def validate_design(draft: dict, research_id: str, hypothesis_id: str) -> None:
         raise ContractError("测量须覆盖已声明的主张，且只能引用本协议的主张")
 
 
-def ml_capabilities(entries=None) -> dict:
-    """向审稿人描述已登记执行器的限制，作为能力判别的上下文。"""
-    from .resources import GENERATED_CAPABILITY
+def ml_capabilities(entries=None, *, budget=None, capacity=None) -> dict:
+    """向审稿人描述通用 Worker 能力和资源条件；登记目录只作参考，不是能力上限。"""
+    from .resources import GENERATED_CAPABILITY, resource_budget_limits, runtime_capacity
 
-    return {"registered": list(CATALOG if entries is None else entries), "generated": GENERATED_CAPABILITY,
-            "comparison": "同一训练和评估划分、配对种子。登记执行器双组，generated 可增加一个 control。",
-            "sampling": "Pilot 一个种子，Confirmation 默认三至五个，共用独立确认集。",
-            "analysis": "当前确认引擎支持配对检验。各指标必须能由独立评分器或已审核的指标实现计算。",
-            "sources": "一个主数据集，可以有辅助资源。多个独立研究队列尚无通用适配器。"}
+    return {
+        "registered_reference": list(CATALOG if entries is None else entries),
+        "generated": GENERATED_CAPABILITY,
+        "budget": resource_budget_limits(budget),
+        "runtime_capacity": capacity or runtime_capacity(),
+        "comparison": "同一训练和评估划分、配对种子。实验组数量由研究设计决定，不再限制为固定角色。",
+        "sampling": "Pilot 一个种子，Confirmation 默认三至五个，共用独立确认集。",
+        "analysis": "确认分析按协议登记的组间比较和多重比较策略执行；新指标由经过审核的指标实现计算。",
+        "sources": "一个可独立核验的主数据集，可以有辅助资源。",
+        "execution_assessment": {
+            "statuses": {
+                "FEASIBLE": "当前环境和预算基本可以尝试",
+                "HIGH_COMPLEXITY": "复杂度较高，但不直接拒绝",
+                "NEEDS_ENVIRONMENT": "需要先准备依赖或计算环境",
+                "RESOURCE_BLOCKED": "预计资源超出任务预算上限",
+                "NEEDS_CLARIFICATION": "缺少完成实验所必需的信息",
+            },
+            "rule": "只评估资源可行性、实现复杂度和依赖条件；不得因为方法未登记或观测不在内置清单而判为不可执行。",
+            "required_evidence": "estimates 应给出预计的 wall_seconds、memory_gb、disk_gb、cpu_cores 和 "
+                                 "gpu(none/optional/required)；资源预算超限由程序按这些数字和 task.budget 计算。",
+        },
+    }
 
 
 ASSET_ROLES = ("auxiliary_dataset", "external_asset")
@@ -101,11 +123,8 @@ def _group_problems(groups: dict, sources: dict, executor: str) -> list[str]:
         config = group.get("configuration")
         if not isinstance(config, dict) or (executor == GENERATED and not all(isinstance(v, dict) for v in config.values())):
             problems.append(f"groups.{key}.configuration 无法映射到方法参数")
-    allowed = [{"baseline", "candidate"}]
-    if executor == GENERATED:
-        allowed.append({"baseline", "candidate", "control"})
-    if len(roles) != len(set(roles)) or set(roles) not in allowed:
-        problems.append("实验组与登记执行器的比较结构不兼容")
+    if len(roles) != len(set(roles)):
+        problems.append("实验组角色不能重复")
     for key, item in sources.items():
         if isinstance(item, dict) and item.get("role") in ASSET_ROLES and key not in used_sources:
             problems.append(f"sources.{key} 的辅助文件没有对应的实验组")
@@ -143,14 +162,61 @@ def _shared_measurement_rules(draft: dict, assessment: dict) -> tuple[dict, list
     return resolved, problems
 
 
-def assess_mapping(draft: dict, assessment: dict, executors: set[str]) -> dict:
-    """检查审稿人的能力判断和逐项映射，遇到无法表达的实验保留原稿。"""
+def assess_mapping(draft: dict, assessment: dict, executors: set[str], *, budget: dict | None = None,
+                   plan_requirements: dict | None = None) -> dict:
+    """检查资源可行性判断；新状态不要求把组别和方法映射到固定执行器角色。"""
     if not isinstance(assessment, dict) or not isinstance(assessment.get("reason"), str) or not assessment["reason"].strip():
         raise ContractError("执行能力评估缺少判断理由")
-    if assessment.get("status") == "UNSUPPORTED":
+    status = assessment.get("status")
+    if status == "UNSUPPORTED":
         return assessment
-    if assessment.get("status") != "SUPPORTED":
-        raise ContractError("执行能力评估缺少 SUPPORTED 或 UNSUPPORTED 状态")
+    if status == "SUPPORTED":
+        return _assess_legacy_mapping(draft, assessment, executors)
+    if status not in EXECUTION_STATUSES:
+        raise ContractError("执行能力评估缺少 FEASIBLE、HIGH_COMPLEXITY、NEEDS_ENVIRONMENT、"
+                            "RESOURCE_BLOCKED 或 NEEDS_CLARIFICATION 状态")
+    problems = []
+    executor = assessment.get("executor_id")
+    if executor is not None and (not isinstance(executor, str) or executor not in executors):
+        problems.append("所选执行器未登记")
+    for field in ("groups", "measurements", "sources", "claims"):
+        mapping = assessment.get(field)
+        if mapping is None:
+            continue
+        if (not isinstance(mapping, dict) or set(mapping) != {row["id"] for row in draft[field]}
+                or any(not _text(value) for value in mapping.values())
+                or len(set(mapping.values())) != len(mapping)):
+            problems.append(f"{field} 无法逐项映射")
+        elif field == "claims" and any(not re.fullmatch(r"C[1-9][0-9]*", value) for value in mapping.values()):
+            problems.append("每条科学主张须保留独立的局部 Claim ID（C1 等）")
+    if isinstance(assessment.get("sources"), dict) and len(assessment["sources"]) != 1:
+        problems.append("当前适配器需要一个可独立核验的主数据源")
+    from .resources import resource_budget_problems
+
+    requirements = dict(plan_requirements or {})
+    estimates = assessment.get("estimates")
+    if estimates is not None:
+        if not isinstance(estimates, dict):
+            problems.append("资源估算必须是对象")
+        else:
+            requirements.update(estimates)
+    budget_problems = resource_budget_problems(requirements, budget)
+    if problems:
+        return {**assessment, "status": "NEEDS_CLARIFICATION", "reason": "。".join(problems)}
+    if budget_problems:
+        return {**assessment, "status": "RESOURCE_BLOCKED",
+                "reason": "。".join(budget_problems) + "；" + assessment["reason"]}
+    if not requirements:
+        return {**assessment, "status": "NEEDS_CLARIFICATION",
+                "reason": "缺少可核对的资源估算（预计训练时间、内存、磁盘、CPU、GPU）"}
+    if status == "RESOURCE_BLOCKED":
+        return {**assessment, "status": "HIGH_COMPLEXITY",
+                "reason": "程序核对未发现超出任务资源预算；作为高复杂度提示保留。" + assessment["reason"]}
+    return assessment
+
+
+def _assess_legacy_mapping(draft: dict, assessment: dict, executors: set[str]) -> dict:
+    """兼容旧版 SUPPORTED 评估；只移除了固定三组角色的限制。"""
     executor = assessment.get("executor_id")
     problems = []
     if not isinstance(executor, str) or executor not in executors:
@@ -239,7 +305,8 @@ def load_review(root: Path, hypothesis_id: str, reference: dict, research_id: st
     record = read_json(path)
     if (science_reference(record) != reference or record["draft"]["version"] != version
             or digest(record["draft"]) != reference["draft_sha256"]
-            or record["verdict"] != "APPROVED" or record["execution_status"] != "SUPPORTED"):
+            or record["verdict"] != "APPROVED"
+            or record["execution_status"] not in RUNNABLE_EXECUTION_STATUSES):
         raise ContractError("科学协议未获批准、无法执行或审核摘要已改变")
     verify_scientific_record(record, research_id, hypothesis_id)
     return record
@@ -304,17 +371,22 @@ def _treatment_mismatch(spec: dict, assessment: dict) -> list[str]:
 
 
 def manifest_mismatch(spec: dict, hypothesis: dict, assessment: dict, design: dict) -> list[str]:
-    """比对已批准的组别、测量、主张、数据和实际 ML 清单，语义由 Reviewer 复核。"""
+    """比对已批准的组别、测量、主张、数据和实际 ML 清单；新评估省略的映射项不阻断。"""
     arms = {"baseline", "candidate"}
     if spec.get("control_ref"):
         arms.add("control")
+    new_style = assessment.get("status") in EXECUTION_STATUSES
+    if new_style and not {"groups", "measurements", "sources", "claims"} & assessment.keys():
+        return [] if assessment.get("executor_id") in (None, spec["executor_id"]) else ["executor_id"]
     actual = {"measurements": {spec["primary_metric"], *spec["secondary_metrics"]},
               "claims": {row["claim_id"] for row in hypothesis.get("scientific_claims", [])}}
     # 旧版审核记录按当时的承诺核验，已有版本和摘要继续有效。
     if "mapping_version" not in assessment:
         actual.update(groups=arms, sources={spec["dataset_ref"]})
+    if new_style:
+        actual = {field: values for field, values in actual.items() if field in assessment}
     problems = [field for field, values in actual.items() if values != set(assessment[field].values())]
-    if assessment["executor_id"] != spec["executor_id"]:
+    if assessment.get("executor_id") not in (None, spec["executor_id"]):
         return [*problems, "executor_id"]
     if assessment.get("mapping_version") == 2:
         if {group["role"] for group in assessment["groups"].values()} != arms:
@@ -324,6 +396,8 @@ def manifest_mismatch(spec: dict, hypothesis: dict, assessment: dict, design: di
     elif "mapping_version" in assessment:
         problems.append("mapping_version")
     claims = {row["claim_id"]: row for row in hypothesis.get("scientific_claims", [])}
+    if not isinstance(assessment.get("claims"), dict) or not isinstance(assessment.get("measurements"), dict):
+        return problems
     for source, local_id in assessment["claims"].items():
         metrics = {assessment["measurements"][row["id"]] for row in design["measurements"]
                    if source in row["claim_refs"]}

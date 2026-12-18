@@ -92,6 +92,17 @@
    }
   }},
   "packages": {"type": "array", "maxItems": 20, "uniqueItems": true, "items": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,79}$"}},
+  "compute_requirements": {
+   "type": "object", "additionalProperties": false,
+   "required": ["cpu_cores", "memory_gb", "disk_gb", "gpu", "wall_seconds"],
+   "properties": {
+    "cpu_cores": {"type": "number", "exclusiveMinimum": 0},
+    "memory_gb": {"type": "number", "exclusiveMinimum": 0},
+    "disk_gb": {"type": "number", "minimum": 0},
+    "gpu": {"enum": ["none", "optional", "required"]},
+    "wall_seconds": {"type": "number", "exclusiveMinimum": 0}
+   }
+  },
   "metrics": {"type": "object", "minProperties": 1, "maxProperties": 10,
    "propertyNames": {"pattern": "^[a-z][a-z0-9_]*$"},
    "additionalProperties": {

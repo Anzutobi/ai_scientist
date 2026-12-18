@@ -31,9 +31,10 @@ from .metric_registry import (endpoint_problem, get_metric_definition, is_regist
                               publish_metric_definition, verified_metric_source)
 from .protocol_compiler import compile_protocol, protocol_issues
 from .human_constraints import apply_protocol_updates, matches_update, pointer_parts
-from .resources import GENERATED, validate_dataset_source, validate_local_sources
+from .resources import GENERATED, runtime_capacity, validate_dataset_source, validate_local_sources
 from .scientific_protocol import (DesignPending, assess_mapping, load_review, manifest_mismatch,
-                                  ml_capabilities, science_reference, validate_design, verify_scientific_record)
+                                  RUNNABLE_EXECUTION_STATUSES, ml_capabilities, science_reference,
+                                  validate_design, verify_scientific_record)
 
 RULESET = "protocol-rules-v2"
 REVIEW_PROMPT_VERSION = "protocol-review-v26"
@@ -327,7 +328,10 @@ class ProtocolManagement:
         directory = hypothesis_directory(self.root, hid) / "protocols"
         research_id = self.state["run_id"]
         context = {"hypothesis": hypothesis, "hard_constraints": dict(brief.hard_constraints),
-                   "research_question": brief.research_question, "capabilities": ml_capabilities(entries)}
+                   "research_question": brief.research_question,
+                   "capabilities": ml_capabilities(entries, budget=dict(brief.budget),
+                                                   capacity=runtime_capacity()),
+                   "resource_budget": dict(brief.budget)}
         evidence = [{**row, "paper_id": row.get("paper_id") or row["evidence_id"]} for row in evidence]
         if amends:
             context["amends"] = amends
@@ -348,9 +352,11 @@ class ProtocolManagement:
                     if human.get("record_sha256") != review["record_sha256"]:
                         raise ContractError("人工意见与科学协议的版本不一致")
                 if same_inputs and not human and review["verdict"] == "APPROVED":
-                    if review["execution_status"] == "SUPPORTED":
+                    if review["execution_status"] in RUNNABLE_EXECUTION_STATUSES:
                         return review
-                    raise DesignPending("CAPABILITY_UNSUPPORTED", review["execution_assessment"]["reason"], review["path"])
+                    code = ("CAPABILITY_UNSUPPORTED" if review["execution_status"] == "UNSUPPORTED"
+                            else review["execution_status"])
+                    raise DesignPending(code, review["execution_assessment"]["reason"], review["path"])
                 if same_inputs and not human and (review["verdict"] != "NEEDS_REVISION" or
                         review["version"] - review["context"].get("first_version", 1) >= 2):
                     raise DesignPending("SCIENTIFIC_REVIEW", review["reason"], review["path"])
@@ -1336,7 +1342,13 @@ class ProtocolManagement:
         if kind == "scientific":
             record["scientific_verdict"] = record["verdict"]
             assessment = record.get("execution_assessment", {})
-            ids = assessment.get("claims") if assessment.get("status") == "SUPPORTED" else None
+            ids = assessment.get("claims") if isinstance(assessment.get("claims"), dict) else None
+            if ids is None:
+                hypothesis = context.get("hypothesis")
+                drafts = hypothesis.get("scientific_claims") if isinstance(hypothesis, dict) else None
+                if isinstance(drafts, list) and len(drafts) == len(draft["claims"]):
+                    ids = {row["id"]: drafts[index].get("claim_id")
+                           for index, row in enumerate(draft["claims"])}
             record["claim_registry"] = scientific_claim_registry(draft, record["created_at"], ids)
         if review_kind in METRIC_REVIEW_KINDS or kind == "scientific":
             record["record_sha256"] = digest(record)
@@ -1592,11 +1604,16 @@ class ProtocolManagement:
             reviewer += ("\n本轮 verdict 只裁定科学设计。结合研究类型审查归因、样本、组别、操作化、"
                          "复现性、偏差以及分析是否回答问题。可选要素仅在缺失会改变解释时阻断。"
                          "领域细节应完整保留，全协议意见可省略 field。未解析来源留待冻结审核。"
-                         "另返回 execution_assessment，含 status（SUPPORTED 或 UNSUPPORTED）及具体 reason。"
-                         "逐项比对能力描述。非配对、额外实验组、独立来源、定性观察或分析过程无法无损映射时，"
-                         "能力记 UNSUPPORTED，科学合理仍可 APPROVED。可执行时填写 executor_id 和四个对象 "
-                         "groups、measurements、sources、claims，键为草案原始 ID。遵循下方 protocol-review Skill 的"
-                         "执行映射格式，保留各组的方法和配置、各来源的角色及共享测量理由。")
+                         "另返回 execution_assessment，含 status（FEASIBLE、HIGH_COMPLEXITY、"
+                         "NEEDS_ENVIRONMENT、RESOURCE_BLOCKED、NEEDS_CLARIFICATION 之一）、具体 reason，"
+                         "以及 estimates 对象（wall_seconds、memory_gb、disk_gb、cpu_cores、"
+                         "gpu 为 none/optional/required）。审核实验规模、数据规模、算法实现复杂度、依赖数量与兼容性、"
+                         "预计训练时间、内存、CPU、GPU、存储需求以及是否超过 capabilities.budget 中的任务预算。"
+                         "只评估资源可行性与实现复杂度；方法未登记、观测不在内置清单、组数较多或非配对设计不能"
+                         "直接判为不可执行。复杂度高记 HIGH_COMPLEXITY，需要新依赖或环境准备记 NEEDS_ENVIRONMENT，"
+                         "预算是否足够由程序按 estimates 和任务预算核定。缺失完成实验所必需的信息记 "
+                         "NEEDS_CLARIFICATION。不再要求把 groups、measurements、sources、claims 映射到固定内部执行器"
+                         "角色；如提供映射仅作参考，键为草案原始 ID。科学合理仍可 APPROVED。")
         if machine:
             payload["machine_findings"] = machine
             reviewer += "\n机器执行问题会阻止冻结。请独立判断科学设计，并针对这些问题说明清单如何修订。"
@@ -1786,11 +1803,20 @@ class ProtocolManagement:
         scientific_verdict = review["verdict"]
         execution_status = "BLOCKED" if machine else "SUPPORTED" if kind == "experiment" else "PENDING_FREEZE"
         if kind == "scientific":
-            ids = {row["executor_id"] for row in context["capabilities"]["registered"]} | {GENERATED}
+            rows = (context["capabilities"].get("registered_reference")
+                    or context["capabilities"].get("registered") or [])
+            ids = {row["executor_id"] for row in rows} | {GENERATED}
+            hypothesis = context.get("hypothesis") or {}
+            plan_requirements = ((hypothesis.get("generated_plan") or {}).get("compute_requirements")
+                                 if isinstance(hypothesis.get("generated_plan"), dict) else None)
             if not review.get("execution_assessment") and scientific_verdict != "APPROVED":
                 assessment = {"status": "NOT_ASSESSED", "reason": "等待科学设计修订"}
+            elif not review.get("execution_assessment"):
+                assessment = {"status": "NEEDS_CLARIFICATION", "reason": "审稿未提供执行可行性评估"}
             else:
-                assessment = assess_mapping(draft, review.get("execution_assessment"), ids)
+                assessment = assess_mapping(draft, review.get("execution_assessment"), ids,
+                                            budget=context.get("resource_budget"),
+                                            plan_requirements=plan_requirements)
             review["execution_assessment"] = assessment
             execution_status = assessment["status"]
         if machine:

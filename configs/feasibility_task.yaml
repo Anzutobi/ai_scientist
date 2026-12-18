@@ -25,6 +25,10 @@ budget:
   max_deep_read_rounds: 2
   max_papers: 30
   max_experiment_cells: 1024
+  max_cpu_cores: 4
+  max_memory_gb: 8
+  max_disk_gb: 20
+  max_gpu_count: 0
 model:
   id: shared-planner-endpoint
   temperature: 0.1

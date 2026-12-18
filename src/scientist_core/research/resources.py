@@ -13,6 +13,7 @@ import random
 import re
 import shutil
 import socket
+import subprocess
 from tempfile import TemporaryDirectory
 import time
 from zipfile import BadZipFile
@@ -28,11 +29,28 @@ from .dataset_formats import extract_zip, inspect_dataset, records
 from .dataset_providers import license_status
 from .dataset_sources import DISCOVER, dataset_size, open_public_dataset, validate_public_dataset_url
 
+# task.budget 中资源预算的默认值；任务快照未显式填写时使用，避免把 Worker 限制回固定白名单。
+RESOURCE_BUDGET_DEFAULTS = {
+    "max_cpu_cores": 4,
+    "max_memory_gb": 8,
+    "max_disk_gb": 20,
+    "max_gpu_count": 0,
+}
+
 GENERATED_CAPABILITY = {
     "executor_id": GENERATED,
     "backend_id": ExecutionBackend.GENERATED_PYTHON.value,
-    "scope": "按研究问题生成完整的 Python 训练代码，并准备外部数据和可选预训练权重",
-    "resource_contract": """generated_plan 必填 task_type(classification/regression/structured/clustering)、dataset、metrics，可选 assets、packages。
+    "scope": "按研究协议生成完整的 Python 实验代码，准备外部数据、可选预训练权重及声明的 Python 依赖；"
+             "实验组数、方法和指标由协议决定，不要求预先登记算法。",
+    "capabilities": [
+        "获取或处理已经授权的数据，完成清洗、拆分、增强和采样。",
+        "编写模型、算法、训练流程和自定义函数。",
+        "使用协议声明的第三方 Python 依赖。",
+        "执行任意数量的实验组及复杂的模型比较。",
+        "产生指标计算所需的自定义原始观测，并可保存中间产物、训练日志和模型结果。",
+        "按指标定义的数据采集要求保存额外观测产物，供指标 Builder 构建计算实现。",
+    ],
+    "resource_contract": """generated_plan 必填 task_type(classification/regression/structured/clustering)、dataset、metrics，可选 assets、packages、compute_requirements。
 dataset 包含 ref、source、format(csv/tsv/json/jsonl/arff/parquet)。监督任务必须指定 target；聚类只有外部参考标签时才指定 target。CSV 可选 delimiter。可用 features 显式指定输入列，max_rows 固定抽样上限。
 dataset.source 可用支持平台的公开直达 HTTPS 文件、builtin:<登记数据集 ID> 或 input:dataset。
 只知道公开数据集名称时写 discover:public，把所需名称放在 ref，并提供可核对的格式和字段需求。
@@ -40,15 +58,87 @@ dataset.source 可用支持平台的公开直达 HTTPS 文件、builtin:<登记�
 input:dataset 仅在 task_dataset_input 存在时使用，沿用其 format，目标列由用户背景或已知数据结构确定。
 本地 legacy 引用 local:相对路径须来自用户背景的明确声明。公开镜像须对应同一版本。不将目标别名或泄漏标签的列列为 features。
 assets 每项含 name、source，可选 revision、sha256、license；使用明确文件链接提供权重、tokenizer 等。packages 为 Python 导入名列表，例如发行包 scikit-learn 的导入名是 sklearn。
+compute_requirements 用 cpu_cores、memory_gb、disk_gb、gpu(none/optional/required) 和 wall_seconds 声明预计资源需求；程序按任务资源预算核定是否值得尝试。
 metrics 为指标名到定义的映射，含 recipe、direction，可附 description。内置分类 accuracy、macro_f1、balanced_accuracy；class_precision 和 class_recall 需要指定编码正类 positive_label。回归 mae/rmse；结构化 exact_match；聚类 ari/nmi/silhouette。
-内置指标由系统样例核验；不要为内置指标提供 checks。selection_stability_jaccard 要求两臂按同一训练子采样方案报告特征集合，由评分器计算两两 Jaccard。
+内置指标由系统样例核验；不要为内置指标提供 checks。selection_stability_jaccard 要求各组按同一训练子采样方案报告特征集合，由评分器计算两两 Jaccard。
 data_interventions 声明由控制器执行的公共数据处理。相同配置与种子使用相同的配对随机过程。missingness 使用 MCAR、MAR 或 MNAR，可应用于训练折和评价特征；MAR 须选择保持观测的数值 driver_column。label_noise 使用 symmetric 且限训练折。class_downsampling 使用 stratified，指定 class_id，rate 表示移除比例。已经在控制器执行的干预，实验步骤只记录其影响。
-概率评价 brier_score 为所有类别概率的平方误差之和再按样本取均值（0–2），ece 为等宽 top-label ECE（bins 默认为10），均 minimize，需要完整概率向量。伪标签评价 pseudo_label_coverage 和 pseudo_label_accuracy 均 maximize。使用训练审计必须在 generated_plan 声明 audit_labeled_fraction（0到1之间，代表保留真标签的训练比例）；控制器留存其余训练池真值，覆盖率分母是无标签池总数，没有选中伪标签时准确率无定义。含纯监督对照时，伪标签准确率通过分臂辅助审计报告，选两臂都可计算的指标作配对主次指标。
+概率评价 brier_score 为所有类别概率的平方误差之和再按样本取均值（0–2），ece 为等宽 top-label ECE（bins 默认为10），均 minimize，需要完整概率向量。伪标签评价 pseudo_label_coverage 和 pseudo_label_accuracy 均 maximize。使用训练审计必须在 generated_plan 声明 audit_labeled_fraction（0到1之间，代表保留真标签的训练比例）；控制器留存其余训练池真值，覆盖率分母是无标签池总数，没有选中伪标签时准确率无定义。含纯监督对照时，伪标签准确率通过分臂辅助审计报告，选各组都可计算的指标作配对主次指标。
 新论文公式须给 paper_id、source_quote（证据中 metrics 引句原文）、description、至少两个预期答案不同的 checks。分类 confusion_formula 用 tp/fp/fn/tn、正类编码 positive_label、有限算术和 max 等书写。数值分类/回归 mean_formula 用 pred 和 target、比较及算术，逐样本算出后取均值。概率公式 probability_formula 逐样本可用 p_true（真实类概率）、confidence、correct、squared_error（多类概率平方误差和），取均值。训练池 audit_formula 可用 pool_size、selected、correct 三个计数，需 audit_labeled_fraction。程序检查样例，独立审稿核对论文口径，然后在项目级登记。后续可按所提供的 registered 引用复用，新实验会将完整定义冻结。没有可核对出处时应标记缺证据。聚类 ari/nmi/silhouette 的方向均为 maximize。
 clustering 可设置 feature_scaling（none 或 standardize_train，默认 none）与 distance（euclidean 或 manhattan，默认 euclidean）。
 实验需说明簇数选择、距离、预处理、预先固定的种子和未见样本如何分簇。
-dataset_candidates 包含 dataset.ref，metric_candidates 包含指标名。baseline_candidates 和 method_candidates 提供明确且不同的方法方案。""",
+dataset_candidates 包含 dataset.ref，metric_candidates 包含指标名。baseline_candidates 和 method_candidates 提供明确且不同的方法方案。
+未登记的算法或观测不需要预先加入平台目录；Worker 会按协议尝试实现，只有在实际运行失败或超过资源预算时才报告具体原因。""",
 }
+
+
+def resource_budget_limits(budget: dict | None) -> dict:
+    """返回任务实际生效的 CPU、内存、磁盘和 GPU 上限。"""
+    budget = dict(budget or {})
+    return {name: budget.get(name, default) for name, default in RESOURCE_BUDGET_DEFAULTS.items()}
+
+
+def runtime_capacity() -> dict:
+    """探测当前宿主可提供的计算容量，供资源评估和 Worker 环境准备使用。"""
+    memory_gb = 0.0
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class MemoryStatus(ctypes.Structure):
+                _fields_ = [("length", ctypes.c_ulong), ("memory_load", ctypes.c_ulong),
+                            ("total_phys", ctypes.c_ulonglong), ("avail_phys", ctypes.c_ulonglong),
+                            ("total_page", ctypes.c_ulonglong), ("avail_page", ctypes.c_ulonglong),
+                            ("total_virtual", ctypes.c_ulonglong), ("avail_virtual", ctypes.c_ulonglong),
+                            ("avail_extended", ctypes.c_ulonglong)]
+
+            status = MemoryStatus()
+            status.length = ctypes.sizeof(MemoryStatus)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                memory_gb = status.total_phys / 1024 ** 3
+        else:
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemTotal:"):
+                    memory_gb = int(line.split()[1]) / 1024 ** 2
+                    break
+    except (OSError, ValueError, ImportError):
+        memory_gb = 0.0
+    try:
+        disk_free_gb = shutil.disk_usage(Path(__file__).resolve().parents[3]).free / 1024 ** 3
+    except OSError:
+        disk_free_gb = 0.0
+    gpu_count = 0
+    if nvidia := shutil.which("nvidia-smi"):
+        try:
+            result = subprocess.run([nvidia, "-L"], capture_output=True, text=True, timeout=5)
+            if result.returncode == 0:
+                gpu_count = sum(line.startswith("GPU ") for line in result.stdout.splitlines())
+        except (OSError, subprocess.SubprocessError):
+            gpu_count = 0
+    return {"cpu_cores": float(os.cpu_count() or 1), "memory_gb": round(memory_gb, 2),
+            "disk_free_gb": round(disk_free_gb, 2), "gpu_count": gpu_count}
+
+
+def resource_budget_problems(requirements: dict | None, budget: dict | None) -> list[str]:
+    """只把明确的资源预算超限判为阻断，审查者的复杂度意见不参与此计算。"""
+    if not isinstance(requirements, dict) or not requirements:
+        return []
+    limits = resource_budget_limits(budget)
+    mapping = (("cpu_cores", "max_cpu_cores", "CPU"), ("memory_gb", "max_memory_gb", "内存"),
+               ("disk_gb", "max_disk_gb", "磁盘"))
+    problems = []
+    for key, limit_key, label in mapping:
+        value = requirements.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value > limits[limit_key]:
+            problems.append(f"{label}需求 {value:g} 超过预算 {limits[limit_key]:g}")
+    gpu = requirements.get("gpu")
+    if gpu == "required" and int(limits["max_gpu_count"]) < 1:
+        problems.append(f"需要 GPU，但当前预算允许 {int(limits['max_gpu_count'])} 张")
+    wall_seconds = requirements.get("wall_seconds")
+    wall_minutes = (budget or {}).get("max_wall_minutes")
+    if (isinstance(wall_seconds, (int, float)) and not isinstance(wall_seconds, bool)
+            and isinstance(wall_minutes, (int, float)) and wall_seconds > wall_minutes * 60):
+        problems.append(f"预计训练时间 {wall_seconds:g} 秒超过预算 {wall_minutes:g} 分钟")
+    return problems
 
 
 def validate_dataset_source(dataset: dict, input_format: str | None, *, pending: bool = False) -> None:

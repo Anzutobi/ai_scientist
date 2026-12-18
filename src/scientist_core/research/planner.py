@@ -227,6 +227,11 @@ PILOT_SYSTEM = """根据研究问题和所选假设比较可能的设计，选�
 说明设计理由、可证伪预测、来源、组别或观察对象、实际步骤、测量构念及操作化、分析与判定依据。
 说明相关的实验单位、重复、抽样、资源、风险与混杂。对不适用的信息说明原因，允许开放的领域结构。
 草案只列计划使用的来源，保留未知条件。用户硬约束优先。保留科学上必要的设计，即使平台暂不能执行。
+当前 hypothesis 已经完成展开，包含 scientific_claims、metric_needs、metric_definition_proposals、
+generated_plan、method_candidates 与资源需求。科学协议必须依据这份完整假设生成：claims 与
+hypothesis.scientific_claims 一一对应并沿用相同的 claim_id（C1 等）；groups 与假设拟比较的实验组一致；
+measurements 覆盖假设的新指标需求和 data_acquisition_requirements。不要把方法未登记或观测不在内置清单
+当作设计不可执行的理由。资源是否足够由程序按 hypothesis 的 compute_requirements 和任务预算核定。
 只返回一个 JSON 对象，顶层字段必须是 "scientific_protocol"，其值为符合 scientific_protocol_schema 的草案对象；
 协议身份及版本由系统填写。退修时在同一对象中另返回 "revision_responses" 数组，逐项回答审稿意见。
 不要只返回草案字段本身。

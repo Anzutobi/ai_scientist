@@ -17,6 +17,7 @@ from scientist_core.contracts.loader import load_task, read_json, write_json_ato
 from scientist_core.research.intent import (DATA_EXPLORATION, DIRECT_EXPERIMENT, EXPERIMENTAL, EXPLORATORY,
                                              INNOVATION, KNOWLEDGE, REPRODUCTION, SOLUTION_OPTIMIZATION,
                                              select_research_mode)
+from scientist_core.research.backends import GENERATED
 from scientist_core.research.models import ResearchBrief
 from scientist_core.stages.base import GateResult, StageContext, derive_verdict
 from scientist_core.stages.registry import build_registry
@@ -201,6 +202,9 @@ class ResearchIntentTests(unittest.TestCase):
         """为优化测试提供三个卡片、一次独立初审和唯一展开结果。"""
         system, payload = messages[0]["content"], json.loads(messages[-1]["content"])
         if "scientific_protocol_schema" in payload:
+            self.assertTrue(payload["hypothesis"].get("scientific_claims"))
+            if payload["hypothesis"].get("candidate_experiment_id") == GENERATED:
+                self.assertIn("generated_plan", payload["hypothesis"])
             from tests.test_scientific_protocol import design_fixture
             return {"scientific_protocol": design_fixture(payload["research_question"], "sklearn.wine", ["macro_f1"])}
         if payload.get("protocol_review_kind") == "scientific":
@@ -340,7 +344,10 @@ class ResearchIntentTests(unittest.TestCase):
         self.assertEqual(review["scientific_verdict"], "APPROVED")
         self.assertEqual(review["execution_status"], "UNSUPPORTED")
         self.assertTrue(review["claim_registry"]["hypotheses"][0]["claims"])
-        self.assertFalse((run / "plan/hypothesis_pool.jsonl").exists())
+        pool = [json.loads(line) for line in (run / "plan/hypothesis_pool.jsonl").read_text(
+            encoding="utf-8").splitlines()]
+        self.assertEqual([row["hypothesis_id"] for row in pool], ["H2"])
+        self.assertTrue(pool[0]["scientific_claims"])
         self.registry["EXP"].run.assert_not_called()
 
     def test_optimization_resumes_each_checkpoint_without_repeating_completed_calls(self):
