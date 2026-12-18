@@ -15,6 +15,7 @@ from ..supervisor.registry import registry_paths
 from ..supervisor.tool_interface import dispatch_function_call
 from .metric_artifacts import MANIFEST_NAME, read_metric_artifact_manifest
 from .metric_workflow import RUNTIME_FILE, lifecycle_metrics, score_lifecycle_metric
+from .observation_artifacts import OBSERVATION_MANIFEST, read_observation_manifest
 from .layout import filesystem_path
 from .protocol_management import verify_binding
 from .resources import GENERATED
@@ -69,6 +70,11 @@ def verify_cell(cell: Path, external_root: Path, research_id: str, experiment_id
         metric_manifest, _ = read_metric_artifact_manifest(metric_manifest_path)
         if metric_manifest["provenance"]["experiment_id"] != experiment_id:
             raise ValueError("指标原始产物与实验身份不匹配")
+    observation_manifest_path = cell / OBSERVATION_MANIFEST
+    if observation_manifest_path.is_file():
+        observation_manifest, _ = read_observation_manifest(observation_manifest_path)
+        if observation_manifest["experiment_id"] != experiment_id:
+            raise ValueError("通用观测产物与实验身份不匹配")
     dynamic = lifecycle_metrics(spec)
     decorate = None
     if dynamic:
@@ -137,8 +143,12 @@ def verify_cell(cell: Path, external_root: Path, research_id: str, experiment_id
             input_paths.append(training_data)
         if metric_manifest_path.is_file():
             input_paths.append(metric_manifest_path)
+        if observation_manifest_path.is_file():
+            input_paths.append(observation_manifest_path)
+            input_paths.extend(cell / item["path"] for item in observation_manifest["observations"])
         if dynamic:
             input_paths.append(cell / RUNTIME_FILE)
+        input_paths = list(dict.fromkeys(input_paths))
         counts = read_json(cell / "split.json").get("sample_counts")
         write_json_atomic(cell / "verified.json", {
             **({"sample_counts": counts} if counts else {}),

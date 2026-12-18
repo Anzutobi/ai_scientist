@@ -85,6 +85,7 @@ HYPOTHESIS_CONTRACT = """每条 scientific_claim 的 statement 必须写出可�
 用 metric_definition_proposals 提交科学定义。引用已有指标时标记 definition_origin=literature_derived，有可核对的论文全文定义时填写 source_evidence。缺引文时可以提交当前公式和明确名称供审核阶段补查，不编造来源。
 由本研究提出的度量标记 definition_origin=research_defined，提交完整数学公式、变量说明、构念和 derivation 推导依据，留空 source_evidence。
 两类定义均标明边界情况和采集来源，不写计算代码或模型自报的校验数值。
+data_acquisition_requirements 每项写 observation、requirement、provenance，可用 observed_as 指向 input_contract 的 observed_as，并可注明 stage 与 format（json、csv、npy、parquet）。未被平台内置记录的新观测由通用 Worker 按任务保存文件，不要因为观测不在内置清单就改写成代理指标。
 将采用的新指标写入 generated_plan.metrics，字段为 recipe=lifecycle、definition_version、construct、direction，
 并用同一 metric_id 关联 scientific_claims。可复用 approved_metric_definitions 中匹配构念的准确版本。
 文献只提到指标名称时，记录指标定义缺口，保留继续查证的线索。
@@ -99,6 +100,7 @@ feasibility、performance_value、discovery_value 各含 0–1 的 score 和理�
 candidate_experiment_id 可以使用登记目录、python.generated.v1 或 unsupported。related_evidence_ids 只能引用输入证据 ID。
 登记 sklearn 后端用于受控表格分类或回归。需要自定义实现或聚类时使用 python.generated.v1，
 提供 generated_plan；packages 填 Python 导入名，例如 scikit-learn 的导入名为 sklearn。baseline_candidates 和 method_candidates 使用独立于执行后端的科学方法标识。
+若设计包含多个比较组，method_candidates 须列出全部非基线方法名，后续 groups 和 comparisons 从这些候选中登记。
 若提供了 task_dataset_input，可执行实验必须使用它。dataset_catalog 描述数据身份、别名与本机表示，experiment_catalog 描述执行器和方法。
 使用已登记的本机表示时按 dataset_catalog 中的 dataset_id 和 builtin_source 填写。数据尚待解析时，以确认过的名称或 ID 作为 ref，source 填 discover:public。
 保留用户指定的硬约束，包括精确数据身份、文件、仓库、目标列和版本。“优先”“尽量”是偏好，保留原偏好供解析器排序。

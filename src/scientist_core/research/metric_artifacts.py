@@ -6,17 +6,9 @@ from pathlib import Path
 
 from ..contracts.loader import ContractError, read_json, sha256_file, validate_artifact, write_json_atomic
 from .metric_registry import _digest
+from .observation_artifacts import (OBSERVATION_FIELDS, merged_observation_fields, write_observation_manifest)
 
 MANIFEST_NAME = "metric_artifact_manifest.json"
-OBSERVATION_FIELDS = {
-    "sample_ids": "sample_ids",
-    "predictions": "predicted_values",
-    "targets": "reference_values",
-    "probabilities": "predicted_probabilities",
-    "features": "evaluation_features",
-    "selection_sets": "training_feature_selection_sets",
-    "pseudo_label_audit": "training_pseudo_label_audit",
-}
 JSON_TYPES = {list: "array", dict: "object", str: "string", float: "number", int: "integer", bool: "boolean"}
 
 
@@ -50,6 +42,9 @@ def write_cell_metric_manifest(cell: Path, spec: dict, split: dict, payload: dic
         if name in payload and type(payload[name]) in JSON_TYPES:
             fields[name] = {"semantic": semantic, "type": JSON_TYPES[type(payload[name])],
                             "shape": _shape(payload[name])}
+    observation_manifest = write_observation_manifest(cell, spec, payload)
+    if observation_manifest:
+        fields.update(merged_observation_fields(observation_manifest))
     manifest = {
         "artifact_id": f"{cell.parent.name}/{cell.name}/evaluator_input",
         "artifact_type": "aligned_evaluation_input",
@@ -80,4 +75,14 @@ def read_metric_artifact_manifest(path: Path) -> tuple[dict, Path]:
     if (sha256_file(artifact) != manifest["sha256"] or artifact_schema_id(manifest) != manifest["artifact_schema_id"]
             or sha256_file(root / "split.json") != manifest["provenance"]["split_sha256"]):
         raise ContractError("指标产物、结构或数据划分摘要不匹配")
+    for field in manifest["fields"].values():
+        source = field.get("source")
+        if not source:
+            continue
+        relative = Path(source["path"])
+        extra = (root / relative).resolve()
+        if relative.is_absolute() or not extra.is_relative_to(root) or not extra.is_file():
+            raise ContractError("指标引用的观测产物路径越界或不存在")
+        if sha256_file(extra) != source["sha256"]:
+            raise ContractError("指标引用的观测产物摘要不匹配")
     return manifest, artifact

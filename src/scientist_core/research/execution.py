@@ -32,6 +32,7 @@ from .experiment_procedure import (experiment_arms, experiment_comparisons, expe
 from .generated_worker import (DEFAULT_WORKER_REPAIRS, GeneratedWorkerError, WorkerRepairExhausted,
                                audit_evaluator_inputs, prepare_cells, train)
 from .metric_artifacts import MANIFEST_NAME, read_metric_artifact_manifest, write_cell_metric_manifest
+from .observation_artifacts import OBSERVATION_MANIFEST, read_observation_manifest
 from .metric_workflow import (PILOT_BINDINGS_FILE, RUNTIME_FILE, MetricDefinitionRevision, MetricUnavailable, approved_definitions,
                               lifecycle_metrics, prepare_metric_run, require_confirmation_metrics, required_observations)
 from .intent import SOLUTION_OPTIMIZATION, load_research_mode
@@ -45,7 +46,8 @@ from .worker_agent import prepare_implementation
 SOURCE_FILES = ("worker.py", "worker_agent.py", "supervisor_bridge.py", "execution.py", "manager.py", "catalog.py")
 
 GENERATED_FILES = ("generated_worker.py", "generated_runner.py", "generated_evaluator.py", "resources.py",
-                   "data_intervention.py", "experiment_procedure.py", "worker_container.py", "backends.py")
+                   "data_intervention.py", "experiment_procedure.py", "observation_artifacts.py",
+                   "worker_container.py", "backends.py")
 
 
 class ExecutionError(RuntimeError):
@@ -351,6 +353,11 @@ class SupervisorAdapter:
             manifest, _ = read_metric_artifact_manifest(manifest_path)
             if sha256_file(manifest_path) != checkpoint["artifact_manifests"][cell.name]:
                 raise ExecutionError("FAILED_POLICY", "原始指标产物清单发生改动")
+            observation_manifest_path = prior / OBSERVATION_MANIFEST
+            observation_manifest = None
+            if observation_manifest_path.is_file():
+                observation_manifest, _ = read_observation_manifest(observation_manifest_path)
+                copies.append((observation_manifest_path, cell / OBSERVATION_MANIFEST))
             if not needed <= {field["semantic"] for field in manifest["fields"].values()}:
                 return False
             if any(sha256_file(prior / name) != sha256_file(cell / name)
@@ -379,7 +386,12 @@ class SupervisorAdapter:
             copies.append((source / code_name, directory / code_name))
             copies.extend((prior / name, cell / name) for name in (*verified, "worker/training.json")
                           if name != "worker/training_data.json")
+            if observation_manifest is not None:
+                copies.extend((prior / item["path"], cell / item["path"])
+                              for item in observation_manifest["observations"]
+                              if item["producer"] == "worker")
         for original, target in dict.fromkeys(copies):
+            target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(original, target)
         return True
 
@@ -795,6 +807,20 @@ class SupervisorAdapter:
                             or metric_artifact["provenance"]["arm"] != arm
                             or metric_artifact["provenance"]["seed"] != seed):
                         raise ExecutionError("FAILED_POLICY", "动态指标产物、来源或协议不符")
+                    observation_path = cell / OBSERVATION_MANIFEST
+                    if observation_path.is_file():
+                        if (OBSERVATION_MANIFEST not in bindings
+                                or bindings[OBSERVATION_MANIFEST] != sha256_file(observation_path)
+                                or runtime.get("observation_manifest_sha256") != bindings[OBSERVATION_MANIFEST]):
+                            raise ExecutionError("FAILED_POLICY", "动态指标观测 Manifest 与核验摘要不一致")
+                        observation_manifest, _ = read_observation_manifest(observation_path)
+                        if (observation_manifest["experiment_id"] != spec["experiment_id"]
+                                or observation_manifest["experiment_kind"] != spec["experiment_kind"]
+                                or observation_manifest["group_id"] != arm
+                                or observation_manifest["seed"] != seed):
+                            raise ExecutionError("FAILED_POLICY", "观测产物来源与协议不符")
+                    elif runtime.get("observation_manifest_sha256"):
+                        raise ExecutionError("FAILED_POLICY", "缺少已核验的观测 Manifest")
                     for name, metric_binding in runtime["bindings"].items():
                         if (metric_binding not in metric_bindings[name]
                                 or metric_binding["artifact_schema_id"] != metric_artifact["artifact_schema_id"]

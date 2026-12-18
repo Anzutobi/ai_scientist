@@ -21,6 +21,8 @@ from .data_intervention import apply_interventions, experiment_pairs
 from .experiment_procedure import experiment_arms, experiment_comparisons
 from .generated_evaluator import AUDIT_METRICS, MAX_SILHOUETTE_ROWS, PROBABILITY_METRICS
 from .metric_workflow import required_observations
+from .observation_artifacts import (OBSERVATION_DIR, ObservationArtifactError, worker_observation_tasks,
+                                    validate_worker_observations)
 from .worker_container import WorkerContainer
 from .protocol_management import ProtocolChangeRequested, digest
 from .resources import load_rows, scale_experiment_split, split_rows
@@ -29,7 +31,7 @@ DEFAULT_WORKER_REPAIRS = 5
 
 WORKER_PROMPT = """你是科研实验 Worker。针对指定实验组写完整 Python 源码，只返回 JSON 对象 {"source":"..."}。如果具备 protocol_version 且锁定协议确实无法执行，可改为返回
 {"protocol_change":{"reason":"具体原因","field_path":"resource_budget.max_wall_seconds","proposed_value":240} }。字段路径和建议值必须精确，等待审理。
-只能使用控制器实际传入的本折 train_rows 和 test_rows；不要重复加载原始公开数据或自行替代已冻结的外层划分。实现 predict(train_rows, test_rows, seed, resources)。train_rows 的行格式 {"features":{...},"target":...}；
+只能使用控制器实际传入的本折 train_rows 和 test_rows；不要重复加载原始公开数据或自行替代已冻结的外层划分。实现 predict(train_rows, test_rows, seed, resources)（有 observation_tasks 时再加第五个参数 observations_dir）。train_rows 的行格式 {"features":{...},"target":...}；
 test_rows 每行就是特征字典本身，例如 test_rows[0]["feature_0"]，没有外层 features 键。返回与 test_rows 顺序一致的 Python 标量或 JSON 结构列表。分类返回整数标签，回归返回有限数值。
 步骤 input 中的 assets/文件名 对应 resources["文件名"] 给出的只读文件路径，按本组已登记的用途读取。
 涉及少数类时逐折统计当前可见训练标签并按实验步骤选类。评分器的正类可能是多数类，禁止默认少数类是 1。
@@ -42,6 +44,11 @@ applied_data_interventions 是控制器已在各组输入中执行的处理，�
 控制器已按 feature_scaling 准备输入，两个方法使用相同特征空间。训练声明的簇数选择规则必须在训练划分上执行。
 训练代码可自行定义训练算法、函数和类，使用标准库及声明过的已安装依赖。使用明确指定的输入特征。内部交叉验证、调参或概率校准时，把标准化、填补和特征选择放入每个内部训练折的 Pipeline。禁止下载、安装依赖、执行 shell 或读取参考标签。
 resources 是文件名到本地路径的映射。需要预训练权重或 tokenizer 时，从这些冻结文件加载，使用本地模式。
+若 data.observation_tasks 非空，predict 须接受第五个位置参数 observations_dir，并按要求在该目录写入
+<observation>.<format> 文件（格式只能是 npy、json、csv、parquet，文件名必须正好是 observation，
+不得写入其他路径）。数值数组优先保存为 .npy（不得 pickle），结构化对象用 .json，表格用 .parquet 或 .csv；
+不得增加 observation_tasks 未要求的观测。没有 observation_tasks 时 predict 仍使用四个参数。
+观测文件会被独立检查路径、类型和摘要，再由指标构建器使用；请写入真实训练产物而不是占位数据。
 实现本组方法，遵守数据划分与实验条件。若与其他组只比较一个因素，应沿用参考组的其余设置。
 有结构化 steps 时按顺序落实各步骤及产物依赖。score 和 aggregate 由可信评价端执行；代码不可访问 reference_labels。
 错误反馈只用于修复工程问题。请将简短的训练步骤、损失或模型更新记录写到标准输出。"""
@@ -256,6 +263,7 @@ def prepare_cells(directory: Path, spec: dict, manifest: dict) -> tuple[dict, di
     clustering = kind == "clustering"
     settings = config.get("clustering", {})
     observations = required_observations(spec)
+    observation_tasks = worker_observation_tasks(spec)
     needs_features = ("evaluation_features" in observations or clustering and any(
         config["metrics"][key]["recipe"] == "silhouette" for key in (spec["primary_metric"], *spec["secondary_metrics"])
     ))
@@ -323,6 +331,7 @@ def prepare_cells(directory: Path, spec: dict, manifest: dict) -> tuple[dict, di
             write_json_atomic(folder / "training_data.json", {
                 "training_rows": training_rows,
                 **({"output_fields": output_fields} if output_fields else {}),
+                **({"observation_tasks": list(observation_tasks.values())} if observation_tasks else {}),
                 "evaluation_features": evaluation_features, "evaluation_ids": evaluated,
                 "classes": [] if clustering else list(labels.values()), "assets": assets,
             })
@@ -334,6 +343,8 @@ def prepare_cells(directory: Path, spec: dict, manifest: dict) -> tuple[dict, di
         profile["output_fields"] = output_fields
     if observations:
         profile["metric_acquisition_requirements"] = sorted(observations)
+    if observation_tasks:
+        profile["observation_tasks"] = list(observation_tasks.values())
     if config.get("data_interventions"):
         profile["applied_data_interventions"] = config["data_interventions"]
     if "audit_labeled_fraction" in config:
@@ -555,6 +566,11 @@ def _train_cell(cell: Path, source: Path, spec: dict, manifest: dict, attempt: i
     data = read_json(data_path)
     input_hash = sha256_file(data_path)
     output.unlink(missing_ok=True)
+    observations_dir = cell / OBSERVATION_DIR
+    if observations_dir.exists():
+        shutil.rmtree(observations_dir)
+    observations_dir.mkdir(parents=True)
+    (cell / "observation_manifest.json").unlink(missing_ok=True)
     generated.write_bytes(source.read_bytes())
     start = time.monotonic()
     log = folder / f"attempt-{attempt}.log"
@@ -573,6 +589,10 @@ def _train_cell(cell: Path, source: Path, spec: dict, manifest: dict, attempt: i
         raise GeneratedWorkerError("预测身份、数量或类型不符合协议")
     if sha256_file(data_path) != input_hash or sha256_file(generated) != sha256_file(source):
         raise GeneratedWorkerError("训练输入或源码发生改动")
+    try:
+        validate_worker_observations(cell, spec)
+    except ObservationArtifactError as exc:
+        raise GeneratedWorkerError(f"指标观测产物不符合要求 · {exc}") from exc
     cell_spec = read_json(folder / "experiment_spec.json")
     write_json_atomic(folder / "training.json", {
         "seed": cell_spec["seed"], "method": cell_spec["method_ref"],
@@ -589,6 +609,8 @@ def _train_cell(cell: Path, source: Path, spec: dict, manifest: dict, attempt: i
 def _train_in_container(container: WorkerContainer, folder: Path, runner: Path, log: Path, deadline: float) -> int:
     """只挂载本组的输入快照及授权资产，预测经标准输出返回。"""
     data = read_json(folder / "training_data.json")
+    observations = folder.parent / OBSERVATION_DIR
+    observations.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix="scientist-worker-") as temporary:
         staging = Path(temporary)
         staging.chmod(0o755)
@@ -602,7 +624,8 @@ def _train_in_container(container: WorkerContainer, folder: Path, runner: Path, 
         mounts = [(staging, "/input")]
         if data["assets"]:
             mounts.append((folder.parent.parent / "resources/assets", "/resources/assets"))
-        status = container.run(["/input/generated_runner.py", "/input", "/resources"], log, deadline, mounts)
+        status = container.run(["/input/generated_runner.py", "/input", "/resources", "/observations"],
+                               log, deadline, mounts, writable_mounts=[(observations, "/observations")])
     if not status:
         _, found, encoded = log.read_bytes().rpartition(b"\nSCIENTIST_PREDICTIONS ")
         if found:

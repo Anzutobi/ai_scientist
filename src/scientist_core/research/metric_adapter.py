@@ -9,6 +9,7 @@ from pathlib import Path
 from ..contracts.loader import ContractError, read_json
 from .metric_artifacts import JSON_TYPES, read_metric_artifact_manifest
 from .metric_registry import _digest
+from .observation_artifacts import load_observation_file
 
 
 def readiness(definition: dict | None, manifests: list[dict], *, implementation: dict | None = None,
@@ -95,8 +96,11 @@ def adapt_metric_input(adapter: dict, definition: dict, manifest_path: Path) -> 
     inputs = {}
     for name, column in adapter["fields"].items():
         expected = definition["input_contract"][name]["type"]
-        actual = JSON_TYPES.get(type(values.get(column)))
+        field = manifest["fields"][column]
+        source = field.get("source")
+        value = (load_observation_file(source, manifest_path.parent) if source else values.get(column))
+        actual = JSON_TYPES.get(type(value))
         if actual != expected and (actual, expected) != ("integer", "number"):
             raise ContractError(f"MISSING_REQUIRED_INPUT: {column} 不满足 {name} 的 {expected} 类型")
-        inputs[name] = values[column]
+        inputs[name] = value
     return inputs

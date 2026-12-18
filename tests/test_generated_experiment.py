@@ -323,6 +323,88 @@ class DynamicGroupGeneratedTests(unittest.TestCase):
             self.assertEqual(statistics["metrics"]["mae"]["comparisons"]["C3"]["target_group"], "G3")
 
 
+class ObservationArtifactTests(unittest.TestCase):
+    """通用 Worker 观测文件经 Manifest 进入指标 Adapter 与实现。"""
+
+    def test_worker_observation_file_becomes_metric_contract_input(self):
+        from scientist_core.research import generated_worker, metric_workflow
+        from scientist_core.research.metric_adapter import adapt_metric_input, build_metric_adapter
+        from scientist_core.research.metric_artifacts import (MANIFEST_NAME, read_metric_artifact_manifest,
+                                                              write_cell_metric_manifest)
+        from scientist_core.research.observation_artifacts import read_observation_manifest
+
+        with TemporaryDirectory(prefix="science-observation-") as temporary:
+            root = Path(temporary).resolve()
+            inputs = root / "inputs"
+            inputs.mkdir()
+            (inputs / "data.csv").write_text(
+                "x,y\n" + "".join(f"{x},{2*x+1}\n" for x in range(40)), encoding="utf-8",
+            )
+            config = {
+                "task_type": "regression",
+                "dataset": {"ref": "data.csv", "source": "local:data.csv", "format": "csv", "target": "y"},
+                "metrics": {"weight_norm": {"recipe": "lifecycle", "definition_version": "1.0",
+                                             "construct": "model_size", "direction": "maximize"}},
+            }
+            spec = {
+                "experiment_id": "EXP001-H1", "hypothesis_id": "H1", "experiment_kind": "PILOT",
+                "research_question": "Does the trained parameter norm reflect model size?",
+                "task_type": "regression", "primary_metric": "weight_norm", "secondary_metrics": [],
+                "seeds": [42], "generated_plan": config,
+                "groups": [
+                    {"group_id": "baseline", "description": "均值基线", "method": "mean"},
+                    {"group_id": "candidate", "description": "自定义模型", "method": "custom"},
+                ],
+                "comparisons": [{"comparison_id": "C1", "reference_group": "baseline",
+                                 "target_group": "candidate", "role": "primary"}],
+                "experimental_procedure": {
+                    "baseline": {"description": "均值", "steps": []},
+                    "candidate": {"description": "自定义模型", "steps": []},
+                },
+            }
+            definition = {
+                "metric_id": "weight_norm", "version": "1.0", "construct": "model_size",
+                "direction": "maximize", "task_types": ["regression"],
+                "input_contract": {"weights": {"type": "array", "semantics": "模型参数张量",
+                                                "observed_as": "model_parameter_tensor"}},
+                "data_acquisition_requirements": [{
+                    "observation": "model_parameters", "observed_as": "model_parameter_tensor",
+                    "requirement": "训练结束后保存模型参数张量", "provenance": "训练流程",
+                    "stage": "training", "format": "npy",
+                }],
+            }
+            source = """import os
+import numpy as np
+def predict(train_rows, test_rows, seed, resources, observations_dir):
+    np.save(os.path.join(observations_dir, "model_parameters.npy"), np.array([[1.0, 2.0], [3.0, 4.0]]))
+    return [0.0 for _ in test_rows]
+"""
+            run = root / "run"
+            (run / "code").mkdir(parents=True)
+            with patch.dict(os.environ, {"SCIENTIST_RESOURCE_ROOT": str(inputs)}), \
+                    patch.object(metric_workflow, "approved_definitions", return_value={"weight_norm": definition}):
+                manifest = prepare_resources(run, spec, deadline=time.monotonic() + 30,
+                                             byte_limit=1024 ** 2, offline=True, pilot=None)
+                profile, _ = generated_worker.prepare_cells(run, spec, manifest)
+                self.assertIn("model_parameters", [task["observation"] for task in profile["observation_tasks"]])
+                generated_worker.train(run, spec, manifest, profile, lambda _messages, **_kwargs: {"source": source},
+                                       time.monotonic() + 60, None, 0, None)
+                cell = run / "cell-01-candidate"
+                observations, _ = read_observation_manifest(cell / "observation_manifest.json")
+                entry = observations["observations"][0]
+                self.assertEqual((entry["observation_id"], entry["format"], entry["producer"]),
+                                 ("model_parameters", "npy", "worker"))
+                self.assertEqual(entry["schema"]["shape"], [2, 2])
+                payload = {"sample_ids": [0, 1], "predictions": [0.0, 0.0], "targets": [1, 3]}
+                write_json_atomic(cell / "evaluator_input.json", payload)
+                write_cell_metric_manifest(cell, spec, read_json(cell / "split.json"), payload)
+                metric_manifest, _ = read_metric_artifact_manifest(cell / MANIFEST_NAME)
+                self.assertIn("observation_model_parameters", metric_manifest["fields"])
+                adapter = build_metric_adapter(definition, metric_manifest, [])
+                inputs = adapt_metric_input(adapter, definition, cell / MANIFEST_NAME)
+                self.assertEqual(inputs["weights"], [[1.0, 2.0], [3.0, 4.0]])
+
+
 class GeneratedMetricTests(unittest.TestCase):
     """检查结构化指标和错误公式的评分边界。"""
 

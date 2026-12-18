@@ -232,6 +232,16 @@
             "minLength": 1,
             "maxLength": 1200,
             "pattern": "\\S"
+          },
+          "observed_as": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,35}$"
+          },
+          "stage": {
+            "enum": ["training", "inference", "generation", "evaluation"]
+          },
+          "format": {
+            "enum": ["json", "csv", "npy", "parquet"]
           }
         }
       },

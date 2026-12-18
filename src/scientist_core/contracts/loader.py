@@ -46,6 +46,7 @@ SCHEMA_FILES = {
     "experiment_idea_review": "experiment_idea_review.schema.json",
     "hypothesis": "hypothesis.schema.json",
     "metric_artifact_manifest": "metric_artifact_manifest.schema.json",
+    "observation_manifest": "observation_manifest.schema.json",
     "metric_need": "metric_need.schema.json",
     "metric_definition_proposal": "metric_definition_proposal.schema.json",
     "experiment": "experiment.schema.json",

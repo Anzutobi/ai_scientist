@@ -13,14 +13,23 @@
     "sha256": {"$ref": "#/definitions/hash"},
     "fields": {
       "type": "object", "minProperties": 1,
-      "additionalProperties": {
-        "type": "object", "additionalProperties": false, "required": ["semantic", "type", "shape"],
-        "properties": {
-          "semantic": {"type": "string", "minLength": 1},
-          "type": {"enum": ["array", "number", "integer", "string", "boolean", "object"]},
-          "shape": {"type": "array", "items": {"type": ["integer", "null"], "minimum": 0}}
+        "additionalProperties": {
+          "type": "object", "additionalProperties": false, "required": ["semantic", "type", "shape"],
+          "properties": {
+            "semantic": {"type": "string", "minLength": 1},
+            "type": {"enum": ["array", "number", "integer", "string", "boolean", "object"]},
+            "shape": {"type": "array", "items": {"type": ["integer", "null"], "minimum": 0}},
+            "source": {
+              "type": "object", "additionalProperties": false,
+              "required": ["path", "format", "sha256"],
+              "properties": {
+                "path": {"type": "string", "minLength": 1},
+                "format": {"enum": ["json", "csv", "npy", "parquet"]},
+                "sha256": {"$ref": "#/definitions/hash"}
+              }
+            }
+          }
         }
-      }
     },
     "row_count": {"type": "integer", "minimum": 0},
     "producer": {"type": "string", "minLength": 1},

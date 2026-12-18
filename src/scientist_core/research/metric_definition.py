@@ -34,8 +34,11 @@ def validate_metric_discovery(hypothesis: dict) -> dict:
                 or (limits["min"] is not None and limits["max"] is not None and limits["min"] > limits["max"])):
             raise ContractError(f"指标定义 {identity} 的范围无效", field_path="metric_definition_proposals")
         observations = [row["observation"] for row in proposal["data_acquisition_requirements"]]
-        if (len(set(observations)) != len(observations)
-                or {row["observed_as"] for row in proposal["input_contract"].values()} != set(observations)):
+        semantics = [row.get("observed_as", row["observation"])
+                     for row in proposal["data_acquisition_requirements"]]
+        required = {row["observed_as"] for row in proposal["input_contract"].values()}
+        if (len(set(observations)) != len(observations) or len(set(semantics)) != len(semantics)
+                or required != set(semantics)):
             raise ContractError(f"指标定义 {identity} 的采集要求须逐一覆盖原始输入",
                                 field_path="metric_definition_proposals")
     return needs

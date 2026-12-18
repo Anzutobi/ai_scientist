@@ -1,0 +1,55 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://example.local/ai_scientist/observation_manifest.schema.json",
+  "title": "Generic Observation Artifact Manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "experiment_id", "group_id", "seed", "experiment_kind", "method", "observations"],
+  "properties": {
+    "schema_version": {"const": "1.0"},
+    "experiment_id": {"type": "string", "minLength": 1},
+    "group_id": {"$ref": "#/definitions/group_id"},
+    "seed": {"type": "integer", "minimum": 0},
+    "experiment_kind": {"enum": ["PILOT", "CONFIRMATION"]},
+    "method": {"type": "string", "minLength": 1},
+    "observations": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["observation_id", "name", "observed_as", "group_id", "seed", "stage",
+                     "format", "path", "sha256", "schema", "producer"],
+        "properties": {
+          "observation_id": {"type": "string", "minLength": 1},
+          "name": {"type": "string", "minLength": 1},
+          "observed_as": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,35}$"},
+          "group_id": {"$ref": "#/definitions/group_id"},
+          "seed": {"type": "integer", "minimum": 0},
+          "stage": {"enum": ["training", "inference", "generation", "evaluation"]},
+          "format": {"enum": ["json", "csv", "npy", "parquet"]},
+          "path": {"type": "string", "minLength": 1},
+          "sha256": {"$ref": "#/definitions/hash"},
+          "producer": {"enum": ["worker", "controller"]},
+          "metric_ids": {"type": "array", "items": {"type": "string", "minLength": 1}},
+          "requirement": {"type": "string"},
+          "schema": {
+            "type": "object",
+            "required": ["type"],
+            "properties": {
+              "type": {"enum": ["array", "object", "number", "integer", "string", "boolean"]},
+              "shape": {"type": "array", "items": {"type": ["integer", "null"]}},
+              "columns": {"type": "array", "items": {"type": "string"}},
+              "dtype": {"type": "string"}
+            },
+            "additionalProperties": true
+          }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "hash": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "group_id": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,31}$"}
+  }
+}

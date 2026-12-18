@@ -51,7 +51,7 @@ class WorkerContainer:
             raise IsolationError("Docker 本地训练镜像不可用 · " + info.stderr.strip()[-600:])
 
     def command(self, name: str, args: list[str], mounts: list[tuple[Path, str]], *,
-                interactive: bool = False) -> list[str]:
+                interactive: bool = False, writable_mounts: list[tuple[Path, str]] | None = None) -> list[str]:
         """Build the shared read-only container command with optional stdin."""
         command = [self.docker, "run", "--rm", *(["--interactive"] if interactive else []), "--name", name,
                    "--pull=never", "--network=none",
@@ -70,12 +70,19 @@ class WorkerContainer:
             csv.writer(buffer).writerow(["type=bind", f"source={path.resolve()}", f"target={target}",
                                         "readonly", "bind-recursive=disabled"])
             command.extend(["--mount", buffer.getvalue().rstrip("\r\n")])
+        for path, target in writable_mounts or []:
+            buffer = StringIO()
+            csv.writer(buffer).writerow(["type=bind", f"source={path.resolve()}", f"target={target}",
+                                        "bind-recursive=disabled"])
+            command.extend(["--mount", buffer.getvalue().rstrip("\r\n")])
         return [*command, self.image_id, "-I", "-X", "utf8", *args]
 
     def run(self, args: list[str], log_path: Path, deadline: float,
-            mounts: list[tuple[Path, str]] | None = None, *, stdin_path: Path | None = None) -> int:
+            mounts: list[tuple[Path, str]] | None = None, *, stdin_path: Path | None = None,
+            writable_mounts: list[tuple[Path, str]] | None = None) -> int:
         name = f"scientist-worker-{uuid4().hex}"
-        command = self.command(name, args, mounts or [], interactive=stdin_path is not None)
+        command = self.command(name, args, mounts or [], interactive=stdin_path is not None,
+                               writable_mounts=writable_mounts)
         overflow = False
 
         def drain(process, log):

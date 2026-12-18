@@ -8,7 +8,7 @@ import time
 
 from ..contracts.loader import ContractError, read_json, sha256_file, write_json_atomic
 from .metric_adapter import adapt_metric_input, build_metric_adapter, readiness
-from .metric_artifacts import MANIFEST_NAME, OBSERVATION_FIELDS, read_metric_artifact_manifest
+from .metric_artifacts import MANIFEST_NAME, read_metric_artifact_manifest
 from .metric_implementation import (MetricDefinitionRevisionRequired, build_metric_implementation,
                                     metric_container, run_metric_implementation,
                                     validate_metric_implementation)
@@ -17,6 +17,7 @@ from .metric_registry import (
     resolve_executable_metric,
 )
 from .worker_container import IsolationError
+from .observation_artifacts import OBSERVATION_MANIFEST, required_observation_semantics
 
 RUNTIME_FILE = "metric_runtime.json"
 PILOT_BINDINGS_FILE = "metric_bindings.json"
@@ -67,20 +68,8 @@ def approved_definitions(spec: dict) -> dict:
 
 
 def required_observations(spec: dict) -> set[str]:
-    """根据定义冻结 Worker 或控制器必须保留的字段，提前暴露当前无法生产的观测。"""
-    config = spec["generated_plan"]
-    observations = {item["observed_as"] for definition in approved_definitions(spec).values()
-                    for item in definition["input_contract"].values()}
-    available = set(OBSERVATION_FIELDS.values())
-    if config["task_type"] != "classification":
-        available -= {"predicted_probabilities", "training_feature_selection_sets", "training_pseudo_label_audit"}
-    if "target" not in config["dataset"]:
-        available.discard("reference_values")
-    if not config.get("audit_labeled_fraction"):
-        available.discard("training_pseudo_label_audit")
-    if missing := observations - available:
-        raise MetricUnavailable("DATA_UNAVAILABLE", f"当前执行器不能采集 {sorted(missing)}")
-    return observations
+    """汇总本次指标输入契约要求的全部观测语义，不再使用固定字段白名单。"""
+    return required_observation_semantics(spec)
 
 
 def require_confirmation_metrics(spec: dict, pilot_bindings: dict) -> None:
@@ -97,8 +86,6 @@ def require_confirmation_metrics(spec: dict, pilot_bindings: dict) -> None:
         for binding in frozen[name]:
             if load_executable_metric(binding)["definition"] != definition:
                 raise MetricUnavailable("DEFINITION_REVIEW_FAILED", name)
-        if any(item["observed_as"] == "training_feature_selection_sets" for item in definition["input_contract"].values()):
-            raise MetricUnavailable("DATA_UNAVAILABLE", "特征选择集合的采样来源缺少独立复核")
     try:
         metric_container(time.monotonic() + min(15, spec["resource_budget"]["max_wall_seconds"]))
     except (IsolationError, OSError, TimeoutError, subprocess.TimeoutExpired) as exc:
@@ -177,7 +164,12 @@ def prepare_metric_run(spec: dict, cells: list[Path], protocol, builder_chat, de
                 raise MetricUnavailable("DATA_UNAVAILABLE", exc) from exc
             entries[name] = binding
             result[name][schema_id] = binding
-        write_json_atomic(cell / RUNTIME_FILE, {"bindings": entries, "manifest_sha256": sha256_file(path)})
+        observation_manifest = cell / OBSERVATION_MANIFEST
+        write_json_atomic(cell / RUNTIME_FILE, {
+            "bindings": entries, "manifest_sha256": sha256_file(path),
+            **({"observation_manifest_sha256": sha256_file(observation_manifest)}
+               if observation_manifest.is_file() else {}),
+        })
     return {name: [by_schema[key] for key in sorted(by_schema)] for name, by_schema in result.items()}
 
 
@@ -187,6 +179,11 @@ def score_lifecycle_metric(cell: Path, metric: str, deadline: float) -> float:
     path = cell / MANIFEST_NAME
     if runtime["manifest_sha256"] != sha256_file(path):
         raise ContractError("指标 Manifest 与运行绑定不一致")
+    observation_manifest = cell / OBSERVATION_MANIFEST
+    if "observation_manifest_sha256" in runtime and (
+            not observation_manifest.is_file()
+            or runtime["observation_manifest_sha256"] != sha256_file(observation_manifest)):
+        raise ContractError("观测 Manifest 与运行绑定不一致")
     loaded = load_executable_metric(runtime["bindings"][metric])
     inputs = adapt_metric_input(loaded["adapter"], loaded["definition"], path)
     try:
