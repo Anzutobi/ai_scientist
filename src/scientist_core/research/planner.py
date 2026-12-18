@@ -1448,12 +1448,39 @@ class ResearchPlanner:
                     proposal = next((item for item in hypothesis.get("metric_definition_proposals", [])
                                      if (item["metric_id"], item["version"]) == (name, version)), None)
                     scientific = proposal or (registered_definition or {}).get("snapshot")
-                    if (not scientific or scientific["direction"] != definition["direction"]
-                            or scientific["construct"] != definition["construct"]
-                            or config["task_type"] not in scientific["task_types"]
-                            or proposal and not set(needs[proposal["related_metric_need_id"]]["related_claim_ids"])
-                            & {row["claim_id"] for row in hypothesis.get("scientific_claims", []) if row["metric"] == name}):
-                        raise PlannerError("新指标须绑定适用的科学定义和对应 Claim", f"generated_plan.metrics.{name}")
+                    field = f"generated_plan.metrics.{name}"
+                    if not scientific:
+                        raise PlannerError(
+                            f"指标 {name} 使用 lifecycle，但缺少 ({name}, {version}) 的科学定义提案或已登记定义；"
+                            "请提交同版本的 metric_definition_proposals，或改用已登记定义或内置指标。",
+                            field,
+                        )
+                    if scientific["direction"] != definition["direction"]:
+                        raise PlannerError(
+                            f"指标 {name} 的方向与科学定义不一致：定义 {scientific['direction']}，计划 {definition['direction']}。",
+                            field,
+                        )
+                    if scientific["construct"] != definition["construct"]:
+                        raise PlannerError(
+                            f"指标 {name} 的 construct 与科学定义不一致：定义 {scientific['construct']!r}，"
+                            f"计划 {definition['construct']!r}。",
+                            field,
+                        )
+                    if config["task_type"] not in scientific["task_types"]:
+                        raise PlannerError(
+                            f"指标 {name} 的科学定义不适用于任务类型 {config['task_type']}。", field)
+                    if proposal:
+                        need = needs.get(proposal["related_metric_need_id"])
+                        claim_ids = {row["claim_id"] for row in hypothesis.get("scientific_claims", [])
+                                     if row["metric"] == name}
+                        if need is not None and not set(need["related_claim_ids"]) & claim_ids:
+                            related = "、".join(need["related_claim_ids"])
+                            raise PlannerError(
+                                f"指标 {name} 的定义绑定需求 {need['need_id']}，该需求关联 Claim {related}，"
+                                f"但没有 Claim 的 metric 为 {name}；请让相关 Claim 使用该指标，或将该测量降级为"
+                                " metric_gaps 中的探索性缺口并移出可判定指标。",
+                                field,
+                            )
                     continue
                 if definition["recipe"] not in allowed:
                     raise PlannerError(

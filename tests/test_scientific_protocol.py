@@ -11,7 +11,9 @@ from scientist_core.contracts.loader import ContractError, read_json, write_json
 from scientist_core.research.catalog import experiment_entry
 from scientist_core.research.models import ResearchBrief
 from scientist_core.research.planner import ResearchPlanner
-from scientist_core.research.protocol_management import ProtocolManagement
+from scientist_core.research.protocol_management import (
+    ProtocolManagement, scientific_inputs, scientific_review_same_inputs,
+)
 from scientist_core.research.scientific_protocol import (DesignPending, assess_mapping, load_review,
                                                          manifest_mismatch, science_reference)
 
@@ -93,6 +95,102 @@ def test_science_review_preserves_unsupported_design(design, groups):
         write_json_atomic(root / ref["path"], changed)
         with pytest.raises(ContractError):
             load_review(root, "H1", ref, "research-001")
+
+
+def test_scientific_review_accepts_protocol_source_ids():
+    """审稿引用草案 sources 中的来源 ID 时不应让整份审稿回复失效。"""
+    with TemporaryDirectory() as temp:
+        root = Path(temp)
+        draft = design_fixture("Does the transformed treatment change accuracy?",
+                               "sklearn.iris", ["accuracy"])
+        planner = Mock()
+        planner.design_scientific_protocol.return_value = {"scientific_protocol": draft}
+        review = review_fixture(draft, "sklearn.iris.v1")
+        review["evidence_refs"] = ["data"]
+
+        def reviewer(messages):
+            payload = json.loads(messages[-1]["content"])
+            if payload["protocol_review_kind"] == "scientific":
+                return review
+            return {"verdict": "APPROVED", "reason": "Charter 边界清楚。", "issues": [],
+                    "evidence_refs": []}
+
+        brief = ResearchBrief(draft["research_question"], "machine-learning", {}, {})
+        protocol = ProtocolManagement(
+            root, {"run_id": "research-001"},
+            {"question": brief.research_question, "budget": {}, "constraints": {}},
+            reviewer, "fixture",
+        )
+        record = protocol.scientific(
+            planner, brief, {"hypothesis_id": "H1"}, [],
+            [experiment_entry("sklearn.iris.v1")],
+        )
+        assert record["verdict"] == "APPROVED"
+        assert record["evidence_refs"] == ["data"]
+
+
+def test_scientific_input_identity_ignores_volatile_runtime_capacity():
+    """恢复审查时不能因磁盘可用空间等运行期波动而误判科学输入改变。"""
+    context = {
+        "hypothesis": {"hypothesis_id": "H1", "claim": "A treatment changes accuracy."},
+        "hard_constraints": {"offline": False},
+        "research_question": "Does the treatment change accuracy?",
+        "capabilities": {"registered_reference": [],
+                         "runtime_capacity": {"cpu_cores": 32.0, "memory_gb": 31.1,
+                                              "disk_free_gb": 300.53, "gpu_count": 0}},
+        "resource_budget": {"max_wall_minutes": 900},
+    }
+    changed_capacity = copy.deepcopy(context)
+    changed_capacity["capabilities"]["runtime_capacity"]["disk_free_gb"] = 299.99
+    evidence = [{"paper_id": "p1", "claim": "Measured limitation."}]
+    review = {"context": {**context, "design_input_sha256": scientific_inputs(context, evidence),
+                          "first_version": 1, "previous_issues": []},
+              "evidence": evidence}
+
+    assert scientific_inputs(context, evidence) == scientific_inputs(changed_capacity, evidence)
+    assert scientific_review_same_inputs(review, changed_capacity, evidence)
+
+    changed_hypothesis = copy.deepcopy(changed_capacity)
+    changed_hypothesis["hypothesis"]["claim"] = "A different treatment changes accuracy."
+    assert not scientific_review_same_inputs(review, changed_hypothesis, evidence)
+
+
+def test_stale_unreviewed_scientific_draft_is_regenerated():
+    """尚无任何版本化审查时，旧待审稿输入失配只重新生成，不阻塞候选。"""
+    with TemporaryDirectory() as temp:
+        root = Path(temp)
+        draft = design_fixture("How do observations change across the study?",
+                               "planned field notes", ["themes"])
+        draft["measurements"][0].update(construct="observed themes",
+                                        operationalization={"codebook": "v1"})
+        protocols = root / "H1/protocols"
+        protocols.mkdir(parents=True)
+        write_json_atomic(protocols / "scientific-draft.json", {
+            "version": 1, "input_sha256": "0" * 64, "hash": "0" * 64,
+            "response": {"scientific_protocol": draft},
+        })
+        planner = Mock()
+        planner.design_scientific_protocol.return_value = {"scientific_protocol": draft}
+
+        def reviewer(messages):
+            payload = json.loads(messages[-1]["content"])
+            if payload["protocol_review_kind"] == "scientific":
+                return {"verdict": "APPROVED", "reason": "科学设计清楚。", "issues": [],
+                        "execution_assessment": {"status": "UNSUPPORTED",
+                                                 "reason": "无编码分析执行器"}}
+            return {"verdict": "APPROVED", "reason": "Charter 边界清楚。", "issues": [],
+                    "evidence_refs": []}
+
+        brief = ResearchBrief(draft["research_question"], "field studies", {}, {})
+        protocol = ProtocolManagement(
+            root, {"run_id": "research-001"},
+            {"question": brief.research_question, "budget": {}, "constraints": {}},
+            reviewer, "fixture",
+        )
+        with pytest.raises(DesignPending) as blocked:
+            protocol.scientific(planner, brief, {"hypothesis_id": "H1"}, [], [])
+        assert blocked.value.code == "CAPABILITY_UNSUPPORTED"
+        planner.design_scientific_protocol.assert_called_once()
 
 
 def test_planner_accepts_direct_scientific_draft_and_preserves_revision_replies():

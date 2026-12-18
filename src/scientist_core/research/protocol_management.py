@@ -37,7 +37,7 @@ from .scientific_protocol import (DesignPending, assess_mapping, load_review, ma
                                   validate_design, verify_scientific_record)
 
 RULESET = "protocol-rules-v2"
-REVIEW_PROMPT_VERSION = "protocol-review-v26"
+REVIEW_PROMPT_VERSION = "protocol-review-v27"
 METRIC_REVIEW_KINDS = {METRIC_DEFINITION_REVIEW, METRIC_IMPLEMENTATION_REVIEW}
 EXPERIMENT_STAGES = ("PILOT", "CONFIRMATION")
 EXPERIMENT_DERIVED_FIELDS = frozenset({
@@ -58,7 +58,7 @@ charter 核对任务边界和硬约束。evaluation 核对指标定义、标签�
 指标是否已有可信计算实现属于执行能力检查，不代表假设真假。自定义公式的 Planner 自报样例不能单独证明计算器正确，需审查 expected 值能否独立推导或核对；无法确认时要求人工介入。常规可修问题返回 NEEDS_REVISION。
 如果需要独立查证，可要求查找论文。只返回 JSON 对象，verdict 选 APPROVED、NEEDS_REVISION、NEEDS_EVIDENCE 或 HUMAN_REVIEW_REQUIRED。
 同时返回 reason、issues（含 issue_id、category、reason、action 的对象数组，能定位时提供 field）、evidence_refs
-（只可引用输入文献的 paper_id，或草案中的 dataset_ref、hypothesis_id、split_ref）。
+（只可引用输入文献的 paper_id，或草案 sources 中的 id/paper_id/ref、dataset_ref、hypothesis_id、split_ref）。
 每条需退修的意见还要提供 revision_example 字符串：结合 charter 中用户原问题、背景、预算、已冻结字段和当前阶段，
 举出一段可直接理解的修改后字段值、步骤或公式。例如训练折有未用于拟合的校准子集时，可示例校准步骤输入和输出。
 说明示例适用的前提，不能捏造引文、数据或运行结果；若关键事实缺失，给出条件式示例。
@@ -100,6 +100,31 @@ def digest(value: dict) -> str:
     """计算 JSON 规范化摘要，使协议校验不受字段顺序影响。"""
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
                                      separators=(",", ":"), allow_nan=False).encode("utf-8")).hexdigest()
+
+
+SCIENTIFIC_CONTEXT_DERIVED = frozenset({
+    "design_input_sha256", "first_version", "scientific_human_feedback", "planner_reply",
+    "previous_issues", "previous_review_version", "previous_blocking_issue_ids", "changed_draft_fields",
+    "human_review", "human_draft_diff", "human_base_review", "experiment_human_review",
+})
+
+
+def scientific_inputs(context: Mapping, evidence: list[dict]) -> str:
+    """计算科学协议的稳定输入摘要，排除运行期易变的磁盘等容量提示。"""
+    identity = {key: value for key, value in context.items() if key not in SCIENTIFIC_CONTEXT_DERIVED}
+    capabilities = identity.get("capabilities")
+    if isinstance(capabilities, Mapping):
+        identity["capabilities"] = {key: value for key, value in capabilities.items()
+                                    if key != "runtime_capacity"}
+    return digest({"context": identity, "evidence": evidence})
+
+
+def scientific_review_same_inputs(review: Mapping, context: Mapping, evidence: list[dict]) -> bool:
+    """比较已有科学审查保存的输入与当前输入；版本化修订产生的上下文附加字段不参与比较。"""
+    if not isinstance(review, Mapping):
+        return False
+    return (scientific_inputs(review.get("context") or {}, review.get("evidence") or [])
+            == scientific_inputs(context, evidence))
 
 
 def _spec_metric_names(spec: Mapping) -> set[str]:
@@ -146,6 +171,33 @@ def identify_issue(item: dict) -> dict:
     fingerprint = digest({"field": field, "reason": " ".join(item["reason"].split())})
     return {"issue_id": f"legacy-{fingerprint[:24]}", "category": "protocol", "field": field,
             "severity": "blocking", "blocking_scope": list(EXPERIMENT_STAGES), **item}
+
+
+def draft_source_ids(draft: dict) -> set[str]:
+    """收集草案 sources 中可供审稿引用的稳定来源 ID。"""
+    sources = draft.get("sources")
+    ids: set[str] = set()
+    if isinstance(sources, dict):
+        for key, row in sources.items():
+            if isinstance(key, str) and key:
+                ids.add(key)
+            if isinstance(row, dict):
+                for field in ("id", "paper_id", "ref"):
+                    value = row.get(field)
+                    if isinstance(value, str) and value:
+                        ids.add(value)
+            elif isinstance(row, str) and row:
+                ids.add(row)
+    elif isinstance(sources, list):
+        for row in sources:
+            if isinstance(row, dict):
+                for field in ("id", "paper_id", "ref"):
+                    value = row.get(field)
+                    if isinstance(value, str) and value:
+                        ids.add(value)
+            elif isinstance(row, str) and row:
+                ids.add(row)
+    return ids
 
 
 def review_response_problem(response: object, available: set[str], *, metric_review: bool = False) -> str:
@@ -335,11 +387,11 @@ class ProtocolManagement:
         evidence = [{**row, "paper_id": row.get("paper_id") or row["evidence_id"]} for row in evidence]
         if amends:
             context["amends"] = amends
-        inputs = digest({"context": context, "evidence": evidence})
+        inputs = scientific_inputs(context, evidence)
         existing = sorted(directory.glob("scientific-v*.json"))
         review = read_json(existing[-1]) if existing else None
         while True:
-            same_inputs = review and review["context"]["design_input_sha256"] == inputs
+            same_inputs = bool(review) and scientific_review_same_inputs(review, context, evidence)
             human = None
             if review:
                 verify_scientific_record(review, research_id, hid)
@@ -363,13 +415,26 @@ class ProtocolManagement:
             version = review["version"] + 1 if review else 1
             first_version = review["context"].get("first_version", 1) if same_inputs and not human else version
             draft_input = digest({"inputs": inputs, "human_feedback": human})
+            pending_inputs = {draft_input}
+            if review and same_inputs:
+                saved_inputs = (review.get("context") or {}).get("design_input_sha256")
+                if isinstance(saved_inputs, str):
+                    # 兼容历史记录：待审稿按旧版完整容量摘要生成，新身份不再绑定运行容量。
+                    pending_inputs.add(digest({"inputs": saved_inputs, "human_feedback": human}))
             checkpoint = directory / "scientific-draft.json"
             identity = {"protocol_id": f"{research_id}-{hid}", "research_id": research_id,
                         "hypothesis_id": hid, "version": version}
             pending = read_json(checkpoint) if checkpoint.is_file() else None
             if pending and pending["version"] == version:
-                if pending["input_sha256"] != draft_input or pending["hash"] != digest(pending["response"]):
-                    raise ContractError("待审科学草案与检查点不一致")
+                if (pending["input_sha256"] not in pending_inputs
+                        or pending["hash"] != digest(pending["response"])):
+                    if review is None and not human:
+                        # 还没有任何已版本化审查时，旧待审稿只是未采用的恢复检查点；
+                        # 假设或资源输入变化后应重新生成，而不是阻塞整个研究。
+                        pending = None
+                    else:
+                        raise ContractError("待审科学草案与检查点不一致")
+            if pending and pending["version"] == version:
                 response = pending["response"]
             else:
                 feedback = {**review, "human_feedback": human} if human else review
@@ -1840,6 +1905,7 @@ class ProtocolManagement:
             value = draft.get(key)
             if isinstance(value, str) and value:
                 available.add(value)
+        available.update(draft_source_ids(draft))
         problem = review_response_problem(response, available,
                                           metric_review=payload["protocol_review_kind"] in METRIC_REVIEW_KINDS)
         if problem:
