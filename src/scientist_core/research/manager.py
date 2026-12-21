@@ -1012,9 +1012,18 @@ class ExperimentManager:
                         missing_evidence_ids=missing_evidence,
                     )
                 except DesignPending as exc:
+                    record = dict(exc.review or {})
+                    if not record and exc.path and (self.root / exc.path).is_file():
+                        record = read_json(self.root / exc.path)
                     self._mark_protocol_blocked(tree, hypothesis, {
                         "verdict": "HUMAN_REVIEW_REQUIRED",
                         "reason": f"{exc.code} · {exc} · {exc.path}",
+                        "kind": "scientific",
+                        "path": exc.path,
+                        "version": record.get("version"),
+                        "issues": list(record.get("issues") or []),
+                        "execution_assessment": record.get("execution_assessment"),
+                        "needs_manual_resolution": True,
                     })
                     return None
                 ref = hypothesis["scientific_protocol_ref"] = science_reference(record)
@@ -1418,8 +1427,9 @@ class ExperimentManager:
             "attempts_by_issue": attempts_by_issue,
             "exhausted_issue_ids": [key for key, count in attempts_by_issue.items() if count >= MAX_PROTOCOL_REVISIONS],
             "last_review_version": review.get("version"),
-            **({key: review[key] for key in ("experiment_checkpoint", "experiment_review_path")}
-               if review.get("experiment_checkpoint") else {}),
+            **({key: review[key] for key in ("experiment_checkpoint", "experiment_review_path",
+                                              "execution_assessment")
+               if review.get(key) is not None}),
         })
         tree["current_hypothesis_id"] = None
         self._save(tree, "PROTOCOL_BLOCKED", hypothesis["hypothesis_id"])

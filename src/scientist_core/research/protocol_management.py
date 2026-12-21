@@ -454,12 +454,13 @@ class ProtocolManagement:
                 if same_inputs and not human and review["verdict"] == "APPROVED":
                     if review["execution_status"] == "SUPPORTED":
                         return review
-                    raise DesignPending("CAPABILITY_UNSUPPORTED", review["execution_assessment"]["reason"], review["path"])
+                    raise DesignPending("CAPABILITY_UNSUPPORTED", review["execution_assessment"]["reason"],
+                                        review["path"], review)
                 if same_inputs and not human and (
                         review["verdict"] != "NEEDS_REVISION"
                         or review["version"] - review["context"].get("first_version", 1)
                         >= MAX_SCIENTIFIC_REVISIONS):
-                    raise DesignPending("SCIENTIFIC_REVIEW", review["reason"], review["path"])
+                    raise DesignPending("SCIENTIFIC_REVIEW", review["reason"], review["path"], review)
             version = review["version"] + 1 if review else 1
             first_version = review["context"].get("first_version", 1) if same_inputs and not human else version
             draft_input = digest({"inputs": inputs, "human_feedback": human})
@@ -1740,6 +1741,13 @@ class ProtocolManagement:
                          "能力记 UNSUPPORTED，科学合理仍可 APPROVED。可执行时填写 executor_id 和四个对象 "
                          "groups、measurements、sources、claims，键为草案相应 ID，值分别为实际角色 "
                          "baseline/candidate/control、指标 ID、dataset_ref、局部 Claim ID（C1 等）。")
+            if context.get("scientific_human_feedback"):
+                reviewer += (
+                    "\n本轮包含研究者人工复核意见 context.scientific_human_feedback（含 answers 与 feedback 原文）。"
+                    "研究者的明确科学决定优先于方法偏好；逐项核对草案是否落实人工意见，"
+                    "遗漏或曲解研究者决定时列为 blocking；不得要求研究者重新决定其已明确的选择。"
+                    "同时继续审查由此产生的真实科学一致性或执行能力问题。"
+                )
         if machine:
             payload["machine_findings"] = machine
         if context.get("scientific_protocol"):
@@ -1928,10 +1936,27 @@ class ProtocolManagement:
         execution_status = "BLOCKED" if machine else "SUPPORTED" if kind == "experiment" else "PENDING_FREEZE"
         if kind == "scientific":
             ids = {row["executor_id"] for row in context["capabilities"]["registered"]} | {GENERATED}
-            if not review.get("execution_assessment") and scientific_verdict != "APPROVED":
-                assessment = {"status": "NOT_ASSESSED", "reason": "等待科学设计修订"}
+            raw_assessment = review.get("execution_assessment")
+            if not isinstance(raw_assessment, dict) or not raw_assessment:
+                if scientific_verdict == "APPROVED":
+                    raw_assessment = self._repair_execution_assessment(
+                        draft, context["capabilities"], ids,
+                        {"status": "SUPPORTED", "reason": "缺少执行能力映射"},
+                        "缺少 execution_assessment", context,
+                    )
+                    assessment = (assess_mapping(draft, raw_assessment, ids) if raw_assessment is not None
+                                  else {"status": "UNSUPPORTED", "reason": "审稿未提供可校验的执行能力评估"})
+                else:
+                    assessment = {"status": "NOT_ASSESSED", "reason": "等待科学设计修订"}
             else:
-                assessment = assess_mapping(draft, review.get("execution_assessment"), ids)
+                assessment = assess_mapping(draft, raw_assessment, ids)
+                if raw_assessment.get("status") == "SUPPORTED" and assessment.get("status") == "UNSUPPORTED":
+                    repaired = self._repair_execution_assessment(
+                        draft, context["capabilities"], ids, raw_assessment,
+                        assessment.get("reason", "执行能力映射不完整"), context,
+                    )
+                    if repaired is not None:
+                        assessment = assess_mapping(draft, repaired, ids)
             review["execution_assessment"] = assessment
             execution_status = assessment["status"]
         if machine:
@@ -1946,6 +1971,56 @@ class ProtocolManagement:
         elif kind == "experiment":
             result["context"] = _stored_experiment_context(context)
         return result
+
+    def _repair_execution_assessment(self, draft: dict, capabilities: dict, executors: set[str],
+                                     previous: dict | None, problem: str, context: dict) -> dict | None:
+        """审稿人声称可执行但映射不完整时，请求一次可校验的执行能力评估。"""
+        hypothesis = context.get("hypothesis") if isinstance(context.get("hypothesis"), dict) else {}
+        generated = hypothesis.get("generated_plan") if isinstance(hypothesis.get("generated_plan"), dict) else {}
+        allowed_metrics = sorted({
+            *(generated.get("metrics") or {}).keys(),
+            *(row["metric"] for row in hypothesis.get("scientific_claims", [])
+              if isinstance(row, dict) and isinstance(row.get("metric"), str)),
+        })
+        dataset = generated.get("dataset") if isinstance(generated.get("dataset"), dict) else {}
+        allowed_sources = sorted({value for value in (
+            dataset.get("ref"), *(hypothesis.get("dataset_candidates") or [])
+        ) if isinstance(value, str) and value})
+        allowed_claims = [row["claim_id"] for row in hypothesis.get("scientific_claims", [])
+                          if isinstance(row, dict) and isinstance(row.get("claim_id"), str)]
+        try:
+            response = self.chat([
+                {"role": "system", "content": (
+                    "你是科学协议执行能力评估器。只返回 JSON 对象 execution_assessment，"
+                    "含 status（SUPPORTED 或 UNSUPPORTED）、reason，以及 SUPPORTED 时的 executor_id、"
+                    "groups、measurements、sources、claims 四个对象。"
+                    "groups 的键必须恰好等于草案 groups 的 id，值必须互不相同且仅取 baseline、candidate、"
+                    "control（登记执行器仅允许 baseline/candidate，generated 可额外一个 control）；"
+                    "measurements 的键必须恰好等于草案 measurements 的 id，值必须互不相同且取自可用指标 ID；"
+                    "sources 的键必须恰好等于草案 sources 的 id，且所有值唯一对应唯一主数据源；"
+                    "claims 的键必须恰好等于草案 claims 的 id，值互不相同且对应局部 Claim ID。"
+                    "任一项无法无损映射时必须返回 status=UNSUPPORTED 和具体 reason，不得声称 SUPPORTED。"
+                    "不要返回 execution_assessment 之外的其他字段。"
+                )},
+                {"role": "user", "content": json.dumps({
+                    "draft": draft, "capabilities": capabilities,
+                    "allowed_executors": sorted(executors), "allowed_metrics": allowed_metrics,
+                    "allowed_sources": allowed_sources, "allowed_claim_ids": allowed_claims,
+                    "previous_execution_assessment": previous, "validation_error": problem,
+                }, ensure_ascii=False)},
+            ])
+        except (ContractError, ValueError, KeyError, TypeError):
+            return None
+        if not isinstance(response, dict):
+            return None
+        candidate = response.get("execution_assessment")
+        if candidate is None and response.get("status") in {"SUPPORTED", "UNSUPPORTED"}:
+            candidate = response
+        if (not isinstance(candidate, dict)
+                or candidate.get("status") not in {"SUPPORTED", "UNSUPPORTED"}
+                or not isinstance(candidate.get("reason"), str) or not candidate["reason"].strip()):
+            return None
+        return candidate
 
     def _ask(self, payload: dict, *, system_prompt: str = REVIEW_PROMPT) -> dict:
         """约束审稿输出以及证据引用，证据不足时返回可跟进的决定。"""

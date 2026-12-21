@@ -515,6 +515,58 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(tree["budget"]["cells_used"], 0)
         self.assertFalse(self.supervisor.runs)
 
+    def test_scientific_pending_review_preserves_form_metadata(self):
+        """Manager 暂缓科学协议时保留版本路径和问题，人工复核表单可据此生成。"""
+        from scientist_core.research.human_review import load_review_form
+
+        state = {**self.state, "run_id": self.plan["research_id"], "scientific_protocol_version": 1}
+
+        class ScientificPlanner(FakePlanner):
+            def design_scientific_protocol(self, brief, hypothesis, evidence, feedback=None, *, identity=None, **kwargs):
+                return {"scientific_protocol": {
+                    "research_question": brief.research_question,
+                    "design": "固定划分上的配对比较。",
+                    "claims": [{"id": "effect", "statement": "候选方法提升准确率。"}],
+                    "sources": [{"id": "data", "description": "iris"}],
+                    "groups": [{"id": "A", "description": "baseline"}, {"id": "B", "description": "candidate"}],
+                    "measurements": [{"id": "accuracy", "name": "accuracy", "construct": "分类准确率",
+                                      "operationalization": "独立留出集准确率", "claim_refs": ["effect"]}],
+                    "procedure": ["在训练划分拟合", "在留出集评分"],
+                    "analysis_plan": "配对差值。",
+                }}
+
+        def reviewer(messages):
+            payload = json.loads(messages[-1]["content"])
+            if payload["protocol_review_kind"] == "scientific":
+                return {
+                    "verdict": "HUMAN_REVIEW_REQUIRED", "reason": "设计需要研究者确认。",
+                    "issues": [{"issue_id": "design_issue", "category": "design", "field": "procedure",
+                                "reason": "步骤说明不足。", "action": "补充配对步骤。",
+                                "severity": "blocking", "blocking_scope": ["PILOT", "CONFIRMATION"],
+                                "human_input": {"question": "确认配对流程？", "description": "决定训练步骤。",
+                                                "required": True}}],
+                    "evidence_refs": [],
+                    "execution_assessment": {"status": "UNSUPPORTED", "reason": "步骤尚无法映射。"},
+                }
+            return APPROVE
+
+        protocol = ProtocolManagement(self.root, state, self.task, reviewer, "review-fixture")
+        manager = ExperimentManager(self.root, state, self.task, ScientificPlanner(), self.supervisor,
+                                    protocol=protocol)
+        tree = manager.run()
+        self.assertEqual(tree["status"], "WAITING_HUMAN")
+        for hypothesis in tree["hypotheses"]:
+            review = hypothesis["protocol_review"]
+            self.assertEqual(review["kind"], "scientific")
+            self.assertTrue(review["path"])
+            self.assertEqual(review["issues"][0]["issue_id"], "design_issue")
+        tree, form = load_review_form(self.root)
+        self.assertTrue(form["candidates"])
+        for candidate in form["candidates"]:
+            self.assertEqual(candidate["kind"], "scientific")
+            self.assertTrue(candidate["review_path"])
+            self.assertIn("design_issue", {question["issue_id"] for question in candidate["questions"]})
+
     def test_only_one_terminal_edits_each_review_form(self):
         from scientist_core.research.human_review import review_form_session
         (self.root / "research").mkdir(exist_ok=True)

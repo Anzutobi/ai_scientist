@@ -114,11 +114,12 @@ def apply_scientific_protocol_patch(base: Mapping[str, Any], patch: Any) -> dict
 
 
 class DesignPending(RuntimeError):
-    """PLAN 保留科学审查或执行能力尚未满足的候选。"""
+    """PLAN/EXP 保留科学审查或执行能力尚未满足的候选。"""
 
-    def __init__(self, code: str, reason: str, path: str):
+    def __init__(self, code: str, reason: str, path: str, review: dict | None = None):
         self.code = code
         self.path = path
+        self.review = dict(review or {})
         super().__init__(reason)
 
 
@@ -202,14 +203,20 @@ def submit_scientific_feedback(root: Path, answer: dict) -> None:
     """在 PLAN 恢复前把人工修订意见绑定到确切的科学协议版本。"""
     from .human_review import review_form_session
 
-    if not isinstance(answer, dict) or not isinstance(answer.get("feedback"), str) or not answer["feedback"].strip():
-        raise ContractError("科学协议答复需要非空 feedback")
-    directory = hypothesis_directory(root, answer.get("hypothesis_id") or "") / "protocols"
+    if (not isinstance(answer, dict)
+            or not isinstance(answer.get("hypothesis_id"), str) or not answer["hypothesis_id"].strip()
+            or not isinstance(answer.get("feedback"), str) or not answer["feedback"].strip()):
+        raise ContractError("科学协议答复需要非空的 hypothesis_id 和 feedback")
+    directory = hypothesis_directory(root, answer["hypothesis_id"]) / "protocols"
     with review_form_session(root, lock_path=directory / "scientific.lock"):
         paths = sorted(directory.glob("scientific-v*.json"))
-        if not paths or (root / "plan" / "research_plan.v1.json").exists():
-            raise ContractError("只能答复尚未冻结执行计划的科学草案")
+        if not paths:
+            raise ContractError("没有可答复的科学协议草案")
         record = read_json(paths[-1])
+        if record.get("kind") != "scientific":
+            raise ContractError("目标版本不是科学协议审核记录")
+        if record.get("verdict") == "APPROVED" and record.get("execution_status") == "SUPPORTED":
+            raise ContractError("已批准且可执行的科学协议无需人工反馈")
         if (answer.get("record_sha256") != record.get("record_sha256") or
                 digest({k: v for k, v in record.items() if k != "record_sha256"}) != answer["record_sha256"]):
             raise ContractError("人工意见指向的科学审核版本已改变")

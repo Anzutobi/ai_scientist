@@ -42,11 +42,81 @@ def review_record(root: Path, hypothesis: dict) -> dict:
         raise ContractError("待复核的版本记录缺失，请检查原运行目录")
     record = read_json(path)
     draft = record.get("draft", {})
-    if (record.get("kind") not in {"evaluation", "experiment"}
-            or draft.get("hypothesis_id") not in (None, hypothesis["hypothesis_id"])
+    kind = record.get("kind")
+    if kind not in {"evaluation", "experiment", "scientific"}:
+        raise ContractError("待复核草案与原审核记录不一致")
+    if kind == "scientific":
+        expected = record.get("record_sha256")
+        if not expected or digest({key: value for key, value in record.items()
+                                   if key != "record_sha256"}) != expected:
+            raise ContractError("待复核科学协议记录摘要不匹配")
+    if (draft.get("hypothesis_id") not in (None, hypothesis["hypothesis_id"])
             or digest(draft) != record.get("draft_sha256")):
         raise ContractError("待复核草案与原审核记录不一致")
     return record
+
+
+def _bind_pending_scientific_reviews(root: Path, tree: dict) -> bool:
+    """旧检查点未保存科学协议路径时，从候选协议目录补齐可复核绑定。"""
+    pending = set(tree["pending_protocol_review"].get("hypothesis_ids") or [])
+    changed = False
+    for hypothesis in tree.get("hypotheses", []):
+        identifier = hypothesis.get("hypothesis_id")
+        if identifier not in pending:
+            continue
+        review = hypothesis.setdefault("protocol_review", {})
+        if review.get("path"):
+            continue
+        directory = (hypothesis_directory(root, identifier) / "protocols").resolve()
+        scientific = sorted(directory.glob("scientific-v*.json"))
+        experiments = sorted(directory.glob("experiment-v*.json"))
+        if not scientific or experiments:
+            continue
+        path = scientific[-1]
+        record = read_json(path)
+        if record.get("kind") != "scientific":
+            continue
+        if digest(record.get("draft") or {}) != record.get("draft_sha256"):
+            continue
+        review.update(
+            path=record.get("path") or path.relative_to(root).as_posix(),
+            kind="scientific",
+            version=record.get("version"),
+            last_review_version=record.get("version"),
+            issues=list(record.get("issues") or []),
+            reason=review.get("reason") or record.get("reason") or "科学协议待人工复核",
+            verdict=review.get("verdict") or "HUMAN_REVIEW_REQUIRED",
+            needs_manual_resolution=True,
+        )
+        changed = True
+    return changed
+
+
+def _review_findings(review: dict, record: dict) -> list[dict]:
+    """整理人工复核问题，并把执行器无法映射的科学设计显式交给研究者。"""
+    findings = list(review.get("issues") or record.get("issues") or [])
+    capability = record.get("execution_assessment") or {}
+    if (record.get("kind") == "scientific" and isinstance(capability, dict)
+            and capability.get("status") == "UNSUPPORTED"):
+        known = {identify_issue(finding)["issue_id"] for finding in findings}
+        if "execution_mapping" not in known:
+            findings.append({
+                "issue_id": "execution_mapping", "category": "execution_capability",
+                "field": "design.groups",
+                "reason": capability.get("reason") or "当前执行器无法逐项映射本次科学设计。",
+                "action": "说明如何调整组别、测量或来源以适配当前执行器，或明确保留哪些对照组和指标。",
+                "human_input": {
+                    "question": "请给出执行映射的人工修订意见",
+                    "description": "当前执行器只能逐项映射 baseline/candidate（generated 执行器可额外一个 control），"
+                                   "且每个测量、来源和主张需要唯一对应；请说明希望如何简化设计或调整比较结构。",
+                    "required": True,
+                },
+            })
+    if not findings:
+        findings = [{
+            "field": "protocol", "reason": review["reason"], "action": "说明希望怎样修订本候选协议",
+        }]
+    return findings
 
 
 def build_review_form(root: Path, tree: dict) -> dict:
@@ -61,9 +131,7 @@ def build_review_form(root: Path, tree: dict) -> dict:
         review = hypothesis["protocol_review"]
         record = review_record(root, hypothesis)
         draft = record.get("draft", {})
-        findings = review.get("issues") or record.get("issues") or [{
-            "field": "protocol", "reason": review["reason"], "action": "说明希望怎样修订本候选协议",
-        }]
+        findings = _review_findings(review, record)
         questions = []
         clarifications = review.get("clarifications", {})
         prior_answers = review.get("human_submission", {}).get("answers", {})
@@ -110,6 +178,8 @@ def load_review_form(root: Path) -> tuple[dict, dict]:
     tree = read_json(path)
     if tree.get("status") != "WAITING_HUMAN" or not tree.get("pending_protocol_review"):
         raise ContractError("当前没有待人工复核的协议")
+    if _bind_pending_scientific_reviews(root, tree):
+        save_review_form(root, tree)
     expected = build_review_form(root, tree)
     form = tree["pending_protocol_review"].get("form")
     if form is None:
@@ -170,6 +240,8 @@ def submit_review_form(root: Path) -> dict:
         previous_attempts[identifier] = tree.get("protocol_revision_state", {}).pop(identifier, {})
         if answer["decision"] == "stop":
             hypothesis.update(status="USER_TERMINATED", failure_reason="研究者终止本候选的协议及后续研究")
+        elif rows[identifier].get("kind") == "scientific" or review.get("kind") == "scientific":
+            _submit_scientific_review(root, hypothesis, review, rows[identifier], answer, form)
         else:
             hypothesis["status"] = review["return_status"]
             review["resume_requested"] = True
@@ -191,6 +263,52 @@ def submit_review_form(root: Path) -> dict:
     tree.update(status="RESEARCHING", termination_reason=None, current_hypothesis_id=None)
     save_review_form(root, tree)
     return tree
+
+
+def _submit_scientific_review(root: Path, hypothesis: dict, review: dict, row: dict,
+                              answer: dict, form: dict) -> None:
+    """把科学协议表单写入版本绑定的反馈，供 Planner 下一版确定性读取。"""
+    from .scientific_protocol import submit_scientific_feedback
+
+    identifier = hypothesis["hypothesis_id"]
+    record = review_record(root, hypothesis)
+    if (not record or row.get("review_path") != review.get("path")
+            or record.get("kind") != "scientific"
+            or row.get("draft_sha256") != record.get("draft_sha256")):
+        raise ContractError("人工表单缺少可核验的科学协议草案，或所绑定的版本已变化")
+    questions = {item["issue_id"]: item for item in row.get("questions", [])}
+    answers = answer.get("fields", {})
+    if set(answers) != set(questions):
+        raise ContractError("请填写该候选的全部科学协议复核字段")
+    structured = {}
+    lines = []
+    for issue_id, entry in answers.items():
+        question = questions[issue_id]
+        value = entry["value"]
+        structured[issue_id] = {
+            "field": question["field"], "question": question["question"],
+            "value": value, "source": entry.get("source"),
+        }
+        lines.append(f"- {question['field']}（{issue_id}）：{value}")
+    payload = {
+        "hypothesis_id": identifier,
+        "record_sha256": record.get("record_sha256"),
+        "record_version": record.get("version"),
+        "form_id": form["form_id"],
+        "feedback": "研究者人工复核意见：\n" + "\n".join(lines),
+        "answers": structured,
+    }
+    submit_scientific_feedback(root, payload)
+    hypothesis["status"] = review.get("return_status") or "QUEUED"
+    review["resume_requested"] = True
+    for key in ("human_review", "human_revision", "failure_category",
+                "human_priority_recorded", "human_submission"):
+        review.pop(key, None)
+    review["human_feedback"] = {
+        "form_id": form["form_id"], "version": record.get("version"),
+        "record_sha256": record.get("record_sha256"), "answers": structured,
+    }
+    hypothesis.pop("failure_reason", None)
 
 
 def record_confirmation_plan(root: Path, identifier: str, plan: dict, clarification: str) -> None:

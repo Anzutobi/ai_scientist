@@ -137,9 +137,10 @@ def append_history(
 
 def build_gate(stage: str, result: GateResult, frozen: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """把 GateResult 转成落盘的 gate。verdict 只在这里计算。"""
+    verdict = "WAITING_HUMAN" if result.wait_for_human else derive_verdict(result.checks)
     gate: Dict[str, Any] = {
         "stage": stage,
-        "verdict": derive_verdict(result.checks),
+        "verdict": verdict,
         "checks": [
             {"id": c.id, "ok": c.ok, "severity": c.severity, "detail": c.detail}
             for c in result.checks
@@ -203,7 +204,7 @@ def run(
                 append_history(state, state["stage"], "ABORT", detail="budget:wall_minutes")
             save_state(run_dir, state)
             if research:
-                _emit(on_event, type="stage", stage=state["stage"], verdict="FAIL", attempt=1,
+                _emit(on_event, type="stage", stage=state["stage"], verdict="WAITING_HUMAN", attempt=1,
                       max_attempts=1, status=state["status"])
             else:
                 _emit(on_event, type="abort", reason="budget:wall_minutes")
@@ -225,6 +226,15 @@ def run(
 
         gate = build_gate(stage, result, _exp_frozen(run_dir) if stage == "EXP" and not research else None)
         write_json_atomic(run_dir / "gates" / GATE_FILES[stage], gate)
+
+        if gate["verdict"] == "WAITING_HUMAN":
+            state["status"] = "WAITING_HUMAN"
+            detail = next((check.detail for check in result.checks
+                           if not check.ok and check.detail), None)
+            append_history(state, stage, "WAITING_HUMAN", detail=detail, issue_ids=result.issue_ids)
+            save_state(run_dir, state)
+            _emit(on_event, type="stage", stage=stage, verdict=gate["verdict"], status=state["status"])
+            break
 
         if stage == "PLAN" and _try_supplement(run_dir, state, task, on_event):
             save_state(run_dir, state)

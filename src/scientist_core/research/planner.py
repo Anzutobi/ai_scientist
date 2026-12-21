@@ -2134,12 +2134,19 @@ class ResearchPlanner:
         if missing_evidence_ids:
             prompt += ("\n以下 hypothesis 引用的文献证据未能在文献库中匹配："
                        + ", ".join(missing_evidence_ids) + "。不得虚构这些文献的内容或引文，只能在草案中明确证据缺口。")
-        if feedback_rows and feedback_rows.get("issues"):
+        if feedback_rows and (feedback_rows.get("issues") or feedback_rows.get("human_feedback")):
             prompt += (REVISION_REPLY +
                        "\n修订已有 scientific_protocol 时只输出 scientific_protocol_patch："
                        "对象形式仅列实际改动的顶层字段（design/procedure/analysis_plan/sources/groups/claims/measurements），"
                        "或操作数组形式 [{\"path\":\"/字段/子路径\",\"op\":\"replace|add|remove\",\"value\":...}]；"
                        "不要重复未修改字段，不要包含 protocol_id、research_id、hypothesis_id、version。")
+        if feedback_rows and isinstance(feedback_rows.get("human_feedback"), Mapping):
+            prompt += (
+                "\n本轮包含研究者人工复核意见 human_feedback（含 answers 与 feedback 原文）。"
+                "研究者对科学设计的明确决定优先于方法偏好，必须逐项落实、不得忽略或曲解；"
+                "若人工意见与既有审稿意见或草案冲突，以研究者决定为准，同时保持设计可检验、内部一致且可执行。"
+                "若执行能力评估为 UNSUPPORTED，必须按人工意见简化组别、测量或来源映射，避免重复映射或当前执行器不支持的比较结构。"
+            )
         for attempt in range(HYPOTHESIS_VALIDATION_REPAIRS + 1):
             response = self._ask(prompt, context)
             try:
@@ -2161,6 +2168,9 @@ class ResearchPlanner:
                     response = {"scientific_protocol": draft}
                 if not isinstance(draft, dict):
                     raise ContractError("需要一个 scientific_protocol 对象或 scientific_protocol_patch")
+                if (base_draft is not None and feedback_rows.get("human_feedback")
+                        and without_scientific_identity(draft) == base_draft):
+                    raise ContractError("人工反馈修订未改变任何科学协议字段")
                 if identity:
                     validate_design({**without_scientific_identity(draft), **identity},
                                     identity["research_id"], identity["hypothesis_id"])

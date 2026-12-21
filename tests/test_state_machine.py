@@ -43,6 +43,14 @@ class WarningStage(StubStage):
         return GateResult(checks=[Check(id="EXP-WARN", ok=False, severity="warn")])
 
 
+class WaitingStage(StubStage):
+    def run(self, ctx):
+        return GateResult(
+            checks=[Check(id="RESEARCH-DECISION", ok=False, detail="等待人工复核")],
+            wait_for_human=True,
+        )
+
+
 class StateMachineTest(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -110,6 +118,35 @@ class StateMachineTest(unittest.TestCase):
 
         final = orchestrator.run(self.run_dir)
         self.assertEqual(final["status"], "DONE")
+
+    def test_wait_for_human_is_not_counted_as_failure(self) -> None:
+        """人工复核暂停应记录为 WAITING_HUMAN，不计尝试也不写 FAIL 历史。"""
+        import io
+        from contextlib import redirect_stdout
+
+        from scientist_core import cli
+
+        registry = build_registry()
+        registry["EXP"] = WaitingStage("EXP")
+        events = []
+        state = orchestrator.run(self.run_dir, registry=registry, on_event=events.append)
+        self.assertEqual((state["stage"], state["status"]), ("EXP", "WAITING_HUMAN"))
+        self.assertEqual(state["attempts"].get("EXP", 0), 0)
+        gate = read_json(self.run_dir / "gates" / "03_exp.json")
+        self.assertEqual(gate["verdict"], "WAITING_HUMAN")
+        self.assertFalse([entry for entry in state["history"] if entry["event"] == "FAIL"])
+        stage_events = [event for event in events if event.get("stage") == "EXP"]
+        self.assertEqual(stage_events[-1]["verdict"], "WAITING_HUMAN")
+        self.assertEqual(stage_events[-1]["status"], "WAITING_HUMAN")
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            cli._print_progress({"type": "stage", "stage": "EXP",
+                                 "verdict": "WAITING_HUMAN", "status": "WAITING_HUMAN"})
+        output = buf.getvalue()
+        self.assertIn("WAITING_HUMAN", output)
+        self.assertNotIn("FAIL", output)
+        self.assertNotIn("attempt", output)
 
     def test_warn_does_not_block_progress(self) -> None:
         registry = build_registry()

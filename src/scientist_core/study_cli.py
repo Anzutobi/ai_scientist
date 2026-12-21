@@ -275,6 +275,8 @@ def _progress(event: dict) -> None:
         print("现有资料不足，正在补查相关文献。", flush=True)
     elif kind == "deep_read":
         print("正在阅读论文原文，核对数据、对照方法和评价指标。", flush=True)
+    elif kind == "stage" and event["verdict"] == "WAITING_HUMAN":
+        print("本阶段等待人工处理。", flush=True)
     elif kind == "stage" and event["verdict"] == "FAIL" and event["status"] != "WAITING_HUMAN":
         print("本阶段遇到问题，正在按任务设置重试。", flush=True)
 
@@ -540,6 +542,7 @@ def _summarize(run_dir: Path, state: dict) -> int:
             print(f'停止研究  python -m scientist_core study --resume "{run_dir}" --decision stop')
         elif tree.get("pending_protocol_review"):
             print(f'在交互终端继续填写协议复核表单  python -m scientist_core study --resume "{run_dir}"')
+            print(f'非交互提交复核答复  python -m scientist_core study --resume "{run_dir}" --protocol-answers answers.json')
             print(f'停止研究  python -m scientist_core study --resume "{run_dir}" --decision stop')
         elif (request := _budget_request(run_dir, state)) is not None:
             _, values = request

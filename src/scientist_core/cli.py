@@ -306,9 +306,9 @@ def _print_progress(event: dict) -> None:
     total = len(orchestrator.STAGES)
     index = orchestrator.STAGES.index(event["stage"]) + 1
     line = f"[{index}/{total}] {event['stage']:<7} {event['verdict']:<4}"
-    if event.get("attempt"):
+    if event.get("attempt") and event["verdict"] == "FAIL":
         line += f" attempt {event['attempt']}/{event['max_attempts']}"
-    if event.get("status") == "WAITING_HUMAN":
+    if event.get("status") == "WAITING_HUMAN" and event["verdict"] != "WAITING_HUMAN":
         line += " -> WAITING_HUMAN"
     print(line)
 

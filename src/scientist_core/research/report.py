@@ -197,7 +197,8 @@ def write_report(root: Path, state: dict, tree: dict | None = None) -> Path:
     phases = [f"{_label(item['stage'])} · {_label(item['event'])}"
               for item in state.get("history", [])
               if item["stage"] in ("LIT", "PLAN", "EXP")
-              and item["event"] in ("PASS", "WARN", "FAIL", "DEEP_READ", "SUPPLEMENT", "LITERATURE_REUSED")]
+              and item["event"] in ("PASS", "WARN", "FAIL", "WAITING_HUMAN",
+                                    "DEEP_READ", "SUPPLEMENT", "LITERATURE_REUSED")]
     if phases:
         lines.extend(["阶段记录 · " + " → ".join(phases), ""])
     active = tree.get("current_hypothesis_id")
@@ -224,7 +225,7 @@ def write_report(root: Path, state: dict, tree: dict | None = None) -> Path:
         lines.append("- 尚未记录实验调度。")
     for path in sorted((root / "gates").glob("*.json")):
         gate = read_json(path)
-        if gate["verdict"] == "FAIL":
+        if gate["verdict"] in {"FAIL", "WAITING_HUMAN"}:
             for check in gate["checks"]:
                 if not check["ok"] and check["severity"] == "fail" and check.get("detail"):
                     lines.append(f"- {_label(gate['stage'])}待处理 · {_text(check['detail'])}")
