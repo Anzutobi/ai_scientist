@@ -120,10 +120,15 @@ class ScientificReviewStreamliningTests(unittest.TestCase):
             evidence = [{"paper_id": "P1", "title": "Paper", "authors": ["Hidden author"],
                          "claim": "Relevant claim", "quote": "Relevant quote", "quality": "high",
                          "source": {"url": "https://example.org"}}]
+            audit = {"statistics": {"rows_checked": 40}, "feasibility": {"verdict": "SUITABLE",
+                                                                         "reason": "Fields are available."}}
             with self.assertRaises(DesignPending) as blocked:
-                protocol.scientific(planner, brief, {"hypothesis_id": "H1"}, evidence, [])
+                protocol.scientific(planner, brief, {"hypothesis_id": "H1"}, evidence, [],
+                                    dataset_audit=audit)
             self.assertEqual(blocked.exception.code, "SCIENTIFIC_REVIEW")
             self.assertEqual(planner.design_scientific_protocol.call_count, 2)
+            for call in planner.design_scientific_protocol.call_args_list:
+                self.assertEqual(call.kwargs["dataset_audit"], audit)
             self.assertEqual(len(seen), 2)
             for request in seen:
                 self.assertEqual(request["evidence"][0]["paper_id"], "P1")

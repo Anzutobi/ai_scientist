@@ -6,7 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import time
-from typing import Callable
+from typing import Callable, Mapping
 
 from ..analysis.error_analysis import ErrorAnalysisService
 from ..analysis.failure_triage import classify_failure
@@ -71,6 +71,15 @@ def _hypothesis_for_planner(hypothesis: dict, *, status: str | None = None) -> d
         payload["status"] = status
     validate_artifact("hypothesis", payload, source="Manager Planner input")
     return payload
+
+
+def _compact_protocol_feedback(feedback: Mapping | None) -> dict | None:
+    """交给 Planner 修订实验协议时去掉重复的审查上下文和证据副本。"""
+    if not isinstance(feedback, Mapping):
+        return None
+    keys = ("draft", "issues", "verdict", "reason", "version", "unchanged_fields",
+            "simplification", "change_request", "human_review", "rule_issues", "path", "suggestions")
+    return {key: copy.deepcopy(feedback[key]) for key in keys if key in feedback}
 
 
 def _sync_claim_registry(root: Path, tree: dict, plan: dict) -> dict | None:
@@ -997,6 +1006,7 @@ class ExperimentManager:
                     record = self.protocol.scientific(
                         self.planner, self.brief, _hypothesis_for_planner(hypothesis),
                         self._benchmark_evidence(hypothesis), [self._entry(hypothesis)],
+                        dataset_audit=dataset_audit,
                     )
                 except DesignPending as exc:
                     self._mark_protocol_blocked(tree, hypothesis, {
@@ -1027,7 +1037,8 @@ class ExperimentManager:
                 options["user_experiment_spec"] = read_json(user_spec_path)
             if self.protocol and (feedback or request):
                 options["revision_responses"] = revision_responses
-                options["protocol_feedback"] = feedback or ({
+                compact_feedback = _compact_protocol_feedback(feedback)
+                options["protocol_feedback"] = compact_feedback or ({
                     "change_request": request,
                     **({"worker_request": request} if request["requested_by"] == "worker" else {}),
                 } if request else {})

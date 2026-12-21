@@ -368,21 +368,26 @@ class ProtocolManagement:
         self._search_cache: dict[str, tuple[dict, list[dict]]] = {}
         self._deep_read_cache: dict[str, dict] = {}
 
-    def scientific(self, planner, brief, hypothesis, evidence, entries, *, amends=None) -> dict:
+    def scientific(self, planner, brief, hypothesis, evidence, entries, *, amends=None,
+                   dataset_audit=None) -> dict:
         """在 EXP 数据冻结后保存科学设计并独立审查，技术映射失败时保留原稿。"""
         from .human_review import review_form_session
 
         directory = hypothesis_directory(self.root, hypothesis["hypothesis_id"]) / "protocols"
         with review_form_session(self.root, lock_path=directory / "scientific.lock"):
-            return self._scientific_locked(planner, brief, hypothesis, evidence, entries, amends)
+            return self._scientific_locked(planner, brief, hypothesis, evidence, entries, amends,
+                                           dataset_audit=dataset_audit)
 
-    def _scientific_locked(self, planner, brief, hypothesis, evidence, entries, amends):
+    def _scientific_locked(self, planner, brief, hypothesis, evidence, entries, amends, *,
+                           dataset_audit=None):
         """同一候选最多一轮修订；细化只接收增量补丁并复用已冻结输入。"""
         hid = hypothesis["hypothesis_id"]
         directory = hypothesis_directory(self.root, hid) / "protocols"
         research_id = self.state["run_id"]
         context = {"hypothesis": hypothesis, "hard_constraints": dict(brief.hard_constraints),
                    "research_question": brief.research_question, "capabilities": ml_capabilities(entries)}
+        if dataset_audit is not None:
+            context["dataset_audit"] = deepcopy(dataset_audit)
         evidence = [{**row, "paper_id": row.get("paper_id") or row["evidence_id"]} for row in evidence]
         if amends:
             context["amends"] = amends
@@ -431,6 +436,7 @@ class ProtocolManagement:
                 feedback = _compact_scientific_feedback(review, human) if review else None
                 response = planner.design_scientific_protocol(
                     brief, hypothesis, review_evidence, feedback, identity=identity,
+                    dataset_audit=dataset_audit,
                 )
             raw_draft = response.get("scientific_protocol")
             if not isinstance(raw_draft, dict) and "scientific_protocol_patch" in response:

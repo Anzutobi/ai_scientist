@@ -1972,7 +1972,8 @@ class ResearchPlanner:
             raise PlannerError("数据可行性判断缺少合规的结论和理由")
         return {"verdict": verdict, "reason": reason.strip()[:500]}
 
-    def design_scientific_protocol(self, brief, hypothesis, evidence, feedback=None, *, identity=None):
+    def design_scientific_protocol(self, brief, hypothesis, evidence, feedback=None, *, identity=None,
+                                   dataset_audit=None):
         """初次生成完整科学设计；已有草稿时只接受增量补丁并确定性合并。"""
         feedback_rows = dict(feedback or {})
         base_draft = feedback_rows.get("draft") if isinstance(feedback_rows.get("draft"), Mapping) else None
@@ -1985,9 +1986,14 @@ class ResearchPlanner:
                    "budget": dict(brief.budget), "evidence": evidence,
                    "scientific_protocol_schema": load_schema("scientific_protocol"),
                    "previous_review": previous_review if feedback_rows else None}
+        if dataset_audit is not None:
+            context["dataset_audit"] = dict(dataset_audit)
         if base_draft is not None:
             context["base_protocol"] = base_draft
         prompt = PILOT_SYSTEM + _pilot_guidance(brief)
+        if dataset_audit is not None:
+            prompt += ("\n已提供冻结数据集的质量审计摘要 dataset_audit；请按其中的字段、类别分布、样本质量和"
+                       "可行性结论设计可执行的科学方案，不得使用审计显示不可用的字段。")
         if feedback_rows and feedback_rows.get("issues"):
             prompt += (REVISION_REPLY +
                        "\n修订已有 scientific_protocol 时只输出 scientific_protocol_patch："
