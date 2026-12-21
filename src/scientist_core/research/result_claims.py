@@ -67,10 +67,12 @@ def _analysis_stats(analysis: Any, metric: str) -> tuple[float, float, float] | 
     return float(interval[0]), float(interval[1]), float(p_value)
 
 
-def _claim_type(status: str, tier: str) -> str:
+def _claim_type(status: str, tier: str, hypothesis_status: str | None = None) -> str:
     """把证据状态映射到 Writer Claim 类型。"""
     if status in SUPPORT_STATUSES:
-        return "confirmatory" if tier == "CONFIRMATORY" else "exploratory"
+        if tier == "CONFIRMATORY" and hypothesis_status in (None, "SUPPORTED"):
+            return "confirmatory"
+        return "descriptive"
     if status in CONTRADICTION_STATUSES:
         return "negative_result"
     return "descriptive"
@@ -91,7 +93,7 @@ def _claim_text(claim: Mapping, plan: Mapping, receipt: Mapping, analysis: Any) 
     stats = _analysis_stats(analysis, metric)
     if stats:
         low, high, p_value = stats
-        segments.append(f"the 95% CI was [{_fmt(low)}, {_fmt(high)}] with adjusted p {_fmt(p_value)}")
+        segments.append(f"the confidence interval was [{_fmt(low)}, {_fmt(high)}] with adjusted p {_fmt(p_value)}")
     if not segments:
         return ""
     return (f"In the preregistered {stage} comparison, " + ", ".join(segments)
@@ -113,6 +115,7 @@ def build_result_claims(root: Path, package: Mapping, sources: Mapping[str, Any]
         if hypothesis.get("status") == "LEGACY_UNSTRUCTURED":
             continue
         hypothesis_id = hypothesis.get("hypothesis_id")
+        hypothesis_status = hypothesis.get("status")
         for claim in evidence.get("claims", []):
             if claim.get("hypothesis_id") != hypothesis_id or claim.get("legacy"):
                 continue
@@ -137,7 +140,8 @@ def build_result_claims(root: Path, package: Mapping, sources: Mapping[str, Any]
                 records.append({
                     "claim_id": "claim-000",
                     "text": text,
-                    "claim_type": _claim_type(str(claim["status"]), str(definition["evidence_tier"])),
+                    "claim_type": _claim_type(str(claim["status"]), str(definition["evidence_tier"]),
+                                              str(hypothesis_status or "")),
                     "supports": [hypothesis_id],
                     "evidence": evidence_refs,
                     "uncertainty": "The conclusion is limited to the preregistered metric, protocol version "

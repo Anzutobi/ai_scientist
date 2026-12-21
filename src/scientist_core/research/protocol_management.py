@@ -1803,6 +1803,15 @@ class ProtocolManagement:
                 "其中已列出的评价器输入与计算方式由程序核验；审查两臂如何产生这些合法输入，"
                 "不要要求 Worker 重写已验证的评分公式。"
             )
+        if kind == "experiment" and draft.get("experiment_kind") == "CONFIRMATION":
+            reviewer += (
+                "\n确认实验必须沿用已通过 Pilot 并冻结的数据、划分、方法、指标、experimental_procedure、"
+                "promotion_conditions、statistical_plan 等字段；结果可见后程序会拒绝改写这些字段。"
+                "若发现冻结字段存在方法学局限（例如调参预算差异、多重比较处理或对照说明），"
+                "只能写入 suggestions 作为非阻断建议或在 reason 中说明局限，不得据此返回 blocking issue、"
+                "NEEDS_REVISION 或 HUMAN_REVIEW_REQUIRED 阻断确认运行。当前可修改范围仅限未被冻结且不改变"
+                "评价口径的辅助字段；确需更改冻结内容时应记录为需独立新研究。"
+            )
         if kind == "experiment" and draft.get("experiment_kind") == "PILOT":
             reviewer += (
                 "Pilot 的一个随机种子、两臂共享样本和确认集隔离已由执行器强制。当前审核目的是判断"
@@ -1816,6 +1825,19 @@ class ProtocolManagement:
                     "pilot_feasibility 由 Supervisor 核验配对执行和评分。"
                     "promotion_conditions 单独登记 Confirmation 的科学结果判定条件，不是 Pilot 的续跑条件。"
                 )
+        if kind == "experiment" and context.get("human_review"):
+            compilation_status = (context.get("protocol_compilation") or {}).get("status", "UNKNOWN")
+            implemented = context.get("implemented_human_issue_ids") or []
+            reviewer += (
+                "\n当前为人工补丁复审：必须严格以 payload 中的当前 draft 和 context.protocol_compilation 为准。"
+                f"protocol_compilation.status={compilation_status}；程序已逐字段核验并写入当前草案的人工问题："
+                + ("、".join(implemented) if implemented else "无") + "。"
+                "不得声称当前草案仍保留已核验更新的旧值；当 protocol_compilation.status 为 PASSED 时，"
+                "不得再报告 data_lineage、输入血缘由、模型绑定等已由确定性编译器确认通过的旧问题。"
+                "每个已解决旧问题必须写入 resolutions（包含 issue_id 与具体 reason），不得在 issues 中复述旧问题；"
+                "只有当前 draft 中实际存在且与人工决定不冲突的新问题才可列为阻塞；"
+                "若要继续某个旧 issue_id，必须提供完整 follow_up 说明上一轮修改和仍未解决的具体差距。"
+            )
         if kind == "experiment" and context.get("user_experiment_spec"):
             reviewer += (
                 "\n本实验有不可变的 user_experiment_spec。只检查草案是否满足该规格以及代码提供的确定性校验结果。"

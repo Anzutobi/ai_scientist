@@ -68,7 +68,8 @@ def active_wall_seconds(state: dict) -> float:
     end = datetime.now(timezone.utc)
     for event in state.get("history", []):
         at = datetime.fromisoformat(event["at"].replace("Z", "+00:00"))
-        if event["event"] == "HUMAN" and previous and previous["event"] in {"FAIL", "WAITING_BUDGET"}:
+        if event["event"] == "HUMAN" and previous and previous["event"] in {
+                "FAIL", "WAITING_BUDGET", "WAITING_HUMAN"}:
             # 连续 FAIL 可能是自动重试；只有人工恢复前的最后一条才标志暂停。
             since = datetime.fromisoformat(previous["at"].replace("Z", "+00:00"))
             paused += max(0.0, (at - since).total_seconds())

@@ -344,10 +344,17 @@ def _merge_result_claims(result_claims: list[dict], llm_claims: list[dict],
                          verified_numbers: set[str]) -> list[dict]:
     """程序结果 Claim 是定量事实的唯一来源；含实验数字的 LLM Claim 被丢弃。"""
     chosen = [dict(claim) for claim in result_claims]
+    result_texts = {str(claim.get("text", "")) for claim in chosen}
+    result_numbers = set().union(
+        *(_numbers_in(_numeric_prose(str(claim.get("text", "")))) for claim in chosen)
+    ) if chosen else set()
     for claim in llm_claims:
         if not isinstance(claim, dict):
             continue
-        if set(_numbers_in(str(claim.get("text", "")))) & verified_numbers:
+        text = str(claim.get("text", ""))
+        if text in result_texts:
+            continue
+        if result_numbers and set(_numbers_in(_numeric_prose(text))) & result_numbers:
             continue
         chosen.append(dict(claim))
     for index, claim in enumerate(chosen, 1):
@@ -416,7 +423,7 @@ def write_research_report(root: Path, chat: Callable[[list[dict]], dict]) -> dic
         if not unsupported:
             break
         if attempt == 3:
-            response = _verified_result_report(writer_input, source_payload)
+            response = _verified_result_report(writer_input, source_payload, result_claims)
             title, abstract, body, claims = (response["title"], response["abstract"],
                                              response["body"], response["claims"])
             break
@@ -621,6 +628,9 @@ def _reportable_result_numbers(sources: dict[str, Any], package: dict) -> set[st
         summary = dossier.get("experiment_summary", {})
         scope = {"metrics": summary.get("metrics", {}),
                  "seed_count": summary.get("seed_count")}
+        analysis = sources.get(item.get("analysis_path")) if item.get("analysis_path") else None
+        if isinstance(analysis, dict):
+            scope["analysis_metric_diagnostics"] = analysis.get("metric_diagnostics", {})
         for number in _numeric_values(scope):
             values.add(format(number, ".12g"))
             for digits in range(2, 7):
@@ -629,7 +639,8 @@ def _reportable_result_numbers(sources: dict[str, Any], package: dict) -> set[st
     return values
 
 
-def _verified_result_report(package: dict, sources: dict[str, Any]) -> dict:
+def _verified_result_report(package: dict, sources: dict[str, Any],
+                            deterministic_result_claims: list[dict] | None = None) -> dict:
     """当 Writer 输出反复违反数值门禁时，按当前研究快照生成通用证据报告。"""
     tree = sources[package["research_tree"]["path"]]
     selected = package.get("selected_hypothesis_id")
@@ -656,7 +667,11 @@ def _verified_result_report(package: dict, sources: dict[str, Any]) -> dict:
 
     tree_evidence = [{"kind": "tree", "ref": package["research_tree"]["path"]}]
     task_evidence = tree_evidence
-    result_claims = []
+    provided = [claim for claim in (deterministic_result_claims or []) if isinstance(claim, dict)]
+    result_claims = [str(claim["text"]) for claim in provided]
+    for claim in provided:
+        add_claim(claim["text"], str(claim.get("claim_type", "descriptive")), "Results",
+                  [dict(item) for item in claim.get("evidence", [])] or tree_evidence)
     for item in dossiers:
         dossier = sources[item["dossier_path"]]
         metrics = dossier.get("experiment_summary", {}).get("metrics", {})
@@ -674,7 +689,7 @@ def _verified_result_report(package: dict, sources: dict[str, Any]) -> dict:
                     f"`{label}` was {candidate} for the candidate versus {baseline} for the baseline, "
                     f"with paired change {delta}"
                 )
-        if comparisons:
+        if comparisons and not provided:
             kind = item["experiment_kind"].lower()
             text = f"In the registered {kind} comparison, " + ". ".join(comparisons) + "."
             claim_type = "exploratory" if kind == "pilot" else (

@@ -1543,6 +1543,28 @@ class PlannerTests(unittest.TestCase):
         with self.assertRaisesRegex(PlannerError, "没有可核验"):
             ResearchPlanner(lambda _: dict(response)).analyze_experiment(spec, {**record, "evaluation_ids": []}, {})
 
+    def test_assessment_repairs_invalid_scientific_status_once(self):
+        """模型输出非 Schema 状态时带校验反馈重试一次，确认支持使用合法枚举。"""
+        import json
+        spec = {"experiment_id": "EXP002-H1", "hypothesis_id": "H1", "experiment_kind": "CONFIRMATION"}
+        record = {"verification_status": "VERIFIED", "run_id": "2026-12-01-001-EXP002-H1-R01",
+                  "metrics": {}, "evaluation_ids": ["cell-A/evaluation_001"]}
+        bad = {"scientific_status": "SUPPORTED", "recommended_action": "PROMOTE_TO_FEASIBILITY",
+               "supporting_evidence_ids": record["evaluation_ids"], "contradicting_evidence_ids": [],
+               "limitations": ["Only registered scope."], "reasoning_summary": "Confirmation passed."}
+        good = {**bad, "scientific_status": "PRELIMINARY_SUPPORT"}
+        calls = []
+
+        def respond(messages):
+            calls.append(json.loads(messages[-1]["content"]))
+            return bad if len(calls) == 1 else good
+
+        result = ResearchPlanner(respond).analyze_experiment(spec, record, {})
+        self.assertEqual(result["scientific_status"], "PRELIMINARY_SUPPORT")
+        self.assertIn("schema_feedback", calls[1])
+        with self.assertRaises(ContractError):
+            ResearchPlanner(lambda _: dict(bad)).analyze_experiment(spec, record, {})
+
     def test_assessment_scopes_pilot_and_confirmation_ids(self):
         """阶段字段由当前运行绑定，历史 Pilot ID 不能成为 Confirmation 引用。"""
         spec = {"experiment_id": "EXP001-H1", "hypothesis_id": "H1", "experiment_kind": "PILOT"}

@@ -268,6 +268,7 @@ promotion_conditions 只登记确认实验判定科学结论的标准。stop_con
 ASSESSMENT_SYSTEM = """你是 Research Planner 的实验评价模式。只能基于已通过 Supervisor 核验的 EvaluationRecord 和实验协议作判断。
 结合 research_context.error_analysis 中登记的比较组、平均改善、区间、校正后 p 值和重复单位判断证据。共享测试集只支持条件性推断。Pilot 结果只允许标为 PRELIMINARY_SUPPORT、CONTRADICTED 或 INCONCLUSIVE，不写成最终科学结论。
 推荐动作只能是 RUN_CONFIRMATION（仅 Pilot）、PROMOTE_TO_FEASIBILITY（确认实验支持结论）、REVISE_EXPERIMENT、SWITCH_HYPOTHESIS、TERMINATE_INCONCLUSIVE 或 REPAIR_AND_RETRY。修订与重试建议只用于 Pilot。
+scientific_status 只能取 PRELIMINARY_SUPPORT、CONTRADICTED 或 INCONCLUSIVE；确认实验达到支持条件时使用 scientific_status=PRELIMINARY_SUPPORT 搭配 PROMOTE_TO_FEASIBILITY，不得输出 SUPPORTED 或其他别名。
 只返回 scientific_status、recommended_action、supporting_evidence_ids、contradicting_evidence_ids、
  limitations、reasoning_summary，以及可选 protocol_change_request 和 pilot_evidence_ids。
  RUN_CONFIRMATION 可搭配 INCONCLUSIVE，需在 pilot_evidence_ids 引用本次核验记录，并在 reasoning_summary 解释方法可靠性。
@@ -2605,7 +2606,34 @@ class ResearchPlanner:
                 or not payload.get("pilot_evidence_ids")
             )
             if not invalid and not confirmation_conflict:
-                break
+                payload.update(schema_version=1, run_id=verified_result["run_id"],
+                               assessment_id=f"{verified_result['run_id']}-assessment",
+                               experiment_id=experiment["experiment_id"], verification_status="VERIFIED",
+                               metrics=verified_result["metrics"])
+                if payload.get("protocol_change_request") is None:
+                    payload.pop("protocol_change_request", None)
+                if direct_spec and payload.get("recommended_action") == "REVISE_EXPERIMENT":
+                    payload["recommended_action"] = "TERMINATE_INCONCLUSIVE"
+                    payload.pop("protocol_change_request", None)
+                if payload["recommended_action"] == "REVISE_EXPERIMENT" and not payload.get("protocol_change_request"):
+                    raise PlannerError("REVISE_EXPERIMENT 必须明确提供字段、原因和建议值")
+                try:
+                    validate_artifact("run_assessment", payload, source="Planner RunAssessment")
+                    return payload
+                except ContractError as error:
+                    if attempt:
+                        raise
+                    context["schema_feedback"] = {
+                        "instruction": (
+                            "上一轮输出不符合 RunAssessment Schema：" + str(error)
+                            + "。请严格按 schema 重新返回完整 JSON；scientific_status 只能是 "
+                              "PRELIMINARY_SUPPORT、CONTRADICTED 或 INCONCLUSIVE；确认实验支持结论时"
+                              "使用 scientific_status=PRELIMINARY_SUPPORT 与 recommended_action=PROMOTE_TO_FEASIBILITY。"
+                        ),
+                        "invalid_assessment": {key: payload.get(key) for key in (
+                            "scientific_status", "recommended_action", "reasoning_summary")},
+                    }
+                    continue
             problem = ("结果分析引用了不存在的评价记录" if invalid else
                        "建议确认实验时，须引用本次 Pilot 记录，且科学判断为 INCONCLUSIVE 或 PRELIMINARY_SUPPORT")
             if attempt:
@@ -2615,19 +2643,7 @@ class ResearchPlanner:
                 "invalid_refs": invalid,
                 "evaluation_ids": evidence["evaluation_ids"],
             }
-        payload.update(schema_version=1, run_id=verified_result["run_id"],
-                       assessment_id=f"{verified_result['run_id']}-assessment",
-                       experiment_id=experiment["experiment_id"], verification_status="VERIFIED",
-                       metrics=verified_result["metrics"])
-        if payload.get("protocol_change_request") is None:
-            payload.pop("protocol_change_request", None)
-        if direct_spec and payload.get("recommended_action") == "REVISE_EXPERIMENT":
-            payload["recommended_action"] = "TERMINATE_INCONCLUSIVE"
-            payload.pop("protocol_change_request", None)
-        if payload["recommended_action"] == "REVISE_EXPERIMENT" and not payload.get("protocol_change_request"):
-            raise PlannerError("REVISE_EXPERIMENT 必须明确提供字段、原因和建议值")
-        validate_artifact("run_assessment", payload, source="Planner RunAssessment")
-        return payload
+        raise PlannerError("实验评价未生成合规的 RunAssessment")
 
     def propose_research_decision(
         self, assessment: Mapping[str, Any], dossier_context: Mapping[str, Any],

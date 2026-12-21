@@ -95,6 +95,20 @@ class ResearchBudgetTests(unittest.TestCase):
         }
         self.assertAlmostEqual(active_wall_seconds(state), 70 * 60, delta=2)
 
+    def test_wall_budget_excludes_time_waiting_for_protocol_review(self):
+        """人工协议复核暂停期间不消耗任务运行预算。"""
+        now = datetime.now(timezone.utc)
+        state = {
+            "created_at": (now - timedelta(hours=3)).isoformat().replace("+00:00", "Z"),
+            "history": [
+                {"at": (now - timedelta(hours=2)).isoformat().replace("+00:00", "Z"),
+                 "event": "WAITING_HUMAN"},
+                {"at": (now - timedelta(minutes=10)).isoformat().replace("+00:00", "Z"),
+                 "event": "HUMAN", "detail": "approved"},
+            ],
+        }
+        self.assertAlmostEqual(active_wall_seconds(state), 70 * 60, delta=2)
+
     def test_budget_dialog_uses_missing_amount_and_records_refusal(self):
         """第一次只添加候选所缺额度，再次耗尽时明确拒绝会终止。"""
         from scientist_core import study_cli

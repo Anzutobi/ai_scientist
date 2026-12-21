@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from scientist_core.contracts.loader import now_iso, sha256_file, write_json_atomic
+from scientist_core.contracts.loader import now_iso, read_json, sha256_file, write_json_atomic
 from scientist_core.research import claims as claim_lib
 from scientist_core.research.result_claims import build_result_claims
 
@@ -83,6 +83,20 @@ class ResultClaimTests(unittest.TestCase):
             self.assertIn("0.0180", claim["text"])
             self.assertIn("H1-C1 was SUPPORTED", claim["text"])
             self.assertEqual(claim["supports"], ["H1"])
+
+    def test_inconclusive_hypothesis_keeps_supported_claim_descriptive(self):
+        """总体假设不确定时，单项支持 Claim 不能写成确认性结论。"""
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            package, sources = self._package(root)
+            evidence_path = root / "research/claim_evidence.json"
+            evidence = read_json(evidence_path)
+            evidence["hypotheses"][0]["status"] = "INCONCLUSIVE"
+            write_json_atomic(evidence_path, evidence)
+            package["claim_evidence"]["sha256"] = sha256_file(evidence_path)
+            claim = build_result_claims(root, package, sources)[0]
+            self.assertEqual(claim["claim_type"], "descriptive")
+            self.assertEqual(claim["evidence_status"], "SUPPORTED")
 
     def test_contradiction_becomes_negative_result_claim(self):
         """被反驳的确定性结果映射为负结果 Claim。"""
