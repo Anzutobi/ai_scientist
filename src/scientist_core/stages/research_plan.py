@@ -522,9 +522,7 @@ def _innovation_plan(ctx, plan_dir, brief, planner, protocol, supervisor_root, e
         else:
             literature_rows = [*evidence, *enrichments]
             def expand(card):
-                """先审科学设计，再展开与已选执行器相关的技术细节。"""
-                if ctx.state.get("scientific_protocol_version"):
-                    planner.scientific_review = protocol.scientific(planner, brief, card, literature_rows, [])
+                """PLAN 只验证轻量可检验设计，完整科学协议审查延后到 EXP 数据冻结后。"""
                 return planner.expand_selected_idea(
                     brief, synthesis, literature_rows, (), selected_idea=card, research_mode=INNOVATION,
                     innovation_frame=innovation_frame, data_rules=data_rules)

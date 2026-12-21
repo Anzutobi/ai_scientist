@@ -33,11 +33,14 @@ from .metric_registry import (endpoint_problem, get_metric_definition, is_regist
 from .protocol_compiler import compile_protocol
 from .human_constraints import apply_protocol_updates, matches_update, pointer_parts
 from .resources import GENERATED, validate_dataset_source, validate_local_sources
-from .scientific_protocol import (DesignPending, assess_mapping, load_review, manifest_mismatch,
-                                  ml_capabilities, science_reference, validate_design, verify_scientific_record)
+from .scientific_protocol import (DesignPending, SCIENTIFIC_IDENTITY_FIELDS, apply_scientific_protocol_patch,
+                                  assess_mapping, load_review, manifest_mismatch, ml_capabilities,
+                                  science_reference, validate_design, verify_scientific_record,
+                                  without_scientific_identity)
 
 RULESET = "protocol-rules-v2"
-REVIEW_PROMPT_VERSION = "protocol-review-v25"
+REVIEW_PROMPT_VERSION = "protocol-review-v26"
+MAX_SCIENTIFIC_REVISIONS = 1
 METRIC_REVIEW_KINDS = {METRIC_DEFINITION_REVIEW, METRIC_IMPLEMENTATION_REVIEW}
 EXPERIMENT_STAGES = ("PILOT", "CONFIRMATION")
 EXPERIMENT_DERIVED_FIELDS = frozenset({
@@ -137,6 +140,55 @@ def _measurement_context_notes(spec: Mapping) -> dict:
 def issue(field: str, reason: str, action: str) -> dict:
     """记录可定位且可交给 Planner 修订的问题。"""
     return {"field": field, "reason": reason, "action": action}
+
+
+def _compact_scientific_evidence(evidence: list[dict]) -> list[dict]:
+    """科学协议只带精简文献摘要，避免每版重复保存完整检索载荷。"""
+    compact = []
+    for row in evidence:
+        if not isinstance(row, Mapping):
+            continue
+        paper_id = row.get("paper_id") or row.get("evidence_id") or row.get("id")
+        if not paper_id:
+            continue
+        item = {"paper_id": str(paper_id)}
+        for key in ("evidence_id", "year", "venue"):
+            if row.get(key) not in (None, ""):
+                item[key] = row[key]
+        if isinstance(row.get("title"), str) and row["title"].strip():
+            item["title"] = row["title"].strip()[:240]
+        for key, limit in (("claim", 600), ("quote", 400)):
+            if isinstance(row.get(key), str) and row[key].strip():
+                item[key] = row[key].strip()[:limit]
+        compact.append(item)
+    return compact
+
+
+def _compact_scientific_feedback(review: Mapping | None, human: Mapping | None = None) -> dict | None:
+    """只把本轮未结问题和当前草稿交给 Planner，不重复检查点上下文与证据。"""
+    if not isinstance(review, Mapping):
+        return None
+    keys = ("verdict", "reason", "version", "issues", "suggestions", "resolutions",
+            "unresolved_issue_ids", "unaddressed_issue_ids")
+    feedback = {key: deepcopy(review[key]) for key in keys if key in review}
+    if isinstance(review.get("draft"), Mapping):
+        feedback["draft"] = without_scientific_identity(review["draft"])
+    if human is not None:
+        feedback["human_feedback"] = deepcopy(human)
+    return feedback
+
+
+def _stored_scientific_context(context: Mapping) -> dict:
+    """保存轻量科学审查上下文；能力清单只在本次审稿 payload 中使用。"""
+    stored = {key: deepcopy(value) for key, value in context.items() if key != "capabilities"}
+    hypothesis = context.get("hypothesis")
+    if isinstance(hypothesis, Mapping):
+        stored["hypothesis"] = {
+            key: deepcopy(hypothesis[key]) for key in
+            ("hypothesis_id", "research_question", "claim", "mechanism", "predictions", "falsification_criteria")
+            if key in hypothesis
+        }
+    return stored
 
 
 def identify_issue(item: dict) -> dict:
@@ -317,7 +369,7 @@ class ProtocolManagement:
         self._deep_read_cache: dict[str, dict] = {}
 
     def scientific(self, planner, brief, hypothesis, evidence, entries, *, amends=None) -> dict:
-        """PLAN 先保存科学设计并独立审查，技术映射失败时保留原稿。"""
+        """在 EXP 数据冻结后保存科学设计并独立审查，技术映射失败时保留原稿。"""
         from .human_review import review_form_session
 
         directory = hypothesis_directory(self.root, hypothesis["hypothesis_id"]) / "protocols"
@@ -325,7 +377,7 @@ class ProtocolManagement:
             return self._scientific_locked(planner, brief, hypothesis, evidence, entries, amends)
 
     def _scientific_locked(self, planner, brief, hypothesis, evidence, entries, amends):
-        """在同一候选的版本锁内复用审核或追加新版本，避免并发覆盖旧稿。"""
+        """同一候选最多一轮修订；细化只接收增量补丁并复用已冻结输入。"""
         hid = hypothesis["hypothesis_id"]
         directory = hypothesis_directory(self.root, hid) / "protocols"
         research_id = self.state["run_id"]
@@ -335,6 +387,7 @@ class ProtocolManagement:
         if amends:
             context["amends"] = amends
         inputs = digest({"context": context, "evidence": evidence})
+        review_evidence = _compact_scientific_evidence(evidence)
         existing = sorted(directory.glob("scientific-v*.json"))
         review = read_json(existing[-1]) if existing else None
         while True:
@@ -354,8 +407,10 @@ class ProtocolManagement:
                     if review["execution_status"] == "SUPPORTED":
                         return review
                     raise DesignPending("CAPABILITY_UNSUPPORTED", review["execution_assessment"]["reason"], review["path"])
-                if same_inputs and not human and (review["verdict"] != "NEEDS_REVISION" or
-                        review["version"] - review["context"].get("first_version", 1) >= 2):
+                if same_inputs and not human and (
+                        review["verdict"] != "NEEDS_REVISION"
+                        or review["version"] - review["context"].get("first_version", 1)
+                        >= MAX_SCIENTIFIC_REVISIONS):
                     raise DesignPending("SCIENTIFIC_REVIEW", review["reason"], review["path"])
             version = review["version"] + 1 if review else 1
             first_version = review["context"].get("first_version", 1) if same_inputs and not human else version
@@ -363,24 +418,51 @@ class ProtocolManagement:
             checkpoint = directory / "scientific-draft.json"
             identity = {"protocol_id": f"{research_id}-{hid}", "research_id": research_id,
                         "hypothesis_id": hid, "version": version}
+            base_draft = without_scientific_identity(review["draft"]) if review else None
             pending = read_json(checkpoint) if checkpoint.is_file() else None
             if pending and pending["version"] == version:
                 if pending["input_sha256"] != draft_input or pending["hash"] != digest(pending["response"]):
                     raise ContractError("待审科学草案与检查点不一致")
+                if (pending.get("base_draft_sha256") is not None
+                        and (base_draft is None or digest(base_draft) != pending["base_draft_sha256"])):
+                    raise ContractError("待审科学草案与基础版本不一致")
                 response = pending["response"]
             else:
-                feedback = {**review, "human_feedback": human} if human else review
-                response = planner.design_scientific_protocol(brief, hypothesis, evidence, feedback, identity=identity)
-            if not isinstance(response.get("scientific_protocol"), dict):
+                feedback = _compact_scientific_feedback(review, human) if review else None
+                response = planner.design_scientific_protocol(
+                    brief, hypothesis, review_evidence, feedback, identity=identity,
+                )
+            raw_draft = response.get("scientific_protocol")
+            if not isinstance(raw_draft, dict) and "scientific_protocol_patch" in response:
+                if base_draft is None:
+                    raise ContractError("初次科学协议缺少完整草案")
+                raw_draft = apply_scientific_protocol_patch(base_draft, response["scientific_protocol_patch"])
+                response = {**response, "scientific_protocol": raw_draft}
+            if not isinstance(raw_draft, dict):
                 raise ContractError("Planner 缺少科学协议对象")
-            draft = {**response["scientific_protocol"], **identity}
+            body = without_scientific_identity(raw_draft)
+            draft = {**body, **identity}
             validate_design(draft, research_id, hid)
-            write_json_atomic(checkpoint, {"version": version, "input_sha256": draft_input,
-                                           "hash": digest(response), "response": response})
-            review = self._versioned("scientific", hid, draft, evidence, [],
-                                     {**context, "design_input_sha256": inputs, "first_version": first_version,
-                                      "scientific_human_feedback": human,
-                                      "planner_reply": response.get("revision_responses", [])})
+            checkpoint_response = response
+            if "scientific_protocol_patch" in response:
+                checkpoint_response = {key: value for key, value in response.items()
+                                       if key != "scientific_protocol"}
+            write_json_atomic(checkpoint, {
+                "version": version, "input_sha256": draft_input,
+                "base_draft_sha256": digest(base_draft) if base_draft is not None else None,
+                "hash": digest(checkpoint_response), "response": checkpoint_response,
+            })
+            review_context = {**context, "design_input_sha256": inputs, "first_version": first_version,
+                              "scientific_human_feedback": human,
+                              "planner_reply": response.get("revision_responses", []),
+                              "patch_summary": {
+                                  "format": "patch" if "scientific_protocol_patch" in response else "draft",
+                                  "changed_fields": sorted(
+                                      key for key in body
+                                      if base_draft is None or body.get(key) != base_draft.get(key)
+                                  ),
+                              }}
+            review = self._versioned("scientific", hid, draft, review_evidence, [], review_context)
 
     def charter(self) -> dict:
         """基于任务快照锁定 Charter，恢复时核对原有边界。"""
@@ -1535,6 +1617,9 @@ class ProtocolManagement:
                               for path in paths)
                 if item.get("criterion_change_reason") and (changed or new_refs):
                     continue
+                if record.get("kind") == "scientific" and changed:
+                    # 科学设计确实修改了相关字段时，不把审稿标准变化回滚成旧版阻断项。
+                    continue
                 conflicts.append({"issue_id": item["issue_id"], "previous": before, "proposed": item})
                 record[collection].remove(item)
                 blocks = blocks_in_current_stage(before)
@@ -1563,6 +1648,8 @@ class ProtocolManagement:
     def _review(self, kind: str, draft: dict, charter: dict, evidence: list[dict],
                 problems: list[dict], context: dict) -> dict:
         """先验证硬规则，再请独立审稿人判断，必要时执行一次文献查询。"""
+        if kind == "scientific":
+            evidence = _compact_scientific_evidence(evidence)
         problems = [identify_issue(item) for item in problems]
         record = {
             "kind": kind, "version": 1, "draft": draft, "draft_sha256": digest(draft), "created_at": now_iso(),
@@ -1593,6 +1680,11 @@ class ProtocolManagement:
             reviewer += ("\n本轮 verdict 只裁定科学设计。结合研究类型审查归因、样本、组别、操作化、"
                          "复现性、偏差以及分析是否回答问题。可选要素仅在缺失会改变解释时阻断。"
                          "领域细节应完整保留，全协议意见可省略 field。未解析来源留待冻结审核。"
+                         "只把会推翻假设可检验性或解释有效性的根本问题标为 blocking：测试/评估数据进入训练或选择、"
+                         "缺少能区分的对照、核心构念无法由声明测量、主要主张与设计/判据矛盾、"
+                         "无法区分关键竞争解释或违反用户硬约束。数据名称/版本、样本量或功效、统计检验选择、"
+                         "次要指标、调参、执行步骤以及确认阶段才需要的信息写为 severity=warning 且 blocking_scope=[]；"
+                         "除非它们使当前科学设计根本无法检验所声称机制。"
                          "另返回 execution_assessment，含 status（SUPPORTED 或 UNSUPPORTED）及具体 reason。"
                          "逐项比对能力描述。非配对、额外实验组、独立来源、定性观察或分析过程无法无损映射时，"
                          "能力记 UNSUPPORTED，科学合理仍可 APPROVED。可执行时填写 executor_id 和四个对象 "
@@ -1796,9 +1888,12 @@ class ProtocolManagement:
             review["issues"].extend(machine)
             if review["verdict"] == "APPROVED":
                 review.update(verdict="NEEDS_REVISION", reason=machine[0]["reason"])
-        return {**record, **review, "scientific_verdict": scientific_verdict, "execution_status": execution_status,
-                "integrity_status": "PENDING_FREEZE" if kind == "scientific" else "PASSED",
-                "agent_reviewed": True, "review_input_sha256": digest(payload)}
+        result = {**record, **review, "scientific_verdict": scientific_verdict, "execution_status": execution_status,
+                  "integrity_status": "PENDING_FREEZE" if kind == "scientific" else "PASSED",
+                  "agent_reviewed": True, "review_input_sha256": digest(payload)}
+        if kind == "scientific":
+            result["context"] = _stored_scientific_context(context)
+        return result
 
     def _ask(self, payload: dict, *, system_prompt: str = REVIEW_PROMPT) -> dict:
         """约束审稿输出以及证据引用，证据不足时返回可跟进的决定。"""

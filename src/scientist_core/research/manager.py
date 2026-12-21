@@ -873,22 +873,9 @@ class ExperimentManager:
         """验证 Pilot 或确认实验，原子预留配对训练单元。"""
         claim_entry = self._required_claim_entry(hypothesis, "协议预留")
         scientific = None
-        if self.state.get("scientific_protocol_version") or hypothesis.get("scientific_protocol_ref"):
-            ref = hypothesis.get("scientific_protocol_ref")
+        if ref := hypothesis.get("scientific_protocol_ref"):
             if not self.protocol:
                 raise ContractError("新研究需要独立科学审核")
-            if hypothesis.get("origin") == "FAILURE_DERIVED" and (not ref or
-                    not ref["path"].startswith(hypothesis["hypothesis_id"] + "/")):
-                try:
-                    record = self.protocol.scientific(self.planner, self.brief, _hypothesis_for_planner(hypothesis),
-                                                      self._benchmark_evidence(hypothesis), [self._entry(hypothesis)])
-                except DesignPending as exc:
-                    self._mark_protocol_blocked(tree, hypothesis, {"verdict": "HUMAN_REVIEW_REQUIRED",
-                                                "reason": f"{exc.code} · {exc} · {exc.path}"})
-                    return None
-                ref = hypothesis["scientific_protocol_ref"] = science_reference(record)
-            if not ref:
-                raise ContractError("研究计划缺少已审核的科学协议引用")
             scientific = load_review(self.root, hypothesis["hypothesis_id"], ref, tree["research_id"])
         audit_statistics = None
         review = hypothesis.get("protocol_review") or {}
@@ -1000,6 +987,26 @@ class ExperimentManager:
                 "source": {key: verified_audit["resource"].get(key) for key in
                            ("source", "revision", "license", "bytes", "sha256")},
             }
+        if self.state.get("scientific_protocol_version") or hypothesis.get("scientific_protocol_ref"):
+            ref = hypothesis.get("scientific_protocol_ref")
+            if not self.protocol:
+                raise ContractError("新研究需要独立科学审核")
+            if scientific is None or (hypothesis.get("origin") == "FAILURE_DERIVED" and (
+                    not ref or not ref["path"].startswith(hypothesis["hypothesis_id"] + "/"))):
+                try:
+                    record = self.protocol.scientific(
+                        self.planner, self.brief, _hypothesis_for_planner(hypothesis),
+                        self._benchmark_evidence(hypothesis), [self._entry(hypothesis)],
+                    )
+                except DesignPending as exc:
+                    self._mark_protocol_blocked(tree, hypothesis, {
+                        "verdict": "HUMAN_REVIEW_REQUIRED",
+                        "reason": f"{exc.code} · {exc} · {exc.path}",
+                    })
+                    return None
+                ref = hypothesis["scientific_protocol_ref"] = science_reference(record)
+            if scientific is None or (ref and scientific.get("path") != ref["path"]):
+                scientific = load_review(self.root, hypothesis["hypothesis_id"], ref, tree["research_id"])
         comparison_pilot = None
         if mode and mode["mode"] == SOLUTION_OPTIMIZATION and kind == "PILOT":
             keys = ("dataset_ref", "split_ref", "baseline_ref", "evaluator_ref")

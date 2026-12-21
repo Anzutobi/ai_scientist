@@ -1,11 +1,116 @@
 """科学协议的引用完整性、版本绑定及当前 ML 执行器的无损映射检查。"""
+from __future__ import annotations
+
+import copy
 from pathlib import Path
+from typing import Any, Mapping
 
 from ..contracts.loader import ContractError, read_json, validate_artifact, write_json_atomic
 from .backends import GENERATED
 from .catalog import CATALOG
 from .claims import digest
 from .layout import hypothesis_directory
+
+SCIENTIFIC_IDENTITY_FIELDS = ("protocol_id", "version", "research_id", "hypothesis_id")
+SCIENTIFIC_PATCH_FIELDS = ("research_question", "design", "procedure", "analysis_plan",
+                           "sources", "groups", "claims", "measurements")
+
+
+def without_scientific_identity(draft: Mapping[str, Any]) -> dict:
+    """只保留草案内容，身份和版本由系统统一注入。"""
+    return {key: copy.deepcopy(value) for key, value in draft.items()
+            if key not in SCIENTIFIC_IDENTITY_FIELDS}
+
+
+def _pointer_parts(path: str) -> list[Any]:
+    """解析科学协议补丁使用的 JSON Pointer，列表索引转为整数。"""
+    if not isinstance(path, str) or not path.startswith("/") or path == "/":
+        raise ContractError("科学协议补丁路径必须是以 / 开头的 JSON Pointer")
+    tokens: list[Any] = []
+    for raw in path[1:].split("/"):
+        token = raw.replace("~1", "/").replace("~0", "~")
+        try:
+            tokens.append(int(token))
+        except ValueError:
+            tokens.append(token)
+    return tokens
+
+
+def _apply_pointer(root: dict, tokens: list[Any], *, mode: str, value: Any = None) -> None:
+    """对科学协议副本应用一项确定性补丁操作。"""
+    current: Any = root
+    for token in tokens[:-1]:
+        if isinstance(current, list):
+            if not isinstance(token, int) or token < 0 or token >= len(current):
+                raise ContractError("科学协议补丁路径的列表索引越界")
+            current = current[token]
+        elif isinstance(current, dict):
+            if token not in current:
+                raise ContractError(f"科学协议补丁路径不存在：{token}")
+            current = current[token]
+        else:
+            raise ContractError("科学协议补丁路径不能继续展开")
+    last = tokens[-1]
+    if isinstance(current, list):
+        if not isinstance(last, int) or last < 0:
+            raise ContractError("科学协议补丁列表路径必须使用非负整数索引")
+        if mode == "remove":
+            if last >= len(current):
+                raise ContractError("科学协议补丁删除的列表项不存在")
+            current.pop(last)
+        elif last < len(current):
+            current[last] = copy.deepcopy(value)
+        elif last == len(current) and mode == "add":
+            current.append(copy.deepcopy(value))
+        else:
+            raise ContractError("科学协议补丁列表索引越界")
+    elif isinstance(current, dict):
+        if mode == "remove":
+            if last not in current:
+                raise ContractError("科学协议补丁删除的字段不存在")
+            current.pop(last)
+        elif mode == "add" or last in current:
+            current[last] = copy.deepcopy(value)
+        else:
+            raise ContractError(f"科学协议补丁替换的字段不存在：{last}")
+    else:
+        raise ContractError("科学协议补丁父节点必须是对象或数组")
+
+
+def apply_scientific_protocol_patch(base: Mapping[str, Any], patch: Any) -> dict:
+    """在既有科学草稿上确定性应用增量补丁，身份字段禁止模型修改。"""
+    if not isinstance(base, Mapping):
+        raise ContractError("科学协议补丁缺少基础草案")
+    merged = copy.deepcopy(dict(base))
+    if isinstance(patch, Mapping):
+        if not patch:
+            raise ContractError("科学协议补丁为空")
+        for key, value in patch.items():
+            if key in SCIENTIFIC_IDENTITY_FIELDS:
+                raise ContractError(f"科学协议补丁不得修改系统身份字段：{key}")
+            if key not in SCIENTIFIC_PATCH_FIELDS:
+                raise ContractError(f"科学协议补丁包含未知字段：{key}")
+            if key == "research_question" and (not isinstance(value, str) or not value.strip()):
+                raise ContractError("科学协议补丁 research_question 必须为非空字符串")
+            merged[key] = copy.deepcopy(value)
+        return merged
+    if not isinstance(patch, list) or not patch:
+        raise ContractError("科学协议补丁必须是字段对象或非空操作数组")
+    for operation in patch:
+        if (not isinstance(operation, Mapping)
+                or not isinstance(operation.get("path"), str)
+                or not operation["path"].strip()):
+            raise ContractError("科学协议补丁操作缺少 path")
+        tokens = _pointer_parts(operation["path"])
+        if tokens[0] in SCIENTIFIC_IDENTITY_FIELDS or tokens[0] not in SCIENTIFIC_PATCH_FIELDS:
+            raise ContractError("科学协议补丁不得修改身份字段或未知顶层字段")
+        mode = operation.get("op", "replace")
+        if mode not in {"replace", "add", "remove"}:
+            raise ContractError("科学协议补丁 op 只能是 replace、add 或 remove")
+        if mode != "remove" and "value" not in operation:
+            raise ContractError("科学协议补丁操作缺少 value")
+        _apply_pointer(merged, tokens, mode=mode, value=operation.get("value"))
+    return merged
 
 
 class DesignPending(RuntimeError):

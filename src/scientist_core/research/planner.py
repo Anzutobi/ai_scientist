@@ -15,7 +15,8 @@ from ..capabilities import llm
 from ..capabilities.skills import DEFAULT_SKILL_BUDGET, load_skill, render_skill, skill_context_for
 from ..contracts.loader import ContractError, load_schema, read_json, validate_artifact
 from .budget import BudgetError
-from .scientific_protocol import science_reference, validate_design
+from .scientific_protocol import (apply_scientific_protocol_patch, science_reference, validate_design,
+                                   without_scientific_identity)
 from .claims import compile_scientific_claims, validate_claim, validate_hypothesis_claim_contract
 from .data_intervention import normalize_interventions, task_interventions
 from .dataset_catalog import dataset_catalog
@@ -229,7 +230,9 @@ PILOT_SYSTEM = """根据研究问题和所选假设比较可能的设计，选�
 说明设计理由、可证伪预测、来源、组别或观察对象、实际步骤、测量构念及操作化、分析与判定依据。
 说明相关的实验单位、重复、抽样、资源、风险与混杂。对不适用的信息说明原因，允许开放的领域结构。
 草案只列计划使用的来源，保留未知条件。用户硬约束优先。保留科学上必要的设计，即使平台暂不能执行。
-只返回 scientific_protocol 对象。协议身份及版本由系统填写。退修时另返回 revision_responses 逐项回答。
+初次生成只返回 JSON 对象 {"scientific_protocol": {...}}，其中 scientific_protocol 是完整草案；不要直接返回草案根字段。
+协议身份及版本由系统填写，不要生成 protocol_id、research_id、hypothesis_id、version。
+已有草案的修订只返回 {"scientific_protocol_patch": {...}, "revision_responses": [...]}：patch 可以是仅含实际改动顶层字段的对象，或 JSON Pointer 操作数组；未改字段不要重复输出完整草案。
 """
 
 ML_MANIFEST_SYSTEM = """将已选方案编译为当前机器学习执行器的 Pilot 或确认执行清单。
@@ -1970,26 +1973,54 @@ class ResearchPlanner:
         return {"verdict": verdict, "reason": reason.strip()[:500]}
 
     def design_scientific_protocol(self, brief, hypothesis, evidence, feedback=None, *, identity=None):
-        """在执行器选择之前拟订科学设计，按已有审稿意见修订完整草案。"""
+        """初次生成完整科学设计；已有草稿时只接受增量补丁并确定性合并。"""
+        feedback_rows = dict(feedback or {})
+        base_draft = feedback_rows.get("draft") if isinstance(feedback_rows.get("draft"), Mapping) else None
+        if base_draft is not None:
+            base_draft = without_scientific_identity(base_draft)
+        previous_review = {key: value for key, value in feedback_rows.items()
+                           if key not in {"draft", "context", "evidence", "rule_issues"}}
         context = {"research_question": brief.research_question, "background": brief.background,
                    "hypothesis": hypothesis, "hard_constraints": dict(brief.hard_constraints),
                    "budget": dict(brief.budget), "evidence": evidence,
                    "scientific_protocol_schema": load_schema("scientific_protocol"),
-                   "previous_review": feedback}
+                   "previous_review": previous_review if feedback_rows else None}
+        if base_draft is not None:
+            context["base_protocol"] = base_draft
         prompt = PILOT_SYSTEM + _pilot_guidance(brief)
-        if feedback and feedback.get("issues"):
-            prompt += REVISION_REPLY
+        if feedback_rows and feedback_rows.get("issues"):
+            prompt += (REVISION_REPLY +
+                       "\n修订已有 scientific_protocol 时只输出 scientific_protocol_patch："
+                       "对象形式仅列实际改动的顶层字段（design/procedure/analysis_plan/sources/groups/claims/measurements），"
+                       "或操作数组形式 [{\"path\":\"/字段/子路径\",\"op\":\"replace|add|remove\",\"value\":...}]；"
+                       "不要重复未修改字段，不要包含 protocol_id、research_id、hypothesis_id、version。")
         for attempt in range(HYPOTHESIS_VALIDATION_REPAIRS + 1):
             response = self._ask(prompt, context)
             try:
+                if not isinstance(response, dict):
+                    raise ContractError("需要一个 JSON 对象")
+                patch = response.get("scientific_protocol_patch")
                 draft = response.get("scientific_protocol")
+                if patch is not None:
+                    if base_draft is None:
+                        raise ContractError("初次生成不得只返回 scientific_protocol_patch")
+                    merged = apply_scientific_protocol_patch(base_draft, patch)
+                    if merged == base_draft:
+                        raise ContractError("科学协议修订补丁未改变任何字段")
+                    response = {**response, "scientific_protocol": merged}
+                    draft = merged
+                elif (not isinstance(draft, dict)
+                      and {"protocol_id", "design", "procedure", "analysis_plan"} <= set(response)):
+                    draft = without_scientific_identity(response)
+                    response = {"scientific_protocol": draft}
                 if not isinstance(draft, dict):
-                    raise ContractError("需要一个 scientific_protocol 对象")
+                    raise ContractError("需要一个 scientific_protocol 对象或 scientific_protocol_patch")
                 if identity:
-                    validate_design({**draft, **identity}, identity["research_id"], identity["hypothesis_id"])
-                if feedback and feedback.get("issues"):
-                    replies = _revision_responses(dict(response), feedback)
-                    if len(replies) != len(feedback["issues"]):
+                    validate_design({**without_scientific_identity(draft), **identity},
+                                    identity["research_id"], identity["hypothesis_id"])
+                if feedback_rows and feedback_rows.get("issues"):
+                    replies = _revision_responses(dict(response), feedback_rows)
+                    if len(replies) != len(feedback_rows["issues"]):
                         raise ContractError("须对各项审稿意见给出修订回复")
                 return response
             except ContractError as error:
