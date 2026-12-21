@@ -14,9 +14,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
-from scientist_core.contracts.loader import ContractError, read_json
+from scientist_core.contracts.loader import ContractError, read_json, write_json_atomic, write_jsonl_atomic
+from scientist_core.research.manager import ExperimentManager
 from scientist_core.research.models import ResearchBrief
-from scientist_core.research.planner import ResearchPlanner
+from scientist_core.research.planner import (
+    PlannerError,
+    ResearchPlanner,
+    _apply_experiment_patch,
+)
 from scientist_core.research.protocol_management import ProtocolManagement
 from scientist_core.research.scientific_protocol import (
     DesignPending,
@@ -147,6 +152,84 @@ class ScientificReviewStreamliningTests(unittest.TestCase):
             self.assertEqual(record["context"]["patch_summary"]["changed_fields"], ["analysis_plan"])
             self.assertNotIn("capabilities", record["context"])
             self.assertNotIn("authors", record["evidence"][0])
+
+
+class ExperimentPatchAndContextTests(unittest.TestCase):
+    def test_experiment_patch_merges_objects_and_json_pointers(self):
+        base = {"experiment_id": "EXP1", "experiment_kind": "PILOT",
+                "controls": {"same_mask": False, "paired_seed": True},
+                "statistical_plan": {"test": "paired_t_test", "alpha": 0.05}}
+        merged = _apply_experiment_patch(base, {
+            "controls": {"same_mask": True},
+            "statistical_plan": {"alpha": 0.025},
+        })
+        self.assertEqual(merged["controls"], {"same_mask": True, "paired_seed": True})
+        self.assertEqual(merged["statistical_plan"], {"test": "paired_t_test", "alpha": 0.025})
+        merged = _apply_experiment_patch(base, [
+            {"path": "/controls/paired_seed", "op": "replace", "value": False},
+            {"path": "/statistical_plan/test", "op": "replace", "value": "sign_test"},
+        ])
+        self.assertFalse(merged["controls"]["paired_seed"])
+        self.assertEqual(merged["statistical_plan"]["test"], "sign_test")
+        with self.assertRaisesRegex(PlannerError, "冻结或系统字段"):
+            _apply_experiment_patch(base, {"experiment_id": "EXP2"})
+        with self.assertRaisesRegex(PlannerError, "冻结或系统字段"):
+            _apply_experiment_patch(base, [{"path": "/protocol_binding", "value": {}}])
+        with self.assertRaisesRegex(PlannerError, "冻结或系统字段"):
+            _apply_experiment_patch(base, {"generated_plan": {}})
+
+    def test_manager_scientific_evidence_merges_abstract_and_fulltext_and_reports_missing(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_jsonl_atomic(root / "literature/evidence.jsonl", [{
+                "evidence_id": "EV_001", "title": "Related paper",
+                "claim": "Abstract claim", "quote": "Abstract quote.",
+                "source": {"doi": "10.1/x"},
+            }])
+            class DummyManager:
+                def __init__(self):
+                    self.root = root
+                def _benchmark_evidence(self, hypothesis):
+                    return [{"paper_id": "doi:10.1/x", "title": "Related paper",
+                             "source_url": "https://example.org/paper",
+                             "fields": {"methods": [{"value": "M", "quote": "Method quote.",
+                                                      "locator": "section:Method", "evidence_level": "FULLTEXT_QUOTED"}]}}]
+            rows, missing = ExperimentManager._scientific_evidence(
+                DummyManager(), {"related_evidence_ids": ["EV_001", "EV_MISSING"]},
+            )
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["evidence_id"], "EV_001")
+            self.assertIn("fields", rows[0])
+            self.assertEqual(missing, ["EV_MISSING"])
+
+    def test_experiment_review_compacts_evidence_and_stored_context(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            protocol = ProtocolManagement(
+                root, {"run_id": "research-123"},
+                {"question": "Does the method work?", "domain": "machine-learning",
+                 "constraints": {}, "budget": {}, "deliverables": []},
+                lambda _: APPROVE, "fixture",
+            )
+            context = {
+                "scientific_protocol": {"protocol_id": "p", "version": 1, "design": "paired"},
+                "scientific_protocol_ref": {"path": "H1/protocols/scientific-v001.json", "version": 1},
+                "approved_evaluation": {"generated_plan": {"task_type": "classification"}},
+                "controller_data_interventions": [],
+                "controller_metrics": {},
+            }
+            record = protocol._review(
+                "experiment", {"experiment_kind": "PILOT"}, {}, [
+                    {"paper_id": "P1", "title": "Paper", "authors": ["Hidden"],
+                     "claim": "Claim", "quote": "Quote", "fields": {"metrics": [
+                         {"value": "accuracy", "quote": "accuracy quote", "evidence_level": "FULLTEXT_QUOTED"}]}},
+                ], [], context,
+            )
+            self.assertNotIn("authors", record["evidence"][0])
+            self.assertIn("fields", record["evidence"][0])
+            self.assertNotIn("scientific_protocol", record["context"])
+            self.assertIn("scientific_protocol_sha256", record["context"])
+            self.assertEqual(record["context"]["scientific_protocol_summary"]["protocol_id"], "p")
 
 
 if __name__ == "__main__":

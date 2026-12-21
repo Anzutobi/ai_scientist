@@ -143,7 +143,7 @@ def issue(field: str, reason: str, action: str) -> dict:
 
 
 def _compact_scientific_evidence(evidence: list[dict]) -> list[dict]:
-    """科学协议只带精简文献摘要，避免每版重复保存完整检索载荷。"""
+    """科学/实验审查只带精简文献摘要，避免每版重复保存完整检索载荷。"""
     compact = []
     for row in evidence:
         if not isinstance(row, Mapping):
@@ -157,9 +157,34 @@ def _compact_scientific_evidence(evidence: list[dict]) -> list[dict]:
                 item[key] = row[key]
         if isinstance(row.get("title"), str) and row["title"].strip():
             item["title"] = row["title"].strip()[:240]
-        for key, limit in (("claim", 600), ("quote", 400)):
+        if isinstance(row.get("source_url"), str) and row["source_url"].strip():
+            item["source_url"] = row["source_url"].strip()[:300]
+        for key, limit in (("claim", 600), ("quote", 400), ("locator", 120)):
             if isinstance(row.get(key), str) and row[key].strip():
                 item[key] = row[key].strip()[:limit]
+        fields = row.get("fields")
+        if isinstance(fields, Mapping):
+            compact_fields = {}
+            for name in ("methods", "baselines", "datasets", "metrics", "experimental_design",
+                         "reported_results", "limitations"):
+                facts = fields.get(name)
+                if not isinstance(facts, list):
+                    continue
+                kept = []
+                for fact in facts[:2]:
+                    if not isinstance(fact, Mapping) or not isinstance(fact.get("value"), str):
+                        continue
+                    entry = {"value": fact["value"].strip()[:300]}
+                    for key, limit in (("quote", 300), ("locator", 120)):
+                        if isinstance(fact.get(key), str) and fact[key].strip():
+                            entry[key] = fact[key].strip()[:limit]
+                    if isinstance(fact.get("evidence_level"), str):
+                        entry["evidence_level"] = fact["evidence_level"]
+                    kept.append(entry)
+                if kept:
+                    compact_fields[name] = kept
+            if compact_fields:
+                item["fields"] = compact_fields
         compact.append(item)
     return compact
 
@@ -187,6 +212,20 @@ def _stored_scientific_context(context: Mapping) -> dict:
             key: deepcopy(hypothesis[key]) for key in
             ("hypothesis_id", "research_question", "claim", "mechanism", "predictions", "falsification_criteria")
             if key in hypothesis
+        }
+    return stored
+
+
+def _stored_experiment_context(context: Mapping) -> dict:
+    """实验协议审查保存精简上下文，完整科学草案已由 scientific 记录单独留存。"""
+    stored = {key: deepcopy(value) for key, value in context.items() if key != "scientific_protocol"}
+    if "scientific_protocol" in context:
+        stored["scientific_protocol_ref"] = context.get("scientific_protocol_ref")
+        stored["scientific_protocol_sha256"] = digest(context["scientific_protocol"])
+        stored["scientific_protocol_summary"] = {
+            key: deepcopy(context["scientific_protocol"].get(key))
+            for key in ("protocol_id", "version", "research_question", "claims", "measurements")
+            if isinstance(context["scientific_protocol"], Mapping) and key in context["scientific_protocol"]
         }
     return stored
 
@@ -369,17 +408,18 @@ class ProtocolManagement:
         self._deep_read_cache: dict[str, dict] = {}
 
     def scientific(self, planner, brief, hypothesis, evidence, entries, *, amends=None,
-                   dataset_audit=None) -> dict:
+                   dataset_audit=None, missing_evidence_ids=()) -> dict:
         """在 EXP 数据冻结后保存科学设计并独立审查，技术映射失败时保留原稿。"""
         from .human_review import review_form_session
 
         directory = hypothesis_directory(self.root, hypothesis["hypothesis_id"]) / "protocols"
         with review_form_session(self.root, lock_path=directory / "scientific.lock"):
             return self._scientific_locked(planner, brief, hypothesis, evidence, entries, amends,
-                                           dataset_audit=dataset_audit)
+                                           dataset_audit=dataset_audit,
+                                           missing_evidence_ids=missing_evidence_ids)
 
     def _scientific_locked(self, planner, brief, hypothesis, evidence, entries, amends, *,
-                           dataset_audit=None):
+                           dataset_audit=None, missing_evidence_ids=()):
         """同一候选最多一轮修订；细化只接收增量补丁并复用已冻结输入。"""
         hid = hypothesis["hypothesis_id"]
         directory = hypothesis_directory(self.root, hid) / "protocols"
@@ -388,6 +428,9 @@ class ProtocolManagement:
                    "research_question": brief.research_question, "capabilities": ml_capabilities(entries)}
         if dataset_audit is not None:
             context["dataset_audit"] = deepcopy(dataset_audit)
+        missing_evidence_ids = sorted({str(item) for item in missing_evidence_ids if item})
+        if missing_evidence_ids:
+            context["missing_related_evidence_ids"] = missing_evidence_ids
         evidence = [{**row, "paper_id": row.get("paper_id") or row["evidence_id"]} for row in evidence]
         if amends:
             context["amends"] = amends
@@ -437,6 +480,7 @@ class ProtocolManagement:
                 response = planner.design_scientific_protocol(
                     brief, hypothesis, review_evidence, feedback, identity=identity,
                     dataset_audit=dataset_audit,
+                    missing_evidence_ids=missing_evidence_ids,
                 )
             raw_draft = response.get("scientific_protocol")
             if not isinstance(raw_draft, dict) and "scientific_protocol_patch" in response:
@@ -1654,7 +1698,7 @@ class ProtocolManagement:
     def _review(self, kind: str, draft: dict, charter: dict, evidence: list[dict],
                 problems: list[dict], context: dict) -> dict:
         """先验证硬规则，再请独立审稿人判断，必要时执行一次文献查询。"""
-        if kind == "scientific":
+        if kind in {"scientific", "experiment"}:
             evidence = _compact_scientific_evidence(evidence)
         problems = [identify_issue(item) for item in problems]
         record = {
@@ -1899,6 +1943,8 @@ class ProtocolManagement:
                   "agent_reviewed": True, "review_input_sha256": digest(payload)}
         if kind == "scientific":
             result["context"] = _stored_scientific_context(context)
+        elif kind == "experiment":
+            result["context"] = _stored_experiment_context(context)
         return result
 
     def _ask(self, payload: dict, *, system_prompt: str = REVIEW_PROMPT) -> dict:

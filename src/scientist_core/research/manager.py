@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 from pathlib import Path
 import time
 from typing import Callable, Mapping
@@ -77,7 +78,7 @@ def _compact_protocol_feedback(feedback: Mapping | None) -> dict | None:
     """交给 Planner 修订实验协议时去掉重复的审查上下文和证据副本。"""
     if not isinstance(feedback, Mapping):
         return None
-    keys = ("draft", "issues", "verdict", "reason", "version", "unchanged_fields",
+    keys = ("draft", "draft_sha256", "issues", "verdict", "reason", "version", "unchanged_fields",
             "simplification", "change_request", "human_review", "rule_issues", "path", "suggestions")
     return {key: copy.deepcopy(feedback[key]) for key in keys if key in feedback}
 
@@ -1003,10 +1004,12 @@ class ExperimentManager:
             if scientific is None or (hypothesis.get("origin") == "FAILURE_DERIVED" and (
                     not ref or not ref["path"].startswith(hypothesis["hypothesis_id"] + "/"))):
                 try:
+                    scientific_evidence, missing_evidence = self._scientific_evidence(hypothesis)
                     record = self.protocol.scientific(
                         self.planner, self.brief, _hypothesis_for_planner(hypothesis),
-                        self._benchmark_evidence(hypothesis), [self._entry(hypothesis)],
+                        scientific_evidence, [self._entry(hypothesis)],
                         dataset_audit=dataset_audit,
+                        missing_evidence_ids=missing_evidence,
                     )
                 except DesignPending as exc:
                     self._mark_protocol_blocked(tree, hypothesis, {
@@ -1654,6 +1657,63 @@ class ExperimentManager:
                 for source in proposal.get("source_evidence", [])}
         return benchmark_rows(path, self.root / "literature" / "evidence.jsonl",
                               hypothesis["related_evidence_ids"], metric_refs=refs)
+
+    def _scientific_evidence(self, hypothesis: dict) -> tuple[list[dict], list[str]]:
+        """按引用 ID 合并摘要与全文证据，避免科学协议审查只拿到空 benchmark。"""
+        related = [str(ref) for ref in hypothesis.get("related_evidence_ids") or [] if ref]
+        metric_refs = {
+            str(source["paper_id"])
+            for proposal in hypothesis.get("metric_definition_proposals", []) or []
+            if isinstance(proposal, Mapping)
+            for source in proposal.get("source_evidence", []) or []
+            if isinstance(source, Mapping) and source.get("paper_id")
+        }
+        wanted = set(related) | metric_refs
+        abstract_rows = []
+        evidence_path = self.root / "literature" / "evidence.jsonl"
+        if evidence_path.is_file():
+            for line in evidence_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(row, Mapping):
+                    continue
+                ids = {str(row[key]) for key in ("evidence_id", "paper_id") if row.get(key)}
+                if ids & wanted:
+                    abstract_rows.append(dict(row))
+        rows = [dict(row) for row in self._benchmark_evidence(hypothesis)]
+
+        def title_key(row: Mapping) -> str:
+            return re.sub(r"[^a-z0-9]+", "", str(row.get("title") or "").casefold())
+
+        def url_key(row: Mapping) -> str:
+            return str(row.get("source_url") or row.get("url") or "").strip().casefold()
+
+        def row_ids(row: Mapping) -> set[str]:
+            return {str(row[key]) for key in ("evidence_id", "paper_id") if row.get(key)}
+
+        for row in abstract_rows:
+            title, url, ids = title_key(row), url_key(row), row_ids(row)
+            match = next((
+                target for target in rows
+                if (title and title_key(target) == title)
+                or (url and url_key(target) == url)
+                or ids & row_ids(target)
+            ), None)
+            if match is None:
+                rows.append({**row})
+                continue
+            for key in ("evidence_id", "claim", "quote", "locator", "source"):
+                if key in row and key not in match:
+                    match[key] = row[key]
+            if not match.get("paper_id") and row.get("paper_id"):
+                match["paper_id"] = row["paper_id"]
+        covered = set().union(*(row_ids(row) for row in rows)) if rows else set()
+        missing = [ref for ref in related if ref not in covered]
+        return rows, missing
 
     def _validate_spec(self, spec: dict, hypothesis: dict, previous: dict | None) -> int:
         """核对归属后将严格的运行结构校验交给已登记的 ML 执行器。"""

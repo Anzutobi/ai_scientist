@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import re
@@ -287,6 +288,106 @@ REVISION_REPLY = (
     "把决定落实到允许修改的字段。另返回 revision_responses 数组，每条含 issue_id、decision（adopt/adapt/reject）"
     "和 reason，说明实际改动或拒绝依据。示例不改变上游登记，声明已采纳也不能替代实际修改。"
 )
+
+_EXPERIMENT_PATCH_IMMUTABLE = frozenset({
+    "schema_version", "hypothesis_id", "experiment_id", "experiment_kind", "research_question",
+    "protocol_binding", "scientific_protocol_ref", "generated_plan", "source_plan_version",
+})
+
+
+def _experiment_pointer_tokens(path: str) -> list[Any]:
+    if not isinstance(path, str) or not path.startswith("/") or path == "/":
+        raise PlannerError("实验协议补丁路径必须是以 / 开头的 JSON Pointer", "experiment_patch")
+    tokens: list[Any] = []
+    for raw in path[1:].split("/"):
+        token = raw.replace("~1", "/").replace("~0", "~")
+        try:
+            tokens.append(int(token))
+        except ValueError:
+            tokens.append(token)
+    return tokens
+
+
+def _merge_experiment_object(base: Any, patch: Any) -> Any:
+    """对象字段递归合并；数组和标量整体替换。"""
+    if isinstance(base, Mapping) and isinstance(patch, Mapping):
+        merged = {key: copy.deepcopy(value) for key, value in base.items()}
+        for key, value in patch.items():
+            merged[key] = _merge_experiment_object(merged.get(key), value)
+        return merged
+    return copy.deepcopy(patch)
+
+
+def _apply_experiment_pointer(root: dict, tokens: list[Any], operation: Mapping) -> None:
+    """对实验草案副本应用一项 JSON Pointer 补丁。"""
+    mode = operation.get("op", "replace")
+    if mode not in {"replace", "add", "remove"}:
+        raise PlannerError("实验协议补丁 op 只能是 replace、add 或 remove", "experiment_patch")
+    if mode != "remove" and "value" not in operation:
+        raise PlannerError("实验协议补丁操作缺少 value", "experiment_patch")
+    current: Any = root
+    for token in tokens[:-1]:
+        if isinstance(current, list):
+            if not isinstance(token, int) or token < 0 or token >= len(current):
+                raise PlannerError("实验协议补丁列表索引越界", "experiment_patch")
+            current = current[token]
+        elif isinstance(current, dict):
+            if token not in current:
+                raise PlannerError(f"实验协议补丁路径不存在：{token}", "experiment_patch")
+            current = current[token]
+        else:
+            raise PlannerError("实验协议补丁路径不能继续展开", "experiment_patch")
+    last = tokens[-1]
+    value = copy.deepcopy(operation.get("value"))
+    if isinstance(current, list):
+        if not isinstance(last, int) or last < 0:
+            raise PlannerError("实验协议补丁列表路径必须使用非负整数索引", "experiment_patch")
+        if mode == "remove":
+            if last >= len(current):
+                raise PlannerError("实验协议补丁删除的列表项不存在", "experiment_patch")
+            current.pop(last)
+        elif last < len(current):
+            current[last] = value
+        elif last == len(current) and mode == "add":
+            current.append(value)
+        else:
+            raise PlannerError("实验协议补丁列表索引越界", "experiment_patch")
+    elif isinstance(current, dict):
+        if mode == "remove":
+            if last not in current:
+                raise PlannerError("实验协议补丁删除的字段不存在", "experiment_patch")
+            current.pop(last)
+        elif mode == "add" or last in current:
+            current[last] = value
+        else:
+            raise PlannerError(f"实验协议补丁替换的字段不存在：{last}", "experiment_patch")
+    else:
+        raise PlannerError("实验协议补丁父节点必须是对象或数组", "experiment_patch")
+
+
+def _apply_experiment_patch(base: Mapping[str, Any], patch: Any) -> dict:
+    """确定性把实验协议增量补丁合并到当前草案，禁止改系统身份与冻结字段。"""
+    if not isinstance(base, Mapping):
+        raise PlannerError("实验协议补丁缺少基础草案", "experiment_patch")
+    result = copy.deepcopy(dict(base))
+    if isinstance(patch, Mapping):
+        if not patch:
+            raise PlannerError("实验协议补丁为空", "experiment_patch")
+        for key, value in patch.items():
+            if key in _EXPERIMENT_PATCH_IMMUTABLE:
+                raise PlannerError(f"实验协议补丁不得修改冻结或系统字段：{key}", key)
+            result[key] = _merge_experiment_object(result.get(key), value)
+        return result
+    if not isinstance(patch, list) or not patch:
+        raise PlannerError("实验协议补丁必须是字段对象或非空操作数组", "experiment_patch")
+    for operation in patch:
+        if not isinstance(operation, Mapping) or not isinstance(operation.get("path"), str):
+            raise PlannerError("实验协议补丁操作缺少 path", "experiment_patch")
+        tokens = _experiment_pointer_tokens(operation["path"])
+        if tokens[0] in _EXPERIMENT_PATCH_IMMUTABLE:
+            raise PlannerError(f"实验协议补丁不得修改冻结或系统字段：{tokens[0]}", "experiment_patch")
+        _apply_experiment_pointer(result, tokens, operation)
+    return result
 
 
 def _revision_responses(response: dict, feedback: Mapping[str, Any]) -> list[dict]:
@@ -1973,7 +2074,7 @@ class ResearchPlanner:
         return {"verdict": verdict, "reason": reason.strip()[:500]}
 
     def design_scientific_protocol(self, brief, hypothesis, evidence, feedback=None, *, identity=None,
-                                   dataset_audit=None):
+                                   dataset_audit=None, missing_evidence_ids=()):
         """初次生成完整科学设计；已有草稿时只接受增量补丁并确定性合并。"""
         feedback_rows = dict(feedback or {})
         base_draft = feedback_rows.get("draft") if isinstance(feedback_rows.get("draft"), Mapping) else None
@@ -1986,6 +2087,9 @@ class ResearchPlanner:
                    "budget": dict(brief.budget), "evidence": evidence,
                    "scientific_protocol_schema": load_schema("scientific_protocol"),
                    "previous_review": previous_review if feedback_rows else None}
+        missing_evidence_ids = sorted({str(item) for item in missing_evidence_ids if item})
+        if missing_evidence_ids:
+            context["missing_related_evidence_ids"] = missing_evidence_ids
         if dataset_audit is not None:
             context["dataset_audit"] = dict(dataset_audit)
         if base_draft is not None:
@@ -1994,6 +2098,9 @@ class ResearchPlanner:
         if dataset_audit is not None:
             prompt += ("\n已提供冻结数据集的质量审计摘要 dataset_audit；请按其中的字段、类别分布、样本质量和"
                        "可行性结论设计可执行的科学方案，不得使用审计显示不可用的字段。")
+        if missing_evidence_ids:
+            prompt += ("\n以下 hypothesis 引用的文献证据未能在文献库中匹配："
+                       + ", ".join(missing_evidence_ids) + "。不得虚构这些文献的内容或引文，只能在草案中明确证据缺口。")
         if feedback_rows and feedback_rows.get("issues"):
             prompt += (REVISION_REPLY +
                        "\n修订已有 scientific_protocol 时只输出 scientific_protocol_patch："
@@ -2123,7 +2230,22 @@ class ResearchPlanner:
                 **existing, **{arm: patch[arm] for arm in editable_arms},
             }}
         else:
-            payload = self._ask(ML_MANIFEST_SYSTEM + retry_instruction + guidance, context)
+            revision_instruction = ""
+            if isinstance(draft, dict) and procedure_issues and not (protocol_feedback or {}).get("simplification"):
+                revision_instruction = (
+                    "\n本次为已有实验草案的修订。优先只返回 experiment_patch：对象形式仅包含实际改动的字段"
+                    "（嵌套对象可只给变更子字段）；或 JSON Pointer 操作数组 "
+                    "[{\"path\":\"/字段/子路径\",\"op\":\"replace|add|remove\",\"value\":...}]。"
+                    "系统会将其确定性合并到 protocol_feedback.draft。未修改字段不要重复。"
+                    "不得修改 schema_version、hypothesis_id、experiment_id、experiment_kind、research_question、"
+                    "protocol_binding、scientific_protocol_ref、generated_plan、source_plan_version。"
+                )
+            payload = self._ask(ML_MANIFEST_SYSTEM + retry_instruction + guidance + revision_instruction, context)
+            if isinstance(draft, dict) and isinstance(payload, dict) and "experiment_patch" in payload:
+                revision_rows = payload.get("revision_responses")
+                payload = _apply_experiment_patch(draft, payload.get("experiment_patch"))
+                if revision_rows is not None:
+                    payload["revision_responses"] = revision_rows
             responses = _revision_responses(payload, protocol_feedback or {})
         if revision_responses is not None:
             revision_responses.extend(responses)
