@@ -490,7 +490,8 @@ function tabContent(detail) {
 
 function analysisCount(detail) {
   const analysis = (detail && detail.analysis) || {};
-  return asArray(analysis.cases).length + asArray(analysis.factors).length + asArray(analysis.issues).length;
+  return asArray(analysis.cases).length + asArray(analysis.factors).length
+    + asArray(analysis.issues).length + asArray(analysis.findings).length;
 }
 
 function emptyMain() {
@@ -644,6 +645,8 @@ function analysisTab(detail) {
       ${emptyCard('还没有分析产物。运行到 DIAG 阶段后，这里会显示坏例/好例、因子与反馈。')}
     </section>`;
   }
+  const experiments = asArray(analysis.experiments);
+  if (experiments.length) return researchAnalysisTab(detail, experiments);
 
   const stats = analysis.stats || {};
   const hypotheses = asArray(stats.hypotheses);
@@ -730,6 +733,104 @@ function analysisTab(detail) {
         <pre class="report-pre">${esc(analysis.report)}</pre>
       </details>
     </section>` : ''}`;
+}
+
+function researchAnalysisTab(detail, experiments) {
+  const analysis = detail.analysis || {};
+  const cases = asArray(analysis.cases);
+  const factors = asArray(analysis.factors);
+  const findings = asArray(analysis.findings);
+  const sections = experiments.map((exp) => {
+    const metrics = Object.entries(exp.metrics || {});
+    const plan = exp.analysis_plan || {};
+    const metricRows = metrics.map(([name, metric]) => {
+      const baseline = metric.baseline || {};
+      const candidate = metric.candidate || {};
+      const delta = metric.paired_delta || {};
+      const ci = asArray(metric.ci95 || metric.confidence_interval);
+      const p = metric.p_adjusted ?? metric.p_value ?? (metric.test || {}).p_value;
+      const consistency = metric.direction_consistency;
+      return `<tr>
+        <td class="mono">${esc(name)}</td>
+        <td class="mono">${fmtNumber(baseline.mean)}</td>
+        <td class="mono">${fmtNumber(candidate.mean)}</td>
+        <td class="mono">${fmtNumber(delta.mean)}</td>
+        <td class="mono">${ci.length === 2 ? `[${fmtNumber(ci[0])}, ${fmtNumber(ci[1])}]` : '—'}</td>
+        <td class="mono">${fmtNumber(p)}</td>
+        <td class="mono">${consistency === null || consistency === undefined ? '—' : `${Math.round(Number(consistency) * 100)}%`}</td>
+      </tr>`;
+    }).join('');
+    const findingRows = asArray(exp.findings).map((item) => `<tr>
+      <td class="mono">${esc(item.finding_id || item.issue_id || '—')}</td>
+      <td><span class="tag">${esc(item.category || '—')}</span></td>
+      <td><span class="tag ${item.severity === 'major' || item.severity === 'critical' ? 'fail' : item.severity === 'minor' ? 'warn' : ''}">${esc(item.severity || '—')}</span></td>
+      <td>${esc(item.description || item.reason || '')}</td>
+      <td class="mono small">${asArray(item.evidence_refs || item.evidence).map((ref) => esc(ref)).join('<br>')}</td>
+    </tr>`).join('');
+    const expCases = asArray(exp.cases);
+    const expFactors = asArray(exp.factors);
+    return `<section class="section">
+      <div class="section-head">
+        <div>
+          <div class="section-title">${esc(exp.experiment_id || exp.run_id || 'experiment')}</div>
+          <div class="section-sub">${esc(exp.hypothesis_id || '—')} · ${esc(exp.experiment_kind || '—')} · run ${esc(exp.run_id || '—')}</div>
+        </div>
+        <div class="badges" style="margin-top:0">
+          <span class="badge">seeds <b>${esc(exp.seed_count ?? '—')}</b></span>
+          <span class="badge">metrics <b>${metrics.length}</b></span>
+          <span class="badge">findings <b>${asArray(exp.findings).length}</b></span>
+        </div>
+      </div>
+      <div class="stack">
+        <div class="card" style="padding:14px 16px">
+          <div class="badges" style="margin-top:0">
+            <span class="badge">primary <b>${esc(exp.primary_metric || plan.primary_metric || '—')}</b></span>
+            ${plan.analysis_unit ? `<span class="badge">unit <b>${esc(plan.analysis_unit)}</b></span>` : ''}
+            ${plan.test ? `<span class="badge">test <b>${esc(plan.test)}</b></span>` : ''}
+            ${plan.multiplicity_correction ? `<span class="badge">multiplicity <b>${esc(plan.multiplicity_correction)}</b></span>` : ''}
+          </div>
+          ${metrics.length ? `<div class="table-wrap" style="margin-top:14px"><table class="analysis-table">
+            <thead><tr><th>metric</th><th>baseline</th><th>candidate</th><th>paired Δ</th><th>CI</th><th>adjusted p</th><th>direction</th></tr></thead>
+            <tbody>${metricRows}</tbody>
+          </table></div>` : emptyCard('该实验没有可展示的指标统计。')}
+        </div>
+        ${findingRows ? `<div class="card" style="padding:14px 16px">
+          <div class="section-title" style="margin-bottom:10px">Findings</div>
+          <div class="table-wrap"><table class="analysis-table">
+            <thead><tr><th>finding</th><th>category</th><th>severity</th><th>description</th><th>evidence</th></tr></thead>
+            <tbody>${findingRows}</tbody>
+          </table></div>
+        </div>` : ''}
+        ${expCases.length ? `<details class="card report-card"><summary>Cases (${expCases.length})</summary>
+          <div class="table-wrap"><table class="analysis-table">
+            <thead><tr><th>case</th><th>kind</th><th>observation</th><th>gap</th></tr></thead>
+            <tbody>${expCases.map((item) => `<tr>
+              <td class="mono">${esc(item.case_id)}</td>
+              <td><span class="tag ${item.kind === 'bad' ? 'fail' : 'ok'}">${esc(item.kind || '—')}</span></td>
+              <td>${esc(item.observation || '')}</td>
+              <td class="muted">${esc(item.gap || '')}</td>
+            </tr>`).join('')}</tbody>
+          </table></div>
+        </details>` : ''}
+        ${expFactors.length ? `<details class="card report-card"><summary>Factors (${expFactors.length})</summary>
+          <div class="factor-grid" style="padding:14px">${expFactors.map(renderFactor).join('')}</div>
+        </details>` : ''}
+        ${exp.report ? `<details class="card report-card"><summary>analysis report</summary>
+          <div class="result-body" style="padding:14px">${renderMarkdown(exp.report)}</div>
+        </details>` : ''}
+      </div>
+    </section>`;
+  }).join('');
+  return `
+    <section class="section">
+      <div class="stat-grid">
+        ${statCard('实验分析', experiments.length, `findings ${findings.length}`, true)}
+        ${statCard('案例', cases.length, `cases.jsonl · 聚合`)}
+        ${statCard('因子', factors.length, `factors.jsonl · 聚合`)}
+        ${statCard('主指标', (experiments[experiments.length - 1] || {}).primary_metric || '—', '来自 stats.json')}
+      </div>
+    </section>
+    ${sections}`;
 }
 
 function renderFactor(factor) {
@@ -1015,8 +1116,11 @@ function refreshFile() {
 function taskTab(detail) {
   const task = detail.task || {};
   const runState = detail.state || {};
-  const budget = task.budget || {};
-  const used = runState.budget_used || {};
+  const budgetInfo = detail.budget || {};
+  const budget = budgetInfo.effective || task.budget || {};
+  const used = budgetInfo.used || runState.budget_used || {};
+  const amendments = budgetInfo.amendments;
+  const leg = budgetInfo.ledger || {};
   return `<div class="stack">
     <section class="section">
       <div class="section-head">
@@ -1036,15 +1140,18 @@ function taskTab(detail) {
     </section>
     <section class="section">
       <div class="section-head">
-        <div><div class="section-title">预算</div><div class="section-sub">task.yaml 上限 / state.json 已用</div></div>
+        <div><div class="section-title">预算</div><div class="section-sub">有效上限（含追加修订） / 实际用量</div></div>
+        ${amendments ? `<span class="tag warn">已追加 ${esc(amendments.additional_wall_minutes || 0)} 分钟 · $${esc(amendments.additional_cost_usd || 0)}</span>` : ''}
       </div>
       <div class="card budget-list">
-        ${budgetRow('LLM 调用', used.llm_calls, budget.max_llm_calls)}
+        ${budgetRow('LLM 调用', used.llm_calls ?? leg.calls ?? 0, budget.max_llm_calls)}
         ${budgetRow('工具调用', used.tool_calls, budget.max_tool_calls)}
-        ${budgetRow('墙钟分钟', used.wall_minutes, budget.max_wall_minutes)}
-        ${budgetRow('成本 USD', used.cost_usd, budget.max_cost_usd)}
+        ${budgetRow('墙钟分钟', fmtNumber(used.wall_minutes), budget.max_wall_minutes)}
+        ${budgetRow('成本 USD', fmtNumber(used.cost_usd), budget.max_cost_usd)}
+        ${budgetRow('实验单元', used.experiment_cells ?? 0, budget.max_experiment_cells)}
         ${budgetRow('论文数', '—', budget.max_papers)}
       </div>
+      ${amendments ? `<div class="hint" style="margin-top:10px">预算修订记录来自 research/budget_amendments.json：墙钟 +${esc(amendments.additional_wall_minutes || 0)} 分钟，费用 +$${esc(amendments.additional_cost_usd || 0)}，实验单元 +${esc(amendments.additional_experiment_cells || 0)}。</div>` : ''}
     </section>
     ${task.background || task.notes ? `<section class="section">
       <div class="section-head"><div><div class="section-title">背景与备注</div></div></div>

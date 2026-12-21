@@ -200,6 +200,7 @@ class WebApp:
             "files": files,
             "job": job,
             "analysis": _read_analysis(run_dir),
+            "budget": _read_budget(run_dir, task, state, research_tree),
             "research_tree": research_tree,
             "human_review": _read_human_review(run_dir, state, gates, research_tree),
             "workflow": state.get("workflow"),
@@ -856,40 +857,167 @@ ANALYSIS_LIMIT = 200
 
 
 def _read_analysis(run_dir: Path) -> Dict[str, Any]:
-    """读取 analysis/ 的四层记录；缺失时返回 available=false。"""
-    base = run_dir / "analysis"
+    """读取旧版 analysis/ 与研发工作流 H*/runs 或 experiment/runs 中的分析记录。"""
     result: Dict[str, Any] = {
         "available": False,
         "stats": None,
         "issues": [],
         "cases": [],
         "factors": [],
+        "findings": [],
         "report": "",
+        "experiments": [],
     }
-    if not base.is_dir():
-        return result
-    result["available"] = True
+    base = run_dir / "analysis"
+    if base.is_dir():
+        stats_path = base / "stats.json"
+        if stats_path.is_file():
+            try:
+                result["stats"] = read_json(stats_path)
+                result["available"] = True
+            except (ContractError, OSError, ValueError):
+                result["stats"] = None
+        for key, name in (
+            ("issues", "issues.jsonl"),
+            ("cases", "cases.jsonl"),
+            ("factors", "factors.jsonl"),
+        ):
+            path = base / name
+            if path.is_file():
+                result[key] = _read_jsonl(path, limit=ANALYSIS_LIMIT)
+                result["available"] = True
+        report = base / "report.md"
+        if report.is_file():
+            result["report"] = _read_text(report, limit=200 * 1024).get("content", "")
+            result["available"] = True
 
-    stats_path = base / "stats.json"
-    if stats_path.is_file():
+    experiments: List[Dict[str, Any]] = []
+    sample_paths = sorted({
+        path.resolve()
+        for pattern in (
+            "experiment/runs/*/analysis/error_analysis/analysis.json",
+            "H*/runs/*/analysis/error_analysis/analysis.json",
+            "H*/runs/*/analysis/analysis.json",
+            "experiment/runs/*/analysis/analysis.json",
+        )
+        for path in run_dir.glob(pattern)
+        if path.is_file()
+    })
+    for analysis_path in sample_paths:
         try:
-            result["stats"] = read_json(stats_path)
-        except (ContractError, OSError):
-            result["stats"] = None
-
-    for key, name in (
-        ("issues", "issues.jsonl"),
-        ("cases", "cases.jsonl"),
-        ("factors", "factors.jsonl"),
-    ):
-        path = base / name
-        if path.is_file():
-            result[key] = _read_jsonl(path, limit=ANALYSIS_LIMIT)
-
-    report = base / "report.md"
-    if report.is_file():
-        result["report"] = _read_text(report, limit=200 * 1024).get("content", "")
+            analysis = read_json(analysis_path)
+        except (ContractError, OSError, ValueError):
+            continue
+        if not isinstance(analysis, dict):
+            continue
+        error_dir = analysis_path.parent
+        analysis_dir = error_dir if error_dir.name == "analysis" else error_dir.parent
+        run_root = analysis_dir.parent
+        stats_path = error_dir / "stats.json"
+        stats = analysis.get("metric_diagnostics")
+        if stats_path.is_file():
+            try:
+                stats = read_json(stats_path)
+            except (ContractError, OSError, ValueError):
+                pass
+        if not isinstance(stats, dict):
+            stats = {}
+        report = _read_text(analysis_dir / "report.md", limit=200 * 1024).get("content", "")
+        if not report:
+            report = _read_text(error_dir / "report.md", limit=200 * 1024).get("content", "")
+        cases = _read_jsonl(error_dir / "cases.jsonl")
+        factors = _read_jsonl(error_dir / "factors.jsonl")
+        issues = _read_jsonl(error_dir / "issues.jsonl")
+        findings = analysis.get("findings") if isinstance(analysis.get("findings"), list) else []
+        experiments.append({
+            "run_id": analysis.get("run_id") or run_root.name,
+            "experiment_id": analysis.get("experiment_id"),
+            "hypothesis_id": analysis.get("hypothesis_id"),
+            "experiment_kind": stats.get("experiment_kind"),
+            "primary_metric": stats.get("primary_metric") or analysis.get("primary_metric"),
+            "seed_count": stats.get("seed_count"),
+            "analysis_path": analysis_path.relative_to(run_dir).as_posix(),
+            "analysis_plan": stats.get("analysis_plan") or {},
+            "metrics": stats.get("metrics") or {},
+            "findings": findings,
+            "cases": cases,
+            "factors": factors,
+            "issues": issues,
+            "limitations": analysis.get("limitations") or stats.get("limitations") or [],
+            "report": report,
+            "created_at": analysis.get("created_at") or stats.get("generated_at"),
+        })
+    if experiments:
+        result["available"] = True
+        result["experiments"] = experiments
+        result["stats"] = {"primary_metric": experiments[-1].get("primary_metric"),
+                           "hypotheses": []}
+        # 兼容旧模板计数：聚合最新研究布局的 findings/cases/factors。
+        result["findings"] = [row for exp in experiments for row in exp["findings"]]
+        result["cases"] = [row for exp in experiments for row in exp["cases"]]
+        result["factors"] = [row for exp in experiments for row in exp["factors"]]
+        result["issues"] = [row for exp in experiments for row in exp["issues"]]
+        reports = [exp["report"] for exp in experiments if exp.get("report")]
+        result["report"] = "\n\n".join(reports)
     return result
+
+
+def _read_budget(
+    run_dir: Path,
+    task: Dict[str, Any],
+    state: Dict[str, Any],
+    tree: Dict[str, Any],
+) -> Dict[str, Any]:
+    """统一返回有效预算上限与实际用量，兼容旧 state 与 research 账本。"""
+    from ..research.budget import active_wall_seconds, effective_task
+
+    try:
+        effective = effective_task(run_dir, dict(task))["budget"]
+    except (ContractError, OSError, TypeError, ValueError):
+        effective = dict(task.get("budget") or {})
+    raw_used = state.get("budget_used") if isinstance(state.get("budget_used"), dict) else {}
+    ledger = None
+    ledger_path = run_dir / "research" / "llm_budget.json"
+    if ledger_path.is_file():
+        try:
+            ledger = _read_json_retry(ledger_path)
+        except (ContractError, OSError, ValueError):
+            ledger = None
+    tree_budget = tree.get("budget") if isinstance(tree.get("budget"), dict) else {}
+    if state.get("workflow") == "research" or ledger is not None or tree_budget:
+        try:
+            wall_minutes = round(active_wall_seconds(state) / 60.0, 4)
+        except (ContractError, KeyError, OSError, TypeError, ValueError):
+            wall_minutes = raw_used.get("wall_minutes", 0)
+        used = {
+            "llm_calls": (ledger or {}).get("calls", raw_used.get("llm_calls", 0)),
+            "tool_calls": raw_used.get("tool_calls", 0),
+            "cost_usd": (ledger or {}).get("cost_usd", raw_used.get("cost_usd", 0.0)),
+            "wall_minutes": wall_minutes,
+            "experiment_cells": tree_budget.get("cells_used", 0),
+        }
+    else:
+        used = {
+            "llm_calls": raw_used.get("llm_calls", 0),
+            "tool_calls": raw_used.get("tool_calls", 0),
+            "cost_usd": raw_used.get("cost_usd", 0.0),
+            "wall_minutes": raw_used.get("wall_minutes", 0),
+            "experiment_cells": 0,
+        }
+    amendments = None
+    amendment_path = run_dir / "research" / "budget_amendments.json"
+    if amendment_path.is_file():
+        try:
+            amendments = _read_json_retry(amendment_path)
+        except (ContractError, OSError, ValueError):
+            amendments = None
+    return {
+        "effective": effective,
+        "used": used,
+        "ledger": ledger,
+        "amendments": amendments,
+        "tree_budget": tree_budget,
+    }
 
 
 def _read_jsonl(path: Path, limit: int = ANALYSIS_LIMIT) -> List[Dict[str, Any]]:

@@ -383,6 +383,57 @@ class WebConsoleTest(unittest.TestCase):
         self.assertEqual(detail["job"]["status"], "done")
         self.assertEqual(detail["state"]["status"], "DONE")
 
+    def test_research_analysis_and_budget_payload(self) -> None:
+        """研究布局的 analysis 与 research 账本可被 Web 控制台读取。"""
+        run_id = self.create_run()
+        run_dir = self.root / "runs" / run_id
+        state_path = run_dir / "state.json"
+        state = read_json(state_path)
+        state["workflow"] = "research"
+        write_json_atomic(state_path, state)
+        analysis_dir = run_dir / "experiment" / "runs" / f"{run_id}-EXP001-H1-R01" / "analysis" / "error_analysis"
+        analysis_dir.mkdir(parents=True)
+        write_json_atomic(analysis_dir / "analysis.json", {
+            "run_id": f"{run_id}-EXP001-H1-R01", "experiment_id": "EXP001-H1",
+            "hypothesis_id": "H1", "findings": [{"finding_id": "iss-001", "description": "verified finding"}],
+            "limitations": ["limited scope"],
+        })
+        write_json_atomic(analysis_dir / "stats.json", {
+            "primary_metric": "macro_f1", "experiment_kind": "PILOT", "seed_count": 1,
+            "metrics": {"macro_f1": {"baseline": {"mean": 0.7}, "candidate": {"mean": 0.8},
+                                     "paired_delta": {"mean": 0.1}, "ci95": [0.05, 0.15], "p_adjusted": 0.01}},
+            "analysis_plan": {"analysis_unit": "paired_seed", "test": "paired_t_test"},
+        })
+        (analysis_dir / "cases.jsonl").write_text(json.dumps({"case_id": "case-001", "kind": "bad"}) + "\n", encoding="utf-8")
+        (analysis_dir / "factors.jsonl").write_text(json.dumps({"factor_id": "fac-001"}) + "\n", encoding="utf-8")
+        write_json_atomic(run_dir / "research" / "llm_budget.json", {"calls": 7, "cost_usd": 1.25})
+        write_json_atomic(run_dir / "research" / "budget_amendments.json", {
+            "schema_version": 1, "task_sha256": read_json(state_path)["task_sha1"],
+            "additional_wall_minutes": 5.0, "additional_cost_usd": 0.5, "additional_experiment_cells": 2,
+            "approved_by": "CLI_USER", "recorded_at": "2026-12-21T00:00:00Z",
+        })
+        write_json_atomic(run_dir / "research" / "tree.json", {
+            "schema_version": 1, "research_id": run_id, "research_question": "research question",
+            "status": "RESEARCHING", "current_hypothesis_id": None, "hypotheses": [], "nodes": [],
+            "budget": {"cells_used": 3, "limits": {}}, "events": ["2026-12-21T00:00:00Z"],
+            "updated_at": "2026-12-21T00:00:00Z",
+        })
+
+        status, detail = self.json_request("GET", f"/api/runs/{run_id}")
+        self.assertEqual(status, 200)
+        analysis = detail["analysis"]
+        self.assertTrue(analysis["available"])
+        self.assertEqual(len(analysis["experiments"]), 1)
+        experiment = analysis["experiments"][0]
+        self.assertEqual(experiment["experiment_id"], "EXP001-H1")
+        self.assertIn("macro_f1", experiment["metrics"])
+        self.assertEqual(experiment["findings"][0]["finding_id"], "iss-001")
+        self.assertEqual(len(analysis["cases"]), 1)
+        self.assertEqual(detail["budget"]["used"]["llm_calls"], 7)
+        self.assertEqual(detail["budget"]["used"]["experiment_cells"], 3)
+        self.assertEqual(detail["budget"]["effective"]["max_wall_minutes"], 10.0)
+        self.assertEqual(detail["budget"]["effective"]["max_cost_usd"], 0.5)
+
     def test_resume_from_waiting_human(self) -> None:
         run_id = self.create_run()
         state_path = self.root / "runs" / run_id / "state.json"
