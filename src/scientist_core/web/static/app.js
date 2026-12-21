@@ -816,7 +816,7 @@ function researchAnalysisTab(detail, experiments) {
           <div class="factor-grid" style="padding:14px">${expFactors.map(renderFactor).join('')}</div>
         </details>` : ''}
         ${exp.report ? `<details class="card report-card"><summary>analysis report</summary>
-          <div class="result-body" style="padding:14px">${renderMarkdown(exp.report)}</div>
+          <pre class="report-pre" style="padding:14px">${esc(exp.report)}</pre>
         </details>` : ''}
       </div>
     </section>`;
