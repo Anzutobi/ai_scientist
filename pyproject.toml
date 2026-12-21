@@ -45,3 +45,4 @@ da_worker = [
 ]
 "scientist_core.supervisor" = ["evaluators.yaml", "evaluators/*.py"]
 "scientist_core.research" = ["data/*.csv", "data/*.md"]
+"scientist_core" = ["web/static/*"]

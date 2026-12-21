@@ -15,6 +15,7 @@ import functools
 import hashlib
 import json
 import os
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable
@@ -153,6 +154,18 @@ def read_json(path: Path) -> Dict[str, Any]:
     return data
 
 
+def _replace_with_retry(tmp: Path, path: Path) -> None:
+    """Windows 上并发读取可能短暂阻止替换，重试有限次数后仍按原子语义完成。"""
+    for attempt in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 19:
+                raise
+            time.sleep(0.01)
+
+
 def write_json_atomic(path: Path, data: Dict[str, Any]) -> None:
     """先写临时文件再 replace，避免留下半截 JSON。"""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -160,7 +173,7 @@ def write_json_atomic(path: Path, data: Dict[str, Any]) -> None:
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
         f.write("\n")
-    os.replace(tmp, path)
+    _replace_with_retry(tmp, path)
 
 
 def write_jsonl_atomic(path: Path, rows: Iterable[Dict[str, Any]]) -> int:
@@ -172,7 +185,7 @@ def write_jsonl_atomic(path: Path, rows: Iterable[Dict[str, Any]]) -> int:
         for row in rows:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
             count += 1
-    os.replace(tmp, path)
+    _replace_with_retry(tmp, path)
     return count
 
 

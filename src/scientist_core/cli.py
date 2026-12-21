@@ -72,6 +72,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_validate.add_argument("--run", type=Path, required=True, help="run 目录")
     p_validate.set_defaults(func=cmd_validate)
 
+    p_serve = sub.add_parser("serve", help="启动本地 Web 控制台")
+    p_serve.add_argument("--runs-root", type=Path, default=Path("runs"), help="run 根目录")
+    p_serve.add_argument("--host", default="127.0.0.1", help="监听地址（默认仅本机）")
+    p_serve.add_argument("--port", type=int, default=8800, help="监听端口")
+    p_serve.add_argument("--open", action="store_true", help="启动后打开默认浏览器")
+    p_serve.set_defaults(func=cmd_serve)
+
     p_search = sub.add_parser("search", help="检索 OpenAlex / arXiv")
     p_search.add_argument("--query", required=True, help="研究问题或关键词")
     p_search.add_argument("--limit", type=int, default=10, help="每个源的条数")
@@ -195,6 +202,13 @@ def cmd_validate(args: argparse.Namespace) -> int:
     for name in sorted(counts):
         print(f"{name:<8} {counts[name]} item(s)")
     print("schema validation: OK")
+    return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    from .web.server import serve
+
+    serve(args.runs_root, host=args.host, port=args.port, open_browser=args.open)
     return 0
 
 
