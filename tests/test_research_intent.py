@@ -350,6 +350,96 @@ class ResearchIntentTests(unittest.TestCase):
         self.assertTrue(pool[0]["scientific_claims"])
         self.registry["EXP"].run.assert_not_called()
 
+    def test_optimization_falls_back_when_selected_card_review_fails(self):
+        """首选卡的科学审查失败后回退到下一张仍可用的候选卡。"""
+        from scientist_core.research.dataset_constraints import parse_dataset_constraints
+
+        self.chat.config = SimpleNamespace(model="optimization-test")
+        root = self.run_dir("请实测能提高小样本分类性能的已有方法。")
+        plan_dir = root / "plan"
+        state = read_json(root / "state.json")
+        ctx = StageContext(root, load_task(root / "task.yaml"),
+                           {**state, "workflow": "research", "scientific_protocol_version": 1})
+
+        def respond(messages):
+            payload = json.loads(messages[-1]["content"])
+            if "scientific_protocol_schema" not in payload and payload.get("protocol_review_kind") == "scientific":
+                if (payload.get("draft") or {}).get("hypothesis_id") == "H2":
+                    return {}
+            if "selected_idea" in payload:
+                return {"hypotheses": [optimization_expansion(payload["selected_idea"])]}
+            return self.optimization_response(messages)
+
+        self.chat.side_effect = respond
+        with patch("scientist_core.stages.research_plan._dataset_constraints_snapshot",
+                   side_effect=lambda context, *args: parse_dataset_constraints(context.task)), \
+             patch("scientist_core.stages.research_plan._verify_public_sources",
+                   side_effect=lambda context, hypotheses, *args: (hypotheses, {})):
+            gate = self.registry["PLAN"].run(ctx)
+        self.assertNotEqual(derive_verdict(gate.checks), "FAIL", gate.checks)
+        plan = read_json(plan_dir / "research_plan.v1.json")
+        self.assertEqual([row["hypothesis_id"] for row in plan["hypotheses"]], ["H1"])
+        recommendation = read_json(plan_dir / "recommendation.json")
+        self.assertEqual(recommendation["recommended_hypothesis_id"], "H1")
+        statuses = {row["hypothesis_id"]: row["feasibility_status"]
+                    for row in recommendation["idea_assessments"]}
+        self.assertEqual(statuses["H2"], "INFEASIBLE")
+        fallback = read_json(plan_dir / "card_fallback.json")
+        attempt = fallback["attempts"][0]
+        self.assertEqual(attempt["hypothesis_id"], "H2")
+        self.assertEqual(attempt["next_hypothesis_id"], "H1")
+        self.assertEqual(attempt["phase"], "scientific_review")
+        self.assertEqual(attempt["hypothesis"]["hypothesis_id"], "H2")
+        self.assertIn("plan/card_fallback.json", gate.artifacts)
+        self.assertIn("RESEARCH-CARD-FALLBACK", {check.id for check in gate.checks})
+        pool = [json.loads(line) for line in (plan_dir / "hypothesis_pool.jsonl").read_text(
+            encoding="utf-8").splitlines()]
+        self.assertEqual([row["hypothesis_id"] for row in pool], ["H1"])
+
+    def test_card_fallback_recommendation_marks_failed_and_handles_exhaustion(self):
+        """回退会把失败卡标为不可行，并把后续候选按可行性档位与评估顺序推进。"""
+        from scientist_core.stages.research_plan import _fallback_idea_review
+
+        recommendation = optimization_review(reference=self.reference)
+        ideas = optimization_cards(self.reference)
+        evidence = [{"evidence_id": self.reference}]
+        updated, next_id = _fallback_idea_review(
+            recommendation, ideas, evidence, SOLUTION_OPTIMIZATION, "H2", "科学审查未通过。",
+        )
+        self.assertEqual(next_id, "H1")
+        self.assertEqual(updated["status"], "SELECTED")
+        self.assertEqual(updated["recommended_hypothesis_id"], "H1")
+        statuses = {row["hypothesis_id"]: row["feasibility_status"]
+                    for row in updated["idea_assessments"]}
+        self.assertEqual(statuses, {"H1": "CONDITIONAL", "H2": "INFEASIBLE", "H3": "INFEASIBLE"})
+        exhausted, next_id = _fallback_idea_review(
+            updated, ideas, evidence, SOLUTION_OPTIMIZATION, "H1", "第二张也失败。",
+        )
+        self.assertIsNone(next_id)
+        self.assertEqual(exhausted["status"], "NO_FEASIBLE_IDEA")
+        self.assertIsNone(exhausted["recommended_hypothesis_id"])
+
+    def test_experiment_card_fallback_uses_assessment_schema_without_scores(self):
+        """实验验证卡没有优化评分字段时，回退仍按可行性档位更新推荐。"""
+        from scientist_core.stages.research_plan import _fallback_idea_review
+
+        recommendation = optimization_review(reference=self.reference)
+        recommendation["idea_assessments"] = [
+            {key: value for key, value in row.items()
+             if key not in {"success_probability", "performance_value", "cost_level"}}
+            for row in recommendation["idea_assessments"][:2]
+        ]
+        ideas = optimization_cards(self.reference)[:2]
+        updated, next_id = _fallback_idea_review(
+            recommendation, ideas, [{"evidence_id": self.reference}], EXPERIMENTAL, "H2", "科学审查未通过。",
+        )
+        self.assertEqual(next_id, "H1")
+        self.assertEqual(updated["recommended_hypothesis_id"], "H1")
+        statuses = {row["hypothesis_id"]: row["feasibility_status"]
+                    for row in updated["idea_assessments"]}
+        self.assertEqual(statuses, {"H1": "CONDITIONAL", "H2": "INFEASIBLE"})
+        self.assertNotIn("success_probability", updated["idea_assessments"][1])
+
     def test_optimization_resumes_each_checkpoint_without_repeating_completed_calls(self):
         """在每个检查点之后注入一次中断并比较恢复前后的只读产物。"""
         self.chat.config = SimpleNamespace(model="optimization-test")

@@ -73,6 +73,7 @@ plan/
 ├── claims.v1.json               Planner 预登记的科学主张注册表（Claim Registry）
 ├── claim_registry_summary.json  结构化/LEGACY 主张覆盖率
 ├── recommendation.json         Planner 冻结的正式研究方向
+├── card_fallback.json          首选卡科学协议失败后的回退轨迹（发生回退时）
 └── research_plan.v1.json        交给 ExperimentManager 的假设快照
 
 创新数据和审计保存在研究根目录 `resources/`、`analysis/dataset_audit/`。实验 Protocol 仍由 Manager 的 EXP 设计环节生成、审核和绑定，不在 PLAN 冒充已审批协议。
@@ -182,7 +183,7 @@ experimental_design / useful_methods / limitations`，写入
 
 **4.4 研究流程 PLAN（当前 `study`）**
 
-研究 PLAN 保存研究模式、文献综合、候选池和正式 ResearchPlan。方案优化、普通实验验证及论文复现先生成 Idea Card，按模式初审并展开首选。创新模式从 Innovation Frame 生成卡片并评分，`InnovationDiscoveryWorkflow` 每次只展开一张合格卡片，随后执行新颖性审查、可行性评估、来源验证和数据审计。新颖性审查最多允许两次实质修订。候选失败后按初审排名继续。直接实验沿用用户已锁定的比较。实验协议由 EXP 的 Manager 和 Planner 设计，经 ProtocolManagement 审核后写入 run。恢复已有研究时复用持久化计划和相应检查点。
+研究 PLAN 保存研究模式、文献综合、候选池和正式 ResearchPlan。方案优化、普通实验验证及论文复现先生成 Idea Card，按模式初审并展开首选。若首选卡的科学协议审查失败，系统按可行性档位和初审评估顺序自动回退到下一张可用卡，并把失败卡、失败原因和失败展开保留在 `plan/card_fallback.json` 中。创新模式从 Innovation Frame 生成卡片并评分，`InnovationDiscoveryWorkflow` 每次只展开一张合格卡片，随后执行新颖性审查、可行性评估、来源验证和数据审计。新颖性审查最多允许两次实质修订。候选失败后按初审排名继续。直接实验沿用用户已锁定的比较。实验协议由 EXP 的 Manager 和 Planner 设计，经 ProtocolManagement 审核后写入 run。恢复已有研究时复用持久化计划和相应检查点。
 
 **4.5 当前实验假设契约**
 

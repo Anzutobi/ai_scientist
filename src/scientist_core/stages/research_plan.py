@@ -1,6 +1,7 @@
 """ResearchPlan 阶段，缺少全文证据时先请求深读。"""
 from __future__ import annotations
 
+from copy import deepcopy
 import hashlib
 import inspect
 import json
@@ -234,33 +235,82 @@ class ResearchPlanStage:
                 idea_artifacts.append("plan/recommendation.json")
                 _write_idea_cards_markdown(plan_dir / "hypotheses.md", ideas, recommendation, research_mode=mode)
                 idea_artifacts.append("plan/hypotheses.md")
+                if (plan_dir / "card_fallback.json").is_file():
+                    idea_artifacts.append("plan/card_fallback.json")
                 if recommendation["status"] == "NO_FEASIBLE_IDEA":
-                    blockers = " / ".join(
-                        f"{row['hypothesis_id']} · {', '.join(row['blocking_issues'])}"
-                        for row in recommendation["idea_assessments"]
-                    )
-                    return GateResult(checks=[Check("NO_FEASIBLE_IDEA", False, detail=blockers)],
-                                      artifacts=[MODE_PATH, *idea_artifacts], wait_for_human=True)
+                    return _no_feasible_idea_gate(recommendation, idea_artifacts)
                 selected_id = recommendation["recommended_hypothesis_id"]
-                selected_idea = next(idea for idea in ideas if idea["hypothesis_id"] == selected_id)
-            hypotheses = _load_hypotheses(
-                planner, brief, synthesis, literature_rows, plan_dir,
-                direct_experiment=direct_experiment, direct_spec=direct_spec,
-                require_claims=select_from_cards or not plan_path.is_file(),
-                experiment_catalog=experiment_catalog, solution_optimization=optimization,
-                selected_idea=selected_idea, research_mode=mode, data_rules=data_rules,
-            )
-            # 科学审查必须在完整 Hypothesis 展开之后进行，Reviewer 才能看到全部主张、指标与资源需求。
-            if fresh_scientific and not plan_path.exists():
-                for hypothesis in hypotheses:
-                    if hypothesis.get("scientific_protocol_ref"):
-                        continue
-                    planner.scientific_review = protocol.scientific(
-                        planner, brief, hypothesis, literature_rows, experiment_catalog)
-                    hypothesis["scientific_protocol_ref"] = science_reference(planner.scientific_review)
-                planner.scientific_review = None
-                if hypothesis_path.is_file():
-                    write_jsonl_atomic(hypothesis_path, hypotheses)
+                selected_idea = next((idea for idea in ideas if idea["hypothesis_id"] == selected_id), None)
+                if selected_idea is None:
+                    raise ContractError(f"Idea 初审推荐 {selected_id} 不在候选池中")
+            while True:
+                attempt_hypothesis = None
+                hypotheses = _load_hypotheses(
+                    planner, brief, synthesis, literature_rows, plan_dir,
+                    direct_experiment=direct_experiment, direct_spec=direct_spec,
+                    require_claims=select_from_cards or not plan_path.is_file(),
+                    experiment_catalog=experiment_catalog, solution_optimization=optimization,
+                    selected_idea=selected_idea, research_mode=mode, data_rules=data_rules,
+                )
+                if select_from_cards and hypotheses:
+                    attempt_hypothesis = hypotheses[0]
+                if not (fresh_scientific and not plan_path.exists()):
+                    break
+                failure = None
+                # 科学审查必须在完整 Hypothesis 展开之后进行，Reviewer 才能看到全部主张、指标与资源需求。
+                try:
+                    try:
+                        for hypothesis in hypotheses:
+                            if hypothesis.get("scientific_protocol_ref"):
+                                continue
+                            planner.scientific_review = protocol.scientific(
+                                planner, brief, hypothesis, literature_rows, experiment_catalog)
+                            hypothesis["scientific_protocol_ref"] = science_reference(planner.scientific_review)
+                    finally:
+                        planner.scientific_review = None
+                except BudgetError:
+                    raise
+                except Exception as error:
+                    if not select_from_cards:
+                        raise
+                    if isinstance(error, DesignPending) and error.code != "SCIENTIFIC_REVIEW":
+                        # 科学设计已获批但执行能力或资源待处理时保留原设计，不淘汰该卡。
+                        raise
+                    failure = error
+                if failure is None:
+                    if hypothesis_path.is_file():
+                        write_jsonl_atomic(hypothesis_path, hypotheses)
+                    break
+                before = recommendation
+                reason = _idea_failure_summary(failure)
+                updated, next_id = _fallback_idea_review(
+                    recommendation, ideas, literature_rows, mode, selected_id, reason,
+                )
+                recommendation = updated
+                write_json_atomic(recommendation_path, recommendation)
+                _write_idea_cards_markdown(plan_dir / "hypotheses.md", ideas, recommendation,
+                                           research_mode=mode)
+                fallback_path = _write_card_fallback(
+                    plan_dir, ctx.state["run_id"], recommendation_before=before,
+                    failed_id=selected_id, failure=failure, hypothesis=attempt_hypothesis,
+                    next_id=next_id,
+                )
+                relative = fallback_path.relative_to(ctx.run_dir).as_posix()
+                if relative not in idea_artifacts:
+                    idea_artifacts.append(relative)
+                if next_id is None:
+                    break
+                selected_id = next_id
+                selected_idea = next((idea for idea in ideas
+                                      if idea["hypothesis_id"] == selected_id), None)
+                if selected_idea is None:
+                    raise ContractError(f"回退候选 {selected_id} 不在 Idea 候选池中")
+                if hypothesis_path.exists():
+                    hypothesis_path.unlink()
+            if select_from_cards and recommendation["status"] == "NO_FEASIBLE_IDEA":
+                return _no_feasible_idea_gate(recommendation, idea_artifacts)
+            if select_from_cards and recommendation["recommended_hypothesis_id"] != hypotheses[0]["hypothesis_id"]:
+                raise ContractError("回退后的推荐与该假设不一致")
             if direct_experiment and not (plan_dir / "user_experiment_spec.json").exists():
                 _write_user_experiment_spec(plan_dir, ctx.task, hypotheses[0], direct_spec)
             sources = {}
@@ -290,15 +340,26 @@ class ResearchPlanStage:
             if not select_from_cards:
                 _write_hypotheses_markdown(plan_dir / "hypotheses.md", hypotheses, recommendation,
                                            optimization=optimization)
+            fallback_note = ""
+            if select_from_cards and (plan_dir / "card_fallback.json").is_file():
+                fallback = read_json(plan_dir / "card_fallback.json")
+                failed = [row["hypothesis_id"] for row in fallback["attempts"]]
+                fallback_note = (
+                    f"原推荐 {', '.join(failed)} 科学协议阶段失败，"
+                    f"已回退到 {recommendation['recommended_hypothesis_id']}"
+                )
             return GateResult(checks=[
                 Check("RESEARCH-PLAN", True, detail=f"{len(hypotheses)} hypotheses"),
                 Check("RESEARCH-PLAN-REFERENCES", True),
+                *([Check("RESEARCH-CARD-FALLBACK", True, "warn", fallback_note)]
+                  if fallback_note else []),
                 Check("RESEARCH-ENRICHMENT-COVERAGE", not missing, "warn",
                       "仍缺全文字段 · " + ", ".join(sorted(missing)) if missing else ""),
             ], artifacts=[
                 MODE_PATH, "plan/literature_enrichment.json", "plan/literature_synthesis.json", "plan/research_plan.v1.json",
                 "plan/recommendation.json", "plan/hypothesis_pool.jsonl", "plan/hypotheses.md",
                 *(["plan/idea_pool.jsonl"] if select_from_cards else []),
+                *(["plan/card_fallback.json"] if (plan_dir / "card_fallback.json").is_file() else []),
                 *(["plan/dataset_sources.json"] if sources else []),
             ])
         except DesignPending as exc:
@@ -842,17 +903,136 @@ def _load_idea_review(planner, brief, synthesis, evidence, catalog, ideas, data_
     return review
 
 
+def _idea_failure_summary(error: Exception) -> str:
+    """把候选卡展开或科学审查阶段的异常转成可落盘的简要失败原因。"""
+    if isinstance(error, DesignPending):
+        return f"{error.code} · {error} · {error.path}"
+    field = getattr(error, "field_path", None)
+    prefix = type(error).__name__ + (f" · {field}" if field else "")
+    return f"{prefix} · {error}"
+
+
+def _fallback_idea_review(recommendation: dict, ideas: list[dict], evidence: list[dict],
+                          research_mode: str, failed_id: str, reason: str) -> tuple[dict, str | None]:
+    """科学协议阶段淘汰首卡后，把推荐回退到下一张仍可用的候选卡。
+
+    回退优先保留可行性档位，其次沿用初审评估顺序；失败卡会写入阻断原因，
+    使下一次恢复或回退不会再选中它。
+    """
+    optimization = research_mode == SOLUTION_OPTIMIZATION
+    updated = deepcopy(recommendation)
+    assessments = updated["idea_assessments"]
+    assessment = next((row for row in assessments if row["hypothesis_id"] == failed_id), None)
+    if assessment is None:
+        raise ContractError(f"未找到失败候选 {failed_id} 的初审评估")
+    short_reason = reason[:800]
+    assessment["feasibility_status"] = "INFEASIBLE"
+    assessment["feasibility_reason"] = (
+        f"{str(assessment.get('feasibility_reason', '')).strip()} 科学协议阶段失败：{short_reason}"
+    ).strip()
+    blocking = list(assessment.get("blocking_issues", []))
+    blocking.append(f"科学协议阶段失败：{short_reason}")
+    assessment["blocking_issues"] = list(dict.fromkeys(blocking))
+    if optimization:
+        assessment["success_probability"] = None
+        assessment["performance_value"] = None
+        assessment["cost_level"] = None
+    ranks = {"FEASIBLE": 0, "CONDITIONAL": 1}
+    candidates = sorted(
+        (ranks[row["feasibility_status"]], index, row["hypothesis_id"])
+        for index, row in enumerate(assessments) if row["feasibility_status"] in ranks
+    )
+    if candidates:
+        next_id = candidates[0][2]
+        updated["status"] = "SELECTED"
+        updated["recommended_hypothesis_id"] = next_id
+        updated["reason"] = (
+            f"原推荐 {failed_id} 在科学协议阶段未通过，按可行性档位和初审评估顺序"
+            f"自动回退到 {next_id}。"
+        )
+        risks = list(updated.get("risks", []))
+        note = f"自动回退：{failed_id} 未形成可批准的科学协议。"
+        if note not in risks:
+            risks.append(note)
+        updated["risks"] = risks
+    else:
+        next_id = None
+        updated["status"] = "NO_FEASIBLE_IDEA"
+        updated["recommended_hypothesis_id"] = None
+        updated["reason"] = "所有候选卡在科学协议阶段均未形成可执行协议。"
+    ResearchPlanner.validate_idea_review(updated, ideas, evidence, research_mode=research_mode)
+    return updated, next_id
+
+
+def _write_card_fallback(plan_dir: Path, research_id: str, *, recommendation_before: dict,
+                         failed_id: str, failure: Exception, hypothesis: dict | None,
+                         next_id: str | None) -> Path:
+    """记录首卡失败后的回退轨迹，并保留失败展开的完整 Hypothesis 供排查。"""
+    path = plan_dir / "card_fallback.json"
+    record = (read_json(path) if path.is_file() else {
+        "schema_version": 1,
+        "research_id": research_id,
+        "attempts": [],
+        "created_at": now_iso(),
+    })
+    record.setdefault("initial_recommendation", deepcopy(recommendation_before))
+    attempt = {
+        "hypothesis_id": failed_id,
+        "phase": "scientific_review" if hypothesis is not None else "expansion",
+        "error_type": type(failure).__name__,
+        "reason": _idea_failure_summary(failure),
+        "next_hypothesis_id": next_id,
+        "at": now_iso(),
+    }
+    if isinstance(failure, DesignPending):
+        attempt.update({"code": failure.code, "path": failure.path})
+    field_path = getattr(failure, "field_path", None)
+    if field_path:
+        attempt["field_path"] = field_path
+    diagnostics = getattr(failure, "diagnostics", None)
+    if diagnostics:
+        attempt["diagnostics"] = diagnostics
+    if hypothesis is not None:
+        attempt["hypothesis"] = hypothesis
+        attempt["hypothesis_sha256"] = digest(hypothesis)
+    record["attempts"].append(attempt)
+    record["updated_at"] = now_iso()
+    write_json_atomic(path, record)
+    return path
+
+
+def _no_feasible_idea_gate(recommendation: dict, artifacts: list[str]) -> GateResult:
+    """候选卡全部不可行或科学协议淘汰后返回人工确认入口。"""
+    blockers = " / ".join(
+        f"{row['hypothesis_id']} · {', '.join(row['blocking_issues'])}"
+        for row in recommendation["idea_assessments"]
+    )
+    return GateResult(checks=[Check("NO_FEASIBLE_IDEA", False, detail=blockers)],
+                      artifacts=[MODE_PATH, *artifacts], wait_for_human=True)
+
+
 def _load_hypotheses(planner, brief, synthesis, evidence, plan_dir, *, direct_experiment=False,
                      direct_spec=None, require_claims=True, experiment_catalog=CATALOG,
                      solution_optimization=False, selected_idea=None, research_mode=None, data_rules=()):
     """核对假设契约并保存初始候选，兼容已有完整计划和假设池。"""
     path = plan_dir / "hypothesis_pool.jsonl"
     plan_path = plan_dir / "research_plan.v1.json"
+    replace_pool = False
     # Manager 可能已将衍生假设加入池，已完成 PLAN 使用冻结的初始假设。
     if plan_path.is_file() and (selected_idea is not None or (solution_optimization and not path.exists())):
         hypotheses = read_json(plan_path)["hypotheses"]
     elif path.exists():
         hypotheses = _read_jsonl(path)
+        if selected_idea is not None:
+            try:
+                ResearchPlanner.validate_idea_expansion(hypotheses, selected_idea)
+            except (ContractError, PlannerError):
+                # 恢复的池可能属于上一张已被科学协议淘汰的卡；按当前推荐重新展开并覆盖。
+                hypotheses = [planner.expand_selected_idea(
+                    brief, synthesis, evidence, experiment_catalog, selected_idea=selected_idea,
+                    research_mode=research_mode, data_rules=data_rules,
+                )]
+                replace_pool = True
     elif selected_idea is not None:
         hypotheses = [planner.expand_selected_idea(
             brief, synthesis, evidence, experiment_catalog, selected_idea=selected_idea,
@@ -880,7 +1060,7 @@ def _load_hypotheses(planner, brief, synthesis, evidence, plan_dir, *, direct_ex
         raise PlannerError("假设 ID 重复")
     if selected_idea is not None:
         ResearchPlanner.validate_idea_expansion(hypotheses, selected_idea)
-    if not path.exists():
+    if not path.exists() or replace_pool:
         write_jsonl_atomic(path, hypotheses)
     return hypotheses
 
