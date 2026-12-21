@@ -1957,6 +1957,8 @@ class ProtocolManagement:
             value = draft.get(key)
             if isinstance(value, str) and value:
                 available.add(value)
+        if self.task.get("dataset_input"):
+            available.add("input:dataset")
         problem = review_response_problem(response, available,
                                           metric_review=payload["protocol_review_kind"] in METRIC_REVIEW_KINDS)
         if problem:

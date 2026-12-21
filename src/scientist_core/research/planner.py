@@ -467,6 +467,31 @@ def _normalize_builtin_metric_recipes(hypothesis: dict) -> None:
     hypothesis["generated_plan"] = {**config, "metrics": metrics}
 
 
+def _normalize_guardrail_claims(hypothesis: dict) -> None:
+    """主终点指标不能同时登记为 guardrail；保留该主张语义并降为 secondary/primary。"""
+    endpoint = hypothesis.get("primary_endpoint")
+    claims = hypothesis.get("scientific_claims")
+    if not isinstance(endpoint, Mapping) or not isinstance(claims, list):
+        return
+    primary_metric = endpoint.get("metric")
+    if not isinstance(primary_metric, str) or not primary_metric:
+        return
+    has_primary = any(
+        isinstance(claim, Mapping)
+        and claim.get("role", "primary") == "primary"
+        and claim.get("metric") == primary_metric
+        for claim in claims
+    )
+    for claim in claims:
+        if (isinstance(claim, dict) and claim.get("role") == "guardrail"
+                and claim.get("metric") == primary_metric):
+            if has_primary:
+                claim["role"] = "secondary"
+            else:
+                claim["role"] = "primary"
+                has_primary = True
+
+
 class ResearchPlanner:
     """按不同模式执行科学推理；每个模式共享 llm.py 的 endpoint、model 和 API key。"""
 
@@ -1026,6 +1051,13 @@ class ResearchPlanner:
                             direct_spec=direct_spec, generated_direct=generated_direct,
                         )
                         if expansion:
+                            # 展开必须保留所选卡片的证据引用；创新展开漏掉部分卡片引用时按卡片补齐，
+                            # 但不掩盖引用被替换为无关文献或空引用的错误。
+                            if innovative:
+                                card_refs = list(dict.fromkeys(selected_idea["evidence_refs"]))
+                                current_refs = candidate.get("related_evidence_ids", [])
+                                if current_refs and set(current_refs) < set(card_refs):
+                                    candidate["related_evidence_ids"] = card_refs
                             self.validate_idea_expansion([candidate], selected_idea)
                             self._validate_expanded_executor(candidate, context["experiment_catalog"])
                             if (candidate["predictions"] != [selected_idea["prediction"]]
@@ -1555,6 +1587,7 @@ class ResearchPlanner:
         if not allow_unreferenced and not hypothesis["related_evidence_ids"]:
             raise PlannerError("候选假设须至少引用一条现有文献证据", "related_evidence_ids")
         _normalize_builtin_metric_recipes(hypothesis)
+        _normalize_guardrail_claims(hypothesis)
         needs = validate_metric_discovery(hypothesis)
         executor = hypothesis["candidate_experiment_id"]
         if executor == GENERATED:
