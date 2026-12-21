@@ -242,3 +242,67 @@ def test_new_metric_resumes_pilot_and_freezes_confirmation(tmp_path, monkeypatch
     assert snapshot["hypotheses"][0]["status"] == "SUPPORTED"
     receipt = snapshot["claims"][0]["plans"][0]["receipt"]
     assert all(row["binding"]["validation_level"] == "LLM_REVIEWED" for row in receipt["metric_observations"])
+
+
+def test_lifecycle_metric_without_direct_claim_primary_is_not_hard_rejected():
+    """新指标可作为另一条 Claim 的机制测量，不再强制 Claim.metric 与指标 ID 相等。"""
+    plan = plan_fixture()
+    candidate = plan["hypotheses"][0]
+    metric = "fidelity_proxy"
+    candidate.update(
+        candidate_experiment_id=GENERATED,
+        generated_plan={
+            "task_type": "classification",
+            "dataset": {"ref": "test.csv", "source": "local:test.csv", "format": "csv", "target": "y"},
+            "metrics": {
+                "accuracy": {"recipe": "accuracy", "direction": "maximize"},
+                metric: {"recipe": "lifecycle", "definition_version": "1.0",
+                         "construct": "synthetic_fidelity", "direction": "maximize"},
+            },
+        },
+        dataset_candidates=["test.csv"], baseline_candidates=["constant"], method_candidates=["parity"],
+        metric_candidates=["accuracy", metric],
+        scientific_claims=[{
+            "claim_id": "C1", "metric": "accuracy", "role": "primary", "direction": "maximize",
+            "statement": "Parity rule improves held-out accuracy over a constant predictor.",
+            "required_stage": "CONFIRMATION", "minimum_effect": 0.1,
+        }],
+        metric_needs=[{
+            "need_id": "fidelity_need", "related_claim_ids": ["C1"], "construct": "synthetic_fidelity",
+            "needed_measurement": "Synthetic sample fidelity to observed minority class.",
+            "why_existing_insufficient": "Existing metrics do not measure sample fidelity.",
+            "required_observations": ["fidelity scores"],
+            "required_data_acquisition": ["per synthetic sample fidelity"],
+            "priority": "SECONDARY", "status": "OPEN",
+        }],
+        metric_definition_proposals=[{
+            "related_metric_need_id": "fidelity_need", "metric_id": metric, "version": "1.0",
+            "display_name": "Synthetic fidelity proxy", "construct": "synthetic_fidelity",
+            "task_types": ["classification"],
+            "definition": {
+                "type": "mathematical",
+                "formula": "mean(nearest_neighbor_distance(synthetic, minority))",
+                "variables": {"synthetic": "合成少数类样本", "minority": "训练折少数类样本"},
+            },
+            "direction": "maximize", "range": {"min": 0, "max": None}, "unit": "distance",
+            "aggregation": "按实验单元对合成样本保真度取均值",
+            "input_contract": {
+                "fidelity_scores": {"type": "array", "semantics": "每个合成样本的保真度代理",
+                                    "observed_as": "synthetic_fidelity_scores"},
+            },
+            "data_acquisition_requirements": [{
+                "observation": "synthetic_fidelity_scores",
+                "requirement": "逐样本记录合成样本到少数类锚点的距离",
+                "provenance": "训练折内生成器",
+            }],
+            "applicability": ["合成样本过采样"], "edge_cases": ["没有合成样本时不可计算"],
+            "limitations": ["仅作为保真度代理"], "definition_origin": "research_defined",
+            "derivation": "使用合成样本到训练折少数类最近邻的欧氏距离均值作为分布保真度的单调代理。",
+        }],
+    )
+    validated = ResearchPlanner._validate_hypothesis(
+        candidate, {"PAPER_A", "PAPER_B"},
+        ResearchBrief(plan["research_question"], "demo", {}, {}, "允许 local:test.csv"),
+        require_claims=True,
+    )
+    assert validated["generated_plan"]["metrics"][metric]["recipe"] == "lifecycle"

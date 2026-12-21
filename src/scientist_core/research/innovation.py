@@ -4,6 +4,7 @@ from .scientific_protocol import DesignPending, science_reference
 
 import hashlib
 import re
+import traceback
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Callable, Iterable, Mapping
@@ -159,6 +160,16 @@ class InnovationDiscoveryWorkflow:
             except BudgetError as error:
                 # 全局额度不足时后备卡片也需要等待同一额度。
                 return {"status": "BUDGET_PAUSED", "reason": str(error)}
+            except Exception as error:
+                # 单个候选的科学审查或组件异常只隔离到该候选，其他候选项继续推进。
+                result = self._failure("COMPONENT_PAUSED", error)
+                result["reason"] = f"{type(error).__name__}: {error}"
+                diagnostics = dict(result.get("diagnostics") or {})
+                diagnostics.update({
+                    "exception_type": type(error).__name__,
+                    "traceback": traceback.format_exc()[-4000:],
+                })
+                result["diagnostics"] = diagnostics
             if result["status"] == "READY":
                 return result
             failures[identifier] = result

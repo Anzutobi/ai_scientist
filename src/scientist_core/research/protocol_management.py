@@ -31,13 +31,14 @@ from .metric_registry import (endpoint_problem, get_metric_definition, is_regist
                               publish_metric_definition, verified_metric_source)
 from .protocol_compiler import compile_protocol, protocol_issues
 from .human_constraints import apply_protocol_updates, matches_update, pointer_parts
-from .resources import GENERATED, runtime_capacity, validate_dataset_source, validate_local_sources
+from .resources import (GENERATED, resource_budget_problems, runtime_capacity,
+                        validate_dataset_source, validate_local_sources)
 from .scientific_protocol import (DesignPending, assess_mapping, load_review, manifest_mismatch,
                                   RUNNABLE_EXECUTION_STATUSES, ml_capabilities, science_reference,
                                   validate_design, verify_scientific_record)
 
 RULESET = "protocol-rules-v2"
-REVIEW_PROMPT_VERSION = "protocol-review-v27"
+REVIEW_PROMPT_VERSION = "protocol-review-v28"
 METRIC_REVIEW_KINDS = {METRIC_DEFINITION_REVIEW, METRIC_IMPLEMENTATION_REVIEW}
 EXPERIMENT_STAGES = ("PILOT", "CONFIRMATION")
 EXPERIMENT_DERIVED_FIELDS = frozenset({
@@ -58,7 +59,8 @@ charter 核对任务边界和硬约束。evaluation 核对指标定义、标签�
 指标是否已有可信计算实现属于执行能力检查，不代表假设真假。自定义公式的 Planner 自报样例不能单独证明计算器正确，需审查 expected 值能否独立推导或核对；无法确认时要求人工介入。常规可修问题返回 NEEDS_REVISION。
 如果需要独立查证，可要求查找论文。只返回 JSON 对象，verdict 选 APPROVED、NEEDS_REVISION、NEEDS_EVIDENCE 或 HUMAN_REVIEW_REQUIRED。
 同时返回 reason、issues（含 issue_id、category、reason、action 的对象数组，能定位时提供 field）、evidence_refs
-（只可引用输入文献的 paper_id，或草案 sources 中的 id/paper_id/ref、dataset_ref、hypothesis_id、split_ref）。
+（可选；优先引用输入文献的 paper_id，或草案 sources 中的 id/paper_id/ref、dataset_ref、hypothesis_id、split_ref；
+不确定时留空，不要因格式细节拒绝给出科学裁决）。
 每条需退修的意见还要提供 revision_example 字符串：结合 charter 中用户原问题、背景、预算、已冻结字段和当前阶段，
 举出一段可直接理解的修改后字段值、步骤或公式。例如训练折有未用于拟合的校准子集时，可示例校准步骤输入和输出。
 说明示例适用的前提，不能捏造引文、数据或运行结果；若关键事实缺失，给出条件式示例。
@@ -106,6 +108,7 @@ SCIENTIFIC_CONTEXT_DERIVED = frozenset({
     "design_input_sha256", "first_version", "scientific_human_feedback", "planner_reply",
     "previous_issues", "previous_review_version", "previous_blocking_issue_ids", "changed_draft_fields",
     "human_review", "human_draft_diff", "human_base_review", "experiment_human_review",
+    "unverified_revision_claims",
 })
 
 
@@ -200,43 +203,261 @@ def draft_source_ids(draft: dict) -> set[str]:
     return ids
 
 
+_ISSUE_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,79}$")
+REVIEW_VERDICTS = {"APPROVED", "NEEDS_REVISION", "NEEDS_EVIDENCE", "HUMAN_REVIEW_REQUIRED"}
+# 与实验协议 MAX_PROTOCOL_REVISIONS 保持一致：科学协议允许四轮实质修订。
+MAX_SCIENTIFIC_REVISIONS = 4
+_REVIEW_VERDICT_ALIASES = {
+    "APPROVE": "APPROVED",
+    "REVISE": "NEEDS_REVISION",
+    "REVISION": "NEEDS_REVISION",
+    "NEED_REVISION": "NEEDS_REVISION",
+    "NEEDS_REVISIONS": "NEEDS_REVISION",
+    "NEEDS_MORE_EVIDENCE": "NEEDS_EVIDENCE",
+    "MORE_EVIDENCE": "NEEDS_EVIDENCE",
+    "HUMAN_REVIEW": "HUMAN_REVIEW_REQUIRED",
+    "HUMAN": "HUMAN_REVIEW_REQUIRED",
+    "REJECT": "REJECTED",
+}
+
+
+def _normalize_review_verdict(value: object, metric_review: bool = False) -> str | None:
+    """把审稿人的自然语言裁决归一到已知取值；无法识别时由调用方安全降级。"""
+    if not isinstance(value, str):
+        return None
+    token = re.sub(r"[^A-Z]+", "_", value.strip().upper()).strip("_")
+    token = _REVIEW_VERDICT_ALIASES.get(token, token)
+    if token in REVIEW_VERDICTS:
+        return token
+    if token == "REJECTED":
+        return "REJECTED" if metric_review else "NEEDS_REVISION"
+    if "APPROV" in token:
+        return "APPROVED"
+    if "HUMAN" in token:
+        return "HUMAN_REVIEW_REQUIRED"
+    if "EVIDENCE" in token:
+        return "NEEDS_EVIDENCE"
+    if "REJECT" in token:
+        return "REJECTED" if metric_review else "NEEDS_REVISION"
+    if "REVIS" in token:
+        return "NEEDS_REVISION"
+    return None
+
+
+def _normalize_review_scope(value: object) -> list[str]:
+    """把审稿人声明的阻塞阶段规范为合法阶段数组。"""
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list):
+        return []
+    stages = []
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        stage = item.strip().upper()
+        if stage in EXPERIMENT_STAGES and stage not in stages:
+            stages.append(stage)
+    return stages
+
+
+def _generated_issue_id(field: str, reason: str, action: str = "") -> str:
+    """为缺失或重复的问题 ID 生成稳定可追踪的后备 ID。"""
+    fingerprint = digest({
+        "field": field,
+        "reason": " ".join(reason.split()),
+        "action": " ".join(action.split()),
+    })
+    return f"review-{fingerprint[:24]}"
+
+
+def _unique_issue_id(base: str, used: set[str]) -> str:
+    """保证同一审稿回复中的问题 ID 唯一，不因模型重复 ID 拒绝整份审稿。"""
+    if base not in used:
+        return base
+    for index in range(2, 1000):
+        suffix = f"-{index}"
+        candidate = base[:80 - len(suffix)] + suffix
+        if candidate not in used:
+            return candidate
+    return f"review-{digest({'base': base, 'used': sorted(used)})[:24]}"
+
+
+def _clean_human_input(value: object) -> dict | None:
+    """保留结构有效的 human_input；无效字段交给规划器继续推进而不是阻塞审稿。"""
+    if not isinstance(value, dict):
+        return None
+    question, description, required = value.get("question"), value.get("description"), value.get("required")
+    if (not isinstance(question, str) or not question.strip()
+            or not isinstance(description, str) or not description.strip()
+            or not isinstance(required, bool)):
+        return None
+    cleaned = {"question": question.strip(), "description": description.strip(), "required": required}
+    recommended = value.get("recommended_value")
+    if isinstance(recommended, str) and recommended.strip():
+        cleaned["recommended_value"] = recommended.strip()
+    return cleaned
+
+
+def _normalize_review_issue(item: object, used_ids: set[str]) -> dict:
+    """把模型返回的问题对象补齐为下游可使用的结构，保留其自然语言判断内容。"""
+    raw = dict(item) if isinstance(item, dict) else {"reason": str(item)}
+    raw_field = raw.get("field")
+    field = raw_field.strip() if isinstance(raw_field, str) and raw_field.strip() else "/"
+    raw_category = raw.get("category")
+    category = (raw_category.strip() if isinstance(raw_category, str) and raw_category.strip()
+                else "protocol")
+    raw_action = raw.get("action")
+    action = (raw_action.strip() if isinstance(raw_action, str) and raw_action.strip()
+              else "请根据审稿意见修订草案后重新提交。")
+    raw_reason = raw.get("reason")
+    if isinstance(raw_reason, str) and raw_reason.strip():
+        reason = raw_reason.strip()
+    elif isinstance(raw_action, str) and raw_action.strip():
+        reason = f"审稿人要求：{raw_action.strip()}"
+    else:
+        reason = "审稿人要求修订当前草案。"
+    scope = _normalize_review_scope(raw.get("blocking_scope"))
+    raw_severity = raw.get("severity")
+    severity_token = (re.sub(r"[^a-z]+", "_", raw_severity.strip().lower()).strip("_")
+                      if isinstance(raw_severity, str) else "")
+    if severity_token in {"warning", "warn", "minor", "info", "suggestion", "note"}:
+        severity = "warning"
+    elif severity_token in {"blocking", "blocker", "critical", "major", "error", "high"}:
+        severity = "blocking"
+    else:
+        severity = "blocking"
+    if severity == "warning" and scope:
+        # 审稿人标成 warning 又声明阻塞阶段时，保留其阻塞意图，交给 Planner 修订，
+        # 不为此再询问人工或整份拒绝。
+        severity = "blocking"
+    if severity == "blocking" and not scope:
+        scope = list(EXPERIMENT_STAGES)
+    if severity == "warning":
+        scope = []
+    raw_id = raw.get("issue_id")
+    if isinstance(raw_id, str) and _ISSUE_ID_PATTERN.fullmatch(raw_id) and raw_id not in used_ids:
+        issue_id = raw_id
+    else:
+        issue_id = _unique_issue_id(_generated_issue_id(field, reason, action), used_ids)
+    normalized = {**raw, "issue_id": issue_id, "category": category, "field": field,
+                  "reason": reason, "action": action, "severity": severity,
+                  "blocking_scope": scope}
+    for key in ("revision_example", "criterion", "criterion_change_reason"):
+        value = normalized.get(key)
+        if isinstance(value, str) and value.strip():
+            normalized[key] = value.strip()
+        else:
+            normalized.pop(key, None)
+    if "human_input" in normalized:
+        human = _clean_human_input(normalized["human_input"])
+        if human is None:
+            normalized.pop("human_input", None)
+        else:
+            normalized["human_input"] = human
+    return normalized
+
+
+def normalize_review_response(response: dict, available: set[str], *,
+                              metric_review: bool = False) -> dict:
+    """将审稿回复归一为可持久化和可推进的结构，不以格式细节拒绝合法科学判断。"""
+    if not isinstance(response, dict):
+        raise ContractError("审稿回复不是 JSON 对象")
+    raw_verdict = response.get("verdict")
+    verdict = _normalize_review_verdict(raw_verdict, metric_review)
+    defaulted_verdict = verdict is None
+    if defaulted_verdict:
+        verdict = "NEEDS_REVISION"
+    raw_issues = response.get("issues")
+    if raw_issues is None:
+        raw_items = []
+    elif isinstance(raw_issues, list):
+        raw_items = raw_issues
+    else:
+        raw_items = [raw_issues]
+    issues: list[dict] = []
+    used_ids: set[str] = set()
+    signatures: set[tuple] = set()
+    for raw in raw_items:
+        issue = _normalize_review_issue(raw, used_ids)
+        signature = (issue["field"], issue["reason"], issue["action"],
+                     issue["severity"], tuple(issue["blocking_scope"]))
+        if signature in signatures:
+            continue
+        used_ids.add(issue["issue_id"])
+        signatures.add(signature)
+        issues.append(issue)
+    raw_reason = response.get("reason")
+    reason = (raw_reason.strip() if isinstance(raw_reason, str) and raw_reason.strip()
+              else (issues[0]["reason"] if issues else ""))
+    if not reason:
+        reason = {"APPROVED": "审稿人批准当前草案，未提供额外理由。",
+                  "NEEDS_EVIDENCE": "审稿人要求补充可核对证据。",
+                  "HUMAN_REVIEW_REQUIRED": "审稿人要求人工复核。",
+                  "NEEDS_REVISION": "审稿人要求修订当前草案。"}.get(verdict, "审稿人未提供额外理由。")
+    if not issues and verdict in {"NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED", "REJECTED"}:
+        issue = _normalize_review_issue({
+            "category": "protocol", "field": "/", "reason": reason,
+            "action": "请根据审稿意见修订草案后重新提交。",
+            "severity": "blocking", "blocking_scope": list(EXPERIMENT_STAGES),
+        }, used_ids)
+        used_ids.add(issue["issue_id"])
+        issues.append(issue)
+    if defaulted_verdict:
+        reason = f"【审稿回复未给出可解析裁决，按需修订处理】{reason}"
+    elif not isinstance(raw_reason, str) or not raw_reason.strip():
+        # 仅补齐理由，不改变审稿人的科学裁决。
+        reason = reason.strip()
+    raw_refs = response.get("evidence_refs")
+    if isinstance(raw_refs, str):
+        raw_refs = [raw_refs]
+    if not isinstance(raw_refs, list):
+        raw_refs = []
+    refs, ignored_refs = [], []
+    for ref in raw_refs:
+        if not isinstance(ref, str) or not ref:
+            continue
+        if ref in available:
+            if ref not in refs:
+                refs.append(ref)
+        elif ref not in ignored_refs:
+            ignored_refs.append(ref)
+    raw_resolutions = response.get("resolutions")
+    if isinstance(raw_resolutions, dict):
+        raw_resolutions = [raw_resolutions]
+    if not isinstance(raw_resolutions, list):
+        raw_resolutions = []
+    resolutions = []
+    resolution_ids = set()
+    for entry in raw_resolutions:
+        if not isinstance(entry, dict):
+            continue
+        issue_id, text = entry.get("issue_id"), entry.get("reason")
+        if (isinstance(issue_id, str) and issue_id and issue_id not in resolution_ids
+                and isinstance(text, str) and text.strip()):
+            resolution_ids.add(issue_id)
+            resolutions.append({"issue_id": issue_id, "reason": text.strip()})
+    query = response.get("search_query")
+    result = {
+        "verdict": verdict, "reason": reason, "issues": issues, "evidence_refs": refs,
+        "search_query": query.strip() if isinstance(query, str) else "",
+        "resolutions": resolutions,
+    }
+    assessment = response.get("execution_assessment")
+    if isinstance(assessment, dict):
+        result["execution_assessment"] = assessment
+    if defaulted_verdict:
+        result["normalization_notes"] = ["verdict 缺失或无法识别，按 NEEDS_REVISION 处理。"]
+    if ignored_refs:
+        result["ignored_evidence_refs"] = ignored_refs
+    return result
+
+
 def review_response_problem(response: object, available: set[str], *, metric_review: bool = False) -> str:
-    """返回审稿回复不符合契约的具体原因；空字符串表示通过。"""
+    """只拒绝完全无法解析的回复；字段和证据细节由归一化处理，不再卡住科学判断。"""
     if not isinstance(response, dict):
         return "没有返回 JSON 对象"
-    verdict = response.get("verdict")
-    verdicts = {"APPROVED", "NEEDS_REVISION", "NEEDS_EVIDENCE", "HUMAN_REVIEW_REQUIRED"}
-    if metric_review:
-        verdicts.add("REJECTED")
-    if verdict not in verdicts:
-        return f"verdict 非法：{verdict!r}"
-    reason = response.get("reason")
-    if not isinstance(reason, str) or not reason.strip():
-        return "reason 为空"
-    issues = response.get("issues", [])
-    if not isinstance(issues, list):
-        return "issues 不是数组"
-    for index, item in enumerate(issues):
-        if not isinstance(item, dict):
-            return f"issues[{index}] 不是对象"
-        if "field" in item and (not isinstance(item["field"], str) or not item["field"].strip()):
-            return f"issues[{index}].field 为空"
-        for key in ("reason", "action"):
-            if not isinstance(item.get(key), str) or not item[key].strip():
-                return f"issues[{index}].{key} 缺失或为空"
-        if "issue_id" in item and (not isinstance(item["issue_id"], str)
-                                   or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,79}", item["issue_id"])):
-            return f"issues[{index}].issue_id 非法"
-        if "category" in item and (not isinstance(item["category"], str) or not item["category"].strip()):
-            return f"issues[{index}].category 为空"
-    refs = response.get("evidence_refs", [])
-    if not isinstance(refs, list):
-        return "evidence_refs 不是数组"
-    unknown = [ref for ref in refs if not isinstance(ref, str) or ref not in available]
-    if unknown:
-        return "引用了输入之外的证据 ID：" + ", ".join(map(str, unknown[:5]))
-    if verdict in ("NEEDS_REVISION", "HUMAN_REVIEW_REQUIRED", "REJECTED") and not issues:
-        return "该裁决必须至少包含一条 issue"
+    if not response:
+        return "审稿回复为空"
     return ""
 
 
@@ -336,6 +557,145 @@ def field_value(value: dict, field_path: str):
     return current
 
 
+_MISSING = object()
+
+
+def _protocol_path_parts(path: str) -> list[tuple[str, str | None]] | None:
+    """解析审稿意见中的点路径及 groups[id] 一类命名选择器。"""
+    parts, buffer, depth = [], [], 0
+    for char in path:
+        if char == "." and depth == 0:
+            parts.append("".join(buffer))
+            buffer = []
+        else:
+            buffer.append(char)
+            if char == "[":
+                depth += 1
+            elif char == "]":
+                depth = max(0, depth - 1)
+    if buffer:
+        parts.append("".join(buffer))
+    if not parts:
+        return None
+    components = []
+    for part in parts:
+        match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)(?:\[([^\]]+)\])?", part)
+        if match is None:
+            return None
+        selector = match.group(2)
+        components.append((match.group(1), selector.strip().strip("'\"") if selector is not None else None))
+    return components
+
+
+def _find_named_item(sequence: list, name: str):
+    """在协议数组内按常见 ID 键定位审稿意见点名的对象。"""
+    for item in sequence:
+        if not isinstance(item, dict):
+            continue
+        if any(str(item.get(key)) == name for key in (
+                "id", "group_id", "claim_id", "measurement_id", "source_id", "column", "name", "method")):
+            return item
+    return _MISSING
+
+
+def protocol_path_value(root: dict, path: str):
+    """读取审稿意见所点字段在协议草案中的值；无法定位时返回内部缺失哨兵。"""
+    parts = _protocol_path_parts(path)
+    if parts is None:
+        return _MISSING
+    current = root
+    for name, selector in parts:
+        if isinstance(current, dict):
+            if name not in current:
+                return _MISSING
+            current = current[name]
+        elif isinstance(current, list):
+            if selector is not None and selector.isdigit() and int(selector) < len(current):
+                current = current[int(selector)]
+            elif name.isdigit() and int(name) < len(current):
+                current = current[int(name)]
+            else:
+                current = _find_named_item(current, selector if selector is not None else name)
+                if current is _MISSING:
+                    return _MISSING
+        else:
+            return _MISSING
+        if selector is not None:
+            if isinstance(current, dict):
+                if selector not in current:
+                    return _MISSING
+                current = current[selector]
+            elif isinstance(current, list):
+                if selector.isdigit() and int(selector) < len(current):
+                    current = current[int(selector)]
+                else:
+                    current = _find_named_item(current, selector)
+                    if current is _MISSING:
+                        return _MISSING
+            else:
+                return _MISSING
+    return current
+
+
+def issue_field_paths(field_text: str) -> list[str]:
+    """从自由文本审稿意见中提取可核对的协议字段路径。"""
+    if not isinstance(field_text, str):
+        return []
+    paths = []
+    for part in re.split(r"\s*/\s*", field_text.strip()):
+        part = part.strip().strip("`")
+        if not part:
+            continue
+        match = re.match(
+            r"([A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?(?:\.[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]+\])?)*)",
+            part,
+        )
+        if match is None:
+            continue
+        path = match.group(1)
+        if _protocol_path_parts(path) is not None and path not in paths:
+            paths.append(path)
+    return paths
+
+
+def unverified_revision_claims(review: Mapping | None, draft: dict,
+                               response: Mapping | None) -> list[dict]:
+    """核对 Planner 声明采纳的审稿问题在字段层面是否真的发生了变化。"""
+    if not isinstance(review, Mapping) or not isinstance(response, Mapping):
+        return []
+    previous = review.get("draft") or {}
+    replies = response.get("revision_responses") or []
+    if not isinstance(replies, list):
+        return []
+    issues = {
+        item["issue_id"]: item for item in review.get("issues", [])
+        if isinstance(item, dict) and isinstance(item.get("issue_id"), str)
+    }
+    findings = []
+    for reply in replies:
+        if not isinstance(reply, Mapping) or reply.get("decision") not in {"adopt", "adapt"}:
+            continue
+        issue = issues.get(reply.get("issue_id"))
+        if not isinstance(issue, Mapping):
+            continue
+        paths = issue_field_paths(issue.get("field", ""))
+        unchanged = []
+        for path in paths:
+            before = protocol_path_value(previous, path)
+            after = protocol_path_value(draft, path)
+            if before is _MISSING and after is _MISSING:
+                continue
+            if before == after:
+                unchanged.append(path)
+        if unchanged:
+            findings.append({
+                "issue_id": reply.get("issue_id"), "decision": reply.get("decision"),
+                "reason": reply.get("reason", ""), "field_text": issue.get("field", ""),
+                "fields": unchanged,
+            })
+    return findings
+
+
 class ProtocolChangeRequested(RuntimeError):
     """Worker 请求重新审理一份已锁定协议，当前运行暂停。"""
 
@@ -410,7 +770,8 @@ class ProtocolManagement:
                             else review["execution_status"])
                     raise DesignPending(code, review["execution_assessment"]["reason"], review["path"])
                 if same_inputs and not human and (review["verdict"] != "NEEDS_REVISION" or
-                        review["version"] - review["context"].get("first_version", 1) >= 2):
+                        review["version"] - review["context"].get("first_version", 1)
+                        >= MAX_SCIENTIFIC_REVISIONS):
                     raise DesignPending("SCIENTIFIC_REVIEW", review["reason"], review["path"])
             version = review["version"] + 1 if review else 1
             first_version = review["context"].get("first_version", 1) if same_inputs and not human else version
@@ -439,16 +800,35 @@ class ProtocolManagement:
             else:
                 feedback = {**review, "human_feedback": human} if human else review
                 response = planner.design_scientific_protocol(brief, hypothesis, evidence, feedback, identity=identity)
-            if not isinstance(response.get("scientific_protocol"), dict):
-                raise ContractError("Planner 缺少科学协议对象")
-            draft = {**response["scientific_protocol"], **identity}
-            validate_design(draft, research_id, hid)
+            feedback = {**review, "human_feedback": human} if human else review
+            unverified = []
+            for repair_attempt in range(3):
+                if not isinstance(response.get("scientific_protocol"), dict):
+                    raise ContractError("Planner 缺少科学协议对象")
+                draft = {**response["scientific_protocol"], **identity}
+                validate_design(draft, research_id, hid)
+                unverified = unverified_revision_claims(review, draft, response)
+                if not unverified or repair_attempt >= 2:
+                    break
+                unchanged_fields = list(dict.fromkeys(
+                    field for claim in unverified for field in claim["fields"]))
+                feedback = {
+                    **(feedback or {}),
+                    "unchanged_fields": unchanged_fields,
+                    "unverified_revision_claims": unverified,
+                }
+                response = planner.design_scientific_protocol(
+                    brief, hypothesis, evidence, feedback, identity=identity)
             write_json_atomic(checkpoint, {"version": version, "input_sha256": draft_input,
                                            "hash": digest(response), "response": response})
-            review = self._versioned("scientific", hid, draft, evidence, [],
-                                     {**context, "design_input_sha256": inputs, "first_version": first_version,
-                                      "scientific_human_feedback": human,
-                                      "planner_reply": response.get("revision_responses", [])})
+            review_context = {
+                **context, "design_input_sha256": inputs, "first_version": first_version,
+                "scientific_human_feedback": human,
+                "planner_reply": response.get("revision_responses", []),
+            }
+            if unverified:
+                review_context["unverified_revision_claims"] = unverified
+            review = self._versioned("scientific", hid, draft, evidence, [], review_context)
 
     def charter(self) -> dict:
         """基于任务快照锁定 Charter，恢复时核对原有边界。"""
@@ -1512,7 +1892,20 @@ class ProtocolManagement:
                     old = previous.get(original, {})
                     if all(item.get(key) == old.get(key) for key in ("field", "reason", "action")):
                         continue
-                    raise ContractError(f"Reviewer 对已落实的问题 {original} 提出不同意见，但未说明现存问题及修订依据")
+                    # 审稿人有权在人工落实后提出新问题。结构化的 follow_up 是推荐写法，
+                    # 不应因缺少它而中断整个候选；保留为新的后续问题交给 Planner。
+                    token = digest({
+                        "previous": original,
+                        "field": item.get("field"),
+                        "reason": item.get("reason"),
+                        "action": item.get("action"),
+                    })[:16]
+                    identifier = f"follow-up-{token}"
+                    if identifier in reported:
+                        continue
+                    reported.add(identifier)
+                    accepted.append({**item, "issue_id": identifier})
+                    continue
                 if identifier in resolved:
                     token = digest({"previous": original, "problem": follow_up["remaining_problem"],
                                     "change": follow_up["requested_change"]})[:16]
@@ -1688,6 +2081,10 @@ class ProtocolManagement:
         if context.get("scientific_protocol"):
             reviewer += ("\n逐项核对执行草案是否完整落实已批准科学协议，包括各组实际方法、数据、"
                          "测量、主张、采样、分析及领域细节。任何遗漏或语义改变须指出并阻止执行。")
+        if context.get("unverified_revision_claims"):
+            reviewer += ("\n程序已逐字段核对 Planner 的修订声明；context.unverified_revision_claims "
+                         "列出声明已采纳但实际字段未变化的条目。请按当前草案重新判断这些问题是否"
+                         "真正解决，不能仅凭 planner_reply 认定已完成。")
         if kind == "charter":
             reviewer += (
                 "\nCharter 是文献检索和候选生成之前的任务边界，不是实验方案。"
@@ -1877,14 +2274,44 @@ class ProtocolManagement:
             hypothesis = context.get("hypothesis") or {}
             plan_requirements = ((hypothesis.get("generated_plan") or {}).get("compute_requirements")
                                  if isinstance(hypothesis.get("generated_plan"), dict) else None)
-            if not review.get("execution_assessment") and scientific_verdict != "APPROVED":
+            raw_assessment = review.get("execution_assessment")
+            if not raw_assessment and scientific_verdict != "APPROVED":
                 assessment = {"status": "NOT_ASSESSED", "reason": "等待科学设计修订"}
-            elif not review.get("execution_assessment"):
-                assessment = {"status": "NEEDS_CLARIFICATION", "reason": "审稿未提供执行可行性评估"}
+            elif not raw_assessment:
+                budget_problems = resource_budget_problems(plan_requirements, context.get("resource_budget"))
+                assessment = {
+                    "status": "RESOURCE_BLOCKED" if budget_problems else "HIGH_COMPLEXITY",
+                    "reason": ("审稿未提供可解析的执行可行性评估；程序按计划资源需求核对发现："
+                               + "；".join(budget_problems) if budget_problems else
+                               "审稿未提供可解析的执行可行性评估；程序按任务资源预算与运行环境核对。"),
+                }
+            elif not isinstance(raw_assessment, dict):
+                budget_problems = resource_budget_problems(plan_requirements, context.get("resource_budget"))
+                assessment = {
+                    "status": "RESOURCE_BLOCKED" if budget_problems else "HIGH_COMPLEXITY",
+                    "reason": ("审稿执行可行性评估格式无法解析；程序按计划资源需求核对发现："
+                               + "；".join(budget_problems) if budget_problems else
+                               "审稿执行可行性评估格式无法解析；程序按任务资源预算与运行环境核对。"),
+                }
             else:
-                assessment = assess_mapping(draft, review.get("execution_assessment"), ids,
-                                            budget=context.get("resource_budget"),
-                                            plan_requirements=plan_requirements)
+                prepared = dict(raw_assessment)
+                if not isinstance(prepared.get("reason"), str) or not prepared["reason"].strip():
+                    prepared["reason"] = "审稿未提供执行可行性理由；程序按任务预算与运行环境核对。"
+                if (prepared.get("estimates") is not None
+                        and not isinstance(prepared.get("estimates"), dict) and plan_requirements):
+                    prepared.pop("estimates", None)
+                try:
+                    assessment = assess_mapping(draft, prepared, ids,
+                                                budget=context.get("resource_budget"),
+                                                plan_requirements=plan_requirements)
+                except ContractError as error:
+                    budget_problems = resource_budget_problems(plan_requirements, context.get("resource_budget"))
+                    assessment = {
+                        "status": "RESOURCE_BLOCKED" if budget_problems else "HIGH_COMPLEXITY",
+                        "reason": (f"审稿执行评估无法解析（{error}）；程序按计划资源需求核对发现："
+                                   + "；".join(budget_problems) if budget_problems else
+                                   f"审稿执行评估无法解析（{error}）；程序按任务资源预算与运行环境核对。"),
+                    }
             review["execution_assessment"] = assessment
             execution_status = assessment["status"]
         if machine:
@@ -1896,7 +2323,7 @@ class ProtocolManagement:
                 "agent_reviewed": True, "review_input_sha256": digest(payload)}
 
     def _ask(self, payload: dict, *, system_prompt: str = REVIEW_PROMPT) -> dict:
-        """约束审稿输出以及证据引用，证据不足时返回可跟进的决定。"""
+        """归一化审稿输出；只有完全无法解析的回复才中断当前候选。"""
         response = self.chat([{"role": "system", "content": system_prompt},
                               {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}])
         available = {row["paper_id"] for row in payload["evidence"]}
@@ -1906,75 +2333,35 @@ class ProtocolManagement:
             if isinstance(value, str) and value:
                 available.add(value)
         available.update(draft_source_ids(draft))
-        problem = review_response_problem(response, available,
-                                          metric_review=payload["protocol_review_kind"] in METRIC_REVIEW_KINDS)
+        metric_review = payload["protocol_review_kind"] in METRIC_REVIEW_KINDS
+        problem = review_response_problem(response, available, metric_review=metric_review)
         if problem:
             try:
                 write_json_atomic(self.root / "research" / "protocol_review_invalid.json",
-                                  {"reason": problem, "response": response, "at": now_iso()})
+                                  {"reason": problem, "kind": payload["protocol_review_kind"],
+                                   "response": response, "at": now_iso()})
             except OSError:
                 pass
             raise ContractError(f"协议审稿回复无效：{problem}")
-        verdict, reason = response.get("verdict"), response.get("reason")
-        issues, refs = response.get("issues", []), response.get("evidence_refs", [])
-        query = response.get("search_query")
-        # 可选元数据为 null 时等价于省略；明确给出的对象仍接受完整校验。
-        issues = [{key: value for key, value in item.items()
-                   if key != "human_input" or value is not None} for item in issues]
-        issues = [identify_issue(item) for item in issues]
-        ambiguous = [item for item in issues if item["severity"] == "warning" and item["blocking_scope"]]
-        if ambiguous:
-            # 只澄清互相冲突的阶段声明，不允许借格式修复替换裁决依据或删除其他问题。
-            correction = self.chat([
-                {"role": "system", "content": "澄清审稿意见的严重性与适用阶段。只返回含 scopes 的 JSON 对象，scopes 以 issue_id 为键，"
-                 "值仅含 severity 和 blocking_scope。warning 的阻塞阶段为空数组，blocking 须列出应阻止的阶段。"},
-                {"role": "user", "content": json.dumps({"issues": ambiguous, "draft": payload["draft"],
-                                                       "reason": reason}, ensure_ascii=False)},
-            ])
-            scopes = correction.get("scopes") if isinstance(correction, dict) else None
-            unresolved = []
-            for item in ambiguous:
-                clarification = scopes.get(item["issue_id"]) if isinstance(scopes, dict) else None
-                try:
-                    if not isinstance(clarification, dict) or set(clarification) != {"severity", "blocking_scope"}:
-                        raise ContractError("未给出有效的严重性和阻塞阶段")
-                    validate_artifact("protocol_issue", {**item, **clarification}, source="意见阶段澄清")
-                except ContractError:
-                    unresolved.append(item["issue_id"])
-                    item.update(severity="blocking", blocking_scope=list(EXPERIMENT_STAGES))
-                else:
-                    item.update(clarification)
-            if unresolved:
-                verdict = "HUMAN_REVIEW_REQUIRED"
-                reason = "审稿意见的严重性与阻塞阶段仍需复核 · " + "、".join(unresolved)
-            elif verdict == "APPROVED" and any(item["severity"] == "blocking" for item in ambiguous):
-                verdict = "NEEDS_REVISION"
-        for item in issues:
-            validate_artifact("protocol_issue", item, source="协议审稿意见")
-        stage = payload["draft"].get("experiment_kind") if payload["protocol_review_kind"] == "experiment" else None
-        if verdict == "APPROVED" and any(
-            item["severity"] == "blocking" and (stage is None or stage in item["blocking_scope"])
-            for item in issues
-        ):
-            raise ContractError("批准的协议含当前阶段的阻断意见")
-        if len({item["issue_id"] for item in issues}) != len(issues):
-            raise ContractError("协议审稿回复包含重复问题 ID")
+        normalized = normalize_review_response(response, available, metric_review=metric_review)
+        verdict, reason, issues = normalized["verdict"], normalized["reason"], normalized["issues"]
+        refs, query = normalized["evidence_refs"], normalized["search_query"]
         prior = {item["issue_id"] for item in payload["context"].get("previous_issues", [])}
         active = {item["issue_id"] for item in issues}
-        resolutions = response.get("resolutions", [])
-        if not isinstance(resolutions, list):
-            raise ContractError("协议审稿的 resolutions 必须为数组")
         verified_resolutions = []
-        for item in resolutions:
-            if (not isinstance(item, dict) or not isinstance(item.get("issue_id"), str)
-                    or item["issue_id"] not in prior - active
-                    or not isinstance(item.get("reason"), str) or not item["reason"].strip()):
+        for item in normalized["resolutions"]:
+            if item["issue_id"] not in prior - active:
                 continue
-            verified_resolutions.append({"issue_id": item["issue_id"], "reason": item["reason"].strip()})
-        assessment = ({"execution_assessment": response.get("execution_assessment")}
-                      if payload["protocol_review_kind"] == "scientific" else {})
-        return {**assessment, "verdict": verdict, "reason": reason, "issues": issues, "evidence_refs": refs,
-                "search_query": query if isinstance(query, str) else "", "resolutions": verified_resolutions}
+            verified_resolutions.append(item)
+        extra = {}
+        if payload["protocol_review_kind"] == "scientific" and isinstance(
+                normalized.get("execution_assessment"), dict):
+            extra["execution_assessment"] = normalized["execution_assessment"]
+        for key in ("normalization_notes", "ignored_evidence_refs"):
+            if normalized.get(key):
+                extra[key] = normalized[key]
+        return {**extra, "verdict": verdict, "reason": reason, "issues": issues,
+                "evidence_refs": refs, "search_query": query, "resolutions": verified_resolutions}
 
     def _search(self, query: str) -> tuple[dict, list[dict]]:
         """通过既有 OpenAlex/arXiv 检索取得独立证据，并记录失败或空结果。"""

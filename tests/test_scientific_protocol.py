@@ -12,7 +12,8 @@ from scientist_core.research.catalog import experiment_entry
 from scientist_core.research.models import ResearchBrief
 from scientist_core.research.planner import ResearchPlanner
 from scientist_core.research.protocol_management import (
-    ProtocolManagement, scientific_inputs, scientific_review_same_inputs,
+    MAX_SCIENTIFIC_REVISIONS, ProtocolManagement, protocol_path_value,
+    scientific_inputs, scientific_review_same_inputs, unverified_revision_claims,
 )
 from scientist_core.research.scientific_protocol import (DesignPending, assess_mapping, load_review,
                                                          manifest_mismatch, science_reference)
@@ -144,7 +145,8 @@ def test_scientific_input_identity_ignores_volatile_runtime_capacity():
     changed_capacity["capabilities"]["runtime_capacity"]["disk_free_gb"] = 299.99
     evidence = [{"paper_id": "p1", "claim": "Measured limitation."}]
     review = {"context": {**context, "design_input_sha256": scientific_inputs(context, evidence),
-                          "first_version": 1, "previous_issues": []},
+                          "first_version": 1, "previous_issues": [],
+                          "unverified_revision_claims": [{"issue_id": "budget"}]},
               "evidence": evidence}
 
     assert scientific_inputs(context, evidence) == scientific_inputs(changed_capacity, evidence)
@@ -153,6 +155,33 @@ def test_scientific_input_identity_ignores_volatile_runtime_capacity():
     changed_hypothesis = copy.deepcopy(changed_capacity)
     changed_hypothesis["hypothesis"]["claim"] = "A different treatment changes accuracy."
     assert not scientific_review_same_inputs(review, changed_hypothesis, evidence)
+
+
+def test_scientific_review_without_execution_assessment_uses_program_fallback(tmp_path):
+    """科学裁决已批准但未附资源评估时，由程序按预算与运行环境标记，不因缺字段卡死。"""
+    draft = design_fixture("Does the implementation change accuracy?", "sklearn.iris", ["accuracy"])
+    draft.update(protocol_id="research-001-H1", version=1, research_id="research-001", hypothesis_id="H1")
+    hypothesis = {
+        "hypothesis_id": "H1",
+        "generated_plan": {"compute_requirements": {
+            "wall_seconds": 60, "memory_gb": 2, "disk_gb": 1, "cpu_cores": 2, "gpu": "none"}},
+    }
+
+    def reviewer(messages):
+        return {"verdict": "APPROVED", "reason": "科学设计可检验。", "issues": []}
+
+    protocol = ProtocolManagement(
+        tmp_path, {"run_id": "research-001"},
+        {"question": draft["research_question"], "budget": {}, "constraints": {}},
+        reviewer, "fixture",
+    )
+    record = protocol._review(
+        "scientific", draft, {}, [], [],
+        {"hypothesis": hypothesis, "resource_budget": {}, "capabilities": {"registered_reference": []}},
+    )
+    assert record["verdict"] == "APPROVED"
+    assert record["execution_status"] == "HIGH_COMPLEXITY"
+    assert "程序" in record["execution_assessment"]["reason"]
 
 
 def test_stale_unreviewed_scientific_draft_is_regenerated():
@@ -193,6 +222,118 @@ def test_stale_unreviewed_scientific_draft_is_regenerated():
         planner.design_scientific_protocol.assert_called_once()
 
 
+def test_revision_claim_checker_reports_fields_not_actually_changed():
+    """Planner 声明采纳时，点路径与命名数组选择器可精确识别未变化字段。"""
+    review = {
+        "draft": {
+            "groups": [{"id": "G3_CONFBOUND", "description": "旧说明"}],
+            "procedure": {"confirmation_stage": ["旧说明"]},
+            "analysis_plan": {"decision_rules": ["旧规则"]},
+        },
+        "issues": [{"issue_id": "budget",
+                    "field": "procedure.confirmation_stage / groups[G3_CONFBOUND].description / "
+                             "analysis_plan.decision_rules"}],
+    }
+    draft = copy.deepcopy(review["draft"])
+    draft["groups"][0]["description"] = "新说明"
+    findings = unverified_revision_claims(
+        review, draft, {"revision_responses": [
+            {"issue_id": "budget", "decision": "adopt", "reason": "已更新"}]})
+    assert findings[0]["fields"] == ["procedure.confirmation_stage", "analysis_plan.decision_rules"]
+    assert protocol_path_value(draft, "groups.G3_CONFBOUND.description") == "新说明"
+
+
+def test_scientific_revision_reprompts_when_claimed_field_is_unchanged(tmp_path):
+    """声明已采纳但字段未变时，先定向退回 Planner，不消耗新的审查版本。"""
+    draft = design_fixture("Does the implementation change accuracy?", "sklearn.iris", ["accuracy"])
+    draft["procedure"] = {"confirmation_stage": ["初始说明"]}
+    unchanged = copy.deepcopy(draft)
+    unchanged["design"] = "修改了与审稿问题无关的说明。"
+    fixed = copy.deepcopy(unchanged)
+    fixed["procedure"]["confirmation_stage"] = ["已经写明候选数"]
+    issue = {"issue_id": "budget", "category": "statistical_design",
+             "field": "procedure.confirmation_stage", "reason": "需要明确调参预算。",
+             "action": "在 procedure.confirmation_stage 写明每个方法的候选数。",
+             "severity": "blocking", "blocking_scope": ["PILOT", "CONFIRMATION"]}
+    planner = Mock()
+    planner.design_scientific_protocol.side_effect = [
+        {"scientific_protocol": draft},
+        {"scientific_protocol": unchanged, "revision_responses": [
+            {"issue_id": "budget", "decision": "adopt",
+             "reason": "已在 procedure.confirmation_stage 中写明预算。"}]},
+        {"scientific_protocol": fixed, "revision_responses": [
+            {"issue_id": "budget", "decision": "adopt",
+             "reason": "已在 procedure.confirmation_stage 中写入每个方法的候选数和 G3 联合网格。"}]},
+    ]
+
+    def reviewer(messages):
+        payload = json.loads(messages[-1]["content"])
+        if payload["protocol_review_kind"] != "scientific":
+            return {"verdict": "APPROVED", "reason": "Charter 边界清楚。", "issues": [],
+                    "evidence_refs": []}
+        if payload["draft"]["procedure"]["confirmation_stage"] != ["已经写明候选数"]:
+            return {"verdict": "NEEDS_REVISION", "reason": issue["reason"], "issues": [issue]}
+        return {"verdict": "APPROVED", "reason": "已明确调参预算。", "issues": [],
+                "resolutions": [{"issue_id": "budget",
+                                 "reason": "procedure.confirmation_stage 已写明候选数。"}],
+                "execution_assessment": {
+                    "status": "FEASIBLE", "reason": "CPU 可执行。",
+                    "estimates": {"wall_seconds": 120, "memory_gb": 2, "disk_gb": 1,
+                                  "cpu_cores": 2, "gpu": "none"}}}
+
+    brief = ResearchBrief(draft["research_question"], "machine-learning", {}, {})
+    protocol = ProtocolManagement(
+        tmp_path, {"run_id": "research-001"},
+        {"question": brief.research_question, "budget": {}, "constraints": {}},
+        reviewer, "fixture",
+    )
+    record = protocol.scientific(planner, brief, {"hypothesis_id": "H1"}, [], [])
+    assert record["verdict"] == "APPROVED"
+    assert record["version"] == 2
+    assert planner.design_scientific_protocol.call_count == 3
+    third_feedback = planner.design_scientific_protocol.call_args_list[2].args[3]
+    assert third_feedback["unchanged_fields"] == ["procedure.confirmation_stage"]
+    assert third_feedback["unverified_revision_claims"][0]["issue_id"] == "budget"
+
+
+def test_scientific_protocol_allows_four_revisions_before_pausing(tmp_path):
+    """科学协议最多允许四轮实质修订，与实验协议的修订上限一致。"""
+    draft = design_fixture("Does the implementation change accuracy?", "sklearn.iris", ["accuracy"])
+    draft["procedure"] = {"confirmation_stage": ["说明"]}
+    issue = {"issue_id": "needs-work", "category": "protocol", "field": "/",
+             "reason": "仍未解决。", "action": "继续修订。", "severity": "blocking",
+             "blocking_scope": ["PILOT", "CONFIRMATION"]}
+    planner = Mock()
+    revisions = {
+        "scientific_protocol": draft,
+        "revision_responses": [{"issue_id": "needs-work", "decision": "adopt",
+                                "reason": "继续修改。"}],
+    }
+    planner.design_scientific_protocol.side_effect = [
+        {"scientific_protocol": draft}, *[copy.deepcopy(revisions) for _ in range(MAX_SCIENTIFIC_REVISIONS)],
+    ]
+
+    def reviewer(messages):
+        payload = json.loads(messages[-1]["content"])
+        if payload["protocol_review_kind"] != "scientific":
+            return {"verdict": "APPROVED", "reason": "Charter 边界清楚。", "issues": [],
+                    "evidence_refs": []}
+        return {"verdict": "NEEDS_REVISION", "reason": issue["reason"], "issues": [issue]}
+
+    brief = ResearchBrief(draft["research_question"], "machine-learning", {}, {})
+    protocol = ProtocolManagement(
+        tmp_path, {"run_id": "research-001"},
+        {"question": brief.research_question, "budget": {}, "constraints": {}},
+        reviewer, "fixture",
+    )
+    with pytest.raises(DesignPending) as blocked:
+        protocol.scientific(planner, brief, {"hypothesis_id": "H1"}, [], [])
+    assert blocked.value.code == "SCIENTIFIC_REVIEW"
+    assert planner.design_scientific_protocol.call_count == 1 + MAX_SCIENTIFIC_REVISIONS
+    assert (tmp_path / "H1/protocols/scientific-v005.json").is_file()
+    assert not (tmp_path / "H1/protocols/scientific-v006.json").exists()
+
+
 def test_planner_accepts_direct_scientific_draft_and_preserves_revision_replies():
     """模型直接返回草案对象时也能规范化为科学协议响应，并保留退修回复。"""
     draft = design_fixture("Does scaling improve KNN?", "sklearn.iris", ["accuracy"])
@@ -218,6 +359,36 @@ def test_planner_accepts_direct_scientific_draft_and_preserves_revision_replies(
         {"issue_id": "review", "decision": "adopt", "reason": "Added the requested control."}
     ]
     assert '顶层字段必须是 "scientific_protocol"' in seen[0][0]["content"]
+
+
+def test_scientific_planner_prompt_names_unchanged_fields_and_explains_full_draft_edit():
+    """退修时必须直接告诉 Planner 哪个字段没变，以及必须通过完整草案修改。"""
+    draft = design_fixture("Does scaling improve KNN?", "sklearn.iris", ["accuracy"])
+    seen = []
+
+    def chat(messages):
+        seen.append(messages[0]["content"])
+        return {"scientific_protocol": draft, "revision_responses": [
+            {"issue_id": "budget", "decision": "adopt",
+             "reason": "已写入 procedure.confirmation_stage 的候选数。"}]}
+
+    planner = ResearchPlanner(chat)
+    feedback = {
+        "issues": [{"issue_id": "budget", "field": "procedure.confirmation_stage",
+                    "reason": "需要明确调参预算。", "action": "写入候选数。"}],
+        "unchanged_fields": ["procedure.confirmation_stage"],
+        "unverified_revision_claims": [
+            {"issue_id": "budget", "fields": ["procedure.confirmation_stage"]}],
+    }
+    planner.design_scientific_protocol(
+        ResearchBrief("Does scaling improve KNN?", "machine-learning", {}, {}),
+        {"hypothesis_id": "H1"}, [], feedback,
+        identity={"protocol_id": "research-001-H1", "research_id": "research-001",
+                  "hypothesis_id": "H1", "version": 2},
+    )
+    assert "procedure.confirmation_stage" in seen[0]
+    assert "没有单独的 patch" in seen[0]
+    assert "完整的 scientific_protocol" in seen[0]
 
 
 def test_planner_accepts_direct_scientific_draft_on_first_attempt():

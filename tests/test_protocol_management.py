@@ -1562,29 +1562,42 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(confirmation["issues"], [problem])
         self.assertEqual(confirmation["resolved_issue_ids"], [])
 
-    def test_ambiguous_warning_is_clarified_without_losing_other_findings(self):
-        """只澄清冲突的意见，保留其他问题，失败时进入人工复核。"""
+    def test_contradictory_warning_scope_is_normalized_without_human_escalation(self):
+        """warning 却声明阻塞阶段时保留其阻塞意图，不因矛盾字段让人工介入。"""
         warning = {"issue_id": "sample-size", "field": "seeds", "reason": "确认时核对样本数",
                    "action": "复核确认结果", "severity": "warning", "blocking_scope": ["CONFIRMATION"]}
         leak = {"issue_id": "leak", "field": "experimental_procedure", "reason": "使用留出标签",
                 "action": "移除训练中的留出标签"}
-        for correction, expected in (({"severity": "blocking", "blocking_scope": ["CONFIRMATION"]},
-                                      "NEEDS_REVISION"), ({"severity": "warning", "blocking_scope": ["PILOT"]},
-                                                          "HUMAN_REVIEW_REQUIRED")):
-            with self.subTest(expected=expected):
-                def reviewer(messages):
-                    args = json.loads(messages[-1]["content"])
-                    if "protocol_review_kind" in args:
-                        return {"verdict": "NEEDS_REVISION", "reason": "需要退修", "issues": [warning, leak]}
-                    self.assertEqual([item["issue_id"] for item in args["issues"]], ["sample-size"])
-                    return {"scopes": {"sample-size": correction}}
+        calls = []
 
-                protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
-                record = protocol._review("experiment", {"experiment_kind": "PILOT"}, {}, [], [], {})
-                self.assertEqual(record["verdict"], expected)
-                self.assertIn("leak", [item["issue_id"] for item in record["issues"]])
-                self.assertEqual([item["issue_id"] for item in record["suggestions"]],
-                                 ["sample-size"] if expected == "NEEDS_REVISION" else [])
+        def reviewer(messages):
+            args = json.loads(messages[-1]["content"])
+            calls.append(args["protocol_review_kind"])
+            return {"verdict": "NEEDS_REVISION", "reason": "需要退修", "issues": [warning, leak]}
+
+        protocol = ProtocolManagement(self.root, self.state, self.task, reviewer, "review-fixture")
+        record = protocol._review("experiment", {"experiment_kind": "PILOT"}, {}, [], [], {})
+        self.assertEqual(record["verdict"], "NEEDS_REVISION")
+        self.assertIn("leak", [item["issue_id"] for item in record["issues"]])
+        self.assertEqual([item["issue_id"] for item in record["suggestions"]], ["sample-size"])
+        # 不再追加一次“严重性澄清”模型调用，也不因矛盾字段进入人工复核。
+        self.assertEqual(calls, ["experiment"])
+
+    def test_reviewer_reopening_human_resolved_issue_without_followup_is_kept(self):
+        """人工落实后审稿人提出不同问题，缺少 follow_up 结构也不中断整份审稿。"""
+        old = {"issue_id": "statistics", "field": "statistical_plan", "reason": "旧统计口径",
+               "action": "使用配对检验", "category": "statistics"}
+        raised = {**old, "reason": "当前草案仍使用独立样本口径", "action": "改为配对检验"}
+        record = {
+            "agent_reviewed": True,
+            "context": {"implemented_human_issue_ids": ["statistics"], "previous_issues": [old]},
+            "issues": [raised], "suggestions": [], "resolutions": [], "verdict": "NEEDS_REVISION",
+        }
+        ProtocolManagement._apply_human_field_resolutions(record)
+        self.assertEqual(len(record["issues"]), 1)
+        self.assertTrue(record["issues"][0]["issue_id"].startswith("follow-up-"))
+        self.assertEqual([item["issue_id"] for item in record["resolutions"]], ["statistics"])
+        self.assertEqual(record["resolved_issue_ids"], ["statistics"])
 
     def test_reviewer_cannot_change_criterion_without_grounds(self):
         """审稿人反向修改同一问题的标准时保留最初要求及冲突证据。"""

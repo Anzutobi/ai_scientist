@@ -1730,10 +1730,8 @@ class ExperimentManager:
                                                    if row["metric_id"] != name] + [proposal]}
         if response.get("metric_need") is not None:
             updated["metric_needs"] = [*hypothesis.get("metric_needs", []), response["metric_need"]]
-        need = validate_metric_discovery(updated)[proposal["related_metric_need_id"]]
-        claim_ids = {row["claim_id"] for row in hypothesis.get("scientific_claims", []) if row["metric"] == name}
-        if not claim_ids.intersection(need["related_claim_ids"]):
-            raise PlannerError("新定义须关联当前指标的原有科学主张")
+        # 新定义是否仍服务原科学主张由定义审查判断，不再用 Claim.metric 的硬相等关系阻断修订。
+        validate_metric_discovery(updated)
         return updated
 
     def _execute(self, tree: dict, hypothesis: dict, node: dict) -> None:

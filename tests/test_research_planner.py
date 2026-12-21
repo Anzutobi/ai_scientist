@@ -1399,6 +1399,39 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(spec["experimental_procedure"], {"baseline": baseline, "candidate": revised})
         self.assertEqual(spec["promotion_conditions"], draft["promotion_conditions"])
 
+    def test_pilot_generic_procedure_issue_can_revise_full_draft(self):
+        """审稿问题未定位到现有组时走完整草案修订，允许新增组和跨字段修改。"""
+        from scientist_core.research.resources import generated_entry
+        from tests.test_innovation_workflow import innovative_hypothesis
+
+        candidate = innovative_hypothesis("H1")
+        entry = generated_entry(candidate)
+        procedure = {"description": "Original", "steps": []}
+        draft = {"experimental_procedure": {"baseline": procedure, "candidate": procedure},
+                 "promotion_conditions": ["Report confirmation effect."],
+                 "stop_conditions": ["Invalid input."]}
+        repair = {
+            "draft": draft,
+            "issues": [{"issue_id": "add-arm", "category": "protocol",
+                        "field": "draft.experimental_procedure",
+                        "reason": "需要增加新的对照方案。", "action": "增加新组及步骤。"}],
+        }
+        seen = {}
+
+        def reply(messages):
+            payload = json.loads(messages[-1]["content"])
+            seen["editable"] = "editable_procedure_arms" in payload
+            seen["system"] = messages[0]["content"]
+            raise RuntimeError("停止在修订前检查")
+
+        with self.assertRaisesRegex(PlannerError, "停止在修订前检查"):
+            ResearchPlanner(reply).design_pilot(
+                self.brief(), candidate, "2026-11-30-001", [entry], "EXP001-H1", "PILOT",
+                protocol_feedback=repair, revision_responses=[],
+            )
+        self.assertFalse(seen["editable"])
+        self.assertIn("当前分支可以修订 groups", seen["system"])
+
     def test_missing_indicator_study_rejects_missing_or_reused_baselines(self):
         """必需的两个基线在候选审查时登记，Pilot 禁止把指示对照当作创新方法。"""
         from scientist_core.research.resources import generated_entry

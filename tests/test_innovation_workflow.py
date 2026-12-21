@@ -331,6 +331,74 @@ class InnovationWorkflowTests(unittest.TestCase):
         self.assertEqual(result["recommendation"]["recommended_hypothesis_id"], "H2")
         resumed_expansion.assert_not_called()
 
+    def test_unexpected_review_error_for_one_idea_does_not_block_other_candidates(self):
+        """单个候选的科学审查意外异常只隔离该候选，其余候选项继续并可选。"""
+        class PassingPlanner(ScriptedPlanner):
+            def review_innovation_novelty(self, brief, hypothesis, references, evidence, synthesis, iteration,
+                                          *, queries=(), paper_assessments=(), evidence_status="INSUFFICIENT"):
+                return {"decision": "PROVISIONAL_PASS", "similarity_score": 0.25,
+                        "comments": "相近研究的条件范围仍有可检验空白。", "evidence_refs": ["R1"],
+                        "paper_assessments": list(paper_assessments),
+                        "comparison": {"closest_work": ["R1"],
+                                       "mechanism_overlap": "机制存在可定位的部分重叠。",
+                                       "problem_solved": "已有工作研究相邻问题。",
+                                       "research_gap": "当前设置仍有空白。",
+                                       "difference_is_only_combination": False,
+                                       "no_meaningful_gap": False,
+                                       "distinguishing_experiment": "对比已登记的机制和预测。",
+                                       "reasoning": "当前证据显示部分重叠但保留了可检验差异。"}}
+
+        cards = [{**card, "evidence_refs": ["EV_001"]} for card in optimization_cards()]
+        screening = {"assessments": [
+            {"hypothesis_id": "H1", "decision": "BLOCKED", "score": 0.2, "reason": "Blocked."},
+            {"hypothesis_id": "H2", "decision": "ELIGIBLE", "score": 0.9, "reason": "First."},
+            {"hypothesis_id": "H3", "decision": "ELIGIBLE", "score": 0.8, "reason": "Backup."},
+        ]}
+
+        def expand(card):
+            return {**innovative_hypothesis(card["hypothesis_id"]),
+                    "research_question": card["research_problem"],
+                    "mechanism": card["proposed_mechanism"],
+                    "predictions": [card["prediction"]],
+                    "falsification_criteria": [card["falsification"]],
+                    "related_evidence_ids": card["evidence_refs"]}
+
+        def review(hypothesis):
+            if hypothesis["hypothesis_id"] == "H2":
+                raise RuntimeError("模拟科学审查组件异常")
+            return {**hypothesis, "scientific_protocol_ref": {
+                "path": "H3/protocols/scientific-v001.json", "version": 1,
+                "record_sha256": "a" * 64, "draft_sha256": "b" * 64}}
+
+        def source_probe(idea):
+            if idea["hypothesis_id"] == "H3":
+                url = "https://huggingface.co/datasets/demo/h3.csv"
+                return idea, [{
+                    "url": url, "source_id": hashlib.sha256(url.encode("utf-8")).hexdigest()[:16],
+                    "file_type": "csv", "status": "AVAILABLE", "size_bytes": 120,
+                    "license": "cc0-1.0", "sha256": "e" * 64, "version": "b" * 40,
+                }]
+            return idea, source_resolver()(idea)[1]
+
+        def audit(idea):
+            return {"audit": {
+                "directory": "analysis/dataset_audit/dataset-audit-H3",
+                "task_id": "dataset-audit-H3", "record_sha256": "c" * 64,
+                "artifact_receipt_sha256": "d" * 64,
+                "feasibility": {"verdict": "SUITABLE", "reason": "Dataset supports the test."}}}
+
+        workflow = self.workflow(PassingPlanner())
+        result = workflow.run_cards(
+            cards, Mock(return_value=screening), Mock(side_effect=expand),
+            Mock(side_effect=source_probe), audit, review_idea=review,
+        )
+        self.assertEqual(result["status"], "READY")
+        self.assertEqual(result["recommendation"]["recommended_hypothesis_id"], "H3")
+        failure = workflow.workflow["card_failures"]["H2"]
+        self.assertEqual(failure["status"], "COMPONENT_PAUSED")
+        self.assertIn("RuntimeError", failure["reason"])
+        self.assertIn("traceback", failure["diagnostics"])
+
     def test_expansion_failure_remains_expansion_failure_with_scientific_protocols_enabled(self):
         """新协议开关不应把普通假设展开失败误标为需要人工处理的组件暂停。"""
         self.state["scientific_protocol_version"] = 1

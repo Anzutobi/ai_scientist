@@ -88,6 +88,12 @@ HYPOTHESIS_CONTRACT = """每条 scientific_claim 的 statement 必须写出可�
 data_acquisition_requirements 每项写 observation、requirement、provenance，可用 observed_as 指向 input_contract 的 observed_as，并可注明 stage 与 format（json、csv、npy、parquet）。未被平台内置记录的新观测由通用 Worker 按任务保存文件，不要因为观测不在内置清单就改写成代理指标。
 将采用的新指标写入 generated_plan.metrics，字段为 recipe=lifecycle、definition_version、construct、direction，
 并用同一 metric_id 关联 scientific_claims。可复用 approved_metric_definitions 中匹配构念的准确版本。
+每条 scientific_claim 应尽量是原子、可独立判定的主张并对应一个 metric。若主张本身就是两个量之间的相关、
+校准、中介或差异关系，可把该关系定义为一个关联型 metric_id：input_contract 同时接收相关量的原始观测，
+聚合后输出一个标量，由同一 Claim 引用。不要把可以独立讨论的构念硬塞进一个 Claim，也不要为形式强行拆成
+互不关联的 Claim；关联型指标能否科学地测量该关系，由独立 Metric Definition Review 判断，不以硬编码的
+指标名枚举或 Claim.metric 与 Proposal 的一一相等作为拒绝条件。若当前契约仍无法把关系计算出来，登记
+metric_gaps，不要伪造可判定指标。
 文献只提到指标名称时，记录指标定义缺口，保留继续查证的线索。
 伪标签/自训练类假设只能使用训练折内部明确划出的无标签子集。不得把 held-out、test 或 evaluation 样本并入训练；若提出 transductive setting，必须是用户明确要求并在设计与报告中明示。
 每项必须含 hypothesis_id (H1 等)、claim、mechanism、novelty_gap、related_evidence_ids、predictions、
@@ -239,6 +245,8 @@ measurements 覆盖假设的新指标需求和 data_acquisition_requirements。�
 当作设计不可执行的理由。资源是否足够由程序按 hypothesis 的 compute_requirements 和任务预算核定。
 只返回一个 JSON 对象，顶层字段必须是 "scientific_protocol"，其值为符合 scientific_protocol_schema 的草案对象；
 协议身份及版本由系统填写。退修时在同一对象中另返回 "revision_responses" 数组，逐项回答审稿意见。
+草案始终是完整的 scientific_protocol 对象；你可以直接修改其中的 procedure、groups、analysis_plan 等全部
+科学字段，系统没有单独的 patch 或字段编辑工具，所有修改都必须体现在返回的完整 JSON 中。
 不要只返回草案字段本身。
 """
 
@@ -1397,7 +1405,7 @@ class ResearchPlanner:
         if not allow_unreferenced and not hypothesis["related_evidence_ids"]:
             raise PlannerError("候选假设须至少引用一条现有文献证据", "related_evidence_ids")
         _normalize_builtin_metric_recipes(hypothesis)
-        needs = validate_metric_discovery(hypothesis)
+        validate_metric_discovery(hypothesis)
         executor = hypothesis["candidate_experiment_id"]
         if executor == GENERATED:
             if _requires_missing_indicator_control(brief.research_question):
@@ -1469,18 +1477,8 @@ class ResearchPlanner:
                     if config["task_type"] not in scientific["task_types"]:
                         raise PlannerError(
                             f"指标 {name} 的科学定义不适用于任务类型 {config['task_type']}。", field)
-                    if proposal:
-                        need = needs.get(proposal["related_metric_need_id"])
-                        claim_ids = {row["claim_id"] for row in hypothesis.get("scientific_claims", [])
-                                     if row["metric"] == name}
-                        if need is not None and not set(need["related_claim_ids"]) & claim_ids:
-                            related = "、".join(need["related_claim_ids"])
-                            raise PlannerError(
-                                f"指标 {name} 的定义绑定需求 {need['need_id']}，该需求关联 Claim {related}，"
-                                f"但没有 Claim 的 metric 为 {name}；请让相关 Claim 使用该指标，或将该测量降级为"
-                                " metric_gaps 中的探索性缺口并移出可判定指标。",
-                                field,
-                            )
+                    # 新指标是否真正服务某个 Claim 属于科学判断，由独立科学审查和
+                    # Metric Definition Review 决定；这里不再强制 Claim.metric 必须等于指标 ID。
                     continue
                 if definition["recipe"] not in allowed:
                     raise PlannerError(
@@ -1959,6 +1957,18 @@ class ResearchPlanner:
         prompt = PILOT_SYSTEM + _pilot_guidance(brief)
         if feedback and feedback.get("issues"):
             prompt += REVISION_REPLY
+        if feedback and feedback.get("unchanged_fields"):
+            claims = feedback.get("unverified_revision_claims") or []
+            detail = "；".join(
+                f"{claim.get('issue_id')}（{', '.join(claim.get('fields', []))}）" for claim in claims
+            ) if claims else "、".join(feedback.get("unchanged_fields", []))
+            prompt += (
+                "\n程序已逐字段比对上一版草案与本轮草案：你已在 revision_responses 中声明处理的问题，"
+                f"以下字段在返回草案中没有变化：{detail}。请直接返回完整的 scientific_protocol JSON 对象，"
+                "并在其中实际修改这些字段；本系统没有单独的 patch 工具或字段编辑工具，不能只回复说明。"
+                "如果问题已通过其他字段解决，请在对应 revision_responses 的 reason 中写明修改了哪个字段、"
+                "如何解决，不要仅声称已采纳。"
+            )
         for attempt in range(HYPOTHESIS_VALIDATION_REPAIRS + 1):
             response = self._ask(prompt, context)
             response = _normalize_scientific_protocol_response(response)
@@ -2044,19 +2054,27 @@ class ResearchPlanner:
         procedure_only = (kind == "PILOT" and isinstance(draft, dict) and bool(procedure_issues)
                           and all(issue["field"].removeprefix("draft.").startswith("experimental_procedure")
                                   for issue in procedure_issues))
-        if draft is not None and (procedure_only or (protocol_feedback or {}).get("simplification")):
+        simplification = bool((protocol_feedback or {}).get("simplification"))
+        editable_arms = None
+        if procedure_only and not simplification:
             existing = draft.get("experimental_procedure") or {}
-            editable_arms = list(existing)
-            if procedure_only and not protocol_feedback.get("simplification"):
-                fields = [item["field"] for item in procedure_issues]
-                scoped = [set(re.findall(r"experimental_procedure\.([A-Za-z][A-Za-z0-9_]*)\b", field))
-                          for field in fields]
-                if all(scoped) and set().union(*scoped) <= set(existing):
-                    editable_arms = sorted(set().union(*scoped))
+            scoped = [
+                set(re.findall(r"experimental_procedure\.([A-Za-z][A-Za-z0-9_]*)\b", item["field"]))
+                for item in procedure_issues
+            ]
+            if all(scoped) and set().union(*scoped) <= set(existing):
+                editable_arms = sorted(set().union(*scoped))
+            else:
+                # 没有定位到具体的现有组时，允许返回完整草案，以支持新增组或跨字段修订。
+                procedure_only = False
+        if draft is not None and (procedure_only or simplification):
+            existing = draft.get("experimental_procedure") or {}
+            editable_arms = editable_arms if procedure_only else list(existing)
             context["editable_procedure_arms"] = editable_arms
             response = self._ask(ML_MANIFEST_SYSTEM + retry_instruction + guidance + (
                 "\n本轮返回 experimental_procedure 和 revision_responses，只提供 editable_procedure_arms 里的组。"
                 "在每个返回组中保留与问题无关的步骤，补齐被要求的公式、参数和产物。"
+                "本系统没有单独的字段编辑工具，请直接返回修改后的完整组步骤。"
                 "各组直接使用独立的 training_fold 和 evaluation_fold；不要添加外层 split 步骤，"
                 "留出标签只供 Supervisor，Worker 步骤只导出已登记评分器需要的产物。"
                 "不要用含两折的单一对象作为 fit_estimator 输入。每步引用已有产物，禁止在一步中覆盖旧名称。"
@@ -2069,7 +2087,10 @@ class ResearchPlanner:
                 **existing, **{arm: patch[arm] for arm in editable_arms},
             }}
         else:
-            payload = self._ask(ML_MANIFEST_SYSTEM + retry_instruction + guidance, context)
+            payload = self._ask(ML_MANIFEST_SYSTEM + retry_instruction + guidance + (
+                "\n请返回完整实验草案，并在其中实际修改审稿意见指出的字段；本系统没有单独的 patch 工具。"
+                "当前分支可以修订 groups、comparisons、experimental_procedure 等全部可执行字段。"
+            ), context)
             responses = _revision_responses(payload, protocol_feedback or {})
         if revision_responses is not None:
             revision_responses.extend(responses)
